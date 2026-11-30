@@ -443,6 +443,7 @@ class RunCallFailure(StrEnum):
     REMOTE_ERROR = "remote_error"
     CONFIGURATION_ERROR = "configuration_error"
     SCRIPT_FAILED = "script_failed"
+    MEMORY_LIMIT = "sandbox_memory_limit"
     INVALID_OUTPUT = "invalid_output"
     RESPONSE_LIMIT = "response_limit"
     USER_REJECTED = "user_rejected"

@@ -296,6 +296,7 @@ export type AgentDraft = {
 };
 
 export type ToolEnvironment = {
+  image?: string | null;
   state: "not_required" | "pending" | "building" | "ready" | "failed";
   failure_code: string | null;
   message: string | null;

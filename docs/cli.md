@@ -60,6 +60,7 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | 一键部署与沙箱镜像清理 | `yp deploy -h` | `uv run yp deploy -h` | `python3 -m ypoint_cli deploy -h` |
 | 私有部署配置初始化 | `yp init -h` | `uv run yp init -h` | `python3 -m ypoint_cli init -h` |
 | Compose 包装入口与参数转发 | `yp compose -h` | `uv run yp compose -h` | `python3 -m ypoint_cli compose -h` |
+| 沙箱镜像引用预览与清理 | `yp sandbox-images -h` | `uv run yp sandbox-images -h` | `python3 -m ypoint_cli sandbox-images -h` |
 | 已有部署检查 | `yp verify-deployment -h` | `uv run yp verify-deployment -h` | `python3 -m ypoint_cli verify-deployment -h` |
 
 例如，`yp deploy --help` 与 `yp deploy -h` 输出相同；`yp -h` 不会列出 `deploy` 的全部部署参数。`yp compose -h` 查看的是本项目包装入口的帮助，`--` 之后才是转发给 Docker Compose 的参数。
@@ -74,6 +75,7 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | `yp deploy` | 检查 Docker → 初始化或复用配置 → 构建镜像 → 启动并等待健康 → 显示状态，可按需创建管理员。 |
 | `yp init` | 只初始化或更新私有部署配置，不启动服务，不自动重建镜像。 |
 | `yp compose` | 根据所选环境、已保存协议及显式沙箱开关合并 Compose 文件，执行分隔符后的 Docker Compose 命令；省略命令时执行 `ps`。 |
+| `yp sandbox-images` | 读取已有部署的镜像引用并默认只预览；显式传入 `--apply` 才移除未引用的历史受管标签，不初始化、构建或重启服务。 |
 | `yp verify-deployment` | 检查已有部署的页面、健康、Redis、迁移、日志与运行依赖，按选项检查沙箱或重建 API。不会发起模型对话。 |
 | `--project-dir PATH` | 源码根目录，放在子命令之前；不是数据目录。 |
 | `--version` | 显示安装包版本；源码未安装时使用当前源码版本。 |
@@ -103,30 +105,59 @@ uv run yp compose --environment production --sandbox -- logs --follow --tail 100
 | `--https` | 显式采用 HTTPS；local 可以生成自签证书，其他环境需要正式证书。 |
 | `--tls-cert PATH` / `--tls-key PATH` | 配对提供证书和私钥，单独传一项会报错；不能与 `--http` 同时使用。提供证书会启用 HTTPS。 |
 | `--sandbox` | 接入受信任的本机 Docker 并准备脚本沙箱镜像，供 Python/Bash Tool、Skill 脚本和 MCP stdio 使用。不是应用聊天沙箱；不会自动记忆，后续部署和 Compose 操作继续传入。 |
-| `--prune-sandbox-images` | 需与 `--sandbox` 一起使用；服务通过健康检查后，保留当前配置镜像的 `pinned` 标签并清理当前 Docker 中其他受管历史标签。不检查旧 Tool/Run 引用，旧版本可能失效。 |
+| `--prune-sandbox-images` | 需与 `--sandbox` 一起使用；显式要求部署后清理无引用标签，清理失败返回非零退出码。默认沙箱部署已自动清理，但清理失败只提示。 |
+| `--no-prune-sandbox-images` | 需与 `--sandbox` 一起使用，与上一参数互斥；关闭部署后的自动清理，保留所有历史标签。 |
 | `--skip-build` | 跳过应用及沙箱镜像构建，使用已有镜像；不是跳过初始化、迁移或健康检查。 |
 | `--wait-timeout SECONDS` | 默认 `180`，正整数；Compose 启动时等待健康检查的时限，不控制模型或工具超时。 |
 | `--create-admin USERNAME` | 服务就绪后交互创建管理员。只传用户名，密码在终端输入；非交互环境拒绝此选项。已有管理员的更新不需要它。 |
 
 省略协议、监听地址和端口选项时，已有配置保持原值；新部署默认 HTTP。初始化保留原数据库、JWT 和供应商加密密钥；配置缺损时报告错误，不自动生成替代密钥。失败保留配置、数据及容器，命令返回失败退出码。
 
-### 只保留当前沙箱镜像
+<a id="只保留当前沙箱镜像"></a>
 
-默认部署会保留历史沙箱镜像，便于固定镜像 ID 的 Tool 版本继续执行。若接受旧版本可能失效，可显式追加 `--prune-sandbox-images`，下面三条选择一条执行：
+### 沙箱镜像引用预览与清理
+
+`deploy --sandbox` 默认在构建、启动、健康等待和状态查询均成功后，核对镜像引用并回收无引用的历史标签。构建前后的内容标签用于保护镜像，自动清理避免仅因重复部署而持续保留无引用的旧镜像；相同镜像 ID 使用同一标签，不重复增加。使用已有部署配置单独预览，三种入口选择一种：
 
 ```bash
-python3 -m ypoint_cli deploy --sandbox --http --prune-sandbox-images
-uv run yp deploy --sandbox --http --prune-sandbox-images
-yp deploy --sandbox --http --prune-sandbox-images
+python3 -m ypoint_cli sandbox-images
+uv run yp sandbox-images
+yp sandbox-images
 ```
 
-此处 `--http` 用于明确 HTTP 部署；已有 HTTPS 部署省略它以保留原协议。使用其他环境或私有目录时，继续传入对应的 `--environment` / `--directory`。清理参数不会记住，后续需要清理时继续追加。
+确认清单后追加 `--apply`，例如 `uv run yp sandbox-images --apply`。该命令不初始化配置、不构建镜像、不重启服务；支持 `--environment local|staging|production` 和 `--directory PATH`，读取选定部署的现有配置。API、worker、Docker 和数据库必须可用，预览也会读取真实引用。
 
-“当前镜像”来自本次部署解析出的 `SCRIPT_SANDBOX_IMAGE`，支持自定义镜像名，以实际镜像 ID 判断保留对象，不按创建时间排序。构建期间仍保留旧镜像，只有 Compose 启动、健康等待及状态查询全部成功后才开始清理；部署失败不清理。`--skip-build` 可与清理参数同时使用，保留已有配置镜像并清理历史标签。
+日常更新直接使用下列命令，已包含自动清理：
 
-清理范围是当前 Docker 中符合 `y-point-script-sandbox-pinned:<64 位摘要>` 的标签，**不按部署环境或项目目录隔离，也不核对数据库的 Tool/Run 引用**。请在相关任务停止后使用；多个环境或项目共用 Docker、需要继续执行历史工具版本或恢复旧 Run 时，应保留默认行为。只按标签执行 `docker image rm`，不使用强制删除或全局 prune；仍有其他标签或容器引用的镜像可能保留，因此不保证 Docker 中只剩一个沙箱镜像。检查阶段失败不开始删除；删除阶段失败立即停止并返回失败码，已移除标签不会自动恢复，服务仍已部署。
+```bash
+python3 -m ypoint_cli deploy --sandbox --http
+uv run yp deploy --sandbox --http
+yp deploy --sandbox --http
+```
 
-旧镜像缺失后，可导入原镜像备份；或在 Tool 页面重新准备环境、重新试运行，并在智能体设置中重新保存工具绑定。已提交的 Run 仍固定旧版本，应重新发起运行，不直接改写历史版本的镜像 ID。完整说明见 [Tool 管理与沙箱](tools.md#tool-管理与沙箱)。
+已有 HTTPS 部署省略 `--http` 以保留协议；其他环境继续传入原来的 `--environment` / `--directory`。`--skip-build` 也会执行默认清理。可按需要选择：
+
+| 用法 | 清理行为 |
+| --- | --- |
+| `yp deploy --sandbox --http` | 健康后自动清理。核对或清理失败时提示原因，部署仍返回成功；失败前可能已移除部分标签。 |
+| `yp deploy --sandbox --http --prune-sandbox-images` | 执行相同清理；失败返回非零退出码，便于自动化检查。服务此时可能已经健康运行。 |
+| `yp deploy --sandbox --http --no-prune-sandbox-images` | 跳过引用查询与清理，保留历史标签；配置只作用于本次调用。 |
+
+构建、启动、健康等待或状态查询失败时不进入清理。
+
+保留与删除规则：
+
+- 按实际镜像 ID 保留当前配置镜像、当前 MCP stdio profile 镜像，以及所有历史脚本 Tool/Skill 版本引用的镜像；包含软删除工具和历史版本，Run 的固定版本通过同一版本记录受到保护。因此启用清理后仍可能保留多个 `pinned` 镜像。
+- 预检输出保留原因、关联 Tool ID/版本和候选标签；仅处理 `y-point-script-sandbox-pinned:<64 位小写十六进制摘要>`，不按创建时间判断新旧。
+- 读取当前部署及当前 Docker 上所有 Compose `api`/`worker` 容器的引用。其他容器停止、版本过旧、不是可识别的 Y-Point 服务，或数据库查询失败时，保守停止删除；不会把查询失败当作没有引用。
+- 未结束 Run、有效工具租约、正在准备环境或缺失的 Run 版本记录会阻止删除。只读预览仍列出镜像和阻止原因，将未知引用的镜像标为“保留待核对”；数据库/Docker 查询失败或快照不兼容仍返回错误，不伪造引用清单。
+- 对于已验证或环境就绪、但没有记录镜像 ID 的旧版本，当前执行层已禁止其运行，清单单独显示“未绑定旧版本（已禁止执行）”，不再因此保护全部旧镜像。不会自动填入当前镜像、修改验证状态或迁移旧 Run；继续使用工具需要创建并试运行新版本。旧镜像若未受其他明确引用保护，可能被回收；需要保留旧部署恢复能力时，请先备份或通过 `--no-prune-sandbox-images` 关闭自动清理。
+- 引用快照要求所有被发现的 API/worker 使用兼容的当前执行规则；旧版容器不允许绕过检查，需先更新。
+- 删除前重新读取引用并核对标签是否变化；只执行 `docker image rm <tag>`，不用强制删除或全局 prune。失败立即停止，已删除标签不会自动恢复，部署后的清理失败不代表服务未启动。
+
+请在相关部署均空闲时执行，不要同时升级、切换配置、恢复数据库或手动改标签。自动发现限于同一 Docker daemon 下的 Compose API/worker，无法发现独立开发进程、外部离线数据库或其他 Docker daemon；这些场景需使用独立 Docker 执行环境或先人工核对，不能将此命令视为跨系统引用证明。其他标签或容器引用也可能继续保留镜像数据，清理不保证释放指定磁盘容量。
+
+固定镜像丢失时，导入原镜像备份；或在 Tool 页面“重新准备环境”创建新版本、试运行后更新 Agent 绑定，并发起新 Run。旧 Run 不切换到新镜像。完整说明见 [Tool 管理与沙箱](tools.md#tool-管理与沙箱)。
 
 ## 初始化、Compose 与验证参数
 

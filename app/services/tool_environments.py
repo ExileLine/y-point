@@ -96,7 +96,12 @@ def initial_environment_fields(requirements: list[str], previous: UserToolVersio
     """依赖不变时复用已完成的环境，其余版本进入持久化准备队列。"""
     fields = {key: None for key in ENVIRONMENT_FIELDS}
     fields["environment_state"] = ToolEnvironmentState.PENDING if requirements else ToolEnvironmentState.NOT_REQUIRED
-    if requirements and previous is not None and previous.requirements == requirements and previous.environment_state == ToolEnvironmentState.READY:
+    if (
+        previous is not None
+        and previous.requirements == requirements
+        and previous.environment_state in (ToolEnvironmentState.READY, ToolEnvironmentState.NOT_REQUIRED)
+        and previous.environment_image is not None
+    ):
         fields.update({key: getattr(previous, key) for key in ENVIRONMENT_FIELDS})
     return fields
 
@@ -104,10 +109,17 @@ def initial_environment_fields(requirements: list[str], previous: UserToolVersio
 def environment_output(version: UserToolVersion) -> dict:
     """只向 Tool 所有者返回准备状态、依赖锁及脱敏失败说明。"""
     message = FAILURE_MESSAGES.get(version.environment_error_code)
+    if version.script_language is not None and not version.requirements and version.environment_image is None:
+        message = (
+            "历史版本未固定镜像，请创建并试运行新版本；不会补写旧版历史环境"
+            if version.verified
+            else "尚未固定运行镜像；首次显式试运行将固定当前版本的镜像，正式调用不会自动绑定"
+        )
     if message and version.environment_error_detail:
         message += f"（{version.environment_error_detail}）"
     return {
         "state": version.environment_state,
+        "image": version.environment_image,
         "failure_code": version.environment_error_code,
         "message": message,
         "locked_requirements": version.environment_lock or [],
@@ -159,16 +171,44 @@ def _verify_environment(key: str, manifest: list[dict]) -> Path:
     return path
 
 
-async def require_script_environment(version: UserToolVersion) -> ScriptEnvironment | None:
+async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
+    """在所有者显式试运行前原子固定无额外依赖版本的镜像，已有绑定永不覆盖。"""
+    if version.requirements or version.environment_image is not None:
+        return
+    if version.verified:
+        raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
+    try:
+        metadata = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
+        image = metadata[0]["Id"]
+        if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
+            raise ValueError("沙箱镜像 ID 无效")
+        await _docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
+    except (EnvironmentBuildError, OSError, ValueError, KeyError, IndexError, TypeError, TimeoutError) as exc:
+        raise SandboxConfigurationError("沙箱镜像不可用，请先构建或导入镜像后重新试运行") from exc
+    await db.execute(
+        update(UserToolVersion).where(UserToolVersion.id == version.id, UserToolVersion.environment_image.is_(None)).values(environment_image=image),
+        execution_options={
+            "synchronize_session": False,
+        },
+    )
+    # 固定结果先提交；失败试运行也不能在下次调用时悄悄切换运行环境。
+    await db.commit()
+    await db.refresh(version)
+
+
+async def require_script_environment(version: UserToolVersion) -> ScriptEnvironment:
     """执行前验证该 Tool 版本的依赖状态、固定镜像及文件摘要。"""
     if not version.requirements:
-        return None
-    if version.environment_state != ToolEnvironmentState.READY:
+        if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
+            raise SandboxConfigurationError("当前脚本版本尚未固定沙箱镜像，请由所有者重新试运行；历史版本请发布并绑定已验证的新版本")
+        site = None
+    elif version.environment_state != ToolEnvironmentState.READY:
         raise SandboxConfigurationError("依赖环境尚未准备成功，请在 Tool 页面查看进度或重试")
     try:
         if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
             raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
-        site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest)
+        if version.requirements:
+            site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest)
     except (EnvironmentBuildError, OSError) as exc:
         raise SandboxConfigurationError("依赖环境缺失或校验失败，请重新准备环境") from exc
     try:

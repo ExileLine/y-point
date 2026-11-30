@@ -96,7 +96,7 @@ python3 -m ypoint_cli compose --sandbox -- up -d --wait --wait-timeout 180
 
 一键部署默认在重建沙箱镜像前，会将现存镜像保留为 `y-point-script-sandbox-pinned:<镜像ID的64位摘要>`，构建完成后同样保留新镜像；`--skip-build` 也会保留当前镜像。依赖准备任务会为所用镜像添加相同的内容标签。历史 Tool 版本固定实际镜像 ID，不能仅备份可变的 `y-point-script-sandbox:1` 标签，也不要删除仍被版本引用的内容标签。标签不能防止强制删除或清理所有未使用镜像；完整备份仍需交付所需镜像。固定镜像已缺失时的恢复与新版本重建步骤见[Tool 管理与沙箱](tools.md#tool-管理与沙箱)。
 
-若接受旧 Tool/Run 因缺少镜像而不可执行，可使用 `python3 -m ypoint_cli deploy --sandbox --prune-sandbox-images`，部署健康后仅保留当前配置镜像的 `pinned` 标签并清理其他受管历史标签；`uv run yp` / `yp` 入口支持相同参数。清理作用于当前 Docker，不按环境隔离，不检查数据库引用，也不强制删除；其他标签或容器仍可能保留镜像。应停止相关任务后使用，多环境共用 Docker 时保留默认行为。参数边界及恢复步骤见 [沙箱镜像清理](cli.md#只保留当前沙箱镜像)。
+`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像、MCP stdio profile 镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
 
 启用后持续使用同一个 `--sandbox` 参数，包括查看、更新、停止部署。沙箱源文件、依赖环境和受信任下载代理脚本使用 `.deployment/local/data` 下的绝对路径，API、worker 和宿主 Docker 以同一路径访问；初始化脚本将代理源码原子复制到 `data/runtime/package_proxy.py`。不要随意把 bind 目录改成容器内不同路径，也不要把这一方案直接用于远程 daemon。移动部署数据目录或更换主机需要停机迁移，并核对数据库中持久化的依赖路径。
 

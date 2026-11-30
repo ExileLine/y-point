@@ -128,7 +128,7 @@ export default function Tools({ userId }: { userId: number }) {
       update({ item: full, enabled: full.enabled, visibility: full.visibility });
       setTestResult(null);
       await reload();
-      message.success("已重新排队准备依赖环境，准备成功后请重新试运行");
+      message.success(full.environment?.state === "not_required" ? "已创建新版本，请重新试运行固定运行镜像" : "已重新排队准备依赖环境，准备成功后请重新试运行");
     } catch (failure) { message.error(errorText(failure)); }
     finally { setRetrying(false); }
   }
@@ -365,20 +365,21 @@ export default function Tools({ userId }: { userId: number }) {
               const file = event.target.files?.[0]; if (file) void importRequirements(file); event.target.value = "";
             }} /></label>
             <Typography.Text type="secondary">保存后按依赖清单准备环境，完成后才能试运行。离线部署需由维护者补充相应安装包。</Typography.Text>
-            {editor.item?.environment && <Alert showIcon
+          </>}
+          {editor.item?.environment && <Alert showIcon
               type={environmentState === "failed" ? "error" : environmentState === "ready" ? "success" : "info"}
               message={`已保存版本 v${editor.item.current_version}：${environmentState === "pending" ? "依赖环境等待准备" : environmentState === "building" ? "正在准备依赖环境"
-                : environmentState === "ready" ? "依赖环境已准备，可进行试运行" : environmentState === "failed" ? "依赖环境准备失败" : "无需额外依赖"}`}
+                : environmentState === "ready" ? "依赖环境已准备，可进行试运行" : environmentState === "failed" ? "依赖环境准备失败" : editor.item.environment.image ? "无需额外依赖，运行镜像已固定" : editor.item.verified ? "历史版本尚未固定镜像，请创建新版本" : "无需额外依赖，等待试运行固定镜像"}`}
               description={<Space direction="vertical">
+                {editor.item.environment.image && <span style={{ overflowWrap: "anywhere" }}>运行镜像：{editor.item.environment.image}</span>}
                 {editor.item.environment.message && <span>{editor.item.environment.message}</span>}
                 {editor.item.environment.locked_requirements.length > 0 && <span>已固定版本：{editor.item.environment.locked_requirements.map((item) => `${item.name}==${item.version}`).join("、")}</span>}
                 {environmentState === "failed" && <Button loading={retrying} onClick={() => void retryEnvironment()}>重试准备环境</Button>}
-                {environmentState === "ready" && <Popconfirm title="重新准备会创建私有、停用的新版本，需要重新试运行。" onConfirm={() => void retryEnvironment()}>
+                {(environmentState === "ready" || (environmentState === "not_required" && (editor.item.environment.image || editor.item.verified))) && <Popconfirm title="重新准备会创建私有、停用的新版本，使用当前配置的镜像并重新试运行。" okText="创建新版本" cancelText="取消" onConfirm={() => void retryEnvironment()}>
                   <Button size="small" loading={retrying}>重新准备环境</Button>
                 </Popconfirm>}
                 {environmentPending && <span>页面会自动更新进度；可以关闭页面稍后查看。</span>}
               </Space>} />}
-          </>}
           <label htmlFor="tool-source">脚本<Input.TextArea id="tool-source" aria-label="脚本" value={editor.source} rows={14} spellCheck={false} className="resource-code" onChange={(event) => update({ source: event.target.value })} /></label>
           <label>导入脚本文件<Input type="file" accept=".py,.sh" onChange={(event) => {
             const file = event.target.files?.[0];

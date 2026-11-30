@@ -124,7 +124,8 @@ python3 -m ypoint_cli deploy --help
 | `--http-port N` / `--https-port N` | 显式设置或更新端口；新配置分别默认 18080/18443；不传保留已有值。 |
 | `--tls-cert PATH` / `--tls-key PATH` | 必须成对提供；同时提供也会启用 HTTPS。 |
 | `--sandbox` | Python/Bash Tool、Skill 受管脚本与 MCP stdio 必需；构建沙箱镜像并开放受信任的本机 Docker 接入。每次部署均需携带，不会自动记住。 |
-| `--prune-sandbox-images` | 需配合 `--sandbox`；服务健康后仅保留当前配置镜像的受管标签，清理当前 Docker 的其他历史保留标签，不检查旧 Tool/Run 引用。适用条件与恢复步骤见 [沙箱镜像清理](cli.md#只保留当前沙箱镜像)。 |
+| `--prune-sandbox-images` | 需配合 `--sandbox`；默认已在服务健康后清理无引用的受管标签。显式传入时，清理失败返回非零退出码；默认仅提示。详见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。 |
+| `--no-prune-sandbox-images` | 需配合 `--sandbox`，与上一参数互斥；关闭部署后的自动清理。 |
 | `--skip-build` | 复用已有镜像，跳过应用和沙箱构建；启用沙箱时会检查对应镜像已存在。适合镜像已经准备好的机器。 |
 | `--wait-timeout N` | 健康等待时限，默认 180 秒；首次启动较慢可增加。镜像构建不计入这个时限。 |
 | `--create-admin USERNAME` | 就绪后交互创建首位管理员，仅首次使用；自动化环境省略此参数。 |
@@ -293,7 +294,7 @@ python3 -m ypoint_cli compose --environment production --sandbox -- down
 python3 -m ypoint_cli deploy --environment production --sandbox
 ```
 
-如需在部署健康后清理历史沙箱保留标签，可追加 `--prune-sandbox-images`，例如 `python3 -m ypoint_cli deploy --environment production --sandbox --prune-sandbox-images`；uv 环境等价命令为 `uv run yp deploy --environment production --sandbox --prune-sandbox-images`，已激活环境可用 `yp`。该选项不检查旧 Tool/Run 引用，且清理当前 Docker 的全部受管历史标签，旧版本可能无法执行；多环境共用 Docker 或仍需历史版本时保留默认行为。完整限制与恢复步骤见 [沙箱镜像清理](cli.md#只保留当前沙箱镜像)。
+`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像、MCP stdio profile 镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
 
 本机环境省略 `--environment production`；自定义私有目录时继续传原 `--directory`。脚本会复用配置，构建镜像并执行所需迁移。回退镜像不会自动回退数据库结构，版本回退前必须核对迁移兼容性。
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from app.core.enums import ScriptLanguage
+from app.core.enums import RunCallFailure, ScriptLanguage
 from app.services.tool_resources import managed_workspace, resource_labels
 from app.core.config import get_config
 
@@ -28,7 +28,16 @@ class ScriptEnvironment:
     """指定已校验的固定镜像和只读依赖目录。"""
 
     image: str
-    site: Path
+    site: Path | None = None
+
+
+class SandboxExecutionError(ValueError):
+    """提供固定公开原因码与安全文案，不携带脚本日志。"""
+
+    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
+        """保存可进入调用审计的原因码。"""
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
 class ScriptInputRejected(ValueError):
@@ -45,7 +54,7 @@ async def _read_bounded(stream: asyncio.StreamReader) -> bytes:
     while chunk := await stream.read(4096):
         result.extend(chunk)
         if len(result) > MAX_OUTPUT_BYTES:
-            raise ValueError("脚本输出超过 64 KiB")
+            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
     return bytes(result)
 
 
@@ -53,9 +62,38 @@ async def _remove_container(name: str) -> None:
     """在超时或取消后强制移除本次容器。"""
     try:
         cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return
+    try:
         await asyncio.wait_for(cleanup.wait(), timeout=3)
-    except (OSError, TimeoutError):
-        pass
+    except TimeoutError:
+        cleanup.kill()
+        await cleanup.wait()
+
+
+async def _was_oom_killed(name: str) -> bool:
+    """只读取 Docker 的内存终止标记，未知状态不推断为内存不足。"""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "docker",
+            "inspect",
+            "--format",
+            "{{.State.OOMKilled}}",
+            name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=3)
+        return process.returncode == 0 and output.strip() == b"true"
+    except TimeoutError:
+        return False
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 async def run_script(
@@ -71,6 +109,7 @@ async def run_script(
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
+    config = get_config()
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
@@ -100,7 +139,7 @@ async def run_script(
             os.chmod(script, 0o644)
         interpreter = [ScriptLanguage.PYTHON, "-B", f"/app/{filename}"] if language == ScriptLanguage.PYTHON else [ScriptLanguage.BASH, f"/app/{filename}"]
         dependency_mounts = []
-        if environment is not None:
+        if environment is not None and environment.site is not None:
             if language != ScriptLanguage.PYTHON:
                 raise ValueError("依赖环境仅支持 Python 脚本")
             dependency_mounts = [
@@ -122,7 +161,6 @@ async def run_script(
             "docker",
             "run",
             "--pull=never",
-            "--rm",
             "--log-driver=none",
             "--name",
             container_name,
@@ -132,11 +170,14 @@ async def run_script(
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            "--pids-limit=64",
-            "--memory=128m",
-            "--cpus=1",
+            f"--pids-limit={config.SCRIPT_SANDBOX_PIDS_LIMIT}",
+            f"--memory={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
+            f"--memory-swap={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
+            f"--cpus={config.SCRIPT_SANDBOX_CPUS}",
             "--user=65534:65534",
-            "--tmpfs=/tmp:rw,nosuid,nodev,size=8m",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,size={config.SCRIPT_SANDBOX_TMPFS_MIB}m",
+            "--ulimit",
+            f"nofile={config.SCRIPT_SANDBOX_NOFILE_LIMIT}:{config.SCRIPT_SANDBOX_NOFILE_LIMIT}",
             "--mount",
             mount,
             "--workdir=/app",
@@ -147,22 +188,29 @@ async def run_script(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        readers = []
         try:
             assert process.stdin is not None and process.stdout is not None and process.stderr is not None
             process.stdin.write(input_bytes)
             await asyncio.wait_for(process.stdin.drain(), timeout=timeout_seconds)
             process.stdin.close()
-            output, errors, _ = await asyncio.wait_for(
-                asyncio.gather(_read_bounded(process.stdout), _read_bounded(process.stderr), process.wait()),
-                timeout=timeout_seconds,
-            )
+            readers = [
+                asyncio.create_task(_read_bounded(process.stdout)),
+                asyncio.create_task(_read_bounded(process.stderr)),
+                asyncio.create_task(process.wait()),
+            ]
+            output, errors, _ = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout_seconds)
             if process.returncode != 0:
+                if process.returncode == 137 and await _was_oom_killed(container_name):
+                    raise SandboxExecutionError(RunCallFailure.MEMORY_LIMIT, "脚本执行失败：超过沙箱内存上限，请减少数据量或联系管理员调整额度")
                 missing = re.search(rb"ModuleNotFoundError: No module named '([a-zA-Z0-9_.]+)'", errors)
                 if missing:
                     module = missing.group(1).decode("ascii")
                     raise SandboxConfigurationError(f"沙箱镜像缺少依赖 {module}，请在 Tool 中声明对应安装包并保存、准备环境后重新试运行")
                 if b"No such image" in errors or b"pull access denied" in errors:
                     raise SandboxConfigurationError("沙箱镜像不可用，请先构建镜像或在离线环境导入镜像")
+                if process.returncode in (125, 126, 127):
+                    raise SandboxConfigurationError("沙箱启动失败，请联系管理员检查 Docker、镜像及挂载配置")
                 # Docker 自身失败使用 125/126/127；仅接收脚本主动交付的短提示，拒绝堆栈与日志。
                 if process.returncode == 1 and not output:
                     try:
@@ -171,15 +219,18 @@ async def run_script(
                         feedback = ""
                     if feedback and len(feedback) <= 512 and feedback.isprintable():
                         raise ScriptInputRejected(feedback)
-                raise ValueError("脚本执行失败")
+                raise SandboxExecutionError(RunCallFailure.SCRIPT_FAILED, "脚本执行失败")
             try:
                 result = json.loads(output)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError("脚本必须输出一个 JSON 值") from exc
+                raise SandboxExecutionError(RunCallFailure.INVALID_OUTPUT, "脚本必须输出一个 JSON 值") from exc
             return json.dumps(result, ensure_ascii=False)
-        except BaseException:
+        finally:
             await _remove_container(container_name)
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-            raise
+            for reader in readers:
+                if not reader.done():
+                    reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)

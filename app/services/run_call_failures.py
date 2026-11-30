@@ -12,7 +12,7 @@ import httpx
 from langchain_core.tools import ToolException
 
 from app.core.enums import RunCallFailure, ToolFeedbackFailure
-from app.services.script_sandbox import SandboxConfigurationError
+from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError
 from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError
 from app.services.tool_delivery import request_not_sent
 
@@ -29,6 +29,7 @@ FAILURE_MESSAGES = {
     RunCallFailure.RATE_LIMITED: "工具服务触发请求频率限制，请稍后重新提交。",
     RunCallFailure.REMOTE_ERROR: "远端工具服务返回错误，请检查调用参数、工具版本与服务状态。",
     RunCallFailure.CONFIGURATION_ERROR: "脚本依赖环境或沙箱镜像不可用，请检查工具配置并重新准备环境。",
+    RunCallFailure.MEMORY_LIMIT: "脚本超过沙箱内存上限，请减少数据量或联系管理员调整额度。",
     RunCallFailure.SCRIPT_FAILED: "脚本进程执行失败，请检查脚本逻辑及所需依赖。",
     RunCallFailure.INVALID_OUTPUT: "脚本返回内容不是有效 JSON，请检查脚本的标准输出格式。",
     RunCallFailure.RESPONSE_LIMIT: "工具返回内容超过允许的大小，请缩小查询范围或减少输出。",
@@ -80,6 +81,8 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
         return RunCallFailure.INPUT_REJECTED
     if isinstance(error, ToolException):
         return tool_result_failure(str(error))
+    if isinstance(error, SandboxExecutionError):
+        return error.failure_code
     if isinstance(error, SandboxConfigurationError):
         return RunCallFailure.CONFIGURATION_ERROR
     if isinstance(error, httpx.HTTPStatusError):

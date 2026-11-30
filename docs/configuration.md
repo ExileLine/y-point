@@ -38,6 +38,11 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS` | `60` | 一批嵌入请求，检索与索引共用，并受嵌入供应商请求时限约束。 |
 | `SCRIPT_EXECUTION_TIMEOUT_SECONDS` | `30` | 一次正式脚本执行，适用于用户 Tool 和 Skill 脚本。 |
 | `SCRIPT_TEST_TIMEOUT_SECONDS` | `10` | 页面上的 Tool 和 Skill 脚本试运行。 |
+| `SCRIPT_SANDBOX_MEMORY_MIB` | `128` | 单个脚本容器内存 MiB，32–4096；不允许额外 swap。 |
+| `SCRIPT_SANDBOX_CPUS` | `1` | 单个脚本容器 CPU 配额，大于 0 且不超过 4。 |
+| `SCRIPT_SANDBOX_PIDS_LIMIT` | `64` | 单个脚本容器进程数，16–256。 |
+| `SCRIPT_SANDBOX_TMPFS_MIB` | `8` | `/tmp` 容量 MiB，1–512，也计入容器内存。 |
+| `SCRIPT_SANDBOX_NOFILE_LIMIT` | `256` | 单个脚本进程文件描述符软硬上限，64–65536。 |
 | `RUNTIME_RECURSION_LIMIT` | `9999` | 每次执行或审批恢复的 LangGraph 最大图步数；包括编排和中间件步骤，不等于模型或工具调用次数，也不是秒数。 |
 
 正式调用的有效时限按调用类型确定：

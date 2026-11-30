@@ -207,6 +207,12 @@ class BaseConfig(BaseSettings):
         examples=["/srv/y-point/data/runtime/package_proxy.py"],
     )
 
+    SCRIPT_SANDBOX_MEMORY_MIB: int = Field(default=128, ge=32, le=4096, description="单个脚本容器内存上限 MiB，禁用额外 swap", examples=[256])
+    SCRIPT_SANDBOX_CPUS: float = Field(default=1, gt=0, le=4, description="单个脚本容器 CPU 配额", examples=[1])
+    SCRIPT_SANDBOX_PIDS_LIMIT: int = Field(default=64, ge=16, le=256, description="单个脚本容器进程数量上限", examples=[64])
+    SCRIPT_SANDBOX_TMPFS_MIB: int = Field(default=8, ge=1, le=512, description="单个脚本容器临时目录容量 MiB，计入内存使用", examples=[16])
+    SCRIPT_SANDBOX_NOFILE_LIMIT: int = Field(default=256, ge=64, le=65536, description="单个脚本进程打开文件描述符上限", examples=[256])
+
     # MCP配置参数
     MCP_TOOL_SCHEMA_MODE: McpToolSchemaMode = Field(
         default=McpToolSchemaMode.STATIC,

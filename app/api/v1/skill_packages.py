@@ -58,7 +58,7 @@ from app.services.skill_packages import (
 )
 from app.services.skill_reports import validate_fields_schema
 from app.services.skills import selected_skills, validate_package
-from app.services.tool_environments import initial_environment_fields, environment_output, require_script_environment
+from app.services.tool_environments import pin_script_image, initial_environment_fields, environment_output, require_script_environment
 from app.services.tool_execution import tool_execution_slot, ToolCapacityError
 
 router = APIRouter(prefix="/skills", tags=["skill-packages"])
@@ -570,6 +570,7 @@ async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Dep
     try:
         binding, version = await _script_binding(db, item, draft, body.path)
         Draft202012Validator(version.input_schema).validate(body.arguments)
+        await pin_script_image(db, version)
         environment = await require_script_environment(version)
         resources = {path: await read_resource(db, item.owner_id, entry) for path, entry in draft.files.items()}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)

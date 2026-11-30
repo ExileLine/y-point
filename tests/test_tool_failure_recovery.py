@@ -260,6 +260,7 @@ def test_legacy_failed_report_does_not_poison_following_turn(tmp_path: Path, has
                         effect=ToolEffect.READ,
                         requires_approval=False,
                         verified=True,
+                        environment_image="sha256:" + "a" * 64,
                     )
                 )
                 first = await create_conversation_run(db, "first")

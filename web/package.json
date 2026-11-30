@@ -15,6 +15,7 @@
     "verify:tool-approvals": "node scripts/verify-tool-approvals.mjs",
     "verify:knowledge": "node scripts/verify-knowledge.mjs",
     "verify:resources": "node scripts/verify-resources.mjs",
+    "verify:sandbox-images": "node scripts/verify-sandbox-images.mjs",
     "verify:chat": "node scripts/verify-chat.mjs",
     "verify:citations": "node scripts/verify-citation.mjs",
     "verify:artifacts": "node scripts/verify-artifacts.mjs",

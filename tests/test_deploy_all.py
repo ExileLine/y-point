@@ -171,7 +171,7 @@ def test_prune_failure_reports_deployed_services(docker_probe, monkeypatch: pyte
     calls, _ = docker_probe
     monkeypatch.setattr(deploy_all.sys.stdin, "isatty", lambda: True)
 
-    def fail(image, *, root):
+    def fail(image, *, compose, root):
         """在清理阶段模拟 Docker 删除冲突。"""
         assert image == "custom-script-sandbox:9"
         assert calls[-1][0][-1] == "ps"
@@ -183,7 +183,7 @@ def test_prune_failure_reports_deployed_services(docker_probe, monkeypatch: pyte
     assert error.value.code == 9
     assert not any("app.cli.create_admin" in command for command, _ in calls)
     output = capsys.readouterr()
-    assert "服务已部署，但历史沙箱镜像清理失败" in output.err
+    assert "服务已部署，但历史沙箱镜像核对或清理失败" in output.err
     assert "部署中止" not in output.err
 
 
@@ -204,5 +204,45 @@ def test_noninteractive_admin_request_fails_before_mutation(docker_probe, monkey
     monkeypatch.setattr(deploy_all.sys.stdin, "isatty", lambda: False)
     with pytest.raises(SystemExit) as error:
         deploy_all.main(["--create-admin", "admin"])
+    assert error.value.code == 2
+    assert not calls
+
+
+@pytest.mark.parametrize("prune_option", [[], ["--prune-sandbox-images"], ["--no-prune-sandbox-images"]])
+def test_sandbox_deployment_cleans_unused_images_by_default(docker_probe, monkeypatch: pytest.MonkeyPatch, prune_option: list[str]) -> None:
+    """普通沙箱部署健康后自动清理无引用标签，可显式关闭或要求严格执行。"""
+    calls, _ = docker_probe
+    cleaned = []
+
+    def cleanup(image, *, compose, root):
+        """只在服务健康和状态查询成功后触发清理。"""
+        assert calls[-1][0][-1] == "ps"
+        cleaned.append(image)
+
+    monkeypatch.setattr(deploy_all, "prune_sandbox_images", cleanup)
+    deploy_all.main(["--sandbox", "--http", *prune_option])
+    assert cleaned == ([] if prune_option == ["--no-prune-sandbox-images"] else ["custom-script-sandbox:9"])
+
+
+@pytest.mark.parametrize("failure", [ValueError("仍有任务运行"), subprocess.CalledProcessError(9, ["docker", "image", "rm", "old-tag"])])
+def test_automatic_cleanup_failure_keeps_deployment_successful(docker_probe, monkeypatch: pytest.MonkeyPatch, capsys, failure: Exception) -> None:
+    """自动清理受阻或删除失败时提示原因，不把已经健康的部署报告为失败。"""
+
+    def cleanup(image, *, compose, root):
+        """模拟维护窗口未满足或 Docker 拒绝删除。"""
+        raise failure
+
+    monkeypatch.setattr(deploy_all, "prune_sandbox_images", cleanup)
+    deploy_all.main(["--sandbox", "--http"])
+    output = capsys.readouterr()
+    assert "部署完成" in output.out
+    assert "自动清理未完成" in output.err
+
+
+def test_no_prune_requires_sandbox_before_mutation(docker_probe, capsys) -> None:
+    """关闭自动清理同样要求沙箱部署，避免无效参数被静默忽略。"""
+    calls, _ = docker_probe
+    with pytest.raises(SystemExit) as error:
+        deploy_all.main(["--no-prune-sandbox-images"])
     assert error.value.code == 2
     assert not calls

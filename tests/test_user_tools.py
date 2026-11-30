@@ -35,6 +35,7 @@ from app.services.run_manager import claim_run, create_run, fail_run
 from app.services import mcp_tools
 from app.services.mcp_tools import _PinnedMcpTransport
 from app.services.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tool_environments import _docker_output
 from app.services.skills import snapshot_run_skills, validate_package
 from app.services.user_tools import (
     model_tool_name,
@@ -307,6 +308,7 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                                     effect="read",
                                     requires_approval=False,
                                     verified=True,
+                                    environment_image="sha256:" + "a" * 64,
                                     source_code="print('{}')",
                                 )
                             )
@@ -599,6 +601,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                             verified=True,
                             script_language="python",
                             source_code="import json, sys\na = json.load(sys.stdin)\nprint(json.dumps({'result': a['value'] * 2}))\n",
+                            environment_image=json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"],
                             share_credentials=False,
                             status=1,
                             is_deleted=0,

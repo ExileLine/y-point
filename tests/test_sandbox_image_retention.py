@@ -21,20 +21,21 @@ def deploy_all(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(module.deployment, "main", lambda *args, **kwargs: None)
     monkeypatch.setattr(module.deployment, "compose_command", lambda *args, **kwargs: ["docker", "compose"])
+    monkeypatch.setattr(module, "sandbox_image_references", lambda compose, **kwargs: {})
     return module
 
 
 @pytest.mark.parametrize(("existing", "skip_build"), [(True, False), (False, False), (True, True)])
-@pytest.mark.parametrize("prune", [False, True])
+@pytest.mark.parametrize("prune", [None, False, True])
 def test_deployment_retains_image_before_replacing_tag(
     deploy_all,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     existing: bool,
     skip_build: bool,
-    prune: bool,
+    prune: bool | None,
 ) -> None:
-    """构建前保留旧镜像，仅在显式请求且服务健康后清理旧标签，兼容首次部署和跳过构建。"""
+    """构建前保留旧镜像，默认在健康后回收无引用标签，显式关闭时保留。"""
     image = "example/sandbox:1"
     previous, current = "sha256:" + "a" * 64, "sha256:" + "b" * 64
     references = {}
@@ -88,16 +89,17 @@ def test_deployment_retains_image_before_replacing_tag(
         return ""
 
     monkeypatch.setattr(deploy_all, "run", docker_command)
-    deploy_all.main(["--sandbox", "--directory", str(tmp_path), *(["--skip-build"] if skip_build else []), *(["--prune-sandbox-images"] if prune else [])])
+    prune_arguments = [] if prune is None else ["--prune-sandbox-images" if prune else "--no-prune-sandbox-images"]
+    deploy_all.main(["--sandbox", "--directory", str(tmp_path), *(["--skip-build"] if skip_build else []), *prune_arguments])
     expected = previous if skip_build else current
     assert references["y-point-script-sandbox-pinned:" + expected.removeprefix("sha256:")] == expected
     if existing:
         old_tag = "y-point-script-sandbox-pinned:" + "a" * 64
-        if prune and not skip_build:
+        if prune is not False and not skip_build:
             assert old_tag not in references
         else:
             assert references[old_tag] == previous
-    if not prune:
+    if prune is False:
         assert not any(command[:3] == ["docker", "image", "ls"] or command[:3] == ["docker", "image", "rm"] for command in commands)
 
 
@@ -126,7 +128,7 @@ def test_prune_preserves_actual_current_image_and_unmanaged_tags(deploy_all, tmp
         return ""
 
     monkeypatch.setattr(deploy_all, "run", docker_command)
-    deploy_all.prune_sandbox_images("custom/sandbox:9", root=tmp_path)
+    deploy_all.prune_sandbox_images("custom/sandbox:9", compose=["docker", "compose"], root=tmp_path)
     assert [command for command in calls if command[:3] == ["docker", "image", "rm"]] == [["docker", "image", "rm", old_tag]]
 
 
@@ -158,8 +160,8 @@ def test_prune_checks_all_candidates_before_removal(deploy_all, monkeypatch: pyt
         return ""
 
     monkeypatch.setattr(deploy_all, "run", docker_command)
-    with pytest.raises((SystemExit, subprocess.CalledProcessError)):
-        deploy_all.prune_sandbox_images("custom/sandbox:9")
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        deploy_all.prune_sandbox_images("custom/sandbox:9", compose=["docker", "compose"])
     assert not any(command[:3] == ["docker", "image", "rm"] for command in calls)
 
 
@@ -179,7 +181,7 @@ def test_prune_stops_on_docker_removal_failure(deploy_all, monkeypatch: pytest.M
 
     monkeypatch.setattr(deploy_all, "run", docker_command)
     with pytest.raises(subprocess.CalledProcessError) as error:
-        deploy_all.prune_sandbox_images("custom/sandbox:9")
+        deploy_all.prune_sandbox_images("custom/sandbox:9", compose=["docker", "compose"])
     assert error.value.returncode == 9
     assert [command for command in calls if command[:3] == ["docker", "image", "rm"]] == [["docker", "image", "rm", tags[0]]]
 
@@ -226,3 +228,69 @@ def test_retained_image_survives_real_docker_tag_replacement(deploy_all) -> None
         assert retained in original and source not in original
     finally:
         subprocess.run(["docker", "image", "rm", source, *([retained] if retained else [])], capture_output=True, timeout=15)
+
+
+def test_repeated_default_deployments_do_not_accumulate_unused_pinned_images(deploy_all, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """连续更新多个实际镜像 ID 后，只留下当前镜像与真实版本所引用的镜像。"""
+    image = "example/sandbox:1"
+    history = "sha256:" + "a" * 64
+    references = {
+        image: history,
+        "y-point-script-sandbox-pinned:" + "a" * 64: history,
+    }
+    builds = iter("bcde")
+    removed = []
+    config = {
+        "services": {
+            "api": {
+                "environment": {
+                    "SCRIPT_SANDBOX_IMAGE": image,
+                },
+            },
+            "web": {
+                "environment": {
+                    "YPOINT_HTTPS_ENABLED": "false",
+                },
+                "ports": [
+                    {
+                        "target": 8080,
+                        "published": "18080",
+                    },
+                ],
+            },
+        },
+    }
+
+    def execute(command, *, capture=False, root=None):
+        """模拟四次部署标签移动与真正的逐标签回收。"""
+        if command[:3] == ["docker", "image", "inspect"]:
+            return references[command[3]]
+        if command[:3] == ["docker", "image", "tag"]:
+            references[command[4]] = command[3]
+        elif command[:3] == ["docker", "image", "ls"]:
+            return "\n".join(tag for tag in references if tag.startswith("y-point-script-sandbox-pinned:"))
+        elif command[:3] == ["docker", "image", "rm"]:
+            removed.append(command[3])
+            del references[command[3]]
+        elif command[:2] == ["docker", "build"]:
+            references[image] = "sha256:" + next(builds) * 64
+        elif "config" in command:
+            return json.dumps(config)
+        return ""
+
+    monkeypatch.setattr(deploy_all, "run", execute)
+
+    def referenced_versions(*args, **kwargs):
+        """保留一项真实历史版本引用，部署产生的其他镜像均不被工具使用。"""
+        return {
+            history: ["tool:1:v1"],
+        }
+
+    monkeypatch.setattr(deploy_all, "sandbox_image_references", referenced_versions)
+    for _ in range(4):
+        deploy_all.main(["--sandbox", "--http", "--directory", str(tmp_path)])
+        pinned = [tag for tag in references if tag.startswith("y-point-script-sandbox-pinned:")]
+        assert len(pinned) == 2
+        assert references["y-point-script-sandbox-pinned:" + "a" * 64] == history
+        assert references["y-point-script-sandbox-pinned:" + references[image][7:]] == references[image]
+    assert removed == ["y-point-script-sandbox-pinned:" + character * 64 for character in "bcd"]

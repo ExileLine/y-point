@@ -5,6 +5,8 @@
 
 """统一计算 MCP 审批与元数据可调用状态，不将执行许可等同于可安全恢复。"""
 
+import re
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -140,6 +142,8 @@ async def tool_callability(
     if tool.kind == ToolKind.MCP and version.effect != ToolEffect.READ and version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
         if not version.idempotency_key_field or not version.write_contract_verified:
             return blocked(ToolBlockReason.IDEMPOTENCY_UNVERIFIED, "声明的幂等恢复契约尚未验收", "完成契约验收，或改用 manual 恢复策略")
+    if tool.kind == ToolKind.SCRIPT and re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
+        return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本，再更新 Agent 绑定")
     if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")
     policy = approval_policy(tool, version, actor_id, connection=connection, policy_version=policy_version, require_all=require_all)

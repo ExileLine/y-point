@@ -12,7 +12,7 @@ from ypoint_cli.main import main
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("command", [[], ["dev"], ["deploy"], ["init"], ["compose"], ["verify-deployment"]])
+@pytest.mark.parametrize("command", [[], ["dev"], ["deploy"], ["init"], ["compose"], ["sandbox-images"], ["verify-deployment"]])
 def test_help_requires_only_standard_library(command: list[str], tmp_path: Path) -> None:
     """关闭 site-packages 后所有帮助仍可用，且不查找仓库或生成配置。"""
     script = "import sys; sys.path.insert(0, sys.argv.pop(1)); from ypoint_cli.main import main; raise SystemExit(main(sys.argv[1:]))"
@@ -79,3 +79,60 @@ def test_cli_package_configuration_is_explicit() -> None:
     assert config["project"]["scripts"] == {"yp": "ypoint_cli.main:main"}
     assert config["tool"]["uv"]["package"] is True
     assert config["tool"]["setuptools"]["packages"]["find"]["include"] == ["app", "app.*", "ypoint_cli", "ypoint_cli.*"]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_sandbox_image_command_uses_existing_config_without_deploying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apply: bool) -> None:
+    """镜像命令默认只预览，执行开关不会触发初始化、构建或服务重启。"""
+    import json
+
+    from ypoint_cli import sandbox_images
+
+    directory = tmp_path / "private"
+    directory.mkdir()
+    (directory / "compose.env").write_text("YPOINT_HTTPS_ENABLED=false\n")
+    calls = []
+
+    def command(command, **kwargs):
+        """只允许读取已有 Compose 配置。"""
+        calls.append(command)
+        assert command[-3:] == ["config", "--format", "json"]
+        return json.dumps(
+            {
+                "services": {
+                    "api": {
+                        "environment": {
+                            "SCRIPT_SANDBOX_IMAGE": "sandbox:1",
+                        },
+                    },
+                },
+            },
+        )
+
+    def cleanup(image, *, compose, dry_run, root):
+        """记录安全清理入口收到的环境与预览选项。"""
+        assert image == "sandbox:1"
+        assert dry_run is not apply
+        assert str(directory / "compose.env") in compose
+        assert str(ROOT / "docker-compose.sandbox.yml") in compose
+
+    monkeypatch.setattr(sandbox_images, "run", command)
+    monkeypatch.setattr(sandbox_images, "prune_sandbox_images", cleanup)
+    sandbox_images.main(["--directory", str(directory), *(["--apply"] if apply else [])], root=ROOT)
+    assert len(calls) == 1
+    assert [item.name for item in directory.iterdir()] == ["compose.env"]
+
+
+def test_sandbox_image_command_rejects_missing_config_before_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """缺少部署配置时明确失败，不自动创建配置或调用 Docker。"""
+    from ypoint_cli import sandbox_images
+
+    def unexpected(*args, **kwargs):
+        """禁止配置检查失败后调用 Docker。"""
+        pytest.fail("不应访问 Docker")
+
+    monkeypatch.setattr(sandbox_images, "run", unexpected)
+    with pytest.raises(SystemExit) as error:
+        sandbox_images.main(["--directory", str(tmp_path / "missing")], root=ROOT)
+    assert error.value.code == 2
+    assert not (tmp_path / "missing").exists()

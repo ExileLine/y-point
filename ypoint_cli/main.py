@@ -43,12 +43,12 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__,
         epilog=(
             "子命令：dev（本地开发）、deploy（一键部署）、init（初始化配置）、"
-            "compose（Compose 操作）、verify-deployment（部署检查）。使用 yp <子命令> --help 查看详细参数。"
+            "compose（Compose 操作）、sandbox-images（沙箱镜像预览与清理）、verify-deployment（部署检查）。使用 yp <子命令> --help 查看详细参数。"
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {release}")
     parser.add_argument("--project-dir", type=Path, help="Y-Point 源码仓库根目录；默认从当前目录或安装位置向上查找，放在子命令之前")
-    parser.add_argument("command", nargs="?", choices=("dev", "deploy", "init", "compose", "verify-deployment"), help="要执行的操作")
+    parser.add_argument("command", nargs="?", choices=("dev", "deploy", "init", "compose", "sandbox-images", "verify-deployment"), help="要执行的操作")
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command is None:
@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
             from ypoint_cli.deploy import main as deploy
 
             deploy(args.arguments, root=root)
+        elif args.command == "sandbox-images":
+            from ypoint_cli.sandbox_images import main as sandbox_images
+
+            sandbox_images(args.arguments, root=root)
         elif args.command in {"init", "compose"}:
             from ypoint_cli.deployment import main as deployment
 

@@ -32,8 +32,8 @@ from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool
 from app.services.mcp_connections import bind_connection
 from app.services.provider_credentials import decrypt_credentials
-from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_environments import environment_output, initial_environment_fields, require_script_environment
+from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
+from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
 from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 
@@ -414,6 +414,7 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
         raise CustomException(status_code=409, custom_code=10005, detail="依赖环境尚未准备成功，请查看进度或重试")
     try:
         Draft202012Validator(version.input_schema).validate(body.arguments)
+        await pin_script_image(db, version)
         environment = await require_script_environment(version)
         options = (
             {
@@ -428,9 +429,11 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
             result = await asyncio.wait_for(run_script(version.script_language, version.source_code, body.arguments, timeout, **options), timeout=timeout)
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
-    except SandboxConfigurationError as exc:
+    except (SandboxConfigurationError, SandboxExecutionError) as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
-    except (ValidationError, ValueError, OSError, TimeoutError) as exc:
+    except TimeoutError as exc:
+        raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行超时，请减少计算量或联系管理员调整执行时限") from exc
+    except (ValidationError, ValueError, OSError) as exc:
         raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行失败或参数无效") from exc
     tool = await _owned(db, tool_id, actor.id, lock=True)
     await db.refresh(tool)
@@ -460,7 +463,7 @@ async def retry_tool_environment(
     if tool.current_version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
     version = await _version(db, tool)
-    if version.environment_state == ToolEnvironmentState.READY:
+    if version.environment_state == ToolEnvironmentState.READY or (not version.requirements and (version.environment_image is not None or version.verified)):
         fields = version_fields(
             {
                 "visibility": Visibility.PRIVATE,

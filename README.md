@@ -70,7 +70,7 @@ uv run yp deploy --sandbox
 | 修改代码并启动开发服务 | [本地开发](docs/local-development.md) |
 | 手动部署并理解 Dockerfile / Compose | [部署步骤](docs/deployment-guide.md#3-手动部署理解一键脚本执行的步骤) · [逐步讲解](docs/deployment-walkthrough.md) |
 
-如需部署成功后只保留当前沙箱镜像的 `pinned` 标签，可执行 `python3 -m ypoint_cli deploy --sandbox --http --prune-sandbox-images`；uv 环境可换用 `uv run yp deploy --sandbox --http --prune-sandbox-images`，已激活虚拟环境时可用 `yp deploy --sandbox --http --prune-sandbox-images`。该参数不检查旧 Tool/Run 引用，删除旧镜像可能导致旧版本不可执行；作用于当前 Docker 的全部受管历史标签，多环境共用 Docker 时需特别核对。适用条件和恢复步骤见 [沙箱镜像清理](docs/cli.md#只保留当前沙箱镜像)。已有 HTTPS 部署省略 `--http` 以保留原协议。
+`deploy --sandbox` 在服务健康后默认清理无引用的历史沙箱标签，保留当前镜像和所有明确的历史版本引用；构建失败或引用核对未通过时不删除。自动清理失败只提示，不改变已成功的部署；追加 `--prune-sandbox-images` 可要求清理失败返回非零退出码，追加 `--no-prune-sandbox-images` 可关闭清理。单独检查使用 `python3 -m ypoint_cli sandbox-images`，确认后追加 `--apply`；三种入口 `python3 -m ypoint_cli`、`uv run yp`、`yp` 的参数一致。未记录镜像且已禁止执行的旧版本会单独提示，不再阻止无引用镜像回收。适用范围见 [沙箱镜像清理](docs/cli.md#沙箱镜像引用预览与清理)。
 
 ## 本地开发
 
@@ -92,6 +92,7 @@ yp dev -h                # 本地开发服务启动帮助
 yp deploy -h             # 一键部署参数，包括沙箱镜像清理选项
 yp init -h               # 私有部署配置初始化参数
 yp compose -h            # Compose 包装入口的参数与转发方式
+yp sandbox-images -h    # 沙箱镜像引用预览与安全清理
 yp verify-deployment -h  # 已有部署的检查参数
 ```
 

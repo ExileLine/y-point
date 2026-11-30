@@ -40,11 +40,70 @@ def retain_sandbox_image(image: str, *, allow_missing: bool = False, root: Path 
     run(["docker", "image", "tag", identifier, f"y-point-script-sandbox-pinned:{identifier.removeprefix('sha256:')}"], root=root)
 
 
-def prune_sandbox_images(image: str, *, root: Path = ROOT) -> None:
-    """保留配置镜像的实际 ID，仅移除其他沙箱保留标签，不强删或检查数据库版本引用。"""
+def sandbox_image_references(compose: list[str], *, root: Path = ROOT, blockers: list[str] | None = None, report: bool = True) -> dict[str, list[str]]:
+    """收集同 Docker 内部署引用；预览可收集阻止原因，实际清理必须完整通过核对。"""
+    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.cli.sandbox_images"]]
+    containers = set()
+    for service in ("api", "worker"):
+        listed = run(
+            ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.service={service}", "--format", "{{.ID}}"],
+            capture=True,
+            root=root,
+        ).split()
+        if any(re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None for identifier in listed):
+            raise ValueError("Docker 返回无效的部署容器 ID，停止清理")
+        containers.update(listed)
+    commands.extend(["docker", "exec", identifier, "python", "-m", "app.cli.sandbox_images"] for identifier in sorted(containers))
+    protected = {}
+    unbound = set()
+    for command in commands:
+        snapshot = json.loads(run(command, capture=True, root=root))
+        if (
+            not isinstance(snapshot, dict)
+            or type(snapshot.get("version")) is not int
+            or snapshot["version"] != 2
+            or type(snapshot.get("busy")) is not bool
+            or type(snapshot.get("unresolved")) is not int
+            or snapshot["unresolved"] < 0
+            or not isinstance(snapshot.get("images"), dict)
+            or not snapshot["images"]
+        ):
+            raise ValueError("沙箱镜像引用快照无效或版本不兼容，请更新所有相关 API/worker 后重试，停止清理")
+        legacy = snapshot.get("unbound_details")
+        if not isinstance(legacy, list) or any(not isinstance(item, str) or not re.fullmatch(r"tool:[0-9]+:v[0-9]+", item) for item in legacy):
+            raise ValueError("未绑定旧版本说明无效，停止清理")
+        unbound.update(legacy)
+        problems = []
+        if snapshot["busy"]:
+            problems.append("部署存在未结束任务或工具环境准备，请在空闲维护窗口重试")
+        if snapshot["unresolved"]:
+            details = snapshot.get("unresolved_details", [])
+            if not isinstance(details, list) or any(not isinstance(item, str) or not re.fullmatch(r"run-tool:[0-9]+", item) for item in details):
+                raise ValueError("历史镜像引用说明无效，停止清理")
+            summary = "、".join(details[:20]) or "未提供版本明细"
+            problems.append(f"存在缺失的 Run 版本引用（{summary}），无法确认镜像，停止清理")
+        if problems:
+            if blockers is None:
+                raise ValueError("；".join(problems))
+            blockers.extend(problems)
+        for identifier, reasons in snapshot["images"].items():
+            if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None or not isinstance(reasons, list) or not reasons:
+                raise ValueError("沙箱镜像引用记录无效，停止清理")
+            if any(not isinstance(reason, str) or not re.fullmatch(r"deployment-config|mcp-profile|tool:[0-9]+:v[0-9]+", reason) for reason in reasons):
+                raise ValueError("沙箱镜像引用原因无效，停止清理")
+            protected.setdefault(identifier, []).extend(reasons)
+    if report and unbound:
+        print(f"未绑定旧版本（已禁止执行）：{'、'.join(sorted(unbound))}。不阻止无引用镜像清理；需创建并试运行新版本后才能继续使用。", flush=True)
+    return protected
+
+
+def prune_sandbox_images(image: str, *, compose: list[str], dry_run: bool = False, root: Path = ROOT) -> None:
+    """先预览并核对历史引用，仅移除未引用的受管标签；缺少数据库证据时拒绝删除。"""
+    blockers = [] if dry_run else None
+    protected = sandbox_image_references(compose, root=root, blockers=blockers)
     identifier = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"], capture=True, root=root).strip()
     if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None:
-        raise SystemExit("Docker 未返回有效的当前沙箱镜像 ID，停止清理")
+        raise ValueError("Docker 未返回有效的当前沙箱镜像 ID，停止清理")
     references = run(
         ["docker", "image", "ls", "--filter", "reference=y-point-script-sandbox-pinned:*", "--format", "{{.Repository}}:{{.Tag}}"],
         capture=True,
@@ -56,11 +115,30 @@ def prune_sandbox_images(image: str, *, root: Path = ROOT) -> None:
             continue
         actual = run(["docker", "image", "inspect", reference, "--format", "{{.Id}}"], capture=True, root=root).strip()
         if re.fullmatch(r"sha256:[a-f0-9]{64}", actual) is None:
-            raise SystemExit("Docker 未返回有效的历史沙箱镜像 ID，停止清理")
-        if actual != identifier:
-            obsolete.append(reference)
-    print(f"保留当前沙箱镜像 {image}（{identifier}），清理 {len(obsolete)} 个历史保留标签", flush=True)
-    for reference in obsolete:
+            raise ValueError("Docker 未返回有效的历史沙箱镜像 ID，停止清理")
+        if actual == identifier or actual in protected:
+            reasons = sorted(set(protected.get(actual, ["deployment-config"])))
+            print(f"保留 {reference}（{actual}）：{', '.join(reasons)}", flush=True)
+        elif blockers:
+            print(f"保留待核对 {reference}（{actual}）：引用核对未通过", flush=True)
+        else:
+            obsolete.append((reference, actual))
+            print(f"候选 {reference}（{actual}）：未发现版本引用", flush=True)
+    if blockers:
+        print(f"预览：清理受阻，未删除镜像。原因：{'；'.join(sorted(set(blockers)))}", flush=True)
+    else:
+        print(f"{'预览' if dry_run else '清理'}：保留当前镜像及全部历史版本引用，可移除 {len(obsolete)} 个历史标签", flush=True)
+    if dry_run:
+        return
+    for reference, expected in obsolete:
+        # 每次删除前重新核对，避免长时间预检期间新增引用或标签移动。
+        fresh = sandbox_image_references(compose, root=root, report=False)
+        actual = run(["docker", "image", "inspect", reference, "--format", "{{.Id}}"], capture=True, root=root).strip()
+        current = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"], capture=True, root=root).strip()
+        if actual != expected or current != identifier:
+            raise ValueError("清理期间镜像标签发生变化，停止删除，请重新预览")
+        if actual in fresh:
+            raise ValueError("清理期间发现新的镜像引用，停止删除，请重新预览")
         run(["docker", "image", "rm", reference], root=root)
 
 
@@ -91,18 +169,26 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     parser.set_defaults(https=None)
     parser.add_argument("--tls-cert", type=Path, help="HTTPS 证书文件路径，需与 --tls-key 同时提供")
     parser.add_argument("--tls-key", type=Path, help="HTTPS 私钥文件路径，需与 --tls-cert 同时提供")
-    parser.add_argument("--sandbox", action="store_true", help="显式启用受信任本机 Docker 脚本沙箱，并构建沙箱镜像")
-    parser.add_argument(
+    parser.add_argument("--sandbox", action="store_true", help="显式启用受信任本机 Docker 脚本沙箱，构建镜像并在部署健康后默认清理无引用的历史标签")
+    cleanup = parser.add_mutually_exclusive_group()
+    cleanup.add_argument(
         "--prune-sandbox-images",
         action="store_true",
-        help="需配合 --sandbox；部署成功后仅保留当前镜像的 pinned 标签，清理当前 Docker 中其他历史标签，旧 Tool/Run 可能失效",
+        help="需配合 --sandbox；显式要求清理，服务健康后删除未引用的 pinned 标签，清理失败返回非零退出码",
     )
+    cleanup.add_argument(
+        "--no-prune-sandbox-images",
+        dest="prune_sandbox_images",
+        action="store_false",
+        help="需配合 --sandbox；关闭默认的部署后镜像清理，保留所有历史标签",
+    )
+    parser.set_defaults(prune_sandbox_images=None)
     parser.add_argument("--skip-build", action="store_true", help="复用已有镜像；跳过应用和沙箱镜像构建")
     parser.add_argument("--wait-timeout", type=positive_integer, default=180, help="健康等待秒数，默认 180")
     parser.add_argument("--create-admin", metavar="USERNAME", help="服务就绪后交互创建首位管理员；仅首次部署需要")
     args = parser.parse_args(argv)
-    if args.prune_sandbox_images and not args.sandbox:
-        parser.error("--prune-sandbox-images 必须与 --sandbox 一起使用")
+    if args.prune_sandbox_images is not None and not args.sandbox:
+        parser.error("--prune-sandbox-images / --no-prune-sandbox-images 必须与 --sandbox 一起使用")
     if args.create_admin and not sys.stdin.isatty():
         parser.error("--create-admin 需要交互终端输入密码；自动化部署请省略，启动后单独创建首位管理员")
     if sys.version_info < (3, 12):
@@ -130,8 +216,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
 
     compose: list[str] = []
 
-    if args.prune_sandbox_images:
-        print("注意：部署成功后将清理当前 Docker 的历史沙箱保留标签，不核对 Tool/Run 引用；请停止相关任务，旧工具可能需重新准备环境。", flush=True)
+    should_prune = args.sandbox and args.prune_sandbox_images is not False
+    if should_prune:
+        print("沙箱部署成功后默认清理无引用的历史标签，保留当前镜像及历史版本引用；未通过核对时不删除。", flush=True)
 
     try:
         print("[1/5] 检查 Docker 与 Compose", flush=True)
@@ -160,12 +247,16 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         print(f"查看日志：{shlex.join([*compose, 'logs', '--tail', '100', 'api', 'worker', 'web', 'db', 'redis'])}", file=sys.stderr)
         raise SystemExit(error.returncode) from error
 
-    if args.prune_sandbox_images:
+    if should_prune:
         try:
-            prune_sandbox_images(image, root=root)
-        except subprocess.CalledProcessError as error:
-            print("服务已部署，但历史沙箱镜像清理失败；可能已有部分标签移除，请检查 Docker 错误后重试。", file=sys.stderr)
-            raise SystemExit(error.returncode) from error
+            prune_sandbox_images(image, compose=compose, root=root)
+        except (subprocess.CalledProcessError, ValueError, OSError) as error:
+            if args.prune_sandbox_images:
+                print("服务已部署，但历史沙箱镜像核对或清理失败；可能已有部分标签移除，请检查引用和 Docker 状态后重试。", file=sys.stderr)
+                if isinstance(error, subprocess.CalledProcessError):
+                    raise SystemExit(error.returncode) from error
+                raise RuntimeError(str(error)) from error
+            print(f"服务已部署，沙箱镜像自动清理未完成：{error}。可能已有部分标签移除，可用 yp sandbox-images 核对后重试。", file=sys.stderr)
 
     web = config["services"]["web"]
     https = web["environment"].get("YPOINT_HTTPS_ENABLED") == "true"
