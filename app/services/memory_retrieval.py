@@ -91,6 +91,12 @@ def _match_rank(item: PersonalMemory, query_terms: set[str], normalized_terms: s
     return 0, _match_score(normalized_terms, title, body)
 
 
+def _automatic_title_score(title: str, query_terms: set[str]) -> int:
+    """关键词独立触发自动注入时，要求查询覆盖规范化标题的全部词项。"""
+    title_terms = set(knowledge_tokens(_normalize_search_text(title)))
+    return len(title_terms) if len(title_terms) >= 2 and title_terms <= query_terms else 0
+
+
 async def _candidate_rows(db: AsyncSession, run: AgentRun, *, automatic: bool = False) -> list[tuple[PersonalMemory, int]]:
     """从当前账号获授权的记忆中读取最近更新的有界候选。"""
     query = (
@@ -343,11 +349,11 @@ async def _prepare_automatic(context: ToolContext, request: ModelRequest, input_
             revision = rows[0][1]
             candidates = [row for row, row_revision in rows if row_revision == revision]
             ranked = sorted(
-                ((sum(term in terms for term in knowledge_tokens(_normalize_search_text(row.title))), row) for row in candidates),
+                ((_automatic_title_score(row.title, terms), row) for row in candidates),
                 key=lambda pair: pair[0],
                 reverse=True,
             )
-            keyword = [row for score, row in ranked if score >= 2]
+            keyword = [row for score, row in ranked if score]
             semantic = await _semantic_rank(context, candidates, revision, query, automatic=True)
             selected = _fuse_ranks(keyword, semantic)[:MAX_AUTOMATIC_HITS]
             if not selected:

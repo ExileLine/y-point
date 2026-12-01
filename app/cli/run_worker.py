@@ -59,7 +59,6 @@ from app.services.memory_embeddings import process_next_memory_embedding
 from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
 from app.services.personal_memory import prune_inactive_memories
 
-DEFAULT_CHECKPOINT_PATH = Path(__file__).resolve().parents[2] / ".run-private" / "checkpoints.sqlite"
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 
 
@@ -312,8 +311,8 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint-db",
         type=Path,
-        default=DEFAULT_CHECKPOINT_PATH,
-        help=f"SQLite 后端使用的私有检查点文件（默认：{DEFAULT_CHECKPOINT_PATH}）",
+        default=get_config().CHECKPOINT_SQLITE_PATH,
+        help="SQLite 私有检查点文件，默认使用 CHECKPOINT_SQLITE_PATH",
     )
     parser.add_argument("--once", action="store_true", help="只扫描并处理一轮")
     parser.add_argument("--idle-seconds", type=float, default=2, help="无任务时的轮询间隔秒数")

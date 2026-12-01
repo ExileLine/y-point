@@ -33,6 +33,7 @@ from app.models.provider_connection import ProviderConnection
 from app.services.agent_access import can_use_agent
 from app.schemas.agent_session import (
     SessionCreateIn,
+    SessionBranchIn,
     SessionAttachmentCheckIn,
     SessionMessageOut,
     SessionOut,
@@ -54,6 +55,7 @@ from app.services.message_attachments import (
     load_message_attachments,
 )
 from app.services.run_manager import RunConflictError, TERMINAL_STATES, create_run
+from app.services.session_branches import branch_conflict, branch_history
 from app.services.run_calls import load_run_calls
 from app.services.run_presentation import load_run_presentation, load_session_metrics
 from app.services.skills import snapshot_run_skills
@@ -224,6 +226,69 @@ async def create_session(agent_id: int, body: SessionCreateIn, actor: Admin = De
     return api_response(http_code=201, code=201, data=(await _session_out(db, session)).model_dump(mode="json"), datetime_format=False)
 
 
+async def _lock_branch_source(db: AsyncSession, session: AgentSession) -> None:
+    """与删除竞争时锁定来源并复核存在性，保留来源的业务版本和更新时间。"""
+    held = await db.execute(
+        update(AgentSession)
+        .where(AgentSession.id == session.id, AgentSession.is_deleted == 0)
+        .values(version=AgentSession.version, update_time=AgentSession.update_time, update_timestamp=AgentSession.update_timestamp)
+        .execution_options(synchronize_session=False),
+    )
+    if held.rowcount != 1:
+        raise branch_conflict("来源会话已删除")
+
+
+@router.post("/{session_id}/runs/{run_id}/branches", summary="从已完成的纯文本回复创建独立会话")
+async def create_branch(
+    agent_id: int,
+    session_id: str,
+    run_id: str,
+    body: SessionBranchIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """按客户端分支 ID 幂等创建新会话，固定来源与可公开的完整问答。"""
+    source = await _session(db, agent_id, session_id, actor.id)
+    run = await db.get(AgentRun, run_id)
+    if run is None or (run.owner_id, run.agent_id, run.session_id) != (actor.id, agent_id, session_id):
+        raise CustomException(status_code=404, custom_code=10002, detail="来源运行不存在")
+    await _lock_branch_source(db, source)
+    branch_id = str(body.branch_id)
+    existing = await db.get(AgentSession, branch_id, with_for_update=True)
+    if existing is not None:
+        if (existing.owner_id, existing.source_session_id, existing.source_run_id, existing.is_deleted) != (actor.id, session_id, run_id, 0):
+            raise branch_conflict("分支创建标识已被使用")
+        return api_response(data=(await _session_out(db, existing)).model_dump(mode="json"), datetime_format=False)
+    agent = await db.get(AgentConfig, agent_id, with_for_update=True, populate_existing=True)
+    if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_use_agent(db, agent_id, actor.id):
+        raise branch_conflict("来源智能体已不可用")
+    if run.agent_config_version != agent.version or run.model_id is None:
+        raise branch_conflict("来源运行的智能体配置版本已失效")
+    await validate_session_model(db, agent, run.model_id)
+    history = await branch_history(db, source, run)
+    branch = AgentSession(
+        id=branch_id,
+        thread_id=str(uuid4()),
+        agent_id=agent_id,
+        owner_id=actor.id,
+        model_id=run.model_id,
+        title=f"{source.title[:123]} · 分支",
+        source_session_id=session_id,
+        source_checkpoint_id=run.checkpoint_id,
+        source_run_id=run.id,
+        branch_messages=history,
+    )
+    db.add(branch)
+    audit(db, "session.branched", actor_id=actor.id, target_id=agent_id, subject=branch_id)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise branch_conflict("分支创建标识已被使用") from None
+    await db.refresh(branch)
+    return api_response(http_code=201, code=201, data=(await _session_out(db, branch)).model_dump(mode="json"), datetime_format=False)
+
+
 @router.get("", summary="分页查询智能体会话")
 async def list_sessions(
     agent_id: int,
@@ -326,6 +391,9 @@ async def update_session(
 async def delete_session(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """无未结束 Run 时逻辑删除会话，保留历史 Run 以供审计。"""
     session = await _session(db, agent_id, session_id, actor.id)
+    await _lock_branch_source(db, session)
+    if await db.scalar(select(AgentSession.id).where(AgentSession.source_session_id == session_id, AgentSession.is_deleted == 0).limit(1)) is not None:
+        raise branch_conflict("此会话仍有分支引用，请先删除其分支或归档此会话")
     await _ensure_idle(db, session)
     result = await db.execute(
         update(AgentSession)

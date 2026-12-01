@@ -121,6 +121,16 @@ AG-UI 公开线程历史的 `messageDetails` 提供 `metrics.elapsed_ms` 和 `me
 
 状态为 `running`（执行中）、`succeeded`（成功）、`failed`（失败）和 `interrupted`（结果未确认）。只有开始事件而运行已终结时显示结果未确认，不能据整轮成功或失败猜测调用结果；已成功工具不会因后续模型失败而改为失败。Skill 成功表示对应文件读取完成；知识库成功表示检索调用完成，无命中仍可成功，也不证明最终回答使用了检索片段。摘要不返回工具参数、工具结果、查询正文、文档原文或凭据；原有知识引用详情仍通过独立授权接口查看。
 
+## 从历史回复创建会话分支
+
+在已完成的 Agent 回复下点击「从此轮新建分支」。例如先确认预算，再讨论自研方案，从确认预算那一轮分支即可另行讨论采购。分支页面会标出继承的问答。点击「来源会话」可回到原对话。创建本身不会发起模型请求；在新会话中发送消息时，worker 才按该会话的权限、配置和预算开始执行。
+
+首期可继承从会话开头到所选回复的完整纯文本问答，最多 100 轮、262144 个字符。服务端按消息顺序校验整段历史，包括已完成状态、连续审计、来源 Agent 配置版本、模型可用性以及指定终态检查点中的文本。前缀内存在工具调用、审批、附件、知识检索、自动记忆注入或文件产物时，页面显示拒绝原因，可以选择更早的回复。已压缩到无法逐条比对的检查点也会被拒绝。所选回复之后的工具操作不影响更早的分支。新会话使用独立线程和审批策略。
+
+`POST /api/v1/agents/{agent_id}/sessions/{session_id}/runs/{run_id}/branches` 接受 JSON 字段 `branch_id`，由客户端为本次操作生成 UUID。首次创建返回 201；同一账号对相同来源重试返回 200 和已创建的会话。来源不可访问返回 404，历史不适用或 ID 冲突返回 409。会话响应包含 `source_session_id`、`source_run_id`、`source_checkpoint_id`。AG-UI 线程响应的 `inheritedMessageCount` 表示开头继承的消息数。分支的运行记录、用量统计从它自己的第一轮开始计算。
+
+有存续分支的来源会话可以归档；需要删除时，从最末级分支开始。已有会话升级后沿用自己的历史和线程。部署前备份业务库，执行 `uv run alembic upgrade 077`，再更新 API、worker 和 Web。SQLite 模式的 API 与 worker 应可访问同一份检查点文件，可用 `CHECKPOINT_SQLITE_PATH` 指定。使用 worker 的 `--checkpoint-db` 时，两处应指向相同文件。PostgreSQL 检查点沿用 `CHECKPOINT_POSTGRES_DSN`。没有分支记录时可降级至 `076`；已有分支记录时降级会被阻止，回退旧版本需使用升级前备份。
+
 ## Agent 对话业务流程
 
 Agent 所有者调用 `POST /api/v1/agents/{agent_id}/shares` 并传 `{"user_id":2}` 授权指定的有效用户；`GET /api/v1/agents/{agent_id}/shares` 查看授权名单，`DELETE /api/v1/agents/{agent_id}/shares/{user_id}` 撤权。接受方从 `GET /api/v1/agents/shared` 或 `GET /api/v1/agents/shared/{agent_id}` 获取名称、描述、图标、欢迎语及所有者 ID；共享视图不返回系统指令。接受方沿用 `/api/v1/agents/{agent_id}/sessions` 创建和管理自己的会话，文件上传、产物、Run、消息及检查点线程均属于接受方。共享 Agent 不自动授予所有者的附件、产物或其他资源访问权。授权与撤权写入用户操作审计。

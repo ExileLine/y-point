@@ -25,6 +25,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.run_approval import RunApproval
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection
+from app.services.session_models import inherited_messages
 from app.services.ag_ui_history import public_history, public_message_id_exists
 from app.services.run_manager import RunConflictError, decide_approval
 from app.services.session_approval import session_policy_output
@@ -103,12 +104,14 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
 async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """让通用协议客户端使用准确的服务器公开历史与会话版本。"""
     session = await _session(db, agent_id, session_id, actor.id)
+    prefix = await inherited_messages(db, session.id, actor.id) if session.source_run_id else []
     response = api_response(
         data={
+            "inheritedMessageCount": len(prefix),
             "threadId": session.id,
             "version": session.version,
             "approvalPolicy": session_policy_output(session),
-            "messages": await public_history(db, session.id, actor.id),
+            "messages": await public_history(db, session.id, actor.id, prefix=prefix),
             "messageDetails": await load_session_message_details(db, agent_id, session.id, actor.id),
         },
     )

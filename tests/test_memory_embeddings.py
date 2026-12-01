@@ -36,6 +36,7 @@ TITLE = "项目复盘报告"
 FACT = "团队做项目复盘报告时，我习惯用固定的行动项三列表格。"
 PARAPHRASE = "照惯用版式写上线后的经验总结和跟进安排"
 NEARBY = "整理这次故障的时间线"
+PARTIAL_TITLE = "下次项目复盘在哪里开会？"
 
 
 async def configure_model(sessions, monkeypatch, endpoint=None):
@@ -148,7 +149,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                 """为近似主题返回低于自动注入门槛的向量。"""
                 if revoke:
                     await set_preferences(client, headers, use=False)
-                vector = [0.8, 0.6] if texts == [NEARBY] else [1, 0]
+                vector = [0.8, 0.6] if texts[0] in (NEARBY, PARTIAL_TITLE) else [1, 0]
                 return EmbeddingResult([vector], None, None)
 
             class ProbeModel(KnowledgeModel):
@@ -164,7 +165,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
             monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
             assert await memory_embeddings.process_next_memory_embedding(sessions)
             assert await memory_embeddings.process_next_memory_embedding(sessions)
-            for question in (PARAPHRASE, NEARBY, PARAPHRASE):
+            for question in (PARAPHRASE, NEARBY, PARTIAL_TITLE, PARAPHRASE):
                 await complete_turn(
                     client,
                     headers,
@@ -174,8 +175,8 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                     question,
                     ProbeModel(responses=[]),
                 )
-                revoke = len(delivered) == 2
-            assert delivered == [True, False, False]
+                revoke = len(delivered) == 3
+            assert delivered == [True, False, False, False]
 
     asyncio.run(exercise())
 
@@ -214,5 +215,103 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
                 release.set()
             assert not old.result()
             assert (await _stored_vector(sessions, memory_id)) == ([0, 1], 2)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(os.getenv("IT06_LIVE_EMBEDDING") != "1", reason="按需运行已配置 Embedding 模型的固定样本评测")
+def test_live_memory_injection_quality(tmp_path, monkeypatch):
+    """对固定改写和近主题任务测量实际注入率、查询耗时及供应商完成数。"""
+    from time import perf_counter
+
+    from app.db.session import AsyncSessionLocal
+    from app.services import memory_retrieval
+    from app.services.embedding_adapter import embed_texts
+
+    facts = (
+        (TITLE, FACT),
+        ("会议纪要格式", "整理会议纪要时，我习惯开头先列出已定事项和负责人。"),
+        ("缺陷报告模板", "我写缺陷报告时总是附上最短复现步骤和预期结果。"),
+    )
+    paraphrases = (
+        (PARAPHRASE, TITLE),
+        ("把会后笔记整理成我常用的记录版式。", "会议纪要格式"),
+        ("按我的习惯把这个软件问题写成可提交的错误单。", "缺陷报告模板"),
+    )
+    nearby_tasks = (
+        ("项目复盘定在下周几合适？", None),
+        ("会议纪要存在哪个文件夹？", None),
+        ("统计上个月提交的缺陷报告数量。", None),
+    )
+
+    async def exercise():
+        """只从当前配置库读取模型连接，所有样本、Run、租约和事件使用临时数据库。"""
+        async with AsyncSessionLocal() as db:
+            target = await memory_embeddings.memory_embedding_model(db)
+        assert target is not None, "请先配置并验证 MEMORY_EMBEDDING_MODEL_ID"
+        timings = []
+
+        async def live_target(db):
+            """在隔离库流程中复用只读加载的目标连接和向量空间。"""
+            return target
+
+        monkeypatch.setattr(memory_embeddings, "memory_embedding_model", live_target)
+        monkeypatch.setattr(memory_retrieval, "memory_embedding_model", live_target)
+
+        async def live_embed(model, provider, texts, *, dimensions):
+            """向实际供应商提交本次虚构样本并记录请求耗时，包含超时退出。"""
+            start = perf_counter()
+            completed = False
+            try:
+                result = await embed_texts(model, provider, texts, dimensions=dimensions)
+                completed = True
+                return result
+            finally:
+                timings.append((round((perf_counter() - start) * 1000), completed))
+
+        async with environment(tmp_path) as (sessions, client, headers):
+            monkeypatch.setattr(memory_embeddings, "embed_texts", live_embed)
+            await set_preferences(client, headers, use=False)
+            checkpoint = tmp_path / "live.db"
+            for title, fact in facts:
+                await complete_turn(client, headers, sessions, checkpoint, RUN_PATH, fact)
+
+                async def resolve(db, run, title=title, fact=fact):
+                    """用固定候选消除聊天模型提炼波动，单独测量真实向量召回。"""
+                    return KnowledgeModel(responses=[AIMessage(content=json.dumps([dict(title=title, evidence=fact)]))])
+
+                assert await process_next_memory_job(sessions, resolve_model=resolve)
+            await set_preferences(client, headers)
+            for _ in facts:
+                assert await memory_embeddings.process_next_memory_embedding(sessions), "固定样本向量未就绪"
+            controls = [(f"请按我的{title}写一份草稿。", title) for title, _ in facts]
+            results = []
+            for query, expected in (*paraphrases, *nearby_tasks, *controls):
+                session = (await client.post(SESSION_ROOT, headers=headers, json=dict(title="独立样本"))).json()["data"]["id"]
+                timings.clear()
+                run_id = await complete_turn(client, headers, sessions, checkpoint, f"{SESSION_ROOT}/{session}/runs", query)
+                response = await client.get(f"/api/v1/runs/{run_id}/memory-retrievals", headers=headers)
+                assert response.status_code == 200
+                titles = [ref["title"] for event in response.json()["data"] for ref in event["references"]]
+                assert len(timings) == 1, "查询未进入真实 Embedding 调用"
+                elapsed, completed = timings[0]
+                results.append(dict(query=query, expected=expected, injected=titles, embedding_ms=elapsed, completed=completed))
+            positives = results[: len(paraphrases)]
+            negatives = results[len(paraphrases) : len(paraphrases) + len(nearby_tasks)]
+            direct = results[-len(controls) :]
+            report = {
+                "model": target.model.external_id,
+                "dimensions": target.model.embedding_dimensions,
+                "paraphrase_hits": sum(row["expected"] in row["injected"] for row in positives),
+                "paraphrase_count": len(positives),
+                "near_topic_false_injections": sum(bool(row["injected"]) for row in negatives),
+                "near_topic_count": len(negatives),
+                "direct_title_hits": sum(row["expected"] in row["injected"] for row in direct),
+                "direct_title_count": len(direct),
+                "results": results,
+            }
+            print(json.dumps(report, ensure_ascii=False))
+            assert all(row["completed"] for row in results), "存在向量查询超时或失败，详见逐条结果"
+            assert all(row["expected"] in row["injected"] for row in direct), "直接指定标题的对照未能命中"
 
     asyncio.run(exercise())

@@ -10,6 +10,7 @@
     "typecheck": "tsc -b --pretty false",
     "verify:agents": "node scripts/verify-agents.mjs",
     "verify:models": "node scripts/verify-models.mjs",
+    "verify:session-branches": "node scripts/verify-session-branches.mjs",
     "verify:sessions": "node scripts/verify-sessions.mjs",
     "verify:approvals": "node scripts/verify-approvals.mjs",
     "verify:tool-approvals": "node scripts/verify-tool-approvals.mjs",

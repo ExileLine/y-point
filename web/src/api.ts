@@ -464,6 +464,9 @@ export type SessionApprovalPolicy = {
   allow_all_available: boolean; force_approval: boolean;
 };
 export type AgentSession = {
+  source_session_id?: string | null;
+  source_run_id?: string | null;
+  source_checkpoint_id?: string | null;
   id: string;
   agent_id: number;
   thread_id: string;
@@ -512,6 +515,7 @@ export type SessionModelOption = {
   context_window: number | null; selectable: boolean; reason: string | null; notice: string | null;
 };
 export type SessionMessage = {
+  inherited?: boolean;
   model_id?: number | null;
   model_name?: string | null;
   provider_name?: string | null;
@@ -576,6 +580,8 @@ export function listAgentSessions(agentId: number, page: number, archived: boole
   return request(`${sessionPath(agentId)}?${query}`);
 }
 export const createAgentSession = (agentId: number, title: string): Promise<AgentSession> => request(sessionPath(agentId), { method: "POST", body: JSON.stringify({ title }) });
+export const createSessionBranch = (agentId: number, sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>
+  request(`${sessionPath(agentId, sessionId)}/runs/${encodeURIComponent(runId)}/branches`, { method: "POST", body: JSON.stringify({ branch_id: branchId }) });
 export const getAgentSession = (agentId: number, sessionId: string): Promise<AgentSession> => request(sessionPath(agentId, sessionId));
 export const listSessionModels = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
   request(`${sessionPath(agentId, sessionId)}/models`, { signal });
@@ -587,6 +593,7 @@ export const getSessionMetrics = (agentId: number, sessionId: string, signal?: A
   request(`${sessionPath(agentId, sessionId)}/metrics`, { signal });
 export const listSessionRuns = (agentId: number, sessionId: string): Promise<SessionRunPage> => request(`${sessionPath(agentId, sessionId)}/runs?page=1&page_size=20`);
 export type AgUiThread = {
+  inheritedMessageCount?: number;
   threadId: string; version: number; messages: Message[]; approvalPolicy?: SessionApprovalPolicy;
   messageDetails: Record<string, Omit<SessionMessage, "content" | "role">>;
 };

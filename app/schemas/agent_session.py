@@ -6,6 +6,7 @@
 """Agent 会话管理及会话内消息结构。"""
 
 from datetime import datetime
+from uuid import UUID
 from typing import Annotated
 
 
@@ -24,6 +25,12 @@ class SessionCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: SessionTitle = Field(default="新对话", description="会话标题", examples=["产品需求讨论"])
+
+
+class SessionBranchIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch_id: UUID = Field(description="客户端生成的分支会话 UUID；同一次创建重试沿用", examples=["550e8400-e29b-41d4-a716-446655440000"])
 
 
 class SessionUpdateIn(BaseModel):
@@ -54,6 +61,9 @@ class SessionOut(BaseModel):
 
     id: str = Field(description="会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_id: int = Field(description="所属智能体 ID", examples=[1])
+    source_session_id: str | None = Field(default=None, description="分支来源会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    source_run_id: str | None = Field(default=None, description="分支所选运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
+    source_checkpoint_id: str | None = Field(default=None, description="分支所选检查点 ID", examples=["1f000001-0000-6000-8000-000000000001"])
     thread_id: str = Field(description="专属检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     model_id: int | None = Field(description="会话当前模型 ID；新会话继承 Agent 默认模型", examples=[1])
     title: str = Field(description="会话标题", examples=["产品需求讨论"])

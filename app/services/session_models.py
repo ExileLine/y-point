@@ -141,6 +141,11 @@ async def session_model_options(db: AsyncSession, agent: AgentConfig) -> list[Se
     return result
 
 
+async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
+    """单独加载该账号分支继承的文本，列表查询无需加载正文。"""
+    return await db.scalar(select(AgentSession.branch_messages).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id)) or []
+
+
 async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]:
     """新线程继承成功轮次文字和带中断标记的取消轮，不迁移失败轮、工具调用、附件或供应商私有状态。"""
     if run.session_id is None:
@@ -165,8 +170,9 @@ async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]
             .limit(MAX_HANDOFF_TURNS + 1),
         )
     ).all()
+    prefix = await inherited_messages(db, run.session_id, run.owner_id)
     if not previous_runs:
-        return []
+        return [(HumanMessage if item["role"] == MessageRole.USER else AIMessage)(content=item["content"]) for item in prefix]
     rows = (
         await db.scalars(
             select(AgentRunMessage)
@@ -203,7 +209,15 @@ async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]
         selected.append(messages)
         size += turn_size
     result: list[BaseMessage] = []
-    if len(selected) < len(previous_runs):
+    if len(selected) == len(previous_runs):
+        for index in range(len(prefix) - 2, -1, -2):
+            question, answer = prefix[index : index + 2]
+            turn_size = len(question["content"]) + len(answer["content"])
+            if len(selected) >= MAX_HANDOFF_TURNS or size + turn_size > available_characters:
+                break
+            selected.append([HumanMessage(content=question["content"]), AIMessage(content=answer["content"])])
+            size += turn_size
+    if len(selected) < len(previous_runs) + len(prefix) // 2:
         result.append(HumanMessage(content=omitted_note))
     for turn in reversed(selected):
         result.extend(turn)

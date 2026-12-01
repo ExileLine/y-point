@@ -16,6 +16,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.services.ag_ui_projection import load_projection, projection_messages
+from app.services.session_models import inherited_messages
 from app.services.run_manager import TERMINAL_STATES
 
 # 修改投影消息的身份、结构或内容时递增，避免复用旧实现的派生结果。
@@ -52,6 +53,7 @@ async def public_history(
     session_id: str,
     owner_id: int,
     *,
+    prefix: list[dict] | None = None,
     through_message_id: int | None = None,
     event_through: tuple[str, int] | None = None,
 ) -> list[dict]:
@@ -65,7 +67,7 @@ async def public_history(
     )
     if through_message_id is not None:
         query = query.where(AgentRunMessage.id <= through_message_id)
-    history = []
+    history = list(prefix if prefix is not None else await inherited_messages(db, session_id, owner_id))
     for user_message, run, cached in (await db.execute(query)).all():
         history.append(
             {
@@ -103,6 +105,8 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
         )
     )
     if await db.scalar(query.limit(1)) is not None:
+        return True
+    if any(item["id"] == message_id for item in await inherited_messages(db, session_id, owner_id)):
         return True
     # RunProjection.identity 只生成规范 UUID5；其他 ID 不可能与派生消息冲突。
     try:

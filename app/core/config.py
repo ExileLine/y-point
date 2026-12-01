@@ -142,6 +142,7 @@ class BaseConfig(BaseSettings):
     SQLITE_DATABASE: str = "y_point.db"
     CHECKPOINT_BACKEND: str = "sqlite"
     CHECKPOINT_POSTGRES_DSN: str = ""
+    CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
 
     # 产物配置参数
