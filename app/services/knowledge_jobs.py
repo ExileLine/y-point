@@ -25,10 +25,11 @@ from app.core.enums import (
     KnowledgePdfExtraction,
     KnowledgePdfLayout,
     ToolLeaseKind,
+    UpstreamRetryOperation,
 )
 from app.models.admin import Admin
 from app.models.artifact import Artifact
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
 from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeChunk,
@@ -40,7 +41,7 @@ from app.models.knowledge import (
 )
 from app.models.tool_execution import ToolExecutionLease
 from app.services.artifact_store import artifact_read_max_bytes, artifact_root
-from app.services.embedding_adapter import EMBEDDING_BATCH_SIZE, embed_texts, embedding_identity, load_embedding_model
+from app.services.embedding_adapter import EMBEDDING_BATCH_SIZE, EmbeddingTemporaryError, embed_texts, embedding_identity, load_embedding_model
 from app.services.knowledge import MAX_INDEX_CHUNKS, TERMINAL_KNOWLEDGE_JOBS
 from app.services.knowledge_enrichment import enrich_knowledge_chunks, load_processing_model, processing_fingerprint, processing_identity
 from app.services.knowledge_formats import ROUTED_MEDIA_TYPES, ROUTED_PARSER_VERSION
@@ -49,10 +50,15 @@ from app.services.knowledge_pdf import PDF_PARSER_VERSION, pdf_runtime_configura
 from app.services.knowledge_backend import knowledge_tokens, remove_keyword_rows, write_keyword_rows
 from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowledge, chunk_knowledge, parse_knowledge_isolated
 from app.services.private_blob_store import delete_blob, read_blob
+from app.services.provider_retry_cooldown import UpstreamCoolingDown, claim_recovery_probe, finish_recovery_probe, open_cooldown
+from app.services.retry_policy import retry_delay_seconds
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot
 
 KNOWLEDGE_JOB_TIMEOUT = 180
 KNOWLEDGE_MAX_ATTEMPTS = 3
+KNOWLEDGE_RETRY_WINDOW_SECONDS = 120
+KNOWLEDGE_RETRY_BASE_SECONDS = 4
+KNOWLEDGE_UNSENT_STAGES = frozenset({KnowledgeJobState.UPLOADED, KnowledgeJobState.PARSING, KnowledgeJobState.CHUNKING})
 
 
 async def _job_stage(sessions, job_id: int, lease: str, state: KnowledgeJobState | None = None, *, skipped: bool = False) -> None:
@@ -248,19 +254,35 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             await _job_stage(sessions, job_id, lease)
             batch = chunks[offset : offset + EMBEDDING_BATCH_SIZE]
             reserved += sum(len((chunk.retrieval_text or chunk.content).encode()) for chunk in batch)
-            async with sessions.begin() as db:
-                changed = await db.execute(
-                    update(KnowledgeJob)
-                    .where(
-                        KnowledgeJob.id == job_id,
-                        KnowledgeJob.lease_token == lease,
-                        KnowledgeJob.state == KnowledgeJobState.EMBEDDING,
+            try:
+                async with sessions.begin() as db:
+                    probe = await claim_recovery_probe(db, provider.id, UpstreamRetryOperation.KNOWLEDGE_EMBEDDING)
+                    changed = await db.execute(
+                        update(KnowledgeJob)
+                        .where(
+                            KnowledgeJob.id == job_id,
+                            KnowledgeJob.lease_token == lease,
+                            KnowledgeJob.state == KnowledgeJobState.EMBEDDING,
+                        )
+                        .values(reserved_tokens=reserved),
                     )
-                    .values(reserved_tokens=reserved),
-                )
-                if changed.rowcount != 1:
-                    raise KnowledgeProcessingError(KnowledgeFailure.CANCELLED)
-            result = await embed_texts(model, provider, [chunk.retrieval_text or chunk.content for chunk in batch], dimensions=identity["dimensions"])
+                    if changed.rowcount != 1:
+                        raise KnowledgeProcessingError(KnowledgeFailure.CANCELLED)
+            except UpstreamCoolingDown as exc:
+                if offset or enhanced:
+                    code = KnowledgeFailure.RATE_LIMIT if exc.status_code == 429 else KnowledgeFailure.UPSTREAM
+                    raise KnowledgeProcessingError(code) from None
+                raise
+            try:
+                result = await embed_texts(model, provider, [chunk.retrieval_text or chunk.content for chunk in batch], dimensions=identity["dimensions"])
+            except EmbeddingTemporaryError as exc:
+                if offset or enhanced:
+                    exc.allow_requeue = False
+                raise
+            finally:
+                if probe is not None:
+                    async with sessions.begin() as db:
+                        await finish_recovery_probe(db, provider.id, UpstreamRetryOperation.KNOWLEDGE_EMBEDDING, probe)
             for chunk, vector in zip(batch, result.vectors, strict=True):
                 chunk.embedding = vector
             tokens += result.tokens or 0
@@ -319,31 +341,83 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             },
         ]
         job.lease_token, job.lease_expires_at = None, None
+        job.retry_at, job.retry_deadline_at = None, None
 
 
-async def _fail_knowledge_job(sessions, job_id: int, lease: str, code: KnowledgeFailure) -> None:
-    """失败只清理本次未发布代，保留已经发布的活动索引与其原文。"""
+async def _finish_unpublished_job(
+    db: AsyncSession,
+    job: KnowledgeJob,
+    code: KnowledgeFailure,
+    fault: EmbeddingTemporaryError | UpstreamCoolingDown | None = None,
+) -> None:
+    """按可见故障和当前代确定终态或下次领取时间，保留已发布代。"""
+    index = await db.get(KnowledgeIndex, job.index_id)
+    kb = await db.get(KnowledgeBase, index.knowledge_base_id)
+    owner = await db.get(Admin, job.owner_id)
+    now = shanghai_now(naive=True)
+    if job.state == KnowledgeJobState.CANCEL_REQUESTED or owner is None or owner.is_deleted != 0 or owner.status != 1 or kb is None or kb.is_deleted != 0:
+        code = KnowledgeFailure.CANCELLED
+    elif kb.revision != index.revision:
+        code = KnowledgeFailure.SUPERSEDED
+    cancelled = code in (KnowledgeFailure.CANCELLED, KnowledgeFailure.SUPERSEDED)
+    retry_at = None
+    if not cancelled and job.attempts < KNOWLEDGE_MAX_ATTEMPTS:
+        if isinstance(fault, UpstreamCoolingDown) or isinstance(fault, EmbeddingTemporaryError) and fault.allow_requeue:
+            deadline = job.retry_deadline_at or now + timedelta(seconds=KNOWLEDGE_RETRY_WINDOW_SECONDS)
+            delay = max(fault.retry_after, retry_delay_seconds(job.attempts, KNOWLEDGE_RETRY_BASE_SECONDS))
+            if delay < (deadline - now).total_seconds():
+                retry_at = now + timedelta(seconds=delay)
+                job.retry_deadline_at = deadline
+        elif code == KnowledgeFailure.WORKER_INTERRUPTED and job.state in KNOWLEDGE_UNSENT_STAGES:
+            if job.retry_deadline_at is None or now < job.retry_deadline_at:
+                retry_at = now
+    retry = retry_at is not None
+    job.state = KnowledgeJobState.UPLOADED if retry else KnowledgeJobState.CANCELLED if cancelled else KnowledgeJobState.FAILED
+    job.failure_code = code
+    job.retry_at = retry_at
+    if not retry:
+        job.retry_deadline_at = None
+    entry = {
+        "stage": job.state,
+        "attempt": job.attempts,
+        "failure_code": code,
+        "time": shanghai_datetime(now).isoformat(),
+    }
+    if retry_at is not None:
+        entry["retry_at"] = shanghai_datetime(retry_at).isoformat()
+    if fault is not None and not cancelled:
+        entry["upstream_status"] = fault.status_code
+        if isinstance(fault, UpstreamCoolingDown):
+            entry["cooldown"] = True
+        elif not retry or fault.retry_after > 0:
+            identity = index.configuration["embedding_identity"]
+            await open_cooldown(
+                db,
+                identity["provider_id"],
+                UpstreamRetryOperation.KNOWLEDGE_EMBEDDING,
+                fault.status_code,
+                fault.retry_after if retry else max(4.0, fault.retry_after),
+                now=now,
+            )
+    job.progress = list(job.progress or []) + [entry]
+    job.lease_token, job.lease_expires_at = None, None
+    index.state = KnowledgeIndexState.BUILDING if retry else KnowledgeIndexState.CANCELLED if cancelled else KnowledgeIndexState.FAILED
+    await remove_keyword_rows(db, index.id)
+
+
+async def _fail_knowledge_job(
+    sessions: async_sessionmaker[AsyncSession],
+    job_id: int,
+    lease: str,
+    code: KnowledgeFailure,
+    fault: EmbeddingTemporaryError | UpstreamCoolingDown | None = None,
+) -> None:
+    """只收尾仍属于本 worker 的未发布代。"""
     async with sessions.begin() as db:
         job = await db.scalar(select(KnowledgeJob).where(KnowledgeJob.id == job_id, KnowledgeJob.lease_token == lease).with_for_update())
         if job is None or job.state == KnowledgeJobState.COMPLETED:
             return
-        index = await db.get(KnowledgeIndex, job.index_id)
-        if job.state == KnowledgeJobState.CANCEL_REQUESTED:
-            code = KnowledgeFailure.CANCELLED
-        cancelled = code in (KnowledgeFailure.CANCELLED, KnowledgeFailure.SUPERSEDED)
-        retry = code == KnowledgeFailure.WORKER_INTERRUPTED and job.attempts < KNOWLEDGE_MAX_ATTEMPTS
-        job.state = KnowledgeJobState.UPLOADED if retry else KnowledgeJobState.CANCELLED if cancelled else KnowledgeJobState.FAILED
-        job.failure_code = code
-        job.progress = list(job.progress or []) + [
-            {
-                "stage": job.state,
-                "failure_code": code,
-                "time": shanghai_now().isoformat(),
-            },
-        ]
-        job.lease_token, job.lease_expires_at = None, None
-        index.state = KnowledgeIndexState.BUILDING if retry else KnowledgeIndexState.CANCELLED if cancelled else KnowledgeIndexState.FAILED
-        await remove_keyword_rows(db, index.id)
+        await _finish_unpublished_job(db, job, code, fault)
 
 
 async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession]) -> bool:
@@ -354,35 +428,50 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
             await db.scalars(select(KnowledgeJob).where(KnowledgeJob.lease_expires_at <= now, KnowledgeJob.lease_token.is_not(None)).with_for_update())
         ).all()
         for previous in expired:
-            index = await db.get(KnowledgeIndex, previous.index_id)
-            cancelled = previous.state == KnowledgeJobState.CANCEL_REQUESTED
-            retry = previous.attempts < KNOWLEDGE_MAX_ATTEMPTS and not cancelled
-            previous.state = KnowledgeJobState.UPLOADED if retry else KnowledgeJobState.CANCELLED if cancelled else KnowledgeJobState.FAILED
-            previous.failure_code = KnowledgeFailure.CANCELLED if cancelled else KnowledgeFailure.WORKER_INTERRUPTED
-            previous.lease_token, previous.lease_expires_at = None, None
-            if not retry:
-                index.state = KnowledgeIndexState.BUILDING if retry else KnowledgeIndexState.CANCELLED if cancelled else KnowledgeIndexState.FAILED
-            previous.progress = list(previous.progress or []) + [
-                {
-                    "stage": previous.state,
-                    "failure_code": previous.failure_code,
-                    "time": shanghai_now().isoformat(),
-                },
-            ]
+            await _finish_unpublished_job(db, previous, KnowledgeFailure.WORKER_INTERRUPTED)
         await db.flush()
-        job = await db.scalar(
-            select(KnowledgeJob)
-            .where(
-                or_(
-                    KnowledgeJob.state == KnowledgeJobState.UPLOADED,
-                    (KnowledgeJob.state == KnowledgeJobState.CANCEL_REQUESTED) & KnowledgeJob.lease_token.is_(None),
-                ),
-            )
-            .order_by(KnowledgeJob.id)
-            .limit(1),
+        now = shanghai_now(naive=True)
+        eligible = or_(KnowledgeJob.retry_at.is_(None), KnowledgeJob.retry_at <= now)
+        superseded = (KnowledgeJob.retry_at.is_not(None)) & (
+            select(KnowledgeIndex.id)
+            .join(KnowledgeBase, KnowledgeBase.id == KnowledgeIndex.knowledge_base_id)
+            .where(KnowledgeIndex.id == KnowledgeJob.index_id, KnowledgeIndex.revision != KnowledgeBase.revision)
+            .exists()
         )
-        if job is None:
+        selected = (
+            await db.execute(
+                select(KnowledgeJob, superseded.label("superseded"))
+                .where(
+                    KnowledgeJob.lease_token.is_(None),
+                    or_(
+                        (KnowledgeJob.state == KnowledgeJobState.UPLOADED) & (eligible | superseded),
+                        KnowledgeJob.state == KnowledgeJobState.CANCEL_REQUESTED,
+                    ),
+                )
+                .order_by(KnowledgeJob.id)
+                .limit(1),
+            )
+        ).first()
+        if selected is None:
             return False
+        job, stale = selected
+        if (
+            stale
+            or job.state == KnowledgeJobState.CANCEL_REQUESTED
+            or job.attempts >= KNOWLEDGE_MAX_ATTEMPTS
+            or (job.retry_deadline_at is not None and job.retry_deadline_at <= now)
+        ):
+            locked = await db.execute(
+                update(KnowledgeJob)
+                .where(KnowledgeJob.id == job.id, KnowledgeJob.lease_token.is_(None), KnowledgeJob.state == job.state, KnowledgeJob.attempts == job.attempts)
+                .values(state=job.state),
+            )
+            if locked.rowcount != 1:
+                return False
+            code = KnowledgeFailure.SUPERSEDED if stale else KnowledgeFailure(job.failure_code) if job.failure_code else KnowledgeFailure.TIMEOUT
+            await _finish_unpublished_job(db, job, code)
+            return True
+        deadline = job.retry_deadline_at
         try:
             slot = await acquire_tool_slot(db, job.owner_id, None, ToolLeaseKind.PREPARATION, KNOWLEDGE_JOB_TIMEOUT)
         except ToolCapacityError:
@@ -390,8 +479,19 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
         lease, job_id = str(uuid4()), job.id
         claimed = await db.execute(
             update(KnowledgeJob)
-            .where(KnowledgeJob.id == job.id, KnowledgeJob.lease_token.is_(None), KnowledgeJob.state == job.state)
-            .values(lease_token=lease, lease_expires_at=now + timedelta(seconds=KNOWLEDGE_JOB_TIMEOUT + 30), attempts=KnowledgeJob.attempts + 1),
+            .where(
+                KnowledgeJob.id == job.id,
+                KnowledgeJob.lease_token.is_(None),
+                KnowledgeJob.state == job.state,
+                KnowledgeJob.attempts == job.attempts,
+                eligible,
+            )
+            .values(
+                lease_token=lease,
+                lease_expires_at=now + timedelta(seconds=KNOWLEDGE_JOB_TIMEOUT + 30),
+                attempts=KnowledgeJob.attempts + 1,
+                retry_at=None,
+            ),
         )
         if claimed.rowcount != 1:
             from sqlalchemy import delete
@@ -403,23 +503,25 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
         asyncio.create_task(_watch_job(sessions, job_id, lease)),
     )
     try:
-        async with asyncio.timeout(KNOWLEDGE_JOB_TIMEOUT):
+        remaining = (deadline - shanghai_now(naive=True)).total_seconds() if deadline is not None else KNOWLEDGE_JOB_TIMEOUT
+        async with asyncio.timeout(min(KNOWLEDGE_JOB_TIMEOUT, remaining)):
             completed, _ = await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
             for finished in completed:
                 await finished
     except BaseException as exc:
-        code = (
-            exc.code
-            if isinstance(exc, KnowledgeProcessingError)
-            else KnowledgeFailure.WORKER_INTERRUPTED
-            if isinstance(exc, asyncio.CancelledError)
-            else KnowledgeFailure.TIMEOUT
-            if isinstance(exc, TimeoutError)
-            else KnowledgeFailure.PARSE_FAILED
-        )
+        if isinstance(exc, UpstreamCoolingDown):
+            code = KnowledgeFailure.RATE_LIMIT if exc.status_code == 429 else KnowledgeFailure.UPSTREAM
+        elif isinstance(exc, KnowledgeProcessingError):
+            code = exc.code
+        elif isinstance(exc, asyncio.CancelledError):
+            code = KnowledgeFailure.WORKER_INTERRUPTED
+        elif isinstance(exc, TimeoutError):
+            code = KnowledgeFailure.TIMEOUT
+        else:
+            code = KnowledgeFailure.PARSE_FAILED
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await _fail_knowledge_job(sessions, job_id, lease, code)
+        await _fail_knowledge_job(sessions, job_id, lease, code, exc if isinstance(exc, (EmbeddingTemporaryError, UpstreamCoolingDown)) else None)
         if isinstance(exc, asyncio.CancelledError):
             raise
     finally:

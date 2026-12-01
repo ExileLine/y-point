@@ -62,7 +62,7 @@ try {
     assert.equal(await page.getByLabel('用途', { exact: true }).inputValue(), '修改后的用途'); checks++;
     await noOverflow(); await page.screenshot({ path: screenshotPath(`y-point-web-tools-editor-${label}.png`), fullPage: false, animations: 'disabled' }); await close();
     await page.getByRole('tab', { name: '内置 Tool (1)' }).click(); await waitText('search_knowledge_base'); await noOverflow();
-    await page.getByRole('button', { name: '新建 Tool', exact: true }).click(); await page.getByRole('button', { name: /保\s*存/ }).click(); await waitText('请填写名称和用途'); await close();
+    await page.getByRole('button', { name: '新建脚本工具', exact: true }).click(); await page.getByRole('button', { name: /保\s*存/ }).click(); await waitText('请填写名称和用途'); await close();
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.getByRole('tab', { name: '用户 Tool (2)' }).click(); await select('Tool 类型', 'MCP'); await waitText('远端天气'); await noOverflow();
     assert.deepEqual(errors, []); assert.deepEqual(unexpected, []); checks += 2;

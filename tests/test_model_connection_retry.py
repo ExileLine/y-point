@@ -7,29 +7,33 @@
 
 import asyncio
 import json
+import os
 import socket
 import struct
 from contextlib import suppress
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import httpx2
-from openai import APIConnectionError, APITimeoutError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import RunEventType
+from app.core.enums import RunEventType, UpstreamRetryOperation
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
-from app.models.base import Base
+from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.models.provider_retry_cooldown import ProviderRetryCooldown
 from app.services.model_adapter import build_chat_model
 from app.services.model_connection_retry import invoke_model_with_connection_retry
+from app.services.provider_retry_cooldown import UpstreamCoolingDown
 from app.services.run_manager import claim_run, create_run, replay_events
 
 
-@pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk"])
+@pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])
 def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_phase: str) -> None:
     """让真实 SDK 遇到 TCP reset，确认仅响应前断连重试且逐次计数，部分流不会重发。"""
     monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 1)
@@ -49,6 +53,17 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 body = json.loads(await reader.readexactly(length))
                 assert body["stream"] is True
                 requests.append(1)
+                if len(requests) == 1 and failure_phase in {"429", "503", "401", "403", "long_retry_after"}:
+                    status = 429 if failure_phase == "long_retry_after" else int(failure_phase)
+                    payload = b'{"error":{"message":"local fault"}}'
+                    retry_after = 3600 if failure_phase == "long_retry_after" else 0
+                    writer.write(
+                        f"HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n".encode()
+                        + payload,
+                    )
+                    await writer.drain()
+                    return
                 if len(requests) == 1 and failure_phase == "before_headers":
                     writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     writer.transport.abort()
@@ -72,7 +87,7 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 }
                 writer.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
                 await writer.drain()
-                if len(requests) == 1:
+                if len(requests) == 1 and failure_phase in {"empty_chunk", "text_chunk"}:
                     await asyncio.sleep(0.02)
                     writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     writer.transport.abort()
@@ -95,7 +110,17 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 run = await claim_run(db, run.id)
             async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
                 port = server.sockets[0].getsockname()[1]
-                provider = ProviderConnection(id=1, kind="openai_compatible", base_url=f"http://127.0.0.1:{port}/v1", timeout_seconds=2, status=1, is_deleted=0)
+                simulation = os.environ.get("IT02_MODEL_SIMULATION_URL") if failure_phase == "429" else None
+                if simulation is not None:
+                    assert simulation.startswith("http://127.0.0.1:")
+                provider = ProviderConnection(
+                    id=1,
+                    kind="openai_compatible",
+                    base_url=simulation or f"http://127.0.0.1:{port}/v1",
+                    timeout_seconds=2,
+                    status=1,
+                    is_deleted=0,
+                )
                 catalog = ModelCatalog(id=1, provider_id=1, external_id="local-model", status=1, is_deleted=0)
                 model = build_chat_model(catalog, provider, max_output_tokens=64)
 
@@ -105,17 +130,21 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
 
                 try:
                     async with asyncio.timeout(5):
-                        if failure_phase == "before_headers":
+                        if failure_phase in {"before_headers", "429", "503"}:
                             result = await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
                             assert result.content == "OK"
-                        else:
+                        elif failure_phase in {"empty_chunk", "text_chunk"}:
                             with pytest.raises((httpx2.ReadError, httpx2.RemoteProtocolError, APIConnectionError)) as error:
                                 await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
                             assert not isinstance(error.value, APITimeoutError)
+                        else:
+                            with pytest.raises(APIStatusError):
+                                await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
                 finally:
                     await model.async_client._client.close()
-            expected = 2 if failure_phase == "before_headers" else 1
-            assert len(requests) == expected
+            expected = 2 if failure_phase in {"before_headers", "429", "503"} else 1
+            if simulation is None:
+                assert len(requests) == expected
             async with sessions() as db:
                 saved = await db.get(AgentRun, run.id)
                 assert saved.model_call_count == expected
@@ -123,10 +152,95 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 assert [event.event_type for event in events] == [
                     *([RunEventType.MODEL_ATTEMPT_STARTED, RunEventType.MODEL_ATTEMPT_FINISHED] if expected == 2 else []),
                     RunEventType.MODEL_ATTEMPT_STARTED,
-                    RunEventType.MODEL_ATTEMPT_RESPONDING,
+                    *([] if failure_phase in {"401", "403", "long_retry_after"} else [RunEventType.MODEL_ATTEMPT_RESPONDING]),
                     RunEventType.MODEL_ATTEMPT_FINISHED,
                 ]
-                assert all(event.details["attempt_sequence"] == events[-3].sequence for event in events[-2:])
+                started = next(event for event in reversed(events) if event.event_type == RunEventType.MODEL_ATTEMPT_STARTED)
+                assert events[-1].details["attempt_sequence"] == started.sequence
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """校验供应商连接和操作独立、冷却期零发送、到期仅一个探测及正常恢复。"""
+    import httpx
+
+    monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 1)
+
+    async def exercise() -> None:
+        """从同一数据库的不同会话模拟多个 worker 竞争恢复探测。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cooldown.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        requests = []
+        probe_entered = asyncio.Event()
+        probe_release = asyncio.Event()
+
+        async def reject():
+            """模拟明确限流，且供应商提示超出本轮可等待的时间。"""
+            requests.append("429")
+            response = httpx.Response(429, headers={"Retry-After": "7"}, request=httpx.Request("POST", "http://local.invalid"))
+            raise APIStatusError("rate limited", response=response, body=None)
+
+        async def recover():
+            """模拟通过实际调用入口成功获得响应。"""
+            requests.append("200")
+            return "OK"
+
+        async def probe():
+            """持有第一个恢复请求并等待另一请求尝试领取。"""
+            probe_entered.set()
+            await probe_release.wait()
+            return await recover()
+
+        async def send(invoke, provider_id=1, operation=UpstreamRetryOperation.CHAT):
+            """模拟独立 Run，冷却未放行时不增加模型尝试次数。"""
+            async with sessions.begin() as db:
+                run = await create_run(db, 1)
+                run = await claim_run(db, run.id)
+            try:
+                return await invoke_model_with_connection_retry(
+                    invoke,
+                    sessions,
+                    run.id,
+                    run.lease_token,
+                    provider_id=provider_id,
+                    operation=operation,
+                    deadline=asyncio.get_running_loop().time() + 2,
+                )
+            except UpstreamCoolingDown:
+                async with sessions() as db:
+                    assert (await db.get(AgentRun, run.id)).model_call_count == 0
+                raise
+
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="cooldown-owner", password="unused", role="user"))
+            with pytest.raises(APIStatusError):
+                await send(reject)
+            with pytest.raises(UpstreamCoolingDown):
+                await send(recover)
+            assert requests == ["429"]
+            assert await send(recover, provider_id=2) == "OK"
+            assert await send(recover, operation=UpstreamRetryOperation.SUMMARY) == "OK"
+            assert await send(recover, operation=UpstreamRetryOperation.KNOWLEDGE_EMBEDDING) == "OK"
+            async with sessions.begin() as db:
+                row = await db.get(ProviderRetryCooldown, (1, UpstreamRetryOperation.CHAT))
+                row.blocked_until = shanghai_now(naive=True) - timedelta(seconds=1)
+            async with asyncio.TaskGroup() as tasks:
+                recovered = tasks.create_task(send(probe))
+                try:
+                    await asyncio.wait_for(probe_entered.wait(), timeout=2)
+                    with pytest.raises(UpstreamCoolingDown):
+                        await send(recover)
+                finally:
+                    probe_release.set()
+            assert recovered.result() == "OK"
+            assert await send(recover) == "OK"
+            assert requests == ["429", "200", "200", "200", "200", "200"]
         finally:
             await engine.dispose()
 

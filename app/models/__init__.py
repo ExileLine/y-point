@@ -10,6 +10,7 @@ from app.models.auth_session import AuthSession
 from app.models.auth_attempt import AuthAttempt
 from app.models.audit_event import AuditEvent
 from app.models.provider_connection import ProviderConnection
+from app.models.provider_retry_cooldown import ProviderRetryCooldown
 from app.models.model_catalog import ModelCatalog
 from app.models.model_call_record import ModelCallRecord
 from app.models.agent_run_public_history import AgentRunPublicHistory
@@ -48,6 +49,7 @@ __all__ = [
     "AuthAttempt",
     "AuditEvent",
     "ProviderConnection",
+    "ProviderRetryCooldown",
     "ModelCatalog",
     "ModelCallRecord",
     "AgentRun",

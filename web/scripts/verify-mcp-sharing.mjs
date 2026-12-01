@@ -76,8 +76,8 @@ try {
     assert.deepEqual(updates[1].mcp_connections, []);
     failCatalog = false;
     await page.goto(`${base}/tools`);
-    await page.getByRole("button", { name: "MCP 连接", exact: true }).click();
-    const manager = page.getByRole("dialog", { name: "MCP 连接", exact: true });
+    await page.getByRole("tab", { name: "MCP 连接", exact: true }).click();
+    const manager = page.getByRole("region", { name: "MCP 连接管理", exact: true });
     await manager.getByRole("button", { name: "连接共享", exact: true }).click();
     const sharing = page.getByRole("dialog", { name: "工单连接 · 指定用户共享", exact: true });
     await sharing.getByRole("button", { name: "修改授权", exact: true }).click();

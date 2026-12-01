@@ -1,7 +1,7 @@
 import { useResourceQuery } from "./hooks/useResourceQuery";
 import { callabilityNotice, ToolCallabilityNotice, ToolCallabilityTag } from "./components/ToolCallability";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Drawer, Empty, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Tabs, Tag, Typography, message } from "antd";
+import { Alert, Button, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Tabs, Tag, Typography, message } from "antd";
 import { Code2, Plug, Wrench, FlaskConical, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
   createUserTool, deleteUserTool, discoverMcpTools, toolDisplayName, getUserTool, listToolCatalog, testUserTool, updateUserTool, retryToolEnvironment,
@@ -30,6 +30,7 @@ type Editor = {
   requirements: string;
   url: string;
   connectionId?: number;
+  connectionLabel?: string;
   remoteName: string;
   bearerToken: string;
   shareCredentials: boolean;
@@ -54,7 +55,7 @@ function errorText(error: unknown): string {
 }
 
 export default function Tools({ userId }: { userId: number }) {
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [section, setSection] = useState("tools");
 
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
@@ -64,7 +65,9 @@ export default function Tools({ userId }: { userId: number }) {
   const [view, setView] = useState("user");
   const [editor, setEditor] = useState<Editor | null>(null);
   const { data: catalog, error, loading, refresh: reload } = useResourceQuery<ToolCatalog>(listToolCatalog, emptyCatalog);
-  const { data: connections, error: connectionError, loading: connectionLoading, refresh: reloadConnections } = useResourceQuery<McpConnection[]>(listMcpConnections, [], editor?.kind === "mcp");
+  const { data: connections, error: connectionError, loading: connectionLoading, refresh: reloadConnections } = useResourceQuery<McpConnection[]>(
+    listMcpConnections, [], editor?.kind === "mcp" && Boolean(editor.item),
+  );
   const [detailTarget, setDetailTarget] = useState<UserTool | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
@@ -192,13 +195,11 @@ export default function Tools({ userId }: { userId: number }) {
   }
 
   function selectConnectionTool(connection: McpConnection, tool: DiscoveredTool) {
-    setEditor(current => ({
-      ...(current || blankEditor()), kind: "mcp", connectionId: connection.id, remoteName: tool.name,
-      displayName: current?.displayName || tool.name, description: current?.description || tool.description.slice(0, 1024) || `调用 ${tool.name}`,
-      url: "", bearerToken: "", schema: JSON.stringify(tool.input_schema, null, 2), confirmReadOnly: false, readOnlyReason: "", recoveryPolicy: "manual", idempotencyKey: "",
-    }));
-    setDiscovered([tool]); setEditorError(""); setTestResult(null); setConnectionsOpen(false);
-    void reloadConnections();
+    setEditor({
+      ...blankEditor(), kind: "mcp", connectionId: connection.id, connectionLabel: connection.name,
+      remoteName: tool.name, displayName: tool.name, description: tool.description.slice(0, 1024) || `调用 ${tool.name}`,
+    });
+    setDiscovered([tool]); setEditorError(""); setDetailError(""); setTestResult(null);
   }
 
   async function importScript(file: File) {
@@ -252,8 +253,17 @@ export default function Tools({ userId }: { userId: number }) {
         saved = await updateUserTool(editor.item.id, { ...changes, enabled: editor.enabled, expected_version: editor.item.current_version });
         message.success(editor.kind === "script" && !saved.verified ? "脚本已保存为私有待试运行；试运行通过后可公开" : "Tool 已保存");
       } else {
+        if (editor.kind === "mcp") {
+          const current = await listToolCatalog();
+          const published = current.user_tools.find((item) => item.owner_id === userId && item.kind === "mcp"
+            && item.mcp_connection_id === editor.connectionId && item.mcp_tool_name === editor.remoteName);
+          if (published) {
+            void reload();
+            throw new Error(`远端函数已发布为「${toolDisplayName(published)}」，请关闭表单并查看已有工具。`);
+          }
+        }
         saved = await createUserTool(draft);
-        message.success("Tool 已保存");
+        message.success(saved.kind === "mcp" ? "MCP 工具已发布" : "Tool 已保存");
       }
       setStatusTool(saved);
       if (saved.kind !== "script") setDetailTarget(null);
@@ -304,18 +314,18 @@ export default function Tools({ userId }: { userId: number }) {
       <Button type="text" danger icon={<Trash2 size={16} />} aria-label="删除">删除</Button>
     </Popconfirm>
   </Space> : <span className="resource-muted">他人公开 · 不可编辑</span>;
-  return <div className="tools-page resource-page">
-    <PageHeader title="Tool" description="连接脚本与 MCP 服务，让 Agent 安全地执行操作。" actions={<Space wrap><Button icon={<Plug size={16} />} onClick={() => setConnectionsOpen(true)}>MCP 连接</Button><Button type="primary" icon={<Plus size={16} />} onClick={() => void openEditor()}>新建 Tool</Button></Space>} />
+  const toolList = (
     <section className="resource-surface" aria-label="Tool 列表">
       <Tabs activeKey={view} onChange={setView} items={[{ key: "user", label: `用户 Tool (${catalog.user_tools.length})` }, { key: "builtin", label: `内置 Tool (${catalog.builtin.length})` }]} />
       <div className="resource-toolbar"><div className="resource-filters">
         <Input aria-label="搜索 Tool" placeholder="搜索名称或用途" prefix={<Search size={16} />} allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
         {view === "user" && <><Select aria-label="Tool 类型" value={kindFilter} onChange={setKindFilter} options={[{ value: "all", label: "全部类型" }, { value: "script", label: "脚本" }, { value: "mcp", label: "MCP" }]} />
           <Select aria-label="Tool 归属" value={scope} onChange={setScope} options={[{ value: "all", label: "全部可见" }, { value: "mine", label: "我的 Tool" }, { value: "public", label: "他人公开" }]} /></>}
-      </div><Space><span className="resource-count">{view === "user" ? filtered.length : builtins.length} 个结果</span><Button icon={<RefreshCw size={16} />} loading={loading} aria-label="刷新" onClick={() => void reload()} /></Space></div>
+      </div><Space wrap><span className="resource-count">{view === "user" ? filtered.length : builtins.length} 个结果</span><Button icon={<RefreshCw size={16} />} loading={loading} aria-label="刷新" onClick={() => void reload()} />
+        <Button type="primary" icon={<Plus size={16} />} onClick={() => void openEditor()}>新建脚本工具</Button></Space></div>
       {error && <Alert className="resource-alert" type="error" showIcon message={error} action={<Button size="small" onClick={() => void reload()}>重试</Button>} />}
       {(!error || catalog.user_tools.length + catalog.builtin.length > 0) && (view === "user" ? <ResourceCollection rowKey="id" items={filtered} loading={loading}
-        empty={<Empty description={catalog.user_tools.length ? "没有匹配的 Tool，请调整筛选条件" : "创建脚本或连接 MCP 服务，扩展 Agent 的能力"} />}
+        empty={<Empty description={catalog.user_tools.length ? "没有匹配的 Tool，请调整筛选条件" : "暂无工具。可新建脚本工具，或从「MCP 连接」发布远端函数。"} />}
         columns={[
           { title: "显示名称", render: (_: unknown, item: UserTool) => <span className="resource-title-cell">{toolIcon(item)}<strong>{toolDisplayName(item)}</strong></span> },
           { title: "用途", dataIndex: "description", ellipsis: true },
@@ -329,9 +339,18 @@ export default function Tools({ userId }: { userId: number }) {
           renderCard={(item) => <ResourceCard icon={<Wrench size={20} />} title={item.model_name} description={item.description} tags={<Tag>系统内置</Tag>} />} />)}
       <p className="resource-note">{callabilityNotice}{(error || loading) && " 当前目录正在核对或查询失败，已显示结果可能过期。"}脚本保存后需通过试运行才能启用。</p>
     </section>
-    <McpConnections open={connectionsOpen} onClose={() => setConnectionsOpen(false)} onChanged={() => void reloadConnections()} onSelectTool={selectConnectionTool} selectLabel={editor ? "用于当前 Tool" : "添加为 Tool"} />
-    <Drawer rootClassName="resource-editor" title={editor?.item || detailTarget ? "编辑 Tool" : "新建 Tool"} open={Boolean(editor || detailTarget)} onClose={() => { if (!saving && !testing && !discovering && !retrying) closeEditor(); }}
-      width="min(100vw, var(--yp-editor-width))" extra={<Button type="primary" loading={saving} disabled={!editor || detailLoading} onClick={() => void save()}>保存</Button>}>
+  );
+  const publishing = editor?.kind === "mcp" && !editor.item;
+  return <div className="tools-page resource-page">
+    <PageHeader title="Tool" description="管理 Agent 可用的脚本工具、MCP 工具与服务连接。" />
+    <Tabs activeKey={section} onChange={setSection} destroyOnHidden items={[
+      { key: "tools", label: "工具列表", children: toolList },
+      { key: "connections", label: "MCP 连接", children: <McpConnections userId={userId} tools={catalog.user_tools}
+        catalogLoading={loading} catalogError={error} onRefreshTools={() => void reload()}
+        onPublishTool={selectConnectionTool} onOpenTool={(tool) => void openEditor(tool)} /> },
+    ]} />
+    <Drawer rootClassName="resource-editor" title={editor?.item || detailTarget ? "编辑 Tool" : publishing ? "发布 MCP 工具" : "新建脚本工具"} open={Boolean(editor || detailTarget)} onClose={() => { if (!saving && !testing && !discovering && !retrying) closeEditor(); }}
+      width="min(100vw, var(--yp-editor-width))" extra={<Button type="primary" loading={saving} disabled={!editor || detailLoading || discovering} onClick={() => void save()}>{publishing ? "确认发布" : "保存"}</Button>}>
       {detailLoading && <Space><Spin /><Typography.Text>正在加载工具详情与状态…</Typography.Text></Space>}
       {detailError && <Alert type="error" showIcon message={`工具详情加载失败：${detailError}`} action={<Button onClick={() => void openEditor(detailTarget || undefined)}>重试详情</Button>} />}
       {editor && <Space direction="vertical" size="middle" className="resource-full-width">
@@ -342,11 +361,9 @@ export default function Tools({ userId }: { userId: number }) {
           <ToolCallabilityNotice value={(statusTool || editor.item).callability} version={(statusTool || editor.item).current_version}
             connectionVersion={(statusTool || editor.item).mcp_connection_version} checkedAt={(statusTool || editor.item).callability_checked_at} />
           {statusTool && statusTool.current_version !== editor.item.current_version && <Alert type="warning" showIcon message={`发布版本已变为 v${statusTool.current_version}，当前草稿基于 v${editor.item.current_version}`} description="草稿已保留。保存仍使用原始版本检查冲突，请复制修改后重新打开详情核对。" />}
-        </> : editor.kind === "mcp" && <Alert type="info" showIcon message="保存发布后生成可调用状态" description={callabilityNotice} />}
+        </> : publishing && <Alert type="info" showIcon message={`MCP 连接：${editor.connectionLabel}，远端函数：${editor.remoteName}`}
+          description="发布后可在 Agent 中关联此工具。" />}
         {editorError && <Alert type="error" showIcon message={editorError} description="输入内容已保留，请检查后重新保存。" />}
-        <Segmented aria-label="工具类型" block value={editor.kind} onChange={(kind) => update({ kind: kind as Editor["kind"] })} disabled={Boolean(editor.item)}
-          options={[{ label: "脚本", value: "script" }, { label: "MCP", value: "mcp" }]} />
-        {editor.kind === "mcp" && <Typography.Paragraph type="secondary">MCP Tool 将连接中的一个远端函数加入工具目录；连接地址与凭据在“MCP 连接”中统一管理。</Typography.Paragraph>}
         <label htmlFor="tool-name">显示名称<Input id="tool-name" value={editor.displayName} maxLength={128} placeholder="例如：天气查询 Weather" onChange={(event) => update({ displayName: event.target.value })} /></label>
         <Typography.Text type="secondary">支持中文、空格和大小写；显示名称独立于模型调用标识及 MCP 远端函数名。</Typography.Text>
         {editor.item && <Typography.Text type="secondary">模型调用标识：<Typography.Text code style={{ wordBreak: "break-all" }}>{editor.item.model_name}</Typography.Text>（系统生成，修改显示名称不会改变此标识）</Typography.Text>}
@@ -390,12 +407,11 @@ export default function Tools({ userId }: { userId: number }) {
             <label htmlFor="tool-test-args">试运行参数（JSON）<Input.TextArea id="tool-test-args" aria-label="试运行参数（JSON）" value={testArgs} rows={4} spellCheck={false} className="resource-code" onChange={(event) => setTestArgs(event.target.value)} /></label>
             <Button icon={<FlaskConical size={16} />} loading={testing} disabled={Boolean(editor.item.environment && !["ready", "not_required"].includes(editor.item.environment.state))} onClick={() => void test()}>试运行</Button>
           </>}
-        </> : <>
+        </> : editor.item && <>
           {connectionError && <Alert type="error" showIcon message={connectionError} action={<Button onClick={() => void reloadConnections()}>重试加载连接</Button>} />}
           <label>MCP 连接<Select aria-label="Tool MCP 连接" loading={connectionLoading} disabled={connectionLoading || Boolean(connectionError)} style={{ width: "100%" }} value={editor.connectionId}
             onChange={connectionId => { update({ connectionId, remoteName: "" }); setDiscovered([]); }}
             options={connections.filter(item => item.enabled).map(item => ({ value: item.id, label: `${item.name} · ${item.transport} · v${item.version}` }))} placeholder="选择已保存的连接" /></label>
-          <Button onClick={() => setConnectionsOpen(true)}>管理 MCP 连接</Button>
           {editor.item?.mcp_connection_version && <Typography.Text type="secondary">当前工具固定连接 v{editor.item.mcp_connection_version}；保存会采用所选连接的当前版本。</Typography.Text>}
           {!editor.connectionId && editor.item && <><label htmlFor="tool-url">MCP 地址<Input id="tool-url" value={editor.url} placeholder="http://example.com:8080/mcp 或 https://example.com/mcp" onChange={(event) => update({ url: event.target.value })} /></label>
           <label htmlFor="tool-token">Bearer 凭据<Input.Password id="tool-token" value={editor.bearerToken} placeholder={editor.item?.has_credentials ? "留空保留当前凭据" : undefined}

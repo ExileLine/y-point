@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Alert, Button, Drawer, Empty, Input, Popconfirm, Select, Space, Switch, Tag, Typography, message } from "antd";
-import { createMcpConnection, deleteMcpConnection, discoverMcpConnection, listMcpConnections, listMcpStdioProfiles, updateMcpConnection,
-  type DiscoveredTool, type McpConnection, type McpConnectionDraft } from "./api";
+import { Plus } from "lucide-react";
+import { createMcpConnection, deleteMcpConnection, discoverMcpConnection, listMcpConnections, listMcpStdioProfiles, toolDisplayName, updateMcpConnection,
+  type DiscoveredTool, type McpConnection, type McpConnectionDraft, type UserTool } from "./api";
 
+import { useResourceQuery } from "./hooks/useResourceQuery";
 import { McpConnectionSync } from "./McpToolSync";
 import { McpConnectionShares } from "./McpConnectionAccess";
 
@@ -12,35 +14,25 @@ const blank = (): Draft => ({ item: null, name: "", transport: "streamable_http"
 const errorText = (error: unknown) => error instanceof Error ? error.message : "操作失败";
 
 type Props = {
-  open: boolean;
-  onClose: () => void;
-  onChanged: () => void;
-  selectLabel: string;
-  onSelectTool: (connection: McpConnection, tool: DiscoveredTool) => void;
+  userId: number;
+  tools: UserTool[];
+  catalogLoading: boolean;
+  catalogError: string;
+  onRefreshTools: () => void;
+  onPublishTool: (connection: McpConnection, tool: DiscoveredTool) => void;
+  onOpenTool: (tool: UserTool) => void;
 };
 
-export default function McpConnections({ open, onClose, onChanged, onSelectTool, selectLabel }: Props) {
-  const [items, setItems] = useState<McpConnection[]>([]);
-  const [profiles, setProfiles] = useState<{ name: string; env_keys: string[] }[]>([]);
+export default function McpConnections({ userId, tools, catalogLoading, catalogError, onRefreshTools, onPublishTool, onOpenTool }: Props) {
+  const { data: items, loading, error: listError, refresh: reload } = useResourceQuery(listMcpConnections, []);
+  const { data: profiles, error: profileError } = useResourceQuery(listMcpStdioProfiles, []);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [discovery, setDiscovery] = useState<{ connection: McpConnection; tools: DiscoveredTool[] } | null>(null);
   const [discovering, setDiscovering] = useState<number | null>(null);
-  async function reload() {
-    setLoading(true);
-    try { setItems(await listMcpConnections()); setError(""); }
-    catch (failure) { setError(errorText(failure)); }
-    finally { setLoading(false); }
-  }
-  useEffect(() => {
-    if (!open) { setDraft(null); setDiscovery(null); return; }
-    void reload();
-    void listMcpStdioProfiles().then(setProfiles).catch(failure => setError(errorText(failure)));
-    setDiscovery(null);
-  }, [open]);
+  const ownedMcpTools = tools.filter(tool => tool.owner_id === userId && tool.kind === "mcp");
   const update = (change: Partial<Draft>) => setDraft(current => current ? { ...current, ...change } : current);
   async function save() {
     if (!draft) return;
@@ -68,7 +60,7 @@ export default function McpConnections({ open, onClose, onChanged, onSelectTool,
       }
       if (draft.item) await updateMcpConnection(draft.item.id, { ...body, expected_version: draft.item.version, clear_credentials: draft.clear });
       else await createMcpConnection(body);
-      setDraft(null); setDiscovery(null); await reload(); onChanged(); message.success("MCP 连接已保存");
+      setDraft(null); setDiscovery(null); setError(""); await reload(); onRefreshTools(); message.success("MCP 连接已保存");
     } catch (failure) { setSaveError(failure instanceof SyntaxError ? "参数、环境变量或 Headers 不是有效 JSON" : errorText(failure)); }
     finally { setSaving(false); }
   }
@@ -76,37 +68,56 @@ export default function McpConnections({ open, onClose, onChanged, onSelectTool,
     setSaveError(""); setDraft({ item, name: item.name, transport: item.transport, url: item.url || "", profile: item.stdio_profile || "",
       args: JSON.stringify(item.args, null, 2), env: "{}", token: "", shared: item.share_credentials, enabled: item.enabled, clear: false, authType: item.auth_type || (item.has_credentials ? "bearer" : "none"), keyHeader: item.api_key_header || "X-API-Key", headers: "", secrets: "{}", approvalMode: item.approval_mode || "writes" });
   }
-  // 管理层高于 Tool 编辑器；子编辑器继承 Drawer 层级，避免重新打开时依赖 portal 的插入顺序。
-  return <Drawer rootClassName="resource-editor" title="MCP 连接" open={open} zIndex={1200} width={720} onClose={onClose} destroyOnClose>
+  return <section className="resource-surface" aria-label="MCP 连接管理">
       <Space direction="vertical" size={16} style={{ width: "100%" }}>
-        <Typography.Paragraph>连接保存地址、传输方式与凭据，可供多个 Tool 复用。连接本身不出现在 Tool 目录；发现远端函数后，点击“添加为 Tool”并保存，才能关联到 Agent。</Typography.Paragraph>
-        <Typography.Paragraph type="secondary">修改连接后需重新发布 Tool 才会采用新配置；停用、删除、凭据轮换和撤销共享会影响已有运行。</Typography.Paragraph>
-        <Space wrap><Button type="primary" onClick={() => { setSaveError(""); setDraft(blank()); }}>新建连接</Button><Button loading={loading} onClick={() => void reload()}>刷新连接</Button></Space>
+        <Typography.Text type="secondary">一条连接可发布多个远端函数。连接配置修改后，可用「同步差异」发布工具新版。</Typography.Text>
+        <Space wrap><Button type="primary" icon={<Plus size={16} />} onClick={() => { setSaveError(""); setDraft(blank()); }}>新建 MCP 连接</Button>
+          <Button loading={loading} onClick={() => { setError(""); void reload(); onRefreshTools(); }}>刷新连接</Button></Space>
+        {listError && <Alert type="error" showIcon message={listError} />}
         {error && <Alert type="error" showIcon message={error} />}
-        {!loading && !items.length && <Empty description="尚未配置 MCP 连接" />}
-        {items.map(item => <div className="resource-surface" key={item.id}>
+        {loading && !items.length && <Typography.Text role="status">正在加载 MCP 连接…</Typography.Text>}
+        {!loading && !listError && !items.length && <Empty description="尚未配置 MCP 连接" />}
+        {items.map(item => <article className="resource-surface" aria-label={item.name} key={item.id}>
           <Space wrap><strong>{item.name}</strong><Tag>{item.transport === "stdio" ? "stdio" : "Streamable HTTP"}</Tag><Tag>v{item.version}</Tag><Tag>{item.enabled ? "已启用" : "已停用"}</Tag></Space>
           <p style={{ overflowWrap: "anywhere" }}>{item.url || item.stdio_profile}</p>
           <Space wrap><Button onClick={() => edit(item)}>编辑连接</Button><McpConnectionShares connection={item} />
-            <McpConnectionSync connectionId={item.id} onChanged={() => { void reload(); onChanged(); }} />
+            <McpConnectionSync connectionId={item.id} onChanged={onRefreshTools} />
             <Button disabled={!item.enabled || discovering !== null} loading={discovering === item.id} onClick={async () => {
               setDiscovering(item.id); setDiscovery(null); setError("");
               try { const found = await discoverMcpConnection(item.id); setDiscovery({ connection: item, tools: found }); }
               catch (failure) { setError(errorText(failure)); } finally { setDiscovering(null); }
             }}>测试连接并发现工具</Button>
             <Popconfirm title="删除连接会停止相关运行，确定删除？" onConfirm={async () => {
-              try { await deleteMcpConnection(item.id); setDiscovery(null); await reload(); onChanged(); } catch (failure) { setError(errorText(failure)); }
+              try { await deleteMcpConnection(item.id); setDiscovery(null); await reload(); onRefreshTools(); } catch (failure) { setError(errorText(failure)); }
             }}><Button danger>删除连接</Button></Popconfirm>
           </Space>
-          {discovery?.connection.id === item.id && <Space direction="vertical" size={12} style={{ width: "100%", marginTop: 16 }}>
-            <Alert type="success" showIcon message={`${item.name}：${discovery.tools.map(tool => tool.name).join("、") || "未发现工具"}`} />
-            {discovery.tools.map(tool => <div className="resource-surface" key={tool.name}>
-              <Typography.Text strong style={{ overflowWrap: "anywhere" }}>{tool.name}</Typography.Text>
-              <Typography.Paragraph style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{tool.description || "远端未提供说明，请在 Tool 中补充用途。"}</Typography.Paragraph>
-              <Button onClick={() => onSelectTool(discovery.connection, tool)}>{selectLabel}</Button>
-            </div>)}
+          {discovery?.connection.id === item.id && discovery.connection.version === item.version && <Space direction="vertical" size={12} style={{ width: "100%", marginTop: 16 }}>
+            <Alert type="success" showIcon message={discovery.tools.length ? `已发现 ${discovery.tools.length} 个远端函数` : "连接成功，未发现远端函数"} />
+            {catalogError && <Alert type="warning" showIcon message={`无法核对工具发布状态：${catalogError}`}
+              action={<Button onClick={onRefreshTools}>重试目录</Button>} />}
+            {discovery.tools.map(tool => {
+              const published = ownedMcpTools.filter(candidate => candidate.mcp_connection_id === item.id && candidate.mcp_tool_name === tool.name);
+              const legacy = ownedMcpTools.filter(candidate => candidate.mcp_connection_id == null && item.url
+                && candidate.mcp_url === item.url && candidate.mcp_tool_name === tool.name);
+              return <div className="resource-surface" key={tool.name}>
+                <Space wrap><Typography.Text strong style={{ overflowWrap: "anywhere" }}>{tool.name}</Typography.Text>
+                  {published.length > 0 && <Tag color="success">已发布</Tag>}</Space>
+                {tool.description && <Typography.Paragraph style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{tool.description}</Typography.Paragraph>}
+                {legacy.map(candidate => <div key={candidate.id}><Space wrap>
+                  <Typography.Text type="secondary">历史直连工具 · {toolDisplayName(candidate)} · v{candidate.current_version}</Typography.Text>
+                  <Button onClick={() => onOpenTool(candidate)}>查看直连工具</Button>
+                </Space></div>)}
+                {published.map(candidate => <div key={candidate.id}><Space wrap>
+                  <Typography.Text>{toolDisplayName(candidate)} · v{candidate.current_version}{candidate.enabled ? "" : " · 已停用"}</Typography.Text>
+                  <Button onClick={() => onOpenTool(candidate)}>查看工具</Button>
+                  <McpConnectionSync connectionId={item.id} toolId={candidate.id} onChanged={onRefreshTools} />
+                </Space></div>)}
+                {!published.length && <Button type="primary" loading={catalogLoading} disabled={!item.enabled || Boolean(catalogError)}
+                  onClick={() => onPublishTool(item, tool)}>发布为工具</Button>}
+              </div>;
+            })}
           </Space>}
-        </div>)}
+        </article>)}
       </Space>
     <Drawer rootClassName="resource-editor" title={draft?.item ? "编辑 MCP 连接" : "新建 MCP 连接"} open={draft !== null} width={560} onClose={() => { if (!saving) setDraft(null); }}
       extra={<Button type="primary" loading={saving} onClick={() => void save()}>保存连接</Button>}>
@@ -127,6 +138,7 @@ export default function McpConnections({ open, onClose, onChanged, onSelectTool,
           <label>敏感 Headers（JSON 对象）<Input.TextArea aria-label="敏感 MCP Headers" value={draft.secrets} autoComplete="off" rows={3} onChange={event => update({ secrets: event.target.value })} /></label>
           <Typography.Text type="secondary">普通已配置：{draft.item?.header_names?.join("、") || "无"}；敏感已配置：{draft.item?.sensitive_header_names?.join("、") || "无"}。只显示名称；敏感字段值为 null 时删除该项，空对象保留。密钥或租户 Headers 变化后，旧配置失效，需同步重新发布工具。</Typography.Text>
         </> : <>
+          {profileError && <Alert type="error" showIcon message={profileError} />}
           <label>启动配置<Select aria-label="stdio 启动配置" style={{ width: "100%" }} value={draft.profile || undefined} onChange={profile => update({ profile })}
             options={profiles.map(profile => ({ value: profile.name, label: profile.name }))} /></label>
           {!profiles.length && <Alert type="info" showIcon message="请管理员先配置 stdio 固定镜像与启动命令，再创建连接。" />}
@@ -142,5 +154,5 @@ export default function McpConnections({ open, onClose, onChanged, onSelectTool,
         <label className="resource-switch-row">启用连接<Switch aria-label="启用 MCP 连接" checked={draft.enabled} onChange={enabled => update({ enabled })} /></label>
       </Space>}
     </Drawer>
-  </Drawer>;
+  </section>;
 }

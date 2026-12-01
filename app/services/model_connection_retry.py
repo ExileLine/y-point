@@ -3,27 +3,77 @@
 # @Author  : yangyuexiong
 # @File    : model_connection_retry.py
 
-"""仅恢复模型尚未返回数据时的短暂连接故障，保留预算、租约与取消边界。"""
+"""仅恢复未收到模型数据的安全调用，保留预算、租约与取消边界。"""
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 from anthropic import APIConnectionError as AnthropicConnectionError
+from anthropic import APIStatusError as AnthropicStatusError
 from anthropic import APITimeoutError as AnthropicTimeoutError
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.runnables.config import ensure_config, get_async_callback_manager_for_config, patch_config, set_config_context
 from loguru import logger
 from openai import APIConnectionError as OpenAIConnectionError
+from openai import APIStatusError as OpenAIStatusError
 from openai import APITimeoutError as OpenAITimeoutError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunEventType
+from app.core.enums import RunEventType, UpstreamRetryOperation
+from app.services.provider_retry_cooldown import claim_recovery_probe, finish_recovery_probe, open_cooldown
+from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds
 from app.services.run_manager import RunConflictError, append_model_attempt, reserve_model_call
 
 ResultT = TypeVar("ResultT")
+MODEL_RETRY_WINDOW_SECONDS = 30
+
+
+class ModelRetryWindowExpired(TimeoutError):
+    """平台限定的额外模型尝试窗口到期。"""
+
+
+@asynccontextmanager
+async def _retry_deadline(deadline: float | None):
+    """将平台重试窗口到期与模型 SDK 的超时分开。"""
+    timeout = asyncio.timeout_at(deadline)
+    try:
+        async with timeout:
+            yield
+    except TimeoutError as exc:
+        if timeout.expired():
+            raise ModelRetryWindowExpired("模型重试窗口已到期") from exc
+        raise
+
+
+def _retry_hint(exc: Exception) -> tuple[float, int | None] | None:
+    """仅识别已验证 SDK 的短暂故障，尊重拒绝重试和永久额度耗尽。"""
+    current = exc
+    for _ in range(8):
+        if isinstance(current, (OpenAITimeoutError, AnthropicTimeoutError)):
+            return None
+        if isinstance(current, (OpenAIConnectionError, AnthropicConnectionError)):
+            return 0, None
+        if isinstance(current, (OpenAIStatusError, AnthropicStatusError)):
+            headers = current.response.headers
+            body = current.body
+            if isinstance(body, dict):
+                body = body.get("error", body)
+            if (
+                current.status_code not in RETRYABLE_HTTP_STATUSES
+                or headers.get("x-should-retry", "").lower() == "false"
+                or isinstance(body, dict)
+                and body.get("code") in ("insufficient_quota", "billing_hard_limit_reached")
+            ):
+                return None
+            return retry_after_seconds(headers), current.status_code
+        if current.__cause__ is None:
+            break
+        current = current.__cause__
+    return None
 
 
 class ModelDataObserver(AsyncCallbackHandler):
@@ -61,10 +111,16 @@ async def invoke_model_with_connection_retry(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     lease_token: str,
+    *,
+    deadline: float | None = None,
+    provider_id: int | None = None,
+    operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
 ) -> ResultT:
-    """在调用方原时限内有限重试无数据的 SDK 连接错误，每次尝试重新核对租约和累计预算。"""
+    """在原时限与重试窗口内恢复短暂故障，每次尝试重新核对租约和预算。"""
     config = get_config()
-    attempt = 0
+    attempt = 1
+    loop = asyncio.get_running_loop()
+    retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
 
     async def record(event_type: RunEventType, attempt_sequence: int) -> None:
         """用原租约追加证据，取消或租约失效时由运行状态结束活动阶段。"""
@@ -77,33 +133,60 @@ async def invoke_model_with_connection_retry(
             logger.warning("模型尝试诊断写入失败 run_id={} event_type={} error_type={}", run_id, event_type, type(exc).__name__)
 
     while True:
-        async with sessions.begin() as db:
-            await reserve_model_call(db, run_id, lease_token)
-            attempt_sequence = await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED)
+        async with _retry_deadline(retry_until if attempt > 1 else None):
+            async with sessions.begin() as db:
+                probe = await claim_recovery_probe(db, provider_id, operation) if provider_id is not None else None
+                await reserve_model_call(db, run_id, lease_token)
+                attempt_sequence = await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED)
 
-        async def record_response(sequence: int = attempt_sequence) -> None:
-            """将首包关联到启动该回调的尝试。"""
-            await record(RunEventType.MODEL_ATTEMPT_RESPONDING, sequence)
+            async def record_response(sequence: int = attempt_sequence) -> None:
+                """将首包关联到启动该回调的尝试。"""
+                await record(RunEventType.MODEL_ATTEMPT_RESPONDING, sequence)
 
-        observer = ModelDataObserver(record_response)
-        inherited = ensure_config()
-        callbacks = get_async_callback_manager_for_config(inherited).copy()
-        callbacks.add_handler(observer, inherit=True)
-        try:
-            with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
-                return await asyncio.create_task(invoke(), context=context)
-        except (OpenAIConnectionError, AnthropicConnectionError) as exc:
-            if isinstance(exc, (OpenAITimeoutError, AnthropicTimeoutError)) or observer.received_data or attempt >= config.AGENT_MODEL_CONNECTION_MAX_RETRIES:
-                raise
-            attempt += 1
-            logger.warning(
-                "模型响应前连接失败，准备有限重试 run_id={} retry={} max_retries={} delay_seconds={} error_type={}",
-                run_id,
-                attempt,
-                config.AGENT_MODEL_CONNECTION_MAX_RETRIES,
-                config.AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS,
-                type(exc).__name__,
-            )
-        finally:
-            await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence)
-        await asyncio.sleep(config.AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS)
+            observer = ModelDataObserver(record_response)
+            inherited = ensure_config()
+            callbacks = get_async_callback_manager_for_config(inherited).copy()
+            callbacks.add_handler(observer, inherit=True)
+            cooldown = None
+            try:
+                with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
+                    return await asyncio.create_task(invoke(), context=context)
+            except Exception as exc:
+                fault = None if observer.received_data else _retry_hint(exc)
+                if fault is None:
+                    raise
+                hint, status = fault
+                delay = max(hint, retry_delay_seconds(attempt, config.AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS))
+                now = loop.time()
+                retry_allowed = (
+                    attempt <= config.AGENT_MODEL_CONNECTION_MAX_RETRIES
+                    and now + delay < retry_until
+                    and (deadline is None or hint == 0 or now + delay < deadline)
+                    and (probe is None or status is None)
+                )
+                if status is not None and (not retry_allowed or hint > 0):
+                    cooldown = status, (max(4.0, delay) if not retry_allowed else hint)
+                if not retry_allowed:
+                    raise
+                last_failure = exc
+                logger.warning(
+                    "模型响应前发生短暂故障 run_id={} retry={} delay_seconds={:.3f} error_type={}",
+                    run_id,
+                    attempt,
+                    delay,
+                    type(exc).__name__,
+                )
+            finally:
+                await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence)
+                if provider_id is not None and (probe is not None or cooldown is not None):
+                    async with sessions.begin() as db:
+                        if probe is not None:
+                            await finish_recovery_probe(db, provider_id, operation, probe)
+                        if cooldown is not None:
+                            await open_cooldown(db, provider_id, operation, *cooldown)
+        if loop.time() + delay >= retry_until:
+            raise last_failure
+        await asyncio.sleep(delay)
+        if loop.time() >= retry_until:
+            raise last_failure
+        attempt += 1

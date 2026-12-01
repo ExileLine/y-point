@@ -105,8 +105,8 @@ try {
     await held;
     await editor.getByText("正在加载工具详情与状态…", { exact: true }).waitFor();
     await editor.getByRole("button", { name: "Close", exact: true }).click();
-    await page.getByRole("button", { name: "新建 Tool", exact: true }).click();
-    const fresh = page.getByRole("dialog", { name: "新建 Tool", exact: true });
+    await page.getByRole("button", { name: "新建脚本工具", exact: true }).click();
+    const fresh = page.getByRole("dialog", { name: "新建脚本工具", exact: true });
     await fresh.locator("#tool-name").fill("新建草稿");
     const late = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/tools/1");
     releaseDetail(); await late;

@@ -184,7 +184,13 @@ async def exercise_completed_run(database_path: Path, checkpoint_path: Path) -> 
             messages = await get_owned_messages(db, run.id, 1)
             assert [(message.role, message.content) for message in messages] == [("user", "say hello"), ("assistant", "hello back")]
             events = await replay_events(db, run.id, 1)
-            assert [(event.event_type, event.state) for event in events] == [
+            attempts = [event for event in events if event.event_type.startswith("model_attempt_")]
+            assert [event.event_type for event in attempts] == [
+                RunEventType.MODEL_ATTEMPT_STARTED,
+                RunEventType.MODEL_ATTEMPT_RESPONDING,
+                RunEventType.MODEL_ATTEMPT_FINISHED,
+            ]
+            assert [(event.event_type, event.state) for event in events if not event.event_type.startswith("model_attempt_")] == [
                 ("state", "queued"),
                 ("state", "running"),
                 ("model_started", "running"),

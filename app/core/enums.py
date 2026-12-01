@@ -298,6 +298,14 @@ class RunTimeoutReason(StrEnum):
     TOOL = "tool_execution_timeout"
 
 
+class UpstreamRetryOperation(StrEnum):
+    """彼此独立的供应商故障隔离范围。"""
+
+    CHAT = "chat"
+    SUMMARY = "summary"
+    KNOWLEDGE_EMBEDDING = "knowledge_embedding"
+
+
 class RunRuntimeFailureReason(StrEnum):
     """运行编排失败的机器可读原因。"""
 

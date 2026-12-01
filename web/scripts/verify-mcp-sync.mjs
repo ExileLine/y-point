@@ -23,10 +23,13 @@ try {
       const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
       const send = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code: status, message: status === 200 ? "操作成功" : data, data: status === 200 ? data : null }) });
       if (path === "/api/v1/auth/me") return send({ id: 1, username: "tester", role: "admin" });
-      if (path === "/api/v1/tools/catalog") return send({ builtin: [], user_tools: [] });
+      if (path === "/api/v1/tools/catalog") return send({ builtin: [], user_tools: [
+        { id: 1, owner_id: 1, kind: "mcp", name: "search", display_name: "工单查询", current_version: 1, enabled: true, mcp_connection_id: 1, mcp_tool_name: "search" },
+      ] });
       if (path === "/api/v1/mcp-connections/stdio-profiles") return send([]);
       if (path === "/api/v1/mcp-connections") return send([connection]);
       if (path === "/api/v1/mcp-connections/1" && method === "PUT") { const body = req.postDataJSON(); saved.push(body); connection = { ...connection, version: connection.version + 1 }; return send(connection); }
+      if (path === "/api/v1/mcp-connections/1/discover") return send([{ name: "search", description: "查找工单", input_schema: schema }]);
       if (path === "/api/v1/mcp-connections/1/sync-preview") return send({ connection_id: 1, connection_version: connection.version, preview_hash: "a".repeat(64), items });
       if (path === "/api/v1/mcp-connections/1/sync") {
         requests.push(req.postDataJSON());
@@ -46,8 +49,8 @@ try {
       unexpected.push(`${method} ${path}`); return send("unexpected", 404);
     });
     await page.goto(`${base}/tools`);
-    await page.getByRole("button", { name: "MCP 连接", exact: true }).click();
-    const manager = page.getByRole("dialog", { name: "MCP 连接", exact: true });
+    await page.getByRole("tab", { name: "MCP 连接", exact: true }).click();
+    const manager = page.getByRole("region", { name: "MCP 连接管理", exact: true });
     await manager.getByRole("button", { name: "编辑连接", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "编辑 MCP 连接", exact: true });
     assert.equal(await editor.getByLabel("连接 API Key", { exact: true }).inputValue(), "");
@@ -60,8 +63,14 @@ try {
     await editor.waitFor({ state: "hidden" });
     assert.equal(saved[0].auth_type, "api_key"); assert.equal(saved[0].api_key, "fixture-secret"); assert.equal(saved[0].bearer_token, undefined);
     assert.deepEqual(saved[0].headers, { "X-Tenant": "team-b" }); assert.equal(saved[0].sensitive_headers["X-Secret"], null);
-    await manager.getByRole("button", { name: "同步差异", exact: true }).click();
     const sync = page.getByRole("dialog", { name: "MCP 工具同步预览", exact: true });
+    await manager.getByRole("button", { name: "测试连接并发现工具", exact: true }).click();
+    await manager.getByRole("button", { name: "检查更新", exact: true }).click();
+    await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
+    assert.equal(await sync.getByRole("checkbox", { name: /创建工单|旧工具|不变工具/ }).count(), 0);
+    await sync.getByRole("button", { name: "Close", exact: true }).click();
+    await sync.waitFor({ state: "hidden" });
+    await manager.getByRole("button", { name: "同步差异", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
     assert.equal(await sync.getByRole("checkbox", { name: /不变工具/ }).isDisabled(), true);
     await sync.getByRole("checkbox", { name: /工单查询 · 有变化/ }).check();

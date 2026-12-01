@@ -1,0 +1,23 @@
+purpose:
+  stands_in_for: OpenAI 兼容聊天流接口的本地限流响应
+  unblocks: 在隔离 SQLite 库验证应用只重试一次并遵守 Retry-After
+assumptions:
+  - id: compatible-stream-rate-limit
+    status: supported
+    claim: 受控兼容端点先返回 429 和一秒 Retry-After 时，正式模型调用入口等待后只发送一次额外请求并收到完整流。
+    reason: 该结论来自 SDK 的实际 HTTP 交互、替身请求日志和 Run 调用计数。
+    verification: 2026-12-01 日志显示 429 和 200 间隔约 1.01 秒。测试读到 OK 且模型调用次数为 2。
+    source: tests/test_model_connection_retry.py::test_sdk_tcp_reset_retry_boundary[429]
+    updated_at: "2026-12-01"
+  - id: production-compatible-errors
+    status: unknown
+    claim: 目标环境的兼容供应商以相同状态及 Retry-After 表达限流。
+    reason: 替身按照项目适配器的请求和响应形状编写。
+    verification: CLI 未登录，跳过供应商已发布替身的查找。目标供应商联调待完成。
+    source: app/services/model_adapter.py
+    updated_at: "2026-12-01"
+fingerprints:
+  - id: it02-local
+    date: "2026-12-01"
+    commit: 3f77ff8 + IT-02 worktree
+    cli: "1.84.0"

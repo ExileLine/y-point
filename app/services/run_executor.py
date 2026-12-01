@@ -54,12 +54,13 @@ from app.core.enums import (
     ToolInvocationState,
     ToolEffect,
     ToolLeaseKind,
+    UpstreamRetryOperation,
 )
 from app.services.call_timeouts import effective_tool_timeout
 from app.services.conversation_history import conversation_history_paths as _conversation_history_paths, read_conversation_history
 from app.services.model_availability import record_model_availability
 from app.services.model_adapter import classify_model_failure, is_model_context_overflow
-from app.services.model_connection_retry import invoke_model_with_connection_retry
+from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
 from app.services.knowledge_policy import load_knowledge_scope
@@ -294,6 +295,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         deferred_tools: dict[str, BaseTool] | None = None,
         session_allowed_names: set[str] | None = None,
         approved_call_ids: set[str] | None = None,
+        provider_id: int | None = None,
     ) -> None:
         """固定当前运行的工具授权、计数与单次执行时限。"""
         config = get_config()
@@ -307,6 +309,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.lease_token = lease_token
         self.tool_timeout_seconds = tool_timeout_seconds
         self.model_timeout_seconds = model_timeout_seconds
+        self.provider_id = provider_id
         self.model_usage = model_usage if model_usage is not None else []
         self.max_total_tokens = max_total_tokens
         self.max_estimated_cost = max_estimated_cost
@@ -365,9 +368,16 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         model_deadline = asyncio.timeout(self.model_timeout_seconds)
         try:
             async with model_deadline:
-                response = await invoke_model_with_connection_retry(invoke, self.sessions, self.run_id, self.lease_token)
+                response = await invoke_model_with_connection_retry(
+                    invoke,
+                    self.sessions,
+                    self.run_id,
+                    self.lease_token,
+                    deadline=model_deadline.when(),
+                    provider_id=self.provider_id,
+                )
         except TimeoutError as exc:
-            if not model_deadline.expired():
+            if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
                 logger.warning(
                     "模型上游读取超时 run_id={} timeout_seconds={} elapsed_ms={} error_type={} cause_types={}",
                     self.run_id,
@@ -1122,9 +1132,17 @@ async def execute_text_run(
         model_deadline = asyncio.timeout(run.model_timeout_seconds)
         try:
             async with model_deadline:
-                response = await invoke_model_with_connection_retry(invoke, sessions, run_id, lease_token)
+                response = await invoke_model_with_connection_retry(
+                    invoke,
+                    sessions,
+                    run_id,
+                    lease_token,
+                    deadline=model_deadline.when(),
+                    provider_id=catalog_model.provider_id if catalog_model is not None else None,
+                    operation=UpstreamRetryOperation.SUMMARY,
+                )
         except TimeoutError as exc:
-            if model_deadline.expired():
+            if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):
                 raise ModelExecutionTimeout("摘要模型调用超过时限") from exc
             raise ModelProviderTimeout("摘要模型上游读取超时") from exc
         except (
@@ -1199,6 +1217,7 @@ async def execute_text_run(
                             deferred_tools=deferred_tools,
                             session_allowed_names=session_allowed_names,
                             approved_call_ids=original_calls,
+                            provider_id=catalog_model.provider_id if catalog_model is not None else None,
                         ),
                     ],
                     summarizer=summarize_history,

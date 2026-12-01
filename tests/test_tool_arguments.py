@@ -22,7 +22,7 @@ from app.models.agent_config import AgentConfig
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import worker_tools
+from app.services import tool_environments, worker_tools
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run
 from app.services.user_tools import snapshot_run_tools
@@ -102,6 +102,12 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
             assert arguments["request_id"]
             return await sandbox("mcp", "", arguments, timeout)
 
+        async def inspect_test_image(*args):
+            """模拟本地沙箱镜像存在，参数校验和运行时授权仍走正式路径。"""
+            assert args == ("image", "inspect", "sha256:" + "a" * 64)
+            return b""
+
+        monkeypatch.setattr(tool_environments, "_docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
         monkeypatch.setattr(worker_tools, "invoke_mcp_tool", remote)
         try:
@@ -145,6 +151,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                         verified=True,
                         script_language="python",
                         source_code="print('{}')",
+                        environment_image="sha256:" + "a" * 64 if kind == "script" else None,
                     ),
                 )
                 db.add(AgentTool(agent_id=1, tool_id=1, tool_version=1))

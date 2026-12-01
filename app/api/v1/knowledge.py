@@ -22,6 +22,7 @@ from app.core.security import get_current_admin, require_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.artifact import Artifact
+from app.models.base import shanghai_now
 from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeDocument,
@@ -163,14 +164,31 @@ async def retry_knowledge_job(
         .where(
             KnowledgeJob.id == job_id,
             KnowledgeJob.attempts == expected_attempts,
+            KnowledgeJob.attempts < KNOWLEDGE_MAX_ATTEMPTS,
             KnowledgeJob.state.in_([KnowledgeJobState.FAILED, KnowledgeJobState.CANCELLED]),
             KnowledgeJob.lease_token.is_(None),
+            select(KnowledgeBase.id).where(KnowledgeBase.id == kb.id, KnowledgeBase.revision == index.revision, KnowledgeBase.is_deleted == 0).exists(),
         )
-        .values(state=KnowledgeJobState.UPLOADED, failure_code=None),
+        .values(
+            state=KnowledgeJobState.UPLOADED,
+            failure_code=None,
+            retry_at=None,
+            retry_deadline_at=None,
+            progress=list(job.progress or [])
+            + [
+                {
+                    "stage": KnowledgeJobState.UPLOADED,
+                    "attempt": expected_attempts,
+                    "manual_retry": True,
+                    "time": shanghai_now().isoformat(),
+                },
+            ],
+        ),
     )
     if result.rowcount != 1:
         raise CustomException(status_code=409, custom_code=10005, detail="任务状态已变化或当前不可重试")
     index.state = KnowledgeIndexState.BUILDING
+    audit(db, "knowledge.job.retried", actor_id=actor.id, target_id=job_id)
     await db.commit()
     return api_response(message="知识索引任务已重新排队")
 

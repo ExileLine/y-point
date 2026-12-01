@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from sqlalchemy import Integer, JSON, Numeric, String, Text, UniqueConstraint, event
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import KnowledgeJobState, KnowledgeIndexState, KnowledgeSearchMode, KnowledgeProcessingMode
@@ -181,6 +182,16 @@ class KnowledgeJob(CustomBaseModel):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已领取尝试次数")
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="当前领取租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="租约到期时间")
+    retry_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime().with_variant(DATETIME(fsp=6), "mysql"),
+        nullable=True,
+        comment="自动重试最早领取时间",
+    )
+    retry_deadline_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime().with_variant(DATETIME(fsp=6), "mysql"),
+        nullable=True,
+        comment="自动恢复窗口截止时间",
+    )
     failure_code: Mapped[str | None] = mapped_column(String(48), nullable=True, comment="脱敏失败类别")
     progress: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="阶段履历及明确跳过原因")
     reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="跨重试保守预留的嵌入输入用量")

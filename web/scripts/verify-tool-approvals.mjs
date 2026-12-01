@@ -18,7 +18,8 @@ try {
       if (path === "/api/v1/auth/me") return send({ id: 1, username: "tester", role: "admin" });
       if (path === "/api/v1/tools/catalog") return send({ builtin: [], user_tools: items });
       if (path === "/api/v1/mcp-connections") return send([{ id: 1, name: "共享文档服务", transport: "streamable_http", version: 1, enabled: true, approval_mode: "writes" }]);
-      if (path === "/api/v1/mcp-connections/1/discover") return send([{ name: "lookup", description: "查询", input_schema: { type: "object" }, read_only: true }]);
+      if (path === "/api/v1/mcp-connections/stdio-profiles") return send([]);
+      if (path === "/api/v1/mcp-connections/1/discover") return send(["lookup", "lookup_alt"].map(name => ({ name, description: "查询", input_schema: { type: "object" }, read_only: true })));
       if (path === "/api/v1/tools" && method === "POST") {
         const draft = req.postDataJSON();
         saved.push(draft);
@@ -55,7 +56,7 @@ try {
     const toggle = page.getByRole("switch", { name: "调用前需要审批", exact: true });
     const drawer = page.locator(".ant-drawer-open");
     const save = async () => {
-      await drawer.getByRole("button", { name: /保\s*存/ }).click();
+      await drawer.getByRole("button", { name: /保\s*存|确认发布/ }).click();
       await drawer.waitFor({ state: "hidden" });
     };
     const approvalSelect = page.getByRole("combobox", { name: "工具审批策略", exact: true });
@@ -63,19 +64,15 @@ try {
       await drawer.locator(".ant-select").filter({ has: approvalSelect }).click();
       await page.locator(".ant-select-dropdown:visible .ant-select-item-option-content").getByText(label, { exact: true }).click();
     };
+    await page.getByRole("tab", { name: "MCP 连接", exact: true }).click();
+    await page.getByRole("button", { name: "测试连接并发现工具", exact: true }).click();
     for (const requiresApproval of [false, true]) {
-      await page.getByRole("button", { name: "新建 Tool", exact: true }).click();
-      assert.equal(await toggle.getAttribute("aria-checked"), "false", "新工具默认不需要审批");
-      await drawer.getByText(/保存后下一轮对话生效/).waitFor();
-      await drawer.getByText("MCP", { exact: true }).click();
+      await page.getByRole("button", { name: "发布为工具", exact: true }).first().click();
       await approvalSelect.waitFor();
       assert.equal(await toggle.count(), 0, "MCP 使用分层策略而非免审批开关");
       await page.getByLabel("显示名称", { exact: true }).fill(requiresApproval ? "confirmed_lookup" : "direct_lookup");
       await page.getByLabel("用途", { exact: true }).fill("读取公开资料");
-      await drawer.locator(".ant-select").filter({ has: page.getByRole("combobox", { name: "Tool MCP 连接", exact: true }) }).click();
-      await page.locator(".ant-select-dropdown:visible .ant-select-item-option-content").filter({ hasText: "共享文档服务 · streamable_http · v1" }).click();
-      await page.getByRole("button", { name: "发现工具", exact: true }).click();
-      await drawer.locator(".ant-select").filter({ has: page.getByRole("combobox", { name: "MCP 远端函数名", exact: true }) }).getByText("lookup", { exact: true }).waitFor();
+      await drawer.getByText(`MCP 连接：共享文档服务，远端函数：${requiresApproval ? "lookup_alt" : "lookup"}`, { exact: true }).waitFor();
       if (requiresApproval) await choosePolicy("每次调用均审批");
       await approvalSelect.scrollIntoViewIfNeeded();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
@@ -85,7 +82,9 @@ try {
       assert.equal(saved.at(-1).requires_approval, undefined, "避免新旧审批字段冲突");
       assert.equal(saved.at(-1).mcp_connection_id, 1);
       assert.equal(saved.at(-1).mcp_url, undefined);
+      await page.getByRole("button", { name: "查看工具", exact: true }).nth(requiresApproval ? 1 : 0).waitFor();
     }
+    await page.getByRole("tab", { name: "工具列表", exact: true }).click();
     const edit = async index => {
       const buttons = width < 768 ? page.locator(".resource-mobile-list").getByRole("button", { name: "编辑", exact: true }) : page.getByRole("button", { name: "编辑", exact: true });
       await buttons.nth(index).click();
@@ -104,7 +103,9 @@ try {
     await drawer.getByText("写入和未知操作需审批", { exact: true }).waitFor();
     await drawer.getByRole("button", { name: "Close", exact: true }).click();
     await drawer.waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "新建 Tool", exact: true }).click();
+    await page.getByRole("button", { name: "新建脚本工具", exact: true }).click();
+    assert.equal(await toggle.getAttribute("aria-checked"), "false", "新脚本工具默认关闭单工具审批");
+    await drawer.getByText(/保存后下一轮对话生效/).waitFor();
     await page.getByLabel("显示名称", { exact: true }).fill("script_approval");
     await page.getByLabel("用途", { exact: true }).fill("验证脚本兼容审批开关");
     await toggle.click();

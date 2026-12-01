@@ -21,9 +21,21 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.services.provider_probe import provider_request_headers
+from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds
 
 MAX_EMBEDDING_DIMENSIONS = 4096
 EMBEDDING_BATCH_SIZE = 16
+
+
+class EmbeddingTemporaryError(KnowledgeProcessingError):
+    """携带嵌入 API 明确返回的短暂状态与重试提示。"""
+
+    def __init__(self, code: KnowledgeFailure, status: int, retry_after: float) -> None:
+        """保存脱敏状态和等待秒数，不保存上游正文。"""
+        super().__init__(code)
+        self.status_code = status
+        self.retry_after = retry_after
+        self.allow_requeue = True
 
 
 @dataclass(frozen=True)
@@ -148,6 +160,8 @@ async def embed_texts(
                         if response.status_code == 429
                         else KnowledgeFailure.UPSTREAM
                     )
+                    if response.status_code in RETRYABLE_HTTP_STATUSES and response.headers.get("x-should-retry", "").lower() != "false":
+                        raise EmbeddingTemporaryError(code, response.status_code, retry_after_seconds(response.headers))
                     raise KnowledgeProcessingError(code)
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)

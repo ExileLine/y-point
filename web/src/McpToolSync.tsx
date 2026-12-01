@@ -19,11 +19,12 @@ function Results({ result }: { result: McpBatchResult | null }) {
     type={row.status === "failed" ? "error" : "success"} message={`${row.remote_name || `Tool #${row.tool_id}`} · ${row.status === "failed" ? "未完成" : row.status === "disabled" ? "已停用" : "已完成"}`}
     description={row.message || (row.version ? `版本 v${row.version}` : undefined)} />)}</Space>;
 }
-export function McpConnectionSync({ connectionId, onChanged }: { connectionId: number; onChanged: () => void }) {
+export function McpConnectionSync({ connectionId, toolId, onChanged }: { connectionId: number; toolId?: number; onChanged: () => void }) {
   const [open, setOpen] = useState(false), [plan, setPlan] = useState<McpSyncPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]), [reasons, setReasons] = useState<Record<string, string>>({});
   const [writes, setWrites] = useState<Record<string, boolean>>({}), [loading, setLoading] = useState(false), [saving, setSaving] = useState(false);
   const [error, setError] = useState(""), [result, setResult] = useState<McpBatchResult | null>(null), [pending, setPending] = useState<McpSyncRequest | null>(null);
+  const rows = plan?.items.filter(row => toolId === undefined || row.tool_id === toolId) || [];
   const key = (row: { tool_id: number | null; remote_name: string }) => `${row.tool_id || "new"}:${row.remote_name}`;
   async function preview() {
     setOpen(true); setLoading(true); setError("");
@@ -34,7 +35,7 @@ export function McpConnectionSync({ connectionId, onChanged }: { connectionId: n
   async function confirm() {
     if (!plan) return;
     const body = pending || { request_id: crypto.randomUUID(), expected_version: plan.connection_version, preview_hash: plan.preview_hash,
-      selections: plan.items.filter(row => selected.includes(key(row))).map(row => ({ tool_id: row.tool_id, remote_name: row.remote_name,
+      selections: rows.filter(row => selected.includes(key(row))).map(row => ({ tool_id: row.tool_id, remote_name: row.remote_name,
         expected_version: row.current_version, action: row.state === "removed" ? "disable" as const : "publish" as const,
         ...(reasons[key(row)] ? { read_only_reason: reasons[key(row)] } : {}), ...(writes[key(row)] ? { effect: "write" as const, recovery_policy: "manual" as const } : {}) })) };
     setPending(body); setSaving(true); setError("");
@@ -42,11 +43,11 @@ export function McpConnectionSync({ connectionId, onChanged }: { connectionId: n
     catch (failure) { setError(`${text(failure)}。可重试本次提交；状态已变化时请重新预览。`); }
     finally { setSaving(false); }
   }
-  return <><Button onClick={() => void preview()}>同步差异</Button><Drawer rootClassName="resource-editor" title="MCP 工具同步预览" open={open} width={680} zIndex={1300}
+  return <><Button onClick={() => void preview()}>{toolId === undefined ? "同步差异" : "检查更新"}</Button><Drawer rootClassName="resource-editor" title="MCP 工具同步预览" open={open} width={680} zIndex={1300}
     onClose={() => { if (!saving) setOpen(false); }}><Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Typography.Paragraph>选择后才发布新版本；新工具默认私有，需再关联 Agent。已有 Agent 和历史运行保留原工具版本。远端移除项确认后停用并停止相关运行。</Typography.Paragraph>
       <Button loading={loading} disabled={saving} onClick={() => void preview()}>重新预览</Button>{error && <Alert type="error" showIcon message={error} />}
-      {plan && !loading && !result && plan.items.map(row => <div className="resource-surface" key={key(row)}>
+      {!loading && !result && rows.map(row => <div className="resource-surface" key={key(row)}>
         <Checkbox disabled={saving || Boolean(pending) || row.state === "unchanged"} checked={selected.includes(key(row))}
           onChange={event => setSelected(current => event.target.checked ? [...current, key(row)] : current.filter(value => value !== key(row)))}>
           {row.display_name} · {stateNames[row.state]}{row.current_version ? ` · v${row.current_version}` : ""}</Checkbox>
@@ -59,7 +60,7 @@ export function McpConnectionSync({ connectionId, onChanged }: { connectionId: n
         {row.requires_idempotency_verification && <Typography.Paragraph type="warning">新版本需重新验收幂等恢复契约；也可改按普通写发布。</Typography.Paragraph>}
         <SchemaDiff previous={row.previous_schema} current={row.schema} />
       </div>)}
-      {plan && !loading && !plan.items.length && <Empty description="没有远端或已绑定工具" />}
+      {plan && !loading && !rows.length && <Empty description={toolId === undefined ? "没有远端或已绑定工具" : "该工具已不在此连接下，请刷新工具目录"} />}
       {!result && <Button type="primary" loading={saving} disabled={loading || (!pending && !selected.length)} onClick={() => void confirm()}>{pending ? "重试本次提交" : "确认发布或停用所选工具"}</Button>}
       <Results result={result} />{result && <Typography.Paragraph>未完成项修复后请重新预览；成功项已保存。Agent 版本升级需在 Agent 详情中单独确认。</Typography.Paragraph>}
     </Space></Drawer></>;

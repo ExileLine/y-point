@@ -20,8 +20,8 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `AGENT_MAX_TOOL_TIMEOUT_SECONDS` | `3600` | 允许设置的单次工具调用时限上限。 |
 | `AGENT_DEFAULT_MAX_OUTPUT_TOKENS` | `4096` | 创建 Agent 时省略额度采用的单次输出 Token 默认值；Agent 显式传 `null` 可交由供应商决定。 |
 | `AGENT_MAX_OUTPUT_TOKENS` | `65536` | Agent 创建、修改时允许填写的最大整数额度；不约束显式 `null`，也不代表供应商实际输出上限。 |
-| `AGENT_MODEL_CONNECTION_MAX_RETRIES` | `1` | OpenAI/Anthropic 模型尚未返回数据时，SDK 连接错误的最多重试次数；范围 0–3，0 为禁用。每次尝试均消耗模型调用次数。 |
-| `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | `1` | 连接重试前等待秒数，范围 0–30；所有尝试和等待共用原单次模型时限。 |
+| `AGENT_MODEL_CONNECTION_MAX_RETRIES` | `1` | 模型尚未返回数据时，白名单瞬时错误最多额外尝试的次数。范围 0–3，0 停用额外尝试。 |
+| `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | `1` | 指数退避的基准秒数，范围 0–30。供应商等待提示可延长等待，所有尝试共用原单次模型时限。 |
 | `MCP_TOOL_SCHEMA_MODE` | `static` | `static` 全量绑定；`dynamic` 在 Run 固定授权集合内用 `tool_search` 搜索并按需绑定 MCP Schema。不是供应商原生功能开关；其他工具保持原方式，API/Worker 须配置一致。 |
 | `MCP_CONNECT_TIMEOUT_SECONDS` | `10` | MCP HTTP 建连、写入及连接池等待时限。 |
 | `MCP_DISCOVERY_TIMEOUT_SECONDS` | `15` | 页面发现 MCP 工具的一次完整操作，包含建连、握手及分页。 |
@@ -169,7 +169,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | `KNOWLEDGE_SEARCH_TIMEOUT_SECONDS` | 60 秒，正整数。 | Agent 检索预算为 `min(Agent.tool_timeout_seconds, 此值)`；独立检索接口也使用此工程值，完整检索涵盖其内的嵌入和召回。 |
 | `KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS` | 60 秒，正整数。 | 单批嵌入预算还受嵌入供应商 `timeout_seconds` 限制；只调高聊天模型供应商不能解决嵌入超时。 |
 | `SCRIPT_EXECUTION_TIMEOUT_SECONDS` / `SCRIPT_TEST_TIMEOUT_SECONDS` | 正式 30 秒 / 页面试运行 10 秒，均为正整数。 | 正式 Tool 和 Skill 脚本采用 `min(Agent.tool_timeout_seconds, 正式时限)`；试运行独立使用测试时限。依赖环境构建还有独立的 `SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS=180`，不是脚本运行时限。 |
-| `AGENT_MODEL_CONNECTION_MAX_RETRIES` / `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | 额外重试 1 次 / 等待 1 秒；范围分别 `0～3` 次、`0～30` 秒，0 分别表示禁用额外重试、立即重试。 | 仅对尚无模型数据的 OpenAI/Anthropic SDK 连接错误（含使用相应 SDK 的兼容服务）有限重试；每次尝试计入模型次数，共用原时限。超时、400/参数错误、输出截断及已开始返回数据的请求不因此重试。 |
+| `AGENT_MODEL_CONNECTION_MAX_RETRIES` / `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | 额外重试 1 次，退避基准 1 秒。范围分别为 0–3 次、0–30 秒。 | OpenAI/Anthropic SDK 及对应兼容服务在返回模型数据前，只有白名单故障允许重试。退避基准为 0 时仍遵循供应商等待提示。 |
 | `RUNTIME_RECURSION_LIMIT` | 9999，正整数。 | 单次执行/审批恢复的图步数，包含中间件及编排，不等于调用次数。通常先排查重复循环，再决定是否提高。旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 已不生效。 |
 | `ARTIFACT_UPLOAD_MAX_BYTES` / `ATTACHMENT_CONTEXT_MAX_BYTES` | 各 20971520 字节（20 MiB），正整数。 | 分别限制对话上传单文件和本轮正文/元信息总字节；满足容量检查仍可能超过模型 Token 窗口。窗口不足时按章节/批次审查并汇总，摘要后需要细节可分段回读已授权历史。 |
 | `TOOL_CALL_GLOBAL_LIMIT` / `TOOL_CALL_USER_LIMIT` / `TOOL_CALL_RUN_LIMIT` | 16 / 4 / 2，均至少 1。 | 限制同时执行的工具数量，和 `max_tool_calls` 的累计次数不同。容量不足时应检查并发、资源和租约，单纯延长超时不能增加容量。 |

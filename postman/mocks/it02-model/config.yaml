@@ -1,0 +1,5 @@
+version: 1
+name: it02-model
+description: IT-02 OpenAI 兼容流接口的本地限流替身
+mockSrc: default.js
+interceptRequests: true

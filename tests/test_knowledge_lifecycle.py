@@ -7,10 +7,12 @@
 
 import asyncio
 import io
+import json
 import os
 import sys
 from datetime import timedelta
 
+import pytest
 from docx import Document
 from pypdf import PdfWriter
 from reportlab.pdfbase import pdfmetrics
@@ -19,15 +21,130 @@ from reportlab.pdfgen.canvas import Canvas
 from sqlalchemy import func, select, update
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState
+from app.core.enums import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState, UpstreamRetryOperation
 from app.models.base import shanghai_now
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
+from app.models.provider_connection import ProviderConnection
+from app.models.provider_retry_cooldown import ProviderRetryCooldown
 from app.models.tool_execution import ToolExecutionLease
 from app.services import knowledge_jobs
 from app.services.embedding_adapter import EmbeddingResult
 from app.services.knowledge_jobs import process_next_knowledge_job
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "cancelled", "superseded", "budget", "exhausted", "unauthorized", "timeout", "window"])
+def test_embedding_fault_retry_queue(tmp_path, monkeypatch, outcome):
+    """从真实 HTTP 请求及任务查询验证延迟、有界重试、取消、预算和旧代保护。"""
+    monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
+    monkeypatch.setattr(get_config(), "KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS", 1)
+
+    async def exercise():
+        """正式 worker 向受控上游发送真实请求，查询结果由知识索引 API 返回。"""
+        requests = []
+
+        async def serve(reader, writer):
+            """返回先成功发布、再注入故障、最后恢复的嵌入响应。"""
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = next(int(line.split(b":", 1)[1]) for line in headers.lower().splitlines() if line.startswith(b"content-length:"))
+                inputs = json.loads(await reader.readexactly(length))["input"]
+                assert headers.startswith(b"POST /api/embed ")
+                requests.append(1)
+                status = 200
+                body = json.dumps(
+                    {
+                        "embeddings": [[1, 0] for _ in inputs],
+                        "prompt_eval_count": 2,
+                    },
+                ).encode()
+                if len(requests) == 2 or len(requests) > 2 and outcome == "exhausted":
+                    if outcome == "timeout":
+                        await asyncio.sleep(1.1)
+                        return
+                    status = 401 if outcome == "unauthorized" else 429 if len(requests) == 2 else 503
+                    body = b'{"error":"controlled fault"}'
+                writer.write(
+                    f"HTTP/1.1 {status} Test\r\nContent-Length: {len(body)}\r\nContent-Type: application/json\r\n"
+                    f"Retry-After: {3600 if outcome == 'window' else 1}\r\nConnection: close\r\n\r\n".encode()
+                    + body,
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async with (
+            await asyncio.start_server(serve, "127.0.0.1", 0) as upstream,
+            _database(tmp_path) as sessions,
+            _http_platform(sessions) as (client, headers),
+        ):
+            owner = headers[0]
+            await _seed_models(sessions)
+            async with sessions.begin() as db:
+                provider = await db.get(ProviderConnection, 1)
+                provider.base_url = f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}/v1"
+            kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2, embedding_token_budget=16 if outcome == "budget" else None)
+            old = await _upload(client, owner, kb, "旧.txt", b"old")
+            await _drain(sessions)
+            uploaded = await _upload(client, owner, kb, "新.txt", b"new text")
+            path = f"/api/v1/knowledge-bases/jobs/{uploaded['job_id']}"
+            await _drain(sessions)
+            job = (await client.get(path, headers=owner)).json()["data"]
+            if outcome in {"unauthorized", "timeout", "window"}:
+                assert job["state"] == KnowledgeJobState.FAILED
+                assert (
+                    job["failure_code"]
+                    == {
+                        "unauthorized": KnowledgeFailure.AUTHENTICATION,
+                        "timeout": KnowledgeFailure.TIMEOUT,
+                        "window": KnowledgeFailure.RATE_LIMIT,
+                    }[outcome]
+                )
+                assert len(requests) == 2
+                return
+            assert job["state"] == KnowledgeJobState.UPLOADED and job["attempts"] == 1
+            assert job["failure_code"] == KnowledgeFailure.RATE_LIMIT and job["retry_at"] is not None
+            assert job["progress"][-1]["attempt"] == 1 and job["progress"][-1]["upstream_status"] == 429
+            assert len(requests) == 2
+            async with sessions() as db:
+                kb_row = await db.get(knowledge_jobs.KnowledgeBase, kb["id"])
+                assert kb_row.active_index_id == (await db.get(KnowledgeJob, old["job_id"])).index_id
+                assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0
+            if outcome == "cancelled":
+                assert (await client.post(f"{path}/cancel", headers=owner)).status_code == 200
+            elif outcome == "superseded":
+                await _upload(client, owner, kb, "更新.txt", b"revised")
+                await process_next_knowledge_job(sessions)
+                job = (await client.get(path, headers=owner)).json()["data"]
+                assert job["state"] == KnowledgeJobState.CANCELLED and job["attempts"] == 1
+                return
+            else:
+                # 移动持久等待时间，模拟 worker 重启后时钟前进。
+                for _ in range(2 if outcome == "exhausted" else 1):
+                    async with sessions.begin() as db:
+                        item = await db.get(KnowledgeJob, uploaded["job_id"])
+                        cooldown = await db.get(ProviderRetryCooldown, (1, UpstreamRetryOperation.KNOWLEDGE_EMBEDDING))
+                        item.retry_at = cooldown.blocked_until = shanghai_now(naive=True) - timedelta(seconds=1)
+                    await process_next_knowledge_job(sessions)
+            if outcome == "cancelled":
+                await process_next_knowledge_job(sessions)
+            job = (await client.get(path, headers=owner)).json()["data"]
+            expected_state, expected_requests = {
+                "recovered": (KnowledgeJobState.COMPLETED, 3),
+                "cancelled": (KnowledgeJobState.CANCELLED, 2),
+                "budget": (KnowledgeJobState.FAILED, 2),
+                "exhausted": (KnowledgeJobState.FAILED, 4),
+            }[outcome]
+            assert job["state"] == expected_state and len(requests) == expected_requests
+            assert job["retry_at"] is None
+            if outcome == "budget":
+                assert job["failure_code"] == KnowledgeFailure.BUDGET_EXCEEDED
+            if outcome == "exhausted":
+                assert job["attempts"] == 3
+                assert (await client.post(f"{path}/retry?expected_attempts=3", headers=owner)).status_code == 409
+
+    asyncio.run(exercise())
 
 
 def test_pdf_docx_indexing_and_scanned_failure(tmp_path, monkeypatch):
@@ -322,10 +439,9 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
     asyncio.run(exercise())
 
 
-def test_graceful_worker_stop_requeues_with_retry_limit(tmp_path, monkeypatch):
-    """正常停止 worker 自动重新排队，保留费用预留并在第三次中断后终止重试。"""
-    import pytest
-
+@pytest.mark.parametrize("request_sent", [False, True])
+def test_graceful_worker_stop_requeues_with_retry_limit(tmp_path, monkeypatch, request_sent):
+    """区分解析阶段中断和已发出的嵌入请求，保留跨尝试预留。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
     async def exercise():
@@ -336,11 +452,11 @@ def test_graceful_worker_stop_requeues_with_retry_limit(tmp_path, monkeypatch):
             started = asyncio.Event()
 
             async def waiting(*args, **kwargs):
-                """等待模拟远端响应，以便在模型调用中停止 worker。"""
+                """等待中断，用于模拟本地解析或等待远端响应。"""
                 started.set()
                 await asyncio.Event().wait()
 
-            monkeypatch.setattr(knowledge_jobs, "embed_texts", waiting)
+            monkeypatch.setattr(knowledge_jobs, "embed_texts" if request_sent else "parse_knowledge_isolated", waiting)
             kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2)
             uploaded = await _upload(client, owner, kb, "中断.txt", "中断后的知识任务可恢复".encode())
             for attempt in range(1, 4):
@@ -352,10 +468,16 @@ def test_graceful_worker_stop_requeues_with_retry_limit(tmp_path, monkeypatch):
                     await worker
                 async with sessions() as db:
                     job = await db.get(KnowledgeJob, uploaded["job_id"])
-                    assert job.attempts == attempt and job.reserved_tokens > 0
+                    assert job.attempts == attempt and (job.reserved_tokens > 0) == request_sent
                     assert job.failure_code == KnowledgeFailure.WORKER_INTERRUPTED and job.lease_token is None
-                    assert job.state == (KnowledgeJobState.UPLOADED if attempt < 3 else KnowledgeJobState.FAILED)
+                    assert job.state == (KnowledgeJobState.UPLOADED if attempt < 3 and not request_sent else KnowledgeJobState.FAILED)
                     assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0
+                if request_sent and attempt < 3:
+                    assert not await process_next_knowledge_job(sessions)
+                    endpoint = f"/api/v1/knowledge-bases/jobs/{uploaded['job_id']}/retry?expected_attempts={attempt}"
+                    assert (await client.post(endpoint, headers=headers[1])).status_code == 404
+                    assert (await client.post(endpoint, headers=owner)).status_code == 200
+                    assert (await client.post(endpoint, headers=owner)).status_code == 409
             assert not await process_next_knowledge_job(sessions)
             assert (await client.post(f"/api/v1/knowledge-bases/jobs/{uploaded['job_id']}/retry?expected_attempts=3", headers=owner)).status_code == 409
 
