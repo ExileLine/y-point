@@ -60,6 +60,7 @@ import {
 } from "./api";
 import { listAllKnowledgeBases, type KnowledgeBase } from "./knowledge-api";
 import { PageHeader } from "./components/ResourcePage";
+import PromptHistory from "./components/PromptHistory";
 import "./styles/agents.css";
 import { AgentToolUpgrades } from "./McpToolSync";
 import { McpConnectionPicker } from "./McpConnectionAccess";
@@ -273,6 +274,7 @@ function AgentEditor({
           </Form.Item>
         ) : agent && <Form.Item label="默认模型"><Typography.Text>{modelLabel(agent.default_model_id, models)}</Typography.Text></Form.Item>}
         <Form.Item name="system_prompt" label="系统指令"><Input.TextArea rows={5} maxLength={32768} /></Form.Item>
+        {agent && <PromptHistory agentId={agent.id} latest={agent.prompt_version ?? 1} />}
         <Form.Item name="skill_ids" label="Skill">
           <Select mode="multiple" maxCount={16} optionFilterProp="label" placeholder="选择已发布的 Skill（关联固定版本）"
             options={skills.filter((item) => item.enabled && item.current_version > 0).map((item) => ({ value: item.id, label: `${item.name} · v${item.current_version} · ${item.description}` }))} />
@@ -576,7 +578,7 @@ export default function Agents() {
             { key: "status", label: "状态", children: detail.agent.enabled ? "已启用" : "已停用" },
             ...(isOwned(detail.agent) ? [
               { key: "model", label: "默认模型", children: modelLabel(detail.agent.default_model_id, models) },
-              { key: "prompt", label: "系统指令", children: <div className="detail-long-text">{detail.agent.system_prompt || "未设置"}</div> },
+              { key: "prompt", label: "系统指令", children: <><div className="detail-long-text">{detail.agent.system_prompt || "未设置"}</div><PromptHistory agentId={detail.agent.id} latest={detail.agent.prompt_version ?? 1} /></> },
               { key: "temperature", label: "生成温度", children: detail.agent.temperature ?? "1" },
               { key: "output", label: "最大输出", children: detail.agent.max_output_tokens == null ? "由供应商决定" : `${detail.agent.max_output_tokens} Token` },
               { key: "knowledge_mode", label: "知识回答", children: detail.agent.knowledge_mode === "knowledge_only" ? "仅知识库" : "智能融合 · 按需检索" },

@@ -41,6 +41,7 @@ from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_IN
 from app.services.skills import agent_skill_rows, selected_skills
 from app.services.skill_package_runtime import check_agent_dependencies
 from app.services.user_tools import agent_tool_rows, selected_tools
+from app.services.prompt_history import prompt_record
 
 
 from app.models.knowledge import AgentKnowledgeBase
@@ -153,6 +154,7 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
     )
     db.add(agent)
     await db.flush()
+    db.add(prompt_record(agent.id, agent.prompt_version, agent.system_prompt, actor.id))
     db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in skills])
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
     db.add_all([AgentMcpTool(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
@@ -357,6 +359,9 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
         if current_model is None or ModelCapability.TOOLS not in (current_model.verified_capabilities or []):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
     if changes or selected is not None or selected_user_tools is not None or grouped is not None or knowledge is not None:
+        prompt_changed = "system_prompt" in changes and changes["system_prompt"] != agent.system_prompt
+        if prompt_changed:
+            changes["prompt_version"] = agent.prompt_version + 1
         result = await db.execute(
             update(AgentConfig)
             .where(
@@ -371,6 +376,8 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
         if result.rowcount != 1:
             await db.rollback()
             raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        if prompt_changed:
+            db.add(prompt_record(agent.id, changes["prompt_version"], changes["system_prompt"], actor.id))
         if selected is not None:
             await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
             db.add_all([AgentSkill(agent_id=agent_id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in selected])

@@ -17,6 +17,7 @@ from app.models.model_call_record import ModelCallRecord
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.models.agent_run import AgentRun
 from app.models.agent_config import AgentConfig
+from app.models.prompt_history import PromptEvaluation, PromptVersion
 from app.models.agent_share import AgentShare
 from app.models.agent_session import AgentSession
 from app.models.agent_run_event import AgentRunEvent
@@ -36,6 +37,8 @@ from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnection
 from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
 
 __all__ = [
+    "PromptEvaluation",
+    "PromptVersion",
     "McpConnection",
     "McpConnectionShare",
     "AgentMcpTool",

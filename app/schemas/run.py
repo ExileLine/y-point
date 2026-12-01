@@ -30,6 +30,7 @@ from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenc
 class RunMetricsOut(BaseModel):
     """本轮提交到终态的耗时及上游累计已报告用量。"""
 
+    prompt_version: int | None = Field(default=None, description="本轮系统指令版本，历史快照为空", examples=[1, None])
     context_budget: dict | None = Field(default=None, description="最后完整模型请求的脱敏预算分解", examples=[None])
     elapsed_ms: int | None = Field(default=None, ge=0, description="从提交到终态的毫秒数，包含排队和审批；运行中为空", examples=[12340])
     total_tokens: int | None = Field(default=None, ge=0, description="累计已报告 Token，可能不含失败请求或缺失用量的调用；未知时为空", examples=[1250])
@@ -43,6 +44,7 @@ class RunOut(BaseModel):
     agent_id: int | None = Field(description="关联的智能体 ID", examples=[1])
     session_id: str | None = Field(description="关联的会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])
+    prompt_version: int | None = Field(default=None, description="提交时系统指令版本，旧运行仅有历史快照", examples=[1, None])
     agent_knowledge_mode: KnowledgeAnswerMode = Field(description="提交时知识回答模式快照", examples=["auto", "knowledge_only"])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
     model_timeout_seconds: int | None = Field(description="单次模型生成最长秒数；null 不设置平台倒计时", examples=[60, None])

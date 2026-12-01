@@ -1,4 +1,9 @@
 .agent-page { width: 100%; }
+.prompt-history { display: grid; gap: 16px; min-width: 0; }
+.prompt-history summary { cursor: pointer; padding: 6px 0; }
+.prompt-history pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; }
+.prompt-answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 10px 0 16px; }
+@media (max-width: 600px) { .prompt-answers { grid-template-columns: minmax(0, 1fr); } }
 .agent-page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--yp-space-4); margin-bottom: var(--yp-space-6); }
 .agent-page-heading h1 { margin: 0 0 var(--yp-space-1); font-size: var(--yp-font-size-page-title); line-height: var(--yp-line-height-tight); }
 .agent-page-surface { flex: 1; min-width: 0; padding: var(--yp-space-6); background: var(--yp-color-surface); }

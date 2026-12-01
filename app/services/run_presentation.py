@@ -63,9 +63,12 @@ async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[s
             "partial_content": "".join(text_parts.get(run.id, [])),
             "run_state": run.state,
             "failure_code": run.failure_code,
-            "metrics": RunMetricsOut(elapsed_ms=elapsed, total_tokens=run.reported_total_tokens or None, context_budget=run.context_budget).model_dump(
-                mode="json", exclude={"context_budget"} if run.context_budget is None else None
-            ),
+            "metrics": RunMetricsOut(
+                elapsed_ms=elapsed,
+                total_tokens=run.reported_total_tokens or None,
+                context_budget=run.context_budget,
+                prompt_version=run.prompt_version,
+            ).model_dump(mode="json", exclude_none=False, exclude={key for key in ("prompt_version", "context_budget") if getattr(run, key) is None}),
         }
     return result
 

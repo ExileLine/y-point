@@ -28,6 +28,7 @@ class AgentConfig(CustomBaseModel):
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="智能体描述")
     icon: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="智能体图标标识")
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
+    prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前系统指令版本")
     welcome_message: Mapped[str | None] = mapped_column(String(2048), nullable=True, comment="欢迎语")
     default_model_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="默认模型 ID")
     temperature: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False, default=Decimal("1"), comment="生成温度")

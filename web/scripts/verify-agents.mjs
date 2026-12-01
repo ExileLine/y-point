@@ -15,6 +15,7 @@ const owned = {
   description: "整理需求背景、约束和验收范围。",
   icon: "bot",
   system_prompt: "请梳理需求",
+  prompt_version: 2,
   welcome_message: "请描述需求",
   default_model_id: 1,
   temperature: "1.00",
@@ -51,6 +52,7 @@ async function withFixture(page, role) {
     sessionStorage.setItem("yp.refresh_token", "fixture-refresh");
   });
   let lastUpdate = null;
+  let report;
   let lastCreate = null;
   let lastGrant = null;
   let lastDelete = null;
@@ -58,6 +60,26 @@ async function withFixture(page, role) {
   await page.route("**/api/v1/**", (route) => {
     const { pathname } = new URL(route.request().url());
     const method = route.request().method();
+    if (pathname === "/api/v1/agents/11/prompts/versions/2") return route.fulfill({ json: envelope({
+      version: 2, digest: "abcdef0123456789", saved_at: "2026-12-01T10:00:00", editor_id: 1, content: owned.system_prompt, diff: "-旧指令\n+请梳理需求"
+    }) });
+    if (pathname === "/api/v1/agents/11/prompts/evaluations") {
+      if (method === "POST") {
+        assert.deepEqual(route.request().postDataJSON(), { base: 1, candidate: 2, samples: [{ question: "请整理需求", expected_contains: null }] });
+        report = { id: "example", base: 1, candidate: 2, revision: 1, saved_at: "2026-12-01T10:00:01", model_name: "主要模型", model_id: 1,
+          temperature: "1.00", thinking_mode: "auto", max_output_tokens: 512, suite: "custom-input-v1",
+          samples: [{ label: "样本 1", question: "请整理需求", expected: "人工判读",
+            answers: [1, 2].map(version => ({ version, answer: "本次未查到。", elapsed_ms: 50, total_tokens: 20, automatic_pass: null, error: null })) }] };
+        return route.fulfill({ status: 201, json: envelope(report) });
+      }
+      return route.fulfill({ json: envelope({ items: report ? [report] : [], has_more: false }) });
+    }
+    if (pathname === "/api/v1/agents/11/prompts/evaluations/example/review") {
+      assert.deepEqual(route.request().postDataJSON(), { sample: 0, version: 2, expected_revision: 1, passed: true });
+      report.samples[0].answers[1].manual_pass = true;
+      report.revision++;
+      return route.fulfill({ json: envelope(report) });
+    }
     if (pathname === "/api/v1/mcp-connections/catalog") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(envelope([])) });
     if (method === "POST" && pathname === "/api/v1/agents") {
       lastCreate = JSON.parse(route.request().postData() || "{}");
@@ -118,6 +140,16 @@ try {
     await page.getByRole("button", { name: "查看详情" }).click();
     await page.getByText("请梳理需求").waitFor();
     await page.getByText("teammate", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "版本历史与评测 · v2" }).click();
+    const prompts = page.getByRole("dialog", { name: "系统指令版本与评测" });
+    await prompts.getByText("-旧指令", { exact: false }).waitFor();
+    assert(await prompts.getByRole("button", { name: "运行对比评测" }).isDisabled());
+    await prompts.getByLabel("样本 1 输入").fill("请整理需求");
+    await prompts.getByRole("button", { name: "运行对比评测" }).click();
+    await prompts.getByRole("button", { name: "判为通过", exact: true }).last().click();
+    await prompts.getByText("人工通过", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    await prompts.getByRole("button", { name: "Close" }).click();
     await page.waitForTimeout(350);
     await page.screenshot({ path: `${screenshotDir}/web-agent-detail-${name}.png`, fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);

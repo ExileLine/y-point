@@ -145,6 +145,7 @@ class AgentOut(BaseModel):
     description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
     icon: str | None = Field(description="图标标识", examples=["bot"])
     system_prompt: str = Field(description="系统指令", examples=["请使用简洁语言回答"])
+    prompt_version: int = Field(default=1, description="当前系统指令版本", examples=[1])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
     default_model_id: int = Field(description="默认模型 ID", examples=[1])
     temperature: Decimal = Field(description="生成温度", examples=["0.70"])

@@ -47,6 +47,7 @@ SENSITIVE_FIELDS = {
     "extractedtext",
     "evidencereference",
     "memorytext",
+    "samples",
 }
 
 

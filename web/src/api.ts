@@ -23,6 +23,7 @@ export type Agent = {
   description: string | null;
   icon: string | null;
   system_prompt: string;
+  prompt_version?: number;
   welcome_message: string | null;
   default_model_id: number;
   temperature: string;
@@ -505,7 +506,7 @@ export type SessionMetrics = {
   run_count: number; active_run_count: number; elapsed_ms: number; total_tokens: number | null;
   missing_duration_runs: number; calculated_at: string;
 };
-export type RunMetrics = { context_budget?: ContextBudget | null; elapsed_ms: number | null; total_tokens: number | null };
+export type RunMetrics = { prompt_version?: number | null; context_budget?: ContextBudget | null; elapsed_ms: number | null; total_tokens: number | null };
 export type SessionModelOption = {
   id: number; display_name: string; provider_name: string; verified_capabilities: string[];
   context_window: number | null; selectable: boolean; reason: string | null; notice: string | null;
@@ -538,6 +539,7 @@ export type RunDiagnostics = {
 };
 export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string; agent_id: number; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
+  prompt_version?: number | null;
 };
 export type WorkerStatus = {
   worker_available: boolean;

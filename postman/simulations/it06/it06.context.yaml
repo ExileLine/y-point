@@ -2,6 +2,13 @@ purpose:
   stands_in_for: 个人记忆的聊天补全和 Embedding 接口
   unblocks: 验证提炼任务重新领取和记忆混合检索降级
 assumptions:
+  - id: prompt-version-comparison
+    status: supported
+    claim: 两个指令版本使用相同的合成输入，测试报告能还原每个回答及供应商报告的用量。
+    reason: 真实聊天客户端调用本地兼容端点，测试替身检查指令、消息数和问题内容。
+    verification: it09-local 记录四次 POST /v1/chat/completions 均返回 200。接口测试核对差异化回答、每项 20 Token、报告保存和复核。真实模型质量待按目标模型验证。
+    source: tests/test_prompt_history.py; postman/mocks/it06-model/default.js
+    updated_at: "2026-12-01"
   - id: extraction-rate-limit
     status: supported
     claim: 提炼收到短暂 429 后遵循 Retry-After，恢复后仅发布一份记忆。
@@ -27,6 +34,10 @@ assumptions:
     source: tests/test_memory_embeddings.py::test_hybrid_tool_search_and_keyword_fallback
     updated_at: "2026-12-01"
 fingerprints:
+  - id: it09-local
+    date: "2026-12-01"
+    commit: IT-09 worktree
+    cli: "1.84.0"
   - id: it06-local
     date: "2026-12-01"
     commit: IT-06 worktree

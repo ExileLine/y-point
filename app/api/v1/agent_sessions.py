@@ -462,6 +462,7 @@ async def create_session_run(
         require_mcp_approval=body.require_mcp_approval,
         agent_config_version=agent.version,
         agent_system_prompt=agent.system_prompt,
+        prompt_version=agent.prompt_version,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
         agent_thinking_mode=agent.thinking_mode,
