@@ -606,6 +606,15 @@ async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str,
     )
 
 
+async def append_model_attempt(db: AsyncSession, run_id: str, lease_token: str, event_type: RunEventType, attempt_sequence: int | None = None) -> int:
+    """记录模型尝试进度，响应和结束引用同一尝试的起始序号。"""
+    details = {
+        "attempt_sequence": attempt_sequence,
+    }
+    event = await _append_running_event(db, run_id, lease_token, event_type, details=details)
+    return event.sequence
+
+
 async def _append_running_event(
     db: AsyncSession,
     run_id: str,

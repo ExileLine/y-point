@@ -21,6 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.cli import run_worker as run_worker_module
+from app.core.enums import RunDiagnosticPhase, RunEventType
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -31,6 +32,7 @@ from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_worker_heartbeat import RunWorkerHeartbeat
+from app.services.run_diagnostics import read_run_diagnostics
 from app.services.run_manager import claim_run, create_run, replay_events
 from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 
@@ -189,7 +191,10 @@ async def exercise_worker_health_api(database_path: Path) -> None:
             assert (await client.get("/api/v1/runs/workers/status", headers=user)).status_code == 403
             details = await client.get("/api/v1/runs/workers/status", headers=admin)
             assert details.status_code == 200 and details.json()["data"]["queued_runs"] == 1
+            assert details.headers["cache-control"] == "no-store"
             assert details.json()["data"]["active_workers"] == 0
+            assert details.json()["data"]["run_failure_rate"] is None
+            assert details.json()["data"]["avg_tool_duration_ms"] is None
             async with sessions.begin() as db:
                 await register_worker(db, "worker-api")
             healthy = await client.get("/api/v1/health/worker")
@@ -352,6 +357,7 @@ async def exercise_worker_process_crash(database_path: Path, checkpoint_path: Pa
         async with sessions() as db:
             active = await db.get(AgentRun, run.id)
             assert active.state == "running" and active.lease_token is not None
+            assert (await read_run_diagnostics(db, active)).phase == RunDiagnosticPhase.WAITING_FOR_MODEL
         first_worker.kill()
         await asyncio.wait_for(first_worker.wait(), timeout=5)
         async with sessions.begin() as db:
@@ -365,8 +371,11 @@ async def exercise_worker_process_crash(database_path: Path, checkpoint_path: Pa
         async with sessions() as db:
             recovered = await db.get(AgentRun, run.id)
             assert recovered.state == "failed" and recovered.failure_code == "lease_expired"
-            assert recovered.event_seq == 3 and recovered.lease_token is None
-            assert [event.state for event in await replay_events(db, run.id, 1)] == ["queued", "running", "failed"]
+            assert recovered.lease_token is None
+            events = await replay_events(db, run.id, 1)
+            assert [event.state for event in events if event.event_type == RunEventType.STATE] == ["queued", "running", "failed"]
+            assert [event.event_type for event in events if event.event_type != RunEventType.STATE] == [RunEventType.MODEL_ATTEMPT_STARTED]
+            assert (await read_run_diagnostics(db, recovered)).phase == RunDiagnosticPhase.TERMINAL
             assert [message.role for message in (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id))).all()] == ["user"]
         assert requests_seen == ["/v1/chat/completions"]
     finally:

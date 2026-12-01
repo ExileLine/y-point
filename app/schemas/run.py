@@ -20,6 +20,8 @@ from app.core.enums import (
     RunCallFailure,
     RunCallKind,
     RunCallStatus,
+    RunDiagnosticPhase,
+    RunDiagnosticReason,
     RunState,
 )
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
@@ -131,10 +133,59 @@ class ApprovalOut(BaseModel):
     decided_at: datetime | None = Field(description="审批决定时间", examples=["2026-10-22T22:30:00"])
 
 
+class RunDiagnosticsOut(BaseModel):
+    """一次采样可确认的运行阶段和时间。"""
+
+    phase: RunDiagnosticPhase = Field(description="当前可确认的诊断阶段", examples=["waiting_for_model", "unknown"])
+    reason_code: RunDiagnosticReason | None = Field(description="可确认的诊断原因，终态原因使用运行原字段", examples=[None, "insufficient_evidence"])
+    observed_at: datetime = Field(description="服务端采样时间，包含时区", examples=["2026-12-01T09:30:18+08:00"])
+    phase_started_at: datetime | None = Field(description="当前阶段的已证实起点，未知时为空", examples=["2026-12-01T09:30:06+08:00", None])
+    queue_wait_ms: int | None = Field(ge=0, description="已等待或已结束的排队毫秒数，证据缺失时为空", examples=[3000, None])
+
+
+class RunDetailOut(RunOut):
+    """本人运行详情，包含只读诊断。"""
+
+    diagnostics: RunDiagnosticsOut = Field(
+        description="仅运行详情附带的诊断快照",
+        examples=[
+            {
+                "phase": "waiting_for_model",
+                "reason_code": None,
+                "observed_at": "2026-12-01T09:30:18+08:00",
+                "phase_started_at": "2026-12-01T09:30:06+08:00",
+                "queue_wait_ms": 3000,
+            },
+        ],
+    )
+
+
+class RunDetailResponse(BaseModel):
+    """运行详情成功响应。"""
+
+    code: int = Field(description="业务状态码", examples=[200])
+    message: str = Field(description="业务状态说明", examples=["操作成功"])
+    data: RunDetailOut = Field(description="当前用户有权访问的运行详情")
+
+
 class WorkerStatusOut(BaseModel):
     worker_available: bool = Field(description="是否有心跳未过期的执行器", examples=[True])
     active_workers: int = Field(ge=0, description="心跳未过期的执行器数量", examples=[1])
-    latest_heartbeat_at: datetime | None = Field(description="最近一次执行器心跳时间", examples=["2026-10-23T10:00:00"])
+    latest_heartbeat_at: datetime | None = Field(description="最近一次执行器心跳时间", examples=["2026-10-23T10:00:00+08:00"])
     queued_runs: int = Field(ge=0, description="等待执行的运行数量", examples=[2])
     oldest_queued_seconds: int | None = Field(description="最早排队运行已等待的秒数", examples=[35])
     expired_running_runs: int = Field(ge=0, description="租约已过期但尚未回收的运行数量", examples=[0])
+    window_started_at: datetime = Field(description="统计窗口起点（包含）", examples=["2026-12-01T09:15:00+08:00"])
+    window_ended_at: datetime = Field(description="统计窗口终点（不包含）", examples=["2026-12-01T09:30:00+08:00"])
+    run_failure_rate: float | None = Field(ge=0, le=1, description="失败及超时占有效终态运行的比例，无样本时为空", examples=[0.25, None])
+    run_sample_count: int = Field(ge=0, description="统计窗口内去重的完成、失败和超时运行数", examples=[12])
+    avg_tool_duration_ms: float | None = Field(ge=0, description="有完整起止证据的工具平均耗时（毫秒），无样本时为空", examples=[123.5, None])
+    tool_sample_count: int = Field(ge=0, description="统计窗口内有完整起止证据的工具调用数", examples=[8])
+
+
+class WorkerStatusResponse(BaseModel):
+    """管理员运行监控成功响应。"""
+
+    code: int = Field(description="业务状态码", examples=[200])
+    message: str = Field(description="业务状态说明", examples=["操作成功"])
+    data: WorkerStatusOut = Field(description="队列、心跳及窗口汇总")

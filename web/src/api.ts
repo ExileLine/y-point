@@ -528,7 +528,31 @@ export type SessionMessage = {
   failure_code?: string | null;
   metrics?: RunMetrics | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string; agent_id: number; state: string; failure_code: string | null; create_time: string; update_time: string };
+export type RunDiagnosticPhase = "queued" | "waiting_for_approval" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
+export type RunDiagnostics = {
+  phase: RunDiagnosticPhase;
+  reason_code: "queue_deadline_reached" | "lease_expired" | "insufficient_evidence" | null;
+  observed_at: string;
+  phase_started_at: string | null;
+  queue_wait_ms: number | null;
+};
+export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string; agent_id: number; state: string; failure_code: string | null; create_time: string; update_time: string;
+  event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
+};
+export type WorkerStatus = {
+  worker_available: boolean;
+  active_workers: number;
+  latest_heartbeat_at: string | null;
+  queued_runs: number;
+  oldest_queued_seconds: number | null;
+  expired_running_runs: number;
+  window_started_at?: string;
+  window_ended_at?: string;
+  run_failure_rate?: number | null;
+  run_sample_count?: number;
+  avg_tool_duration_ms?: number | null;
+  tool_sample_count?: number;
+};
 export type ApprovalDecision = "approve" | "reject" | "reject_continue" | "stop" | "resolve";
 export type ApprovalActionDecision = { action_id: string; decision: "approve" | "reject" };
 export type RunApproval = {
@@ -586,7 +610,8 @@ export async function openAgUiRun(agentId: number, input: RunAgentInput): Promis
 }
 
 export const getRunCalls = (runId: string, signal?: AbortSignal): Promise<RunCall[]> => request(`/runs/${encodeURIComponent(runId)}/calls`, { signal });
-export const getRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`);
+export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
+export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
 export const getRunApproval = (runId: string, signal?: AbortSignal): Promise<RunApproval> => request(`/runs/${encodeURIComponent(runId)}/approval`, { signal });
 export const cancelRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
 export const issueRunStreamTicket = (runId: string): Promise<{ expires_in: number }> => request(`/runs/${encodeURIComponent(runId)}/stream-ticket`, { method: "POST" });

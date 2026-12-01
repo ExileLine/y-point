@@ -422,11 +422,36 @@ class RunEventType(StrEnum):
     REASONING_DELTA = "reasoning_delta"
     MODEL_STARTED = "model_started"
     MODEL_FINISHED = "model_finished"
+    MODEL_ATTEMPT_STARTED = "model_attempt_started"
+    MODEL_ATTEMPT_RESPONDING = "model_attempt_responding"
+    MODEL_ATTEMPT_FINISHED = "model_attempt_finished"
     DELIVERY_COMPLETED = "delivery_completed"
     TOOL_STARTED = "tool_started"
     TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
     ARTIFACT_PUBLISHED = "artifact_published"
+
+
+class RunDiagnosticPhase(StrEnum):
+    """从运行状态和当前执行证据推导的公开阶段。"""
+
+    QUEUED = "queued"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    WAITING_FOR_MODEL = "waiting_for_model"
+    MODEL_RESPONDING = "model_responding"
+    EXECUTING_TOOL = "executing_tool"
+    CANCELLING = "cancelling"
+    EXECUTOR_LEASE_EXPIRED = "executor_lease_expired"
+    TERMINAL = "terminal"
+    UNKNOWN = "unknown"
+
+
+class RunDiagnosticReason(StrEnum):
+    """首批诊断可以确认的原因。"""
+
+    QUEUE_DEADLINE_REACHED = "queue_deadline_reached"
+    LEASE_EXPIRED = "lease_expired"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 
 
 class RunCallFailure(StrEnum):

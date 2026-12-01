@@ -233,8 +233,11 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 assert (await client.get(totals_url)).status_code == 404
                 assert (await client.get(f"/api/v1/runs/{run.id}/calls")).status_code == 404
                 actor_id = 1
+                assert (await client.get(f"/api/v1/runs/{run.id}")).json()["data"]["diagnostics"]["phase"] == "terminal"
                 async with sessions.begin() as db:
                     await db.delete(await db.get(AgentShare, share.id))
+                denied = await client.get(f"/api/v1/runs/{run.id}")
+                assert denied.status_code == 404 and denied.json()["code"] == 10002
                 assert (await client.get(f"/api/v1/runs/{run.id}/calls")).status_code == 404
                 assert (await read_thread_messages(client, f"/api/v1/agents/1/sessions/{session.id}/messages")).status_code == 404
                 assert (await client.get(totals_url)).status_code == 404

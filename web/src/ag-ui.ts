@@ -79,7 +79,7 @@ export function processAnswer(state: ProcessState): string {
 
 /** Durable replay is a Y-Point extension. A disconnected observer never cancels the worker. */
 export function observeProcess(runId: string, callbacks: {
-  onFrame: (frame: AgUiFrame) => void; onRun: (run: SessionRun) => void;
+  onFrame: (frame: AgUiFrame, replay: boolean) => void; onRun: (run: SessionRun) => void;
   onConnection?: (fallback: boolean) => void; onResource?: () => void; onDenied?: () => void;
 }, live = true, resourcesOnly = false, initial?: AgUiStream): () => void {
   let active = true;
@@ -88,10 +88,10 @@ export function observeProcess(runId: string, callbacks: {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: number | undefined;
   const controller = new AbortController();
-  const apply = (frame: AgUiFrame) => {
+  const apply = (frame: AgUiFrame, replay = false) => {
     if (!active || frame.sequence <= cursor) return;
     if (frame.sequence !== cursor + 1) throw new Error("AG-UI cursor gap");
-    callbacks.onFrame(frame);
+    callbacks.onFrame(frame, replay);
     cursor = frame.sequence;
   };
   const readFrame = (id: string, data: string): AgUiFrame => {
@@ -120,7 +120,7 @@ export function observeProcess(runId: string, callbacks: {
         snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
         if (!active) return;
         through = snapshot.through;
-        snapshot.events.forEach(apply);
+        snapshot.events.forEach(frame => apply(frame, true));
       } while (snapshot.has_more);
       callbacks.onRun(snapshot.run);
       if (resourcesOnly && snapshot.resources_complete) { callbacks.onResource?.(); return; }
@@ -164,7 +164,7 @@ export function observeProcess(runId: string, callbacks: {
           const snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
           if (!active) return;
           through = snapshot.through;
-          snapshot.events.filter(frame => frame.sequence <= connection.after).forEach(apply);
+          snapshot.events.filter(frame => frame.sequence <= connection.after).forEach(frame => apply(frame, true));
           if (!snapshot.has_more && cursor < connection.after) throw new Error("审批恢复游标缺少历史事件");
         } while (cursor < connection.after);
       }

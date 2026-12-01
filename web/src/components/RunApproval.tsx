@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Radio, Space, Spin } from "antd";
-import { getRun, getRunApproval, type RunApproval as Approval, type SessionRun, type ApprovalDecision, type ApprovalActionDecision, type SessionApprovalScope } from "../api";
+import { getRunApproval, type RunApproval as Approval, type ApprovalDecision, type ApprovalActionDecision, type SessionApprovalScope } from "../api";
 import { serverTime } from "./chat-format";
 
 const stateLabels: Record<Approval["state"], string> = {
@@ -12,9 +12,9 @@ const stateLabels: Record<Approval["state"], string> = {
   resolved: "已记录逐项决定，等待执行器继续整理结果",
 };
 
-export default function RunApproval({ runId, onResume, onRunChanged }: {
+export default function RunApproval({ runId, onResume, onRefreshRun }: {
   runId: string; onResume: (approvalId: string, decision: ApprovalDecision, decisions?: ApprovalActionDecision[], scope?: SessionApprovalScope) => Promise<void>;
-  onRunChanged: (run: SessionRun) => void;
+  onRefreshRun: () => void;
 }) {
   const [approval, setApproval] = useState<Approval | null>(null);
   const [loading, setLoading] = useState(true);
@@ -66,15 +66,12 @@ export default function RunApproval({ runId, onResume, onRunChanged }: {
       await onResume(approval.id, decision, decision === "resolve" ? approval.actions.map(action => ({ action_id: action.action_id!, decision: choices[`${approval.id}:${action.action_id}`] })) : undefined, scope);
     } catch (failure) {
       if (mounted.current) setDecisionError(failure instanceof Error ? failure.message : "审批提交失败，请核对最新状态后重试");
-    }
-    try {
-      const current = await getRun(runId);
-      if (mounted.current) onRunChanged(current);
-    } catch (failure) {
-      if (mounted.current) setDecisionError(failure instanceof Error ? failure.message : "运行状态刷新失败");
     } finally {
       inFlight.current = false;
-      if (mounted.current) setSubmitting(false);
+      if (mounted.current) {
+        onRefreshRun();
+        setSubmitting(false);
+      }
     }
   }
 

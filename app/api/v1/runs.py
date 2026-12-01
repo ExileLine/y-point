@@ -39,9 +39,11 @@ from app.models.base import shanghai_now
 from app.services.agent_access import can_access_run_agent
 from app.schemas.run import (
     ApprovalOut,
+    RunDetailResponse,
     RunMessageOut,
     RunOut,
     WorkerStatusOut,
+    WorkerStatusResponse,
 )
 from app.services.message_attachments import load_message_artifacts, load_message_attachments
 from app.services.run_manager import (
@@ -56,6 +58,7 @@ from app.services.run_manager import (
 )
 from app.services.worker_monitor import inspect_worker_status
 from app.services.run_calls import load_run_calls
+from app.services.run_diagnostics import read_run_diagnostics
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -94,11 +97,13 @@ async def _approval_data(db: AsyncSession, approval: object, owner_id: int) -> d
     return data
 
 
-@router.get("/workers/status", summary="查询运行执行器状态")
+@router.get("/workers/status", summary="查询运行执行器状态", response_model=WorkerStatusResponse)
 async def read_worker_status(_: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
     """向管理员展示新鲜心跳、排队等待和过期运行数量。"""
     status = await inspect_worker_status(db)
-    return api_response(data=WorkerStatusOut.model_validate(status).model_dump(mode="json"), datetime_format=False)
+    response = api_response(data=WorkerStatusOut.model_validate(status).model_dump(mode="json"), datetime_format=False)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 async def _owned_run(db: AsyncSession, run_id: str, owner_id: int):
@@ -112,10 +117,15 @@ async def _owned_run(db: AsyncSession, run_id: str, owner_id: int):
     return run
 
 
-@router.get("/{run_id}", summary="查询文本运行详情")
+@router.get("/{run_id}", summary="查询文本运行详情与诊断", response_model=RunDetailResponse)
 async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """只返回当前用户拥有的运行状态。"""
-    return api_response(data=_run_data(await _owned_run(db, run_id, actor.id)), datetime_format=False)
+    """返回当前用户有权查看的运行状态和可确认的执行阶段。"""
+    run = await _owned_run(db, run_id, actor.id)
+    data = _run_data(run)
+    data["diagnostics"] = (await read_run_diagnostics(db, run)).model_dump(mode="json")
+    response = api_response(data=data, datetime_format=False)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("/{run_id}/cancel", summary="取消文本运行")

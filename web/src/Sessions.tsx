@@ -19,6 +19,8 @@ import { emptyProcess, observeProcess, processAnswer, reduceProcess, type Proces
 import StreamingMessage from "./components/StreamingMessage";
 import RunToolResults from "./components/RunToolResults";
 import RunMetrics from "./components/RunMetrics";
+import RunDiagnosticStatus from "./components/RunDiagnosticStatus";
+import { mergeRunSnapshot, pollVisible, terminalRunStates as terminalStates } from "./run-diagnostics";
 import RunApproval from "./components/RunApproval";
 import SessionApprovalOptions from "./components/SessionApprovalOptions";
 import SessionMetrics from "./components/SessionMetrics";
@@ -27,7 +29,6 @@ import { createClientId } from "./browser-compat";
 import "./styles/sessions.css";
 import "./styles/chat-activity.css";
 
-const terminalStates = new Set(["completed", "failed", "cancelled", "timed_out"]);
 const stateLabels: Record<string, string> = {
   queued: "等待回复", running: "运行中", waiting_for_approval: "等待审批", cancel_requested: "取消中",
   completed: "已完成", failed: "运行失败", cancelled: "已取消", timed_out: "已超时",
@@ -36,6 +37,8 @@ const failureLabels: Record<string, string> = {
   approval_rejected: "你已拒绝本次工具调用，本轮运行已取消",
   mcp_session_lost: "MCP 会话已丢失或过期，浏览器等业务状态无法恢复。请核实此前操作结果，再发起新任务。",
   approval_expired: "工具审批已过期，请重新发起请求",
+  queue_timeout: "排队已超时，请重新发送",
+  lease_expired: "执行租约已过期，本轮运行已结束",
   provider_timeout: "模型供应商响应超时，可稍后重新发送；持续超时请检查供应商超时设置或切换模型",
   model_execution_timeout: "本次模型调用超时，可调整智能体的单次模型超时或切换模型后重试",
   execution_timeout: "运行被执行调用方的时限保护中断，可检查任务记录后重试",
@@ -133,7 +136,13 @@ export default function Sessions() {
   const [lastRun, setLastRun] = useState<SessionRun | null>(null);
   const [runError, setRunError] = useState("");
   const [streamText, setStreamText] = useState<{ runId: string; text: string } | null>(null);
-  const [streamFallback, setStreamFallback] = useState(false);
+  const [diagnosticError, setDiagnosticError] = useState("");
+  const runSnapshot = useRef<SessionRun | null>(null);
+  const frameRevision = useRef(0);
+  const provisionalState = useRef(false);
+  const initialRead = useRef<{ runId: string; started: number } | null>(null);
+  const attachRead = useRef<AbortController | null>(null);
+  const diagnosticPoll = useRef<ReturnType<typeof pollVisible> | null>(null);
   const [process, setProcess] = useState<{ runId: string; state: ProcessState } | null>(null);
   const streamCache = useRef<{ runId: string; text: string } | null>(null);
   const [composer, setComposer] = useState("");
@@ -192,12 +201,56 @@ export default function Sessions() {
   const currentSessionId = useRef(sessionId);
   currentSessionId.current = sessionId;
 
+  const replaceRuns = useCallback((active: SessionRun | null, last: SessionRun | null) => {
+    runSnapshot.current = active || last;
+    provisionalState.current = false;
+    frameRevision.current++;
+    setActiveRun(active);
+    setLastRun(last);
+  }, []);
+
+  const denyRunAccess = useCallback(() => {
+    diagnosticPoll.current?.stop();
+    replaceRuns(null, null);
+    setDiagnosticError("");
+    setProcess(null);
+    setStreamText(null);
+    setMessages([]);
+    setSelected(null);
+    setSelectedError("会话不可访问，请返回列表刷新");
+  }, [replaceRuns]);
+
+  const publishRun = useCallback((incoming: SessionRun, fromFrame = false) => {
+    const current = runSnapshot.current;
+    if (!current || current.id !== incoming.id || current.session_id !== currentSessionId.current) return;
+    // A wire frame has no source event_seq. An equal or older source snapshot cannot undo its state.
+    if (!fromFrame && provisionalState.current && current.state !== incoming.state && current.event_seq !== undefined
+      && (incoming.event_seq === undefined || incoming.event_seq <= current.event_seq)) return;
+    const updated = mergeRunSnapshot(current, incoming);
+    if (updated === current) return;
+    if (updated.state !== current.state) frameRevision.current++;
+    if (fromFrame && updated.state !== current.state) provisionalState.current = true;
+    if (!fromFrame && (current.event_seq === undefined || updated.event_seq !== current.event_seq)) provisionalState.current = false;
+    runSnapshot.current = updated;
+    setLastRun(updated);
+    const terminal = terminalStates.has(updated.state);
+    setActiveRun(terminal ? null : updated);
+    if (terminal) {
+      diagnosticPoll.current?.stop();
+      setDiagnosticError("");
+      if (!terminalStates.has(current.state)) {
+        setMessageRevision(value => value + 1);
+        setRevision(value => value + 1);
+      }
+    }
+  }, []);
+
   function invalidateAccess() {
     setAgent(null);
     setAgentError("Agent 不可访问或共享授权已撤销");
     setSelected(null);
     setMessages([]);
-    setActiveRun(null);
+    replaceRuns(null, null);
     setDirectory({ items: [], total: 0, page: 1, page_size: 20 });
   }
 
@@ -243,12 +296,11 @@ export default function Sessions() {
     setSelectedError("");
     setSelected(null);
     setMessages([]);
-    setActiveRun(null);
-    setLastRun(null);
+    replaceRuns(null, null);
     setStreamText(null);
     setProcess(null);
     streamCache.current = null;
-    setStreamFallback(false);
+    setDiagnosticError("");
     setPendingDraft(null);
     setRunError("");
     setComposer("");
@@ -257,9 +309,9 @@ export default function Sessions() {
       if (!active) return;
       setSelected(item);
       setArchived(item.archived);
-    }).catch((failure) => { if (active) { setSelectedError(errorText(failure)); setMessages([]); setActiveRun(null); } }).finally(() => { if (active) setSelectedLoading(false); });
-    return () => { active = false; };
-  }, [agent, agentId, sessionId]);
+    }).catch((failure) => { if (active) { setSelectedError(errorText(failure)); setMessages([]); replaceRuns(null, null); } }).finally(() => { if (active) setSelectedLoading(false); });
+    return () => { active = false; attachRead.current?.abort(); };
+  }, [agent, agentId, sessionId, replaceRuns]);
 
   useEffect(() => {
     if (!selected || !sessionId) return;
@@ -278,10 +330,10 @@ export default function Sessions() {
     }
     void loadHistory().catch((failure) => { if (active) {
       setMessagesError(errorText(failure));
-      if (failure instanceof ApiError && failure.status === 404) { setMessages([]); setSelected(null); setSelectedError("会话不可访问，请返回列表刷新"); }
+      if (failure instanceof ApiError && failure.status === 404) denyRunAccess();
     } }).finally(() => { if (active) setMessagesLoading(false); });
     return () => { active = false; };
-  }, [agentId, selected?.id, sessionId, messageRevision]);
+  }, [agentId, selected?.id, sessionId, messageRevision, denyRunAccess]);
 
   useEffect(() => {
     setModelTarget(null);
@@ -318,108 +370,86 @@ export default function Sessions() {
     listSessionRuns(agentId, sessionId).then((result) => {
       if (!active) return;
       const running = result.items.find((item) => !terminalStates.has(item.state));
-      setActiveRun(running || null);
-      setLastRun(result.items[0] || null);
+      replaceRuns(running || null, result.items[0] || null);
     }).catch((failure) => { if (active) {
       setRunError(errorText(failure));
       if (failure instanceof ApiError && failure.status === 404) { setMessages([]); setSelected(null); setSelectedError("会话不可访问，请返回列表刷新"); }
     } }).finally(() => { if (active) setRunsLoading(false); });
     return () => { active = false; };
-  }, [agentId, selected?.id, sessionId]);
+  }, [agentId, selected?.id, sessionId, replaceRuns]);
 
   useEffect(() => {
-    if (!activeRun || !sessionId || !streamFallback) return;
+    if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
     const runId = activeRun.id;
-    let active = true;
-    let timer: number;
-    async function tick() {
+    const started = initialRead.current?.runId === runId ? initialRead.current.started : undefined;
+    const poll = pollVisible(async signal => {
+      const revision = frameRevision.current;
       try {
-        const current = await getRun(runId);
-        if (!active) return;
-        setRunError("");
-        setLastRun(current);
-        if (terminalStates.has(current.state)) {
-          setActiveRun(null);
-          setMessageRevision((value) => value + 1);
-          setRevision((value) => value + 1);
-          return;
-        }
-        setActiveRun(current);
+        const current = await getRun(runId, signal);
+        if (signal.aborted || currentSessionId.current !== sessionId) return;
+        if (revision !== frameRevision.current && current.event_seq === undefined) return;
+        setDiagnosticError("");
+        publishRun(current);
       } catch (failure) {
-        if (!active) return;
-        setRunError(errorText(failure));
-        if (failure instanceof ApiError && failure.status === 404) {
-          setMessages([]);
-          setSelected(null);
-          setSelectedError("会话不可访问，请返回列表刷新");
-          setActiveRun(null);
-          return;
-        }
+        if (signal.aborted || currentSessionId.current !== sessionId) return;
+        if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) denyRunAccess();
+        else setDiagnosticError(errorText(failure));
       }
-      timer = window.setTimeout(() => void tick(), 2500);
-    }
-    timer = window.setTimeout(() => void tick(), 800);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [activeRun?.id, sessionId, streamFallback]);
+    }, 5000, started);
+    diagnosticPoll.current = poll;
+    return () => { poll.stop(); diagnosticPoll.current = null; };
+  }, [activeRun?.id, activeRun?.session_id, sessionId, denyRunAccess, publishRun]);
 
   useEffect(() => {
-    if (!activeRun || !sessionId) return;
-    const subscribedRun = activeRun;
-    const runId = subscribedRun.id;
+    if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
+    const runId = activeRun.id;
     let state = emptyProcess();
-    let terminalNotified = false;
-    let fallbackTimer: number | undefined;
     setStreamText(null);
     setProcess({ runId, state });
-    setStreamFallback(false);
-    function updateRun(current: SessionRun) {
-      setLastRun(current);
-      if (terminalStates.has(current.state)) {
-        if (!terminalNotified) {
-          terminalNotified = true;
-          setActiveRun(null);
-          setMessageRevision(value => value + 1);
-          setRevision(value => value + 1);
-        }
-      } else setActiveRun(current);
-    }
     const initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
     if (initial) pendingStream.current = null;
     const stop = observeProcess(runId, {
-      onFrame: frame => {
+      onFrame: (frame, replay) => {
         state = reduceProcess(state, frame);
         setProcess({ runId, state });
         setStreamText({ runId, text: processAnswer(state) });
         const event = frame.event;
-        if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.run") {
-          const content = event.content as { state?: string; failureCode?: string };
-          if (content.state && !terminalStates.has(content.state)) setActiveRun(current => current?.id === runId
-            ? { ...current, state: content.state!, failure_code: content.failureCode || null } : current);
-        }
+        if (replay) return;
+        const current = runSnapshot.current;
+        if (!current || current.id !== runId || terminalStates.has(current.state)) return;
+        const changeState = (next: string, failure: string | null = null) => {
+          if (next !== current.state) publishRun({ ...current, state: next, failure_code: failure, diagnostics: undefined }, true);
+        };
         if (event.type === "CUSTOM" && event.name === "y-point.run.metrics") {
           const metrics = event.value as { version?: number; reportedTotalTokens?: number };
-          if (metrics.version === 1 && typeof metrics.reportedTotalTokens === "number") setActiveRun(current => current?.id === runId
-            ? { ...current, reported_total_tokens: metrics.reportedTotalTokens } : current);
+          if (metrics.version === 1 && typeof metrics.reportedTotalTokens === "number") {
+            publishRun({ ...current, reported_total_tokens: metrics.reportedTotalTokens }, true);
+          }
         }
         if (event.type === "RUN_FINISHED") {
           const outcome = event.outcome?.type;
-          if (outcome === "interrupt") setActiveRun(current => current?.id === runId ? { ...current, state: "waiting_for_approval" } : current);
-          else updateRun({ ...subscribedRun, state: outcome === "cancelled" ? "cancelled" : "completed" });
+          changeState(outcome === "interrupt" ? "waiting_for_approval" : outcome === "cancelled" ? "cancelled" : "completed");
         }
-        if (event.type === "RUN_ERROR") updateRun({ ...subscribedRun, state: "failed", failure_code: event.code || "runtime_error" });
+        if (event.type === "RUN_ERROR") changeState(event.code === "queue_timeout" ? "timed_out" : "failed", event.code || "runtime_error");
+        if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.run" && current.event_seq === undefined) {
+          const content = event.content as { state?: string; failureCode?: string };
+          if (content.state && !terminalStates.has(content.state)) changeState(content.state, content.failureCode || null);
+        }
         if (event.type === "CUSTOM" && event.name === "y-point.artifact.available") setMessageRevision(value => value + 1);
+        if (["RUN_STARTED", "RUN_FINISHED", "RUN_ERROR", "ACTIVITY_SNAPSHOT", "REASONING_START", "TEXT_MESSAGE_START", "TOOL_CALL_RESULT"].includes(event.type)) {
+          diagnosticPoll.current?.refresh();
+        }
       },
-      onRun: updateRun,
-      onConnection: fallback => { window.clearTimeout(fallbackTimer); setStreamFallback(fallback); },
+      onRun: current => {
+        publishRun(current);
+        diagnosticPoll.current?.refresh();
+      },
+      onConnection: () => diagnosticPoll.current?.refresh(),
       onResource: () => setMessageRevision(value => value + 1),
-      onDenied: () => {
-        setProcess(null); setStreamText(null); setMessages([]); setSelected(null); setActiveRun(null);
-        setSelectedError("会话不可访问，请返回列表刷新");
-      },
+      onDenied: denyRunAccess,
     }, true, false, initial);
-    fallbackTimer = window.setTimeout(() => setStreamFallback(true), 5000);
-    return () => { stop(); window.clearTimeout(fallbackTimer); };
-  }, [activeRun?.id, sessionId, streamRevision]);
+    return stop;
+  }, [activeRun?.id, activeRun?.session_id, sessionId, streamRevision, denyRunAccess, publishRun]);
 
   useEffect(() => {
     if (!lastRun || lastRun.state !== "completed" || !lastRun.publish_answer_artifact) return;
@@ -515,28 +545,49 @@ export default function Sessions() {
         getAgentSession(agentId, targetSessionId).then(current => { if (currentSessionId.current === targetSessionId) setSelected(current); }),
         listSessionRuns(agentId, targetSessionId).then(result => {
           if (currentSessionId.current !== targetSessionId) return;
-          setActiveRun(result.items.find(item => !terminalStates.has(item.state)) || null);
-          setLastRun(result.items[0] || null);
+          replaceRuns(result.items.find(item => !terminalStates.has(item.state)) || null, result.items[0] || null);
         }),
       ]);
     } finally { setSwitchingModel(false); }
   }
 
   async function attachStream(connection: AgUiStream, targetSessionId: string) {
+    const previous = runSnapshot.current;
+    const controller = new AbortController();
+    attachRead.current = controller;
     try {
-      const run = await getRun(connection.runId);
+      // Resume keeps the same business Run. Reuse its current snapshot and refresh through the existing poll.
+      const sameRun = previous?.id === connection.runId && previous.session_id === targetSessionId;
+      const started = performance.now();
+      const run = sameRun ? previous : await getRun(connection.runId, controller.signal);
       if (!mounted.current || currentSessionId.current !== targetSessionId) {
         await connection.response.body?.cancel();
+        return;
+      }
+      if (terminalStates.has(run.state)) {
+        replaceRuns(null, run);
+        await connection.response.body?.cancel();
+        setMessageRevision(value => value + 1);
         return;
       }
       if (pendingStream.current) void pendingStream.current.response.body?.cancel().catch(() => undefined);
       pendingStream.current = connection;
       setStreamRevision(value => value + 1);
-      setActiveRun(run);
-      setLastRun(run);
+      if (sameRun) {
+        frameRevision.current++;
+        diagnosticPoll.current?.refresh();
+      } else {
+        initialRead.current = { runId: run.id, started };
+        setDiagnosticError("");
+        replaceRuns(run, run);
+      }
     } catch (failure) {
       await connection.response.body?.cancel().catch(() => undefined);
+      if (!controller.signal.aborted && currentSessionId.current === targetSessionId
+        && failure instanceof ApiError && [401, 403, 404].includes(failure.status)) denyRunAccess();
       throw failure;
+    } finally {
+      if (attachRead.current === controller) attachRead.current = null;
     }
   }
 
@@ -589,8 +640,7 @@ export default function Sessions() {
         setPendingDraft(null);
         listSessionRuns(agentId, targetSessionId).then(result => {
           if (currentSessionId.current !== targetSessionId) return;
-          setActiveRun(result.items.find(item => !terminalStates.has(item.state)) || null);
-          setLastRun(result.items[0] || null);
+          replaceRuns(result.items.find(item => !terminalStates.has(item.state)) || null, result.items[0] || null);
         }).catch(() => undefined);
         getAgentSession(agentId, targetSessionId).then(current => {
           if (currentSessionId.current === targetSessionId) setSelected(current);
@@ -631,15 +681,15 @@ export default function Sessions() {
     try {
       const updated = await cancelRun(activeRun.id);
       if (currentSessionId.current === targetSessionId) {
-        setLastRun(updated);
-        setActiveRun(terminalStates.has(updated.state) ? null : updated);
-        if (terminalStates.has(updated.state)) {
-          setMessageRevision(value => value + 1);
-          refresh();
-        }
+        publishRun(updated);
+        diagnosticPoll.current?.refresh();
       }
     }
-    catch (failure) { if (currentSessionId.current === targetSessionId) setRunError(errorText(failure)); }
+    catch (failure) {
+      if (currentSessionId.current !== targetSessionId) return;
+      if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) denyRunAccess();
+      else setRunError(errorText(failure));
+    }
     finally { setBusy(false); }
   }
 
@@ -699,14 +749,17 @@ export default function Sessions() {
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory items={messages} pendingRunId={pendingRunId} streamCache={streamCache} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
             {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} /><RunActivity key={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} assistant copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
-              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id} onResume={resumeRun} onRunChanged={updated => {
-                if (currentSessionId.current !== updated.session_id) return;
-                setLastRun(updated);
-                setActiveRun(terminalStates.has(updated.state) ? null : updated);
-                if (terminalStates.has(updated.state)) { setMessageRevision(value => value + 1); setRevision(value => value + 1); }
-              }} />}
+              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
+                onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
               {currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
-              {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>{currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}{activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}</div>}
+              {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
+                <RunDiagnosticStatus run={currentRun} />
+                {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
+                {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
+              </div>}
+              {activeRun && diagnosticError && <Alert className="sessions-alert" type="warning" showIcon message="运行诊断暂未更新"
+                description={`当前为上次可用状态。${diagnosticError}`}
+                action={<Button size="small" onClick={() => diagnosticPoll.current?.refresh()}>重试诊断</Button>} />}
               {runError && <Alert className="sessions-alert" type="error" showIcon message={runError} />}
             </div>
             </div>

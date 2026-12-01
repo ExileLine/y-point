@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Grid, Layout, Menu, Spin, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import {
+  Activity,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +27,7 @@ const Skills = lazy(() => import("./Skills"));
 const SkillWorkspace = lazy(() => import("./SkillWorkspace"));
 const Tools = lazy(() => import("./Tools"));
 const Knowledge = lazy(() => import("./Knowledge"));
+const RunMonitor = lazy(() => import("./RunMonitor"));
 
 const { Header, Sider, Content } = Layout;
 const { useBreakpoint } = Grid;
@@ -48,6 +50,7 @@ const menuItems: MenuProps["items"] = [
     children: [
       { key: "users", icon: <UsersRound size={18} />, label: "用户", disabled: true },
       { key: "models", icon: <Database size={18} />, label: "模型与供应商" },
+      { key: "run-monitor", icon: <Activity size={18} />, label: "运行监控" },
     ],
   },
   {
@@ -63,6 +66,11 @@ function readToken(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+function pageKey(pathname: string) {
+  const [, section] = pathname.split("/");
+  return ["models", "run-monitor", "skills", "tools", "knowledge-bases"].includes(section) ? section : "agents";
+}
+
 function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAdmin: boolean; onSelect: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -72,7 +80,10 @@ function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAd
         <img className="brand-icon" src="/brand-icon.png" alt="Y-Point" />
         {!collapsed && <img className="brand-wordmark" src="/brand-wordmark.png" alt="" />}
       </Link>
-      <Menu className="navigation-menu" mode="inline" inlineCollapsed={collapsed} selectedKeys={[location.pathname.startsWith("/knowledge-bases") ? "knowledge-bases" : location.pathname.startsWith("/models") ? "models" : location.pathname.startsWith("/skills") ? "skills" : location.pathname.startsWith("/tools") ? "tools" : "agents"]} items={menuItems?.map((group) => group && group.type === "group" ? { ...group, children: group.children?.filter((item) => isAdmin || item?.key !== "models") } : group)} onClick={({ key }) => { navigate(`/${key}`); onSelect(); }} />
+      <Menu className="navigation-menu" mode="inline" inlineCollapsed={collapsed} selectedKeys={[pageKey(location.pathname)]}
+        items={menuItems?.map(group => group && group.type === "group" ? {
+          ...group, children: group.children?.filter(item => isAdmin || item?.key !== "models" && item?.key !== "run-monitor"),
+        } : group)} onClick={({ key }) => { navigate(`/${key}`); onSelect(); }} />
     </div>
   );
 }
@@ -80,7 +91,9 @@ function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAd
 function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const screens = useBreakpoint();
   const location = useLocation();
-  const currentPage = location.pathname.startsWith("/models") ? "模型与供应商" : location.pathname.startsWith("/skills") ? "Skill" : location.pathname.startsWith("/tools") ? "Tool" : location.pathname.startsWith("/knowledge-bases") ? "知识库" : "Agent";
+  const section = pageKey(location.pathname);
+  const pageTitles: Record<string, string> = { models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库" };
+  const currentPage = pageTitles[section] || "Agent";
   const isSessionPage = /^\/agents\/[^/]+\/sessions(?:\/[^/]+)?\/?$/.test(location.pathname);
   const isMobile = !screens.md;
   const [collapsed, setCollapsed] = useState(false);
@@ -107,7 +120,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
             />
           </Tooltip>
           {isMobile && <img className="header-wordmark" src="/brand-wordmark.png" alt="Y-Point" />}
-          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: currentPage === "模型与供应商" ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
+          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: ["models", "run-monitor"].includes(section) ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
           <Dropdown menu={{ items: [{ key: "logout", label: "退出登录" }], onClick: onSignOut }} placement="bottomRight">
             <Button className="account-button" type="text" icon={<img className="account-brand-icon" src="/brand-icon.png" alt="" />} aria-label={`账户：${displayName}`}>
               <span className="account-name">{displayName}</span><ChevronDown className="account-chevron" size={14} aria-hidden />
@@ -121,6 +134,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
               <Route path="/agents/:agentId/sessions" element={<Sessions />} />
               <Route path="/agents/:agentId/sessions/:sessionId" element={<Sessions />} />
               <Route path="/models" element={user.role === "admin" ? <ModelCatalog /> : <Navigate to="/agents" replace />} />
+              <Route path="/run-monitor" element={user.role === "admin" ? <RunMonitor /> : <Navigate to="/agents" replace />} />
               <Route path="/knowledge-bases" element={<Knowledge user={user} />} />
               <Route path="/knowledge-bases/:knowledgeId" element={<Knowledge user={user} />} />
               <Route path="/skills" element={<Skills userId={user.id} />} />

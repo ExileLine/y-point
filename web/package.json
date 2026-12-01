@@ -33,6 +33,7 @@
     "verify:knowledge-pdf": "node scripts/verify-knowledge-pdf.mjs",
     "verify:ag-ui": "node scripts/verify-ag-ui.mjs",
     "verify:ag-ui-submit": "node scripts/verify-ag-ui-submit.mjs",
+    "verify:run-diagnostics": "node scripts/verify-run-diagnostics.mjs",
     "verify:ag-ui-version": "node scripts/verify-ag-ui-version.mjs",
     "verify:mcp-sharing": "node scripts/verify-mcp-sharing.mjs",
     "verify:mcp-sync": "node scripts/verify-mcp-sync.mjs",

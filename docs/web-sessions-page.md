@@ -14,7 +14,7 @@
 | 重命名与归档 | `PUT /api/v1/agents/{id}/sessions/{session_id}` | 提交 `expected_version`；409 展示错误并刷新列表。归档后禁止发送。 |
 | 删除 | `DELETE /api/v1/agents/{id}/sessions/{session_id}` | 确认后删除；运行中服务端拒绝并保留会话。 |
 | 消息与 Run 恢复 | `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}`、`GET /api/v1/agents/{agent_id}/sessions/{session_id}/runs` | 协议历史提供正文，messageDetails 提供文件与交付信息；页面刷新后找回仍在运行的 Run。 |
-| 文本提交与状态 | `POST /api/v1/agents/{agent_id}/ag-ui`、`GET /api/v1/runs/{run_id}`、`POST /api/v1/runs/{run_id}/cancel` | 每轮生成新消息 ID 与协议 runId，携带 `forwardedProps.expected_session_version` 仅提交新用户消息；发送前不请求完整历史。无法确认提交结果时保留原请求及身份供明确重试；版本冲突保留草稿、刷新状态，由用户重新发送。标准 POST 返回流供当前页面直接消费；业务 Run 详情用于绑定运行资源及连接异常时核实状态。 |
+| 文本提交与状态 | `POST /api/v1/agents/{agent_id}/ag-ui`、`GET /api/v1/runs/{run_id}`、`POST /api/v1/runs/{run_id}/cancel` | 每轮生成新消息 ID 与协议 runId，携带 `forwardedProps.expected_session_version` 仅提交新用户消息；发送前不请求完整历史。无法确认提交结果时保留原请求及身份供明确重试；版本冲突保留草稿、刷新状态，由用户重新发送。标准 POST 返回流供当前页面直接消费，Run 详情提供当前业务状态和诊断。 |
 | 运行中回答 | AG-UI POST SSE；恢复使用 `GET /api/v1/runs/{run_id}/ag-ui/snapshot` 与 `GET /api/v1/runs/{run_id}/stream?after=<wire_sequence>` | 首次发送不重复建立 GET 订阅；刷新或断线时冻结分页上界、追平快照、签发票据并续接观察，统一按协议线游标去重。详见 [AG-UI](ag-ui.md)。 |
 | 产物与附件下载 | `GET /api/v1/artifacts/{artifact_id}/download` | 从消息的 `attachments` / `artifacts` 获取 ID，逐次携带 Bearer；401 刷新后重试一次，失败回到登录。按服务端 `Content-Disposition` 文件名及原始 MIME/字节保存，HTML 仅下载；403/404 与网络失败显示提示，可重试。 |
 | 调用名称与状态 | AG-UI `ACTIVITY_SNAPSHOT` 和消息事件 | 实时与历史使用同一 reducer，区分 Skill 阶段及工具执行结果；不按每个工具事件重读 `/calls`，未知外部结果显示“结果未确认”。 |
@@ -60,6 +60,14 @@
 `RunActivity` 在助手正文上方展示按时间交错的公开思考、中间说明、工具及 Skill 活动。工具卡片保留名称、状态、耗时和受控失败原因，颜色之外同时提供文字或图标；名称按内容换行，每次调用按稳定关联 ID 独立展示。用户 Tool 使用调用时记录的显示名称；知识检索目标按当前授权过滤，旧工具名称不会因后续改名或删除而被改写。
 
 新提交直接消费 AG-UI POST 流，历史过程从 AG-UI 快照恢复；断线时先追平冻结上界的快照，再续接观察流，实时和历史使用同一 reducer。切换会话会取消旧观察请求。最终回答与文件单独呈现，没有最终助手消息的失败轮次保留过程及已公开的未完成正文；每次调用保留独立结果，不把整轮失败套用到所有调用，也不把无命中的成功检索标成失败。
+
+### 当前运行诊断
+
+会话状态行显示排队时间、等待模型、模型响应、工具执行、待审批、取消与执行租约到期。缺少阶段证据时显示「执行中，暂无法判断当前阶段」。用量以供应商已报告的 Token 为准，估算费用采用本轮的模型价格快照，缺少估算时明确标记。
+
+可见的活动 Run 默认每 5 秒刷新详情。观察到阶段变化或重连时合并请求。标签页隐藏时暂停轮询，再次可见时补查。切换、失权和终态停止轮询。按 Run ID、源 `event_seq` 和诊断 `observed_at` 合并快照，AG-UI 线序号用于流续接。查询失败时保留上次可用状态并提示重试，访问被拒绝时清空会话中的运行诊断并停止观察。
+
+管理员可从「管理 → 运行监控」查看队列、worker 心跳和最近 15 分钟的失败率、工具耗时与样本数。可见时默认每 10 秒刷新，也可手动刷新和导出 JSON。
 
 ## 工具审批
 

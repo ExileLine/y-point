@@ -49,7 +49,7 @@
 .session-file-info small, .session-file-unavailable { color: var(--yp-color-text-muted); }
 .session-file .session-file-download { flex: none; width: var(--yp-touch-target); height: var(--yp-touch-target); color: var(--yp-color-brand); }
 .session-file .session-file-download:disabled { color: var(--yp-color-text-muted); }
-.sessions-run-status { display: flex; align-items: center; gap: var(--yp-space-2); width: 100%; margin: auto 0 0; padding: var(--yp-space-3) 0; color: var(--yp-color-text-secondary); }
+.sessions-run-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yp-space-2); width: 100%; margin: auto 0 0; padding: var(--yp-space-3) 0; color: var(--yp-color-text-secondary); }
 .sessions-run-status .ant-tag { margin: 0; }
 .sessions-alert { margin-bottom: var(--yp-space-3); }
 .sessions-composer { padding: var(--yp-space-3) var(--yp-space-6); border-top: 1px solid var(--yp-color-border-subtle); }

@@ -18,6 +18,7 @@ from openai import APIConnectionError, APITimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
+from app.core.enums import RunEventType
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base
@@ -25,7 +26,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
 from app.services.model_connection_retry import invoke_model_with_connection_retry
-from app.services.run_manager import claim_run, create_run
+from app.services.run_manager import claim_run, create_run, replay_events
 
 
 @pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk"])
@@ -118,6 +119,14 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
             async with sessions() as db:
                 saved = await db.get(AgentRun, run.id)
                 assert saved.model_call_count == expected
+                events = [event for event in await replay_events(db, run.id, 1) if event.event_type.startswith("model_attempt_")]
+                assert [event.event_type for event in events] == [
+                    *([RunEventType.MODEL_ATTEMPT_STARTED, RunEventType.MODEL_ATTEMPT_FINISHED] if expected == 2 else []),
+                    RunEventType.MODEL_ATTEMPT_STARTED,
+                    RunEventType.MODEL_ATTEMPT_RESPONDING,
+                    RunEventType.MODEL_ATTEMPT_FINISHED,
+                ]
+                assert all(event.details["attempt_sequence"] == events[-3].sequence for event in events[-2:])
         finally:
             await engine.dispose()
 

@@ -68,6 +68,14 @@ def test_stream_ticket_scope_and_resource_authorization(tmp_path: Path, monkeypa
         async with environment(tmp_path) as (sessions, client, headers):
             run_id = await completed_run(sessions)
             base = f"/api/v1/runs/{run_id}"
+            detail = await client.get(base, headers=headers)
+            assert detail.status_code == 200 and detail.headers["cache-control"] == "no-store"
+            data = detail.json()["data"]
+            assert data["diagnostics"]["phase"] == "terminal"
+            assert data["diagnostics"]["observed_at"].endswith("+08:00")
+            assert "lease_token" not in data and "checkpoint_id" not in data
+            snapshot = await client.get(base + "/ag-ui/snapshot", headers=headers)
+            assert "diagnostics" not in snapshot.json()["data"]["run"]
             other = await client.post(
                 "/api/v1/auth/login",
                 json={

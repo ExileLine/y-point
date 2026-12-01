@@ -177,7 +177,15 @@ Agent 所有者调用 `POST /api/v1/agents/{agent_id}/shares` 并传 `{"user_id"
 | 追平事件 | `GET /api/v1/runs/{run_id}/ag-ui/snapshot?after=<wire_sequence>&limit=200` 返回 `run`、标准事件封套、`through`、`latest_sequence`、`next_after`、`has_more`。后续页携带同一 `through`，追平后订阅 `/stream?after=<next_after>`。 | 单页最多 500 条；`through` 固定源事件上界，游标是协议线序号，不能与内部源事件序号混用。其他 Run 的 `Last-Event-ID` 或超前游标返回 400。 |
 | 终态展示 | 收到 `completed`、`failed`、`cancelled`、`timed_out` 后停止加载；完成时读取公开协议历史与交付元数据，失败时展示 `failure_code`。未启用回答导出时可关闭 `EventSource`。 | 文本增量只是预览，失败时可能没有最终助手消息。模型调用生成工具时，文件与 `completed` 同事务发布，完成后的助手消息直接携带 `artifacts`；前端按其中 `artifact_id` 下载。若 `publish_answer_artifact=true`，worker 还会异步发布 `answer.txt`，可继续等待其 `y-point.resource` 后重读消息。文件删除后历史引用保留且 `available=false`，下载返回 404。 |
 
-会话页在提交后直接消费 AG-UI POST 流；只有刷新、断线或查看历史过程时读取快照并恢复观察，运行中显示分段公开思考、工具/Skill 活动和正文，断线后按协议线序号去重续接；仅在流连接异常或超时时轮询 Run 状态，避免状态查询先报告完成而中断增量预览。启用 Token/成本预算或明确要求交付文件的 Run 会暂缓公开文本，直到用量或产物验证通过，因此这些运行可能只先显示状态和工具进度，最终内容仍以公开协议历史为准。
+会话页在提交后直接消费 AG-UI POST 流，刷新、断线或查看历史过程时读取快照并按协议线序号续接。活动 Run 同时通过详情接口刷新诊断。收到终态后从公开历史同步最终正文及交付元数据。启用 Token/成本预算或明确要求交付文件的 Run 会暂缓公开文本，直到用量或产物验证通过。
+
+### 运行诊断与队列监控
+
+`GET /api/v1/runs/{run_id}` 为当前拥有 Run 且仍有 Agent 使用权的用户返回 `diagnostics`，响应带有 `Cache-Control: no-store`。阶段依据持久化状态、执行租约及其对应事件判断。模型请求、首份响应数据和尝试退出分别记录证据，首份数据可以先于可见正文。并行工具按各自的调用 ID 匹配，进入新执行阶段后重新取证。超过证据读取上限或无法确认时返回 `unknown`。排队耗时在首次领取或从排队直接终结后冻结。终态原因读取 `failure_code`。
+
+`GET /api/v1/runs/workers/status` 向管理员返回队列深度、最老等待、20 秒心跳有效性和过期租约数，并按事件时间汇总最近 15 分钟的半开窗口。失败率分母为完成、失败和超时运行，分子为失败和超时运行，按 Run ID 去重。平均工具耗时按首次结束事件纳入，需有同一 Run、同一调用的有效起点。两项均返回样本数，无样本的指标为空。运行监控可以导出这一时刻的 JSON，队列非空且无可用 worker 或最老等待达到 60 秒时显示告警。
+
+部署该功能时执行迁移 `070` 建立 Run 事件索引，再部署 API、worker 和 Web。历史 Run 会根据持久化证据显示已知阶段，模型尝试明细从新 worker 写入时开始生成。
 
 ### 附件与操作分支
 
