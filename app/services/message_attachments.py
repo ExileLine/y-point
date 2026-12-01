@@ -22,7 +22,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES, context_max_bytes, extract_context_text
-from app.services.artifact_store import artifact_read_max_bytes, MAX_IMAGE_BYTES, artifact_root
+from app.services.artifact_store import artifact_read_max_bytes, MAX_IMAGE_BYTES, artifact_root, can_access_result_source
 from app.services.artifact_sources import load_read_source_artifact_ids
 from app.services.private_blob_store import read_blob
 
@@ -294,7 +294,8 @@ async def load_message_artifacts(db: AsyncSession, owner_id: int, assistant_mess
                 "available": item.state == ArtifactState.READY
                 and item.is_deleted == 0
                 and item.status == 1
-                and (item.expires_at is None or item.expires_at > now),
+                and (item.expires_at is None or item.expires_at > now)
+                and (item.tool_result is None or await can_access_result_source(db, item.run_id, owner_id, item.tool_result)),
             },
         )
     return by_message

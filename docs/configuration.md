@@ -29,7 +29,9 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `MCP_RESPONSE_MAX_BYTES` | 1048576（1 MiB），1 KiB–16 MiB。 | MCP SDK 解码前的传输接收硬上限，Run 复用连接累计；未完整接收的外部写响应仍可能为结果未知。 |
 | `MCP_RESULT_MAX_BYTES` | 8388608（8 MiB），1 KiB–10 MiB。 | 解码后响应 JSON 留存预算，与传输预算独立；已确认成功但留存超限不会自动重做操作。不是解析器内存硬配额。 |
 | `MCP_RESULT_PREVIEW_BYTES` | 8192（8 KiB），1–32 KiB。 | 模型预览正文预算；有界元数据另计。结果分页每页最多此值四分之一的 Unicode 字符，避免中文/emoji 放大字节。 |
-| `MCP_RESULT_MAX_PER_RUN` | 20，1–100。 | 每 Run 累计大结果留存数量；仍计入 Artifact 用户容量/数量配额，删除不返还本轮名额。 |
+| `MCP_RESULT_MAX_PER_RUN` | 20，1–100。 | 每 Run 的 MCP 与脚本共用大结果留存数量，沿用原配置键。计入 Artifact 用户容量和数量配额，删除不返还本轮名额。 |
+| `SCRIPT_RESULT_MAX_BYTES` | 65536（64 KiB），1–256 KiB。 | 正式 Run 的脚本 JSON 序列化后留存上限，与 stdout/stderr 各自的 64 KiB 采集硬上限独立。 |
+| `SCRIPT_RESULT_PREVIEW_BYTES` | 8192（8 KiB），1–32 KiB。 | 正式 Run 的脚本模型可见预览正文预算，元数据另计。每个分页最多返回此值四分之一的 Unicode 字符。 |
 | `MCP_SESSION_IDLE_SECONDS` | 300 秒，5–3600。 | 同一 Run 的 MCP 会话空闲预算，不包含人工审批等待；恢复后继续使用原连接及剩余预算。 |
 | `MCP_SESSION_MAX_SECONDS` | 3600 秒，10–86400。 | 协议会话累计有效存活预算，不包含人工审批等待；等待中保留有健康拥有者的容器与目录，失主仍由资源核对回收。 |
 | `MCP_SESSION_MAX_PER_RUN` | 8，1–64。 | 每个 Run 同时保留的会话上限；按实际用户、Run、连接及配置/凭据版本隔离。 |

@@ -30,12 +30,13 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
 from app.services import mcp_tools
-from app.services.mcp_results import deliver_mcp_result, read_result_page, redact_result
+from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.provider_credentials import encrypt_credentials
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_manager import create_run, decide_approval, request_cancel
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext
+from app.services.tool_results import read_result_page, result_reader_tool
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
@@ -78,7 +79,7 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                 """只模拟存储故障，不替换远端成功响应。"""
                 raise OSError("private-storage-error")
 
-            monkeypatch.setattr("app.services.mcp_results.stage_generated_artifact", broken)
+            monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", broken)
         async with database(tmp_path / "results.db") as sessions:
             run = await running(sessions)
             context = ToolContext(sessions, run.id, 1, run.lease_token)
@@ -166,6 +167,10 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
             finally:
                 CURRENT_TOOL_CALL_ID.reset(marker)
 
+            async with sessions.begin() as db:
+                item = await db.get(Artifact, result["artifact_id"])
+                item.tool_result = {key: value for key, value in item.tool_result.items() if key != "tool_kind"}
+
             async def db_override():
                 """正式 API 使用隔离数据库。"""
                 async with sessions() as db:
@@ -205,8 +210,6 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
                     ).status_code == 409
                     async with sessions.begin() as db:
                         await request_cancel(db, run.id, 1)
-                    from app.services.mcp_results import result_reader_tool
-
                     with pytest.raises(ValueError):
                         await result_reader_tool(context).ainvoke(
                             {
@@ -292,7 +295,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 """远端已成功，随后结果文件暂存超过外层工具时限。"""
                 await asyncio.sleep(5)
 
-            monkeypatch.setattr("app.services.mcp_results.stage_generated_artifact", slow_storage)
+            monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", slow_storage)
         async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
             remote = (await mcp_tools.discover_mcp_tools(url))[0]
             async with sessions.begin() as db:

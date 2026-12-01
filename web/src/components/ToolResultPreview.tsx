@@ -22,8 +22,11 @@ export default function ToolResultPreview({ file }: { file: MessageArtifact }) {
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [file.artifact_id, file.available, file.sha256, offset, revision]);
-  return <div className="tool-result-preview" aria-label="MCP 结果分段预览">
-    <Alert type="info" showIcon message="单次远端响应的脱敏快照" description="预览为 JSON 文本片段，远端可能另有分页。只读取部分时不能作全量结论；下载包含本次响应范围内的完整脱敏内容。" />
+  const isScript = file.tool_result?.tool_kind === "script";
+  return <div className="tool-result-preview" aria-label={isScript ? "脚本结果分段预览" : "MCP 结果分段预览"}>
+    <Alert type="info" showIcon
+      message={isScript ? "本次脚本的 JSON 输出" : "单次远端响应的脱敏快照"}
+      description={isScript ? "可逐段查看 JSON 文本，或下载本次脚本的完整输出。" : "预览为 JSON 文本片段，远端可能另有分页。只读取部分时不能作全量结论。下载包含本次响应范围内的完整脱敏内容。"} />
     {loading ? <Spin aria-label="正在读取结果" /> : error ? <Alert type="error" message={error} action={<Button onClick={() => setRevision(value => value + 1)}>重试读取</Button>} /> : page && <>
       <p>字符 {page.offset}–{page.end_offset} / {page.total_characters} · {page.complete ? "已到文件结尾" : "后续仍有内容"}</p>
       <pre className="artifact-preview-text tool-result-fragment">{page.text_fragment}</pre>

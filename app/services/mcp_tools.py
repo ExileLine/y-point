@@ -408,7 +408,7 @@ async def invoke_mcp_tool(
                 raise MCPReadToolError(json.dumps(feedback, ensure_ascii=False))
             raise ValueError("MCP 工具执行失败")
         if len(result.encode()) > get_config().MCP_RESULT_PREVIEW_BYTES:
-            from app.services.mcp_results import bounded_preview
+            from app.services.tool_results import bounded_preview
 
             return json.dumps(
                 {

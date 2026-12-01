@@ -521,9 +521,9 @@ Agent 的 Tool 关联不再按 16 个封顶；远端发现数量限制、Skill/�
 
 显式输出额度采用 SDK 的窗口 5% 余量及实际输出额度；输出留空时，平台预留登记窗口四分之一，再扣 512 Token，不因此给供应商设置输出参数。已有最小输入校验和摘要触发阈值保持生效。图片在近似计数外另预留每张 2048 Token，这不是供应商实际计价。
 
-### MCP 大结果预览、保存与分段读取
+### 工具大结果预览、保存与分段读取
 
-MCP 结果分三层约束，脚本与原有小文本读取工具的 64 KiB 限制保持各自含义：
+MCP 结果使用以下三层预算。
 
 | 层次 | 默认预算 | 超限处理 |
 | --- | --- | --- |
@@ -535,9 +535,13 @@ MCP 结果分三层约束，脚本与原有小文本读取工具的 64 KiB 限�
 
 快照保存的是**本次远端响应范围内的完整脱敏 JSON**，不是未过滤的原始报文，也不保证包含整个远端数据集。过滤实际连接凭据、敏感 Header 值及常见认证字段；不为 `isError=true` 原始错误创建产物。嵌入 JSON 文本同样过滤，保留独立远端分页字段如 `nextCursor`/`nextPageToken`；脱敏不能代替服务提供者对业务敏感信息的最小化返回。来源中 `scope=single_response_redacted`、`received_complete=true`、`remote_dataset_complete=null`，不以一页结果推断全量。预览省略值、数组或深层字段时不得据此统计全量数据。
 
-结果复用现有私有 Artifact 存储（本地或私有 S3），仅所有者可读取/下载；共享 Agent、连接或 Tool 不转授结果文件。每 Run 默认最多留存 20 次大结果，累计计算，不因删除旧结果重置；仍计入用户文件数量与容量配额，期限使用 `ARTIFACT_RETENTION_DAYS`，到期沿用产物清理。成功响应生成的结果立即为私有 `ready` 状态并发出产物事件，即使随后模型回答失败，用户仍可核实；它不计作模型按用户要求生成的报告。并发发布使用行锁和 Run 版本竞争，不能突破单 Run 名额。
+正式 Run 中的 Python/Bash 用户工具也使用这一结果引用协议。脚本 stdout 和 stderr 分别有 64 KiB 流式采集硬上限，超出时工具调用按 `response_limit` 失败。退出成功且 stdout 可解析为单个 JSON 值时，默认 8 KiB 以内直接传给模型。更大的 JSON 输出以有界预览和快照交付，留存前另按 `SCRIPT_RESULT_MAX_BYTES`（默认 64 KiB）校验序列化字节数。留存超限、配额不足或存储失败时，调用仍记为成功，模型收到 `delivery=unavailable`。工具管理页试运行仍返回原有 JSON。
 
-模型工具 `read_tool_result(artifact_id, expected_sha256, offset=0)` 只读取当前 Run 的已保存结果，不调用远端。用户界面通过以下接口逐段预览：
+脚本快照保存本次完整 JSON 值，来源为 `tool_kind=script`、`scope=single_script_output`，`received_bytes` 为序列化后的字节数。脚本输出未经 MCP 脱敏规则处理，脚本作者应控制 stdout 内容。新的 MCP 快照标记 `tool_kind=mcp`，历史无类型字段的快照沿用 MCP 读取和展示。两类引用均提供文件名、`application/json` 媒体类型、SHA-256、字节数和过期时间，下载沿用私有 Artifact 接口。
+
+结果复用私有 Artifact 存储（本地或私有 S3）。只有 Run 所有者可以读取或下载。脚本快照还复核当前 Agent 授权和跨所有者脚本的公开状态。每 Run 的 MCP 和脚本共用默认 20 次留存名额，按累计发布数量计算。文件计入用户容量和数量配额，按 `ARTIFACT_RETENTION_DAYS` 到期清理。确认成功后即可私有发布并发出产物事件，即使后续回答失败，所有者仍可在有效授权和保留期内核实。并发发布用行锁和 Run 版本保护名额。
+
+模型工具 `read_tool_result(artifact_id, expected_sha256, offset=0)` 只读取当前 Run 的已保存结果。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
 
 ```text
 GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=0

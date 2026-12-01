@@ -26,7 +26,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunEventType, RunState
+from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunEventType, RunState, ToolKind, Visibility
 from app.core.config import BASE_DIR, get_config
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
@@ -36,6 +36,8 @@ from app.models.artifact import Artifact
 from app.models.artifact_source import ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run_artifact_read import RunArtifactRead
+from app.models.tool import UserTool
+from app.services.agent_access import can_access_run_agent
 from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
 from app.services.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
 
@@ -437,6 +439,22 @@ async def stage_generated_text_artifact(
     return await stage_generated_artifact(sessions, run_id, owner_id, lease_token, filename, content.encode("utf-8"), root)
 
 
+async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_id: int, source: dict) -> bool:
+    """对脚本快照重验共享 Agent 和跨所有者脚本的当前可见性。"""
+    if source.get("tool_kind") != ToolKind.SCRIPT:
+        return True
+    run = await db.get(AgentRun, run_id) if run_id is not None else None
+    if run is None or run.owner_id != owner_id or not await can_access_run_agent(db, run.agent_id, owner_id):
+        return False
+    tool_id = source.get("tool_id")
+    if type(tool_id) is not int:
+        return False
+    script = await db.get(UserTool, tool_id, populate_existing=True)
+    return script is not None and (
+        script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
+    )
+
+
 async def stage_generated_artifact(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -449,7 +467,7 @@ async def stage_generated_artifact(
     template_source: dict | None = None,
     tool_result: dict | None = None,
 ) -> Artifact:
-    """幂等暂存生成文件；有成功响应证据的 MCP 结果立即私有发布，不依赖最终回答成功。"""
+    """幂等暂存生成文件，并即时私有发布已确认成功的工具结果。"""
     suffix = Path(filename).suffix.lower()
     if suffix not in MEDIA_TYPES | GENERATED_TEXT_MEDIA_TYPES or len(filename) > 120:
         raise ArtifactValidationError("生成文件格式不支持或文件名超过 120 字符")
@@ -462,7 +480,18 @@ async def stage_generated_artifact(
     async def existing_artifact() -> Artifact | None:
         """按运行和发布键读取已有产物以判断幂等复用。"""
         async with sessions() as db:
-            return await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
+            item = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
+            if item is not None and tool_result is not None:
+                if (
+                    item.owner_id != owner_id
+                    or item.status != 1
+                    or item.is_deleted != 0
+                    or item.expires_at is not None
+                    and item.expires_at <= shanghai_now(naive=True)
+                    or not await can_access_result_source(db, run_id, owner_id, tool_result)
+                ):
+                    raise ArtifactValidationError("结果引用已失效")
+            return item
 
     target_state = ArtifactState.READY if tool_result is not None else ArtifactState.PENDING
     existing = await existing_artifact()
@@ -514,6 +543,8 @@ async def stage_generated_artifact(
             if tool_result is None and count >= MAX_FILES:
                 raise ArtifactValidationError("单轮生成文件超过数量限制")
             if tool_result is not None:
+                if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
+                    raise ArtifactValidationError("结果来源授权已失效")
                 count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
                 if count >= get_config().MCP_RESULT_MAX_PER_RUN or get_config().ARTIFACT_RETENTION_DAYS < 1:
                     raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")

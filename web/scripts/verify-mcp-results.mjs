@@ -13,6 +13,7 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 const sha = 'a'.repeat(64);
 const source = { tool_name: 'orders', call_id: 'one-call', scope: 'single_response_redacted', received_complete: true, remote_dataset_complete: null, redacted: true };
 const file = { artifact_id: 'result-a', filename: 'mcp-result-a.json', byte_size: 10000, sha256: sha, available: true, tool_result: source };
+const scriptSource = { ...source, tool_kind: 'script', tool_id: 4, tool_name: 'summarize', scope: 'single_script_output', redacted: false };
 const budget = { tool_loading: { mode: 'dynamic', available_mcp_tools: 17, loaded_mcp_tools: 2 }, estimator: 'approximate_cjk_v2', estimated_input_tokens: 9000, serialized_input_bytes: 35000, context_window: 8192,
   output_reserve_tokens: 2048, input_limit_tokens: 5600, fits: false, components: { tools: { bytes: 20000, tokens: 6000 }, attachments: { bytes: 10000, tokens: 2000 } },
   notice: '保守近似估算，不能用于计费', suggestions: ['减少本轮关联工具或缩小工具 Schema', '降低输出预留或选择更大窗口模型'] };
@@ -39,15 +40,16 @@ try {
       const url = new URL(route.request().url());
       requests.push(url.pathname + url.search);
       const send = (data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ code: status, message: status === 200 ? 'ok' : data, data: status === 200 ? data : null }) });
-      if (url.pathname === '/api/v1/artifacts') return send([{ ...file, id: 'result-b', filename: 'failed-run-result.json' }]);
+      if (url.pathname === '/api/v1/artifacts') return send([{ ...file, id: 'result-b', filename: 'failed-run-result.json', tool_result: scriptSource }]);
       if (url.pathname.endsWith('/result-page')) {
         assert.equal(url.searchParams.get('expected_sha256'), sha);
         if (expired) return send('结果已过期', 404);
         const offset = Number(url.searchParams.get('offset'));
         if (offset > 0 && failNext) { failNext = false; return send('结果读取中断', 409); }
-        return send({ artifact_id: 'result-a', sha256: sha, offset, end_offset: offset ? 100 : 50, next_offset: offset ? null : 50,
+        const isScript = url.pathname.includes('/result-b/');
+        return send({ artifact_id: isScript ? 'result-b' : 'result-a', sha256: sha, offset, end_offset: offset ? 100 : 50, next_offset: offset ? null : 50,
           total_characters: 100, saved_bytes: 10000, text_fragment: offset ? '下一段已读取' : '{"text":"<script>window.resultInjected=true</script>"}',
-          fragment_format: 'json_text_fragment', complete: !!offset, source, notice: '单次响应快照' });
+          fragment_format: 'json_text_fragment', complete: !!offset, source: isScript ? scriptSource : source, notice: '结果快照' });
       }
       if (url.pathname.endsWith('/download')) {
         if (failDownload) return send('结果已过期', 404);
@@ -57,6 +59,7 @@ try {
     });
     await page.goto(`${base}/${directory.split('/').pop()}/index.html`);
     await page.getByText('MCP 返回结果 · 单次响应快照', { exact: false }).first().waitFor();
+    await page.getByText('脚本输出 · JSON 快照', { exact: false }).waitFor();
     await page.getByText('failed-run-result.json', { exact: true }).waitFor();
     await page.locator('summary').filter({ hasText: '上下文估算' }).click();
     await page.getByText('工具 Schema', { exact: true }).waitFor();
@@ -84,8 +87,18 @@ try {
     await page.getByRole('button', { name: '继续读取', exact: true }).click();
     await page.getByText('结果已过期', { exact: true }).waitFor();
     assert.ok(requests.filter(value => value.includes('/result-page')).length >= 5);
+    await page.getByRole('dialog').locator('button.ant-drawer-close').click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    expired = false;
+    await page.getByRole('button', { name: '预览 failed-run-result.json', exact: true }).click();
+    await page.getByLabel('脚本结果分段预览').waitFor();
+    await page.getByText('本次脚本的 JSON 输出', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '继续读取', exact: true }).click();
+    await page.getByText('已到文件结尾', { exact: false }).waitFor();
+    const [scriptDownload] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '下载原件', exact: true }).click()]);
+    assert.ok(scriptDownload.suggestedFilename().endsWith('.json'));
     assert.deepEqual(errors, []);
-    console.log(`${width}: context breakdown, result label, stable hash paging, interruption/retry, EOF, safe text rendering, private download and expiry passed`);
+    console.log(`${width}: legacy MCP and script labels, stable hash paging, interruption/retry, EOF, safe text rendering, private download and expiry passed`);
     await page.close();
   }
 } finally { await browser.close(); await rm(directory, { recursive: true, force: true }); }

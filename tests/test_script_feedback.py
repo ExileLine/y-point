@@ -15,7 +15,19 @@ from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunEventType, RunState, ScriptLanguage, ToolEffect, ToolInvocationState, ToolKind, UserRole, Visibility
+from app.core.config import get_config
+from app.core.enums import (
+    RunCallFailure,
+    RunEventType,
+    RunState,
+    ScriptLanguage,
+    ToolEffect,
+    ToolFeedbackFailure,
+    ToolInvocationState,
+    ToolKind,
+    UserRole,
+    Visibility,
+)
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run_event import AgentRunEvent
@@ -25,6 +37,7 @@ from app.services import worker_tools
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run
 from app.services.script_sandbox import run_script
+from app.services.tool_environments import _docker_output
 from app.services.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys
@@ -63,6 +76,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'feedback.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
+            image = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"]
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
@@ -90,6 +104,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                         verified=True,
                         script_language=ScriptLanguage.PYTHON,
                         source_code=SOURCE,
+                        environment_image=image,
                         input_schema={
                             "type": "object",
                             "properties": {
@@ -165,9 +180,9 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
             async with sessions() as db:
                 invocations = list(await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id).order_by(ToolInvocation.id)))
                 expected = (
-                    [(ToolInvocationState.FAILED, "script_input_rejected"), (ToolInvocationState.COMPLETED, None)]
+                    [(ToolInvocationState.FAILED, ToolFeedbackFailure.SCRIPT_INPUT_REJECTED), (ToolInvocationState.COMPLETED, None)]
                     if effect == ToolEffect.READ
-                    else [(ToolInvocationState.UNKNOWN, "execution_error")]
+                    else [(ToolInvocationState.UNKNOWN, RunCallFailure.RESULT_UNKNOWN)]
                 )
                 assert [(item.state, item.failure_code) for item in invocations] == expected
                 events = list(await db.scalars(select(AgentRunEvent.event_type).where(AgentRunEvent.run_id == run.id)))
@@ -176,7 +191,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                 failed_event = await db.scalar(
                     select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.event_type == RunEventType.TOOL_FAILED),
                 )
-                assert failed_event.failure_code == ("script_input_rejected" if effect == ToolEffect.READ else "external_result_unknown")
+                assert failed_event.failure_code == (ToolFeedbackFailure.SCRIPT_INPUT_REJECTED if effect == ToolEffect.READ else RunCallFailure.RESULT_UNKNOWN)
         finally:
             await engine.dispose()
 

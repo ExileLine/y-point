@@ -659,10 +659,17 @@ class SkillFileKind(StrEnum):
 
 
 class ToolResultDelivery(StrEnum):
-    """成功业务响应的交付状态，不替代远端操作状态。"""
+    """已确认成功的工具结果交付状态。"""
 
     STORED = "stored"
     UNAVAILABLE = "unavailable"
+
+
+class ToolResultScope(StrEnum):
+    """已保存结果覆盖的输出范围。"""
+
+    MCP_RESPONSE_REDACTED = "single_response_redacted"
+    SCRIPT_OUTPUT = "single_script_output"
 
 
 class ContextBudgetScope(StrEnum):

@@ -6,26 +6,31 @@
 """验证用户 Tool 的权限、版本快照及不依赖 Skill 的对话调用。"""
 
 import asyncio
+import hashlib
 import json
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 import socket
 
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
+from app.core.enums import RunCallFailure
 from app.core.password import hash_password
 from app.core.middleware import _mask_fields
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
-from app.models.base import Base
+from app.models.agent_share import AgentShare
+from app.models.artifact import Artifact
+from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
@@ -50,6 +55,20 @@ from app.services.worker_tools import make_worker_tool_resolver
 
 class ToolModel(FakeMessagesListChatModel):
     """允许真实 DeepAgents 图绑定脚本 Tool 的假模型。"""
+
+    tool_messages: list[ToolMessage] = []
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        """记录实际提供给模型的工具内容。"""
+        self.tool_messages.extend(message for message in messages if isinstance(message, ToolMessage))
+        response = self.responses[self.i]
+        if isinstance(response, AIMessage) and response.tool_calls and response.tool_calls[0]["id"] == "read-script-result":
+            result = json.loads(next(message.content for message in self.tool_messages if message.tool_call_id == "call-double"))
+            response.tool_calls[0]["args"] = {
+                "artifact_id": result.get("artifact_id", "missing"),
+                "expected_sha256": result.get("sha256", "0" * 64),
+            }
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """使用预先设置的调用序列。"""
@@ -554,12 +573,26 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("use_skill,short_name", [(False, False), (False, True), (True, True)])
-def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_name: bool) -> None:
+@pytest.mark.parametrize(
+    "use_skill,short_name,result_case",
+    [(False, False, "small"), (False, True, "small"), (True, True, "small"), (False, False, "stored"), (False, False, "retention"), (False, False, "capture")],
+)
+def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_skill: bool, short_name: bool, result_case: str) -> None:
     """Agent 只关联 Tool 时，模型可在真实沙箱中调用并留下脱敏记录。"""
 
     async def exercise() -> None:
         """运行真实图、Docker 沙箱和隔离数据库。"""
+        monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
+        if result_case == "retention":
+            monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
+        elif result_case == "capture":
+            monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 128 * 1024)
+        repeats = 10000 if result_case == "capture" else 5000
+        expected = {
+            "result": "中文😀" * repeats if result_case != "small" else 42,
+        }
+        expression = f"'中文😀' * {repeats}" if result_case != "small" else "a['value'] * 2"
+        shared = result_case == "stored"
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tool-run.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -571,7 +604,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                         Admin(id=1, username="tool-owner", password="unused", role="user", status=1, is_deleted=0),
                         AgentConfig(
                             id=3,
-                            owner_id=1,
+                            owner_id=2 if shared else 1,
                             name="Tool Agent",
                             default_model_id=1,
                             enabled=True,
@@ -581,11 +614,11 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                         ),
                         UserTool(
                             id=4,
-                            owner_id=1,
+                            owner_id=2 if shared else 1,
                             name="double_value",
                             description="将整数乘二",
                             kind="script",
-                            visibility="private",
+                            visibility="public" if shared else "private",
                             enabled=True,
                             current_version=1,
                             status=1,
@@ -600,7 +633,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                             requires_approval=False,
                             verified=True,
                             script_language="python",
-                            source_code="import json, sys\na = json.load(sys.stdin)\nprint(json.dumps({'result': a['value'] * 2}))\n",
+                            source_code=f"import json, sys\na = json.load(sys.stdin)\nprint(json.dumps({{'result': {expression}}}, ensure_ascii=False))\n",
                             environment_image=json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"],
                             share_credentials=False,
                             status=1,
@@ -609,6 +642,9 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                         AgentTool(agent_id=3, tool_id=4, tool_version=1, status=1, is_deleted=0),
                     ],
                 )
+                if shared:
+                    db.add(Admin(id=2, username="share-owner", password="unused", role="user", status=1, is_deleted=0))
+                    db.add(AgentShare(agent_id=3, user_id=1, status=1, is_deleted=0))
                 if use_skill:
                     files = {
                         "SKILL.md": "---\nname: double-number\ndescription: 将整数翻倍\n---\n调用 double_value.py 获取结果。",
@@ -668,6 +704,22 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                             },
                         ],
                     ),
+                    *(
+                        [
+                            AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {
+                                        "name": "read_tool_result",
+                                        "args": {},
+                                        "id": "read-script-result",
+                                    },
+                                ],
+                            ),
+                        ]
+                        if result_case == "stored"
+                        else []
+                    ),
                     AIMessage(content="42"),
                 ],
             )
@@ -680,17 +732,112 @@ def test_script_tool_runs_without_skill(tmp_path: Path, use_skill: bool, short_n
                 lease_seconds=10,
                 poll_seconds=1,
             )
-            assert result.state == "completed", result.failure_code
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
                 assert len(invocations) == 1
-                assert invocations[0].state == "completed"
-                assert len(invocations[0].arguments_hash) == 64
+                items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.tool_result.is_not(None)))).all()
                 assert (await db.scalars(select(RunTool).where(RunTool.run_id == run.id))).one().tool_version == 1
+            if result_case == "capture":
+                assert result.state == "failed"
+                assert invocations[0].state == "failed" and invocations[0].failure_code == RunCallFailure.RESPONSE_LIMIT
+                assert not items
+                return
+            assert result.state == "completed", result.failure_code
+            assert invocations[0].state == "completed" and len(invocations[0].arguments_hash) == 64
+            delivery = json.loads(next(message.content for message in model.tool_messages if message.tool_call_id == "call-double"))
+            if result_case == "small":
+                assert delivery == expected and not items
+                return
+            assert delivery["operation_succeeded"] is True and delivery["preview_complete"] is False
+            assert len(json.dumps(delivery, ensure_ascii=False).encode()) < 8192
+            assert delivery["source"]["tool_kind"] == "script"
+            if result_case == "retention":
+                assert delivery["delivery"] == "unavailable" and not items and "artifact_id" not in delivery
+                return
+            assert delivery["delivery"] == "stored"
+            assert delivery["read_tool"] == "read_tool_result"
+            (item,) = items
+            assert item.id == delivery["artifact_id"] and item.sha256 == delivery["sha256"]
+            assert delivery["media_type"] == "application/json" and delivery["filename"] == item.filename
+            first_page = json.loads(next(message.content for message in model.tool_messages if message.tool_call_id == "read-script-result"))
+            assert first_page["artifact_id"] == item.id
+            assert first_page["sha256"] == item.sha256 and first_page["next_offset"] > 0
+            await _verify_script_result_api(sessions, item, expected)
         finally:
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+async def _verify_script_result_api(sessions, item: Artifact, expected: dict) -> None:
+    """核对分页完整性、下载、跨用户隔离、过期和共享撤权。"""
+    from app.core.security import get_current_admin
+
+    async def db_override():
+        """隔离结果 API 的数据库。"""
+        async with sessions() as db:
+            yield db
+
+    actor = Admin(id=1, username="tool-owner")
+    app.dependency_overrides[get_db_session] = db_override
+    app.dependency_overrides[get_current_admin] = lambda: actor
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            url = f"/api/v1/artifacts/{item.id}"
+            offset = 0
+            fragments = []
+            while True:
+                response = await client.get(
+                    f"{url}/result-page",
+                    params={
+                        "expected_sha256": item.sha256,
+                        "offset": offset,
+                    },
+                )
+                assert response.status_code == 200
+                assert "storage_key" not in response.text
+                page = response.json()["data"]
+                assert page["offset"] == offset
+                fragments.append(page["text_fragment"])
+                if page["next_offset"] is None:
+                    assert page["complete"] and page["end_offset"] == page["total_characters"]
+                    break
+                assert page["next_offset"] > offset
+                offset = page["next_offset"]
+            assert len(fragments) > 1
+            reconstructed = "".join(fragments)
+            assert json.loads(reconstructed) == expected
+            download = await client.get(f"{url}/download")
+            assert download.status_code == 200 and download.headers["content-type"] == "application/json"
+            assert item.filename in download.headers["content-disposition"]
+            assert download.content == reconstructed.encode()
+            assert hashlib.sha256(download.content).hexdigest() == item.sha256
+            params = {
+                "expected_sha256": item.sha256,
+            }
+            actor.id = 2
+            assert (await client.get(f"{url}/result-page", params=params)).status_code == 404
+            assert (await client.get(f"{url}/download")).status_code == 404
+            actor.id = 1
+            assert (await client.get(f"{url}/result-page", params={**params, "expected_sha256": "0" * 64})).status_code == 409
+            async with sessions.begin() as db:
+                (await db.get(Artifact, item.id)).expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
+            assert (await client.get(f"{url}/result-page", params=params)).status_code == 404
+            assert (await client.get(f"{url}/download")).status_code == 404
+            async with sessions.begin() as db:
+                (await db.get(Artifact, item.id)).expires_at = item.expires_at
+                (await db.get(UserTool, 4)).visibility = "private"
+            assert (await client.get(f"{url}/result-page", params=params)).status_code == 404
+            assert (await client.get(f"{url}/download")).status_code == 404
+            async with sessions.begin() as db:
+                (await db.get(UserTool, 4)).visibility = "public"
+                share = await db.scalar(select(AgentShare).where(AgentShare.agent_id == 3, AgentShare.user_id == 1))
+                await db.delete(share)
+            assert (await client.get(f"{url}/result-page", params=params)).status_code == 404
+            assert (await client.get(f"{url}/download")).status_code == 404
+    finally:
+        app.dependency_overrides.pop(get_db_session, None)
+        app.dependency_overrides.pop(get_current_admin, None)
 
 
 def test_tool_aliases_reject_ambiguity_and_reserved_names() -> None:

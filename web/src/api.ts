@@ -725,7 +725,16 @@ export type ContextBudget = {
   context_window: number | null; output_reserve_tokens: number | null; input_limit_tokens: number | null;
   fits: boolean | null; components: Record<string, { bytes: number; tokens: number }>; notice: string; suggestions: string[];
 };
-export type ToolResultSource = { tool_name: string; call_id: string; scope: string; received_complete: boolean; remote_dataset_complete: boolean | null; redacted: boolean };
+export type ToolResultSource = {
+  tool_kind?: "mcp" | "script";
+  tool_id?: number;
+  tool_name: string;
+  call_id: string;
+  scope: string;
+  received_complete: boolean;
+  remote_dataset_complete: boolean | null;
+  redacted: boolean;
+};
 export type ToolResultPage = { artifact_id: string; sha256: string; offset: number; end_offset: number; next_offset: number | null;
   total_characters: number; saved_bytes: number; text_fragment: string; fragment_format: string; complete: boolean; notice: string; source: ToolResultSource };
 export const getToolResultPage = (id: string, sha256: string, offset = 0, signal?: AbortSignal): Promise<ToolResultPage> =>

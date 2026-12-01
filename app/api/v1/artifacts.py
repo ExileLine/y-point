@@ -35,6 +35,7 @@ from app.services.artifact_store import (
     upload_max_bytes,
     ArtifactValidationError,
     artifact_root,
+    can_access_result_source,
     enforce_owner_quota,
     save_upload,
     storage_path,
@@ -43,11 +44,12 @@ from app.services.artifact_sources import load_read_source_artifact_ids
 from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
 from app.services.message_attachments import load_run_context_artifact_ids
 from app.services.private_blob_store import delete_blob, read_blob, using_s3
+from app.services.tool_results import read_result_page
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
 
-async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int) -> Artifact:
+async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, check_result_source: bool = True) -> Artifact:
     """将不存在、过期和跨用户文件统一隐藏为 404。"""
     artifact = await db.get(Artifact, artifact_id)
     if (
@@ -58,6 +60,9 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int) -> 
         or artifact.is_deleted != 0
         or artifact.expires_at is not None
         and artifact.expires_at <= shanghai_now(naive=True)
+        or check_result_source
+        and artifact.tool_result is not None
+        and not await can_access_result_source(db, artifact.run_id, owner_id, artifact.tool_result)
     ):
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     return artifact
@@ -175,6 +180,7 @@ async def list_run_artifacts(run_id: str, actor: Admin = Depends(get_current_adm
         .order_by(Artifact.create_time, Artifact.id)
     )
     items = (await db.scalars(statement)).all()
+    items = [item for item in items if item.tool_result is None or await can_access_result_source(db, item.run_id, actor.id, item.tool_result)]
     context_ids = (await load_run_context_artifact_ids(db, actor.id, [run_id])).get(run_id, [])
     read_sources = await load_read_source_artifact_ids(db, actor.id, [item.id for item in items])
     return api_response(
@@ -226,6 +232,7 @@ async def download_artifact(artifact_id: str, actor: Admin = Depends(get_current
             headers={
                 "Content-Disposition": f"attachment; filename*=utf-8''{quote(item.filename)}",
                 "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
             },
         )
     path = storage_path(artifact_root(), item.storage_key)
@@ -237,6 +244,7 @@ async def download_artifact(artifact_id: str, actor: Admin = Depends(get_current
         filename=item.filename,
         headers={
             "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -244,7 +252,7 @@ async def download_artifact(artifact_id: str, actor: Admin = Depends(get_current
 @router.delete("/{artifact_id}", summary="删除私有文件")
 async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """先撤销访问，再尽力移除私有文件正文。"""
-    item = await _owned_artifact(db, artifact_id, actor.id)
+    item = await _owned_artifact(db, artifact_id, actor.id, check_result_source=False)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 模板是不可变版本资源，不能单独删除")
     knowledge_version = await db.scalar(select(KnowledgeDocumentVersion.id).where(KnowledgeDocumentVersion.artifact_id == artifact_id).limit(1))
@@ -264,7 +272,7 @@ async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_a
     )
 
 
-@router.get("/{artifact_id}/result-page", summary="分段读取私有 MCP 结果快照")
+@router.get("/{artifact_id}/result-page", summary="分段读取私有工具结果快照")
 async def read_tool_result_page(
     artifact_id: str,
     offset: int = Query(default=0, ge=0, description="已保存 JSON 的 Unicode 字符偏移", examples=[0]),
@@ -273,11 +281,11 @@ async def read_tool_result_page(
     db: AsyncSession = Depends(get_db_session),
 ):
     """每页重验所有者、保留期限及摘要，不访问远端也不公开存储键。"""
-    from app.services.mcp_results import read_result_page
-
     await _owned_artifact(db, artifact_id, actor.id)
     try:
         page = await read_result_page(db, artifact_id, actor.id, offset=offset, expected_sha256=expected_sha256)
     except ValueError:
         raise CustomException(status_code=409, custom_code=10003, detail="结果不可读取、摘要不符或偏移无效") from None
-    return api_response(data=page, is_pop=False)
+    response = api_response(data=page, is_pop=False)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
