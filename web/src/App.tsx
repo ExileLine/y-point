@@ -3,6 +3,7 @@ import { Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Grid, Layout, Men
 import type { MenuProps } from "antd";
 import {
   Activity,
+  NotebookPen,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -28,6 +29,7 @@ const SkillWorkspace = lazy(() => import("./SkillWorkspace"));
 const Tools = lazy(() => import("./Tools"));
 const Knowledge = lazy(() => import("./Knowledge"));
 const RunMonitor = lazy(() => import("./RunMonitor"));
+const Memories = lazy(() => import("./Memories"));
 
 const { Header, Sider, Content } = Layout;
 const { useBreakpoint } = Grid;
@@ -57,6 +59,7 @@ const menuItems: MenuProps["items"] = [
     type: "group",
     label: "账户",
     children: [
+      { key: "memories", icon: <NotebookPen size={18} />, label: "个人记忆" },
       { key: "settings", icon: <Settings2 size={18} />, label: "个人设置", disabled: true },
     ],
   },
@@ -68,7 +71,7 @@ function readToken(name: string): string {
 
 function pageKey(pathname: string) {
   const [, section] = pathname.split("/");
-  return ["models", "run-monitor", "skills", "tools", "knowledge-bases"].includes(section) ? section : "agents";
+  return ["models", "run-monitor", "skills", "tools", "knowledge-bases", "memories"].includes(section) ? section : "agents";
 }
 
 function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAdmin: boolean; onSelect: () => void }) {
@@ -92,7 +95,9 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const screens = useBreakpoint();
   const location = useLocation();
   const section = pageKey(location.pathname);
-  const pageTitles: Record<string, string> = { models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库" };
+  const pageTitles: Record<string, string> = {
+    models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库", memories: "个人记忆",
+  };
   const currentPage = pageTitles[section] || "Agent";
   const isSessionPage = /^\/agents\/[^/]+\/sessions(?:\/[^/]+)?\/?$/.test(location.pathname);
   const isMobile = !screens.md;
@@ -120,7 +125,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
             />
           </Tooltip>
           {isMobile && <img className="header-wordmark" src="/brand-wordmark.png" alt="Y-Point" />}
-          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: ["models", "run-monitor"].includes(section) ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
+          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: section === "memories" ? "账户" : ["models", "run-monitor"].includes(section) ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
           <Dropdown menu={{ items: [{ key: "logout", label: "退出登录" }], onClick: onSignOut }} placement="bottomRight">
             <Button className="account-button" type="text" icon={<img className="account-brand-icon" src="/brand-icon.png" alt="" />} aria-label={`账户：${displayName}`}>
               <span className="account-name">{displayName}</span><ChevronDown className="account-chevron" size={14} aria-hidden />
@@ -140,6 +145,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
               <Route path="/skills" element={<Skills userId={user.id} />} />
               <Route path="/skills/:skillId" element={<SkillWorkspace />} />
               <Route path="/tools" element={<Tools userId={user.id} />} />
+              <Route path="/memories" element={<Memories key={user.id} />} />
               <Route path="*" element={<Navigate to="/agents" replace />} />
             </Routes>
           </Suspense>

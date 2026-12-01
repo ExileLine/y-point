@@ -1,0 +1,7 @@
+simulation: it06
+routing: path
+context: it06.context.yaml
+mocks:
+  - name: it06-model
+    routeKey: model
+    path: postman/mocks/it06-model

@@ -23,7 +23,7 @@ from app.services.run_executor import ModelResolver, ToolResolver, execute_text_
 from app.services.run_manager import RunConflictError
 
 
-async def resolve_stored_model(db: AsyncSession, run: AgentRun) -> BaseChatModel:
+async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
     """在领取事务中校验用户、模型与供应商状态并构造聊天模型。"""
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
@@ -36,11 +36,14 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun) -> BaseChatModel
     provider = await db.get(ProviderConnection, model.provider_id)
     if provider is None or provider.status != 1 or provider.is_deleted != 0:
         raise RunConflictError("供应商连接不可用")
+    max_output_tokens = run.agent_max_output_tokens
+    if output_cap is not None:
+        max_output_tokens = min(max_output_tokens or output_cap, output_cap)
     return build_chat_model(
         model,
         provider,
         temperature=run.agent_temperature,
-        max_output_tokens=run.agent_max_output_tokens,
+        max_output_tokens=max_output_tokens,
         thinking_mode=run.agent_thinking_mode,
     )
 

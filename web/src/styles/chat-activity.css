@@ -60,7 +60,7 @@
 .run-activity-timeline .run-calls { margin: 0; }
 .run-activity-timeline .run-calls-heading { display: none; }
 .run-activity-source, .run-activity-summary, .run-activity-empty { font-size: 12px; }
-.run-activity-summary { margin: 4px 0 6px; }
+.run-activity-summary { margin: 4px 0 6px; overflow-wrap: anywhere; }
 .run-activity-text > summary { cursor: pointer; padding: 10px 0; min-height: 44px; font-size: 13px; }
 .run-activity-empty { display: flex; align-items: center; gap: 8px; }
 @media (max-width: 575px) {

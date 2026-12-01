@@ -39,6 +39,9 @@ export function agUiFrames(run, rows = [], { calls = [], reasoning = '', answer 
   for (const row of rows) {
     if (row.event_type === 'reasoning_delta') thought(row.content);
     else if (row.event_type === 'text_delta') text(row.content);
+    else if (row.event_type === 'memory_auto_injected') emit({
+      type: 'ACTIVITY_SNAPSHOT', messageId: `${run.id}:automatic-memory`, activityType: 'y-point.memory', content: { version: 1, mode: 'automatic' },
+    });
     else if (row.event_type.startsWith('tool_')) {
       close();
       const known = calls.find(call => call.call_id === row.tool_call_id);

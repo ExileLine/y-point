@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Tooltip } from "antd";
-import { BookOpen, CheckCircle2, CircleDashed, CircleHelp, Puzzle, PlugZap, Wrench, XCircle } from "lucide-react";
+import { BookOpen, CheckCircle2, CircleDashed, CircleHelp, NotebookPen, Puzzle, PlugZap, Wrench, XCircle } from "lucide-react";
 import { ApiError, getRunCalls, type RunCall } from "../api";
 
 import { elapsedLabel, serverTime } from "./chat-format";
 
-const kinds = { mcp: { label: "MCP", Icon: PlugZap }, skill: { label: "Skill", Icon: Puzzle }, tool: { label: "Tool", Icon: Wrench }, knowledge: { label: "知识库", Icon: BookOpen } };
+const kinds = {
+  mcp: { label: "MCP", Icon: PlugZap }, skill: { label: "Skill", Icon: Puzzle }, tool: { label: "Tool", Icon: Wrench },
+  knowledge: { label: "知识库", Icon: BookOpen }, memory: { label: "记忆", Icon: NotebookPen },
+};
 const states = {
   running: { label: "执行中", Icon: CircleDashed },
   succeeded: { label: "成功", Icon: CheckCircle2 },

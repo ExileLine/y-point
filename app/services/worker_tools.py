@@ -373,7 +373,9 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
     async def resolve_tools(db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
         """根据当前运行授权解析注册工具及审批配置。"""
         from app.models.knowledge import RunKnowledgeBase
+        from app.models.personal_memory import MemorySettings
         from app.services.knowledge_tool import knowledge_search_tool
+        from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool
 
         registry = ToolRegistry()
         knowledge_enabled = await db.scalar(select(RunKnowledgeBase.id).where(RunKnowledgeBase.run_id == run.id).limit(1)) is not None
@@ -411,6 +413,18 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         if model is not None and ModelCapability.TOOLS in (model.verified_capabilities or []):
             if run.session_id is not None:
+                preferences = await db.get(MemorySettings, run.owner_id)
+                if preferences is not None and preferences.allow_use:
+                    registry.register(
+                        ToolSpec(
+                            name=MEMORY_TOOL_NAME,
+                            factory=memory_search_tool,
+                            enabled=lambda current: current.session_id is not None,
+                            requires_approval=False,
+                            effect=ToolEffect.READ,
+                            recovery=RecoveryPolicy.SAFE,
+                        ),
+                    )
                 for name, factory in (
                     ("list_session_artifacts", _list_session_artifacts),
                     ("read_generated_artifact", _read_generated_artifact),

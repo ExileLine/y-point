@@ -49,7 +49,7 @@ async def _retry_deadline(deadline: float | None):
         raise
 
 
-def _retry_hint(exc: Exception) -> tuple[float, int | None] | None:
+def model_retry_hint(exc: Exception) -> tuple[float, int | None] | None:
     """仅识别已验证 SDK 的短暂故障，尊重拒绝重试和永久额度耗尽。"""
     current = exc
     for _ in range(8):
@@ -152,7 +152,7 @@ async def invoke_model_with_connection_retry(
                 with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
                     return await asyncio.create_task(invoke(), context=context)
             except Exception as exc:
-                fault = None if observer.received_data else _retry_hint(exc)
+                fault = None if observer.received_data else model_retry_hint(exc)
                 if fault is None:
                     raise
                 hint, status = fault

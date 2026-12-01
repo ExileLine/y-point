@@ -491,7 +491,7 @@ export const getArtifactPreview = (artifactId: string, signal?: AbortSignal): Pr
 export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean; template_source?: { skill_id: number; skill_name?: string; skill_version: number; template_name?: string } | null };
 export type RunCall = {
   call_id: string;
-  kind: "skill" | "tool" | "knowledge" | "mcp";
+  kind: "skill" | "tool" | "knowledge" | "memory" | "mcp";
   name: string;
   status: "running" | "succeeded" | "failed" | "interrupted";
   sequence: number;

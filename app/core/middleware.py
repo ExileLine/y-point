@@ -46,6 +46,7 @@ SENSITIVE_FIELDS = {
     "query",
     "extractedtext",
     "evidencereference",
+    "memorytext",
 }
 
 
@@ -267,7 +268,8 @@ class RequestLoggingMiddleware:
         scope.setdefault("state", {})["request_id"] = request_id
 
         body = b""
-        if self._should_read_body(method, headers):
+        private_memory = path == "/api/v1/memories" or path.startswith("/api/v1/memories/")
+        if not private_memory and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)
             receive = self._build_receive(body, receive, disconnected)
 

@@ -1,0 +1,5 @@
+version: 1
+name: it06-model
+description: IT-06 记忆提炼的本地模型替身
+mockSrc: default.js
+interceptRequests: true

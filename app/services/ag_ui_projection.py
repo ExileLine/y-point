@@ -269,6 +269,13 @@ class RunProjection:
                 content=json.dumps(result, ensure_ascii=False),
             )
             self.activity(source.tool_call_id, source.tool_name, status, failure_code=source.failure_code, skill_phase=details.get("skill_phase"))
+        elif kind == RunEventType.MEMORY_AUTO_INJECTED:
+            self.emit(
+                "ACTIVITY_SNAPSHOT",
+                messageId=self.identity("automatic-memory"),
+                activityType="y-point.memory",
+                content=dict(version=1, mode="automatic"),
+            )
         elif kind == RunEventType.ARTIFACT_PUBLISHED:
             self.emit(
                 "CUSTOM",

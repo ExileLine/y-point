@@ -46,6 +46,7 @@ class RuntimeSummarizationMiddleware(SummarizationMiddleware):
         budget_observer=None,
         budget_config=None,
         request_preparer=None,
+        private_tool_reader=None,
         tool_loading_diagnostics=None,
         **kwargs,
     ) -> None:
@@ -56,6 +57,7 @@ class RuntimeSummarizationMiddleware(SummarizationMiddleware):
         self.budget_observer = budget_observer
         self.budget_config = budget_config
         self.request_preparer = request_preparer
+        self.private_tool_reader = private_tool_reader
         self.tool_loading_diagnostics = tool_loading_diagnostics
 
     @property
@@ -117,6 +119,8 @@ class RuntimeSummarizationMiddleware(SummarizationMiddleware):
                 if read_tool is not None and not any(getattr(tool, "name", None) == "read_file" for tool in current.tools):
                     current = current.override(tools=[*current.tools, read_tool])
                 current = await self.request_preparer(current)
+            if self.private_tool_reader is not None:
+                current = await self.private_tool_reader(current, self._input_budget(current))
             budget = await report(current)
             if budget is not None and budget["fits"] is False:
                 raise ContextOverflowError("完整模型请求超过输入预算，请查看本轮占用分解")
@@ -245,6 +249,7 @@ class DeepAgentsRuntimeAdapter:
         defaults = compute_summarization_defaults(model)
         trigger, keep = (("tokens", limits[0]), ("tokens", limits[1])) if limits is not None else (defaults["trigger"], defaults["keep"])
         request_preparer = next((item.prepare_model_request for item in middleware if hasattr(item, "prepare_model_request")), None)
+        private_tool_reader = next((item.prepare_private_tool_results for item in middleware if hasattr(item, "prepare_private_tool_results")), None)
         middleware = [
             *middleware,
             RuntimeSummarizationMiddleware(
@@ -253,6 +258,7 @@ class DeepAgentsRuntimeAdapter:
                 budget_observer=budget_observer,
                 budget_config=config,
                 request_preparer=request_preparer,
+                private_tool_reader=private_tool_reader,
                 tool_loading_diagnostics=next((item.tool_loading_diagnostics for item in middleware if hasattr(item, "tool_loading_diagnostics")), None),
                 model=model,
                 backend=backend,
@@ -266,6 +272,13 @@ class DeepAgentsRuntimeAdapter:
         ]
         system_prompt = config.system_prompt or ""
         system_prompt += knowledge_answer_prompt(config.knowledge_mode, config.knowledge_scope, "search_knowledge_base" in config.tool_names)
+        if "search_personal_memory" in config.tool_names:
+            system_prompt += (
+                "\n用户明确要求查个人记忆，或根据会话语境询问自己已保存的设置时，调用 search_personal_memory，参数填精简主题词。"
+                "只有本轮工具返回的 hits 可以作为已检索个人记忆的依据。"
+                "空结果按工具的 message 说明本次查询情况，不能据此断言用户从未保存过相关记忆或推翻历史命中。"
+                "历史工具消息仅保留引用占位，不代表当时没有命中，也不能作为本轮个人事实的依据。"
+            )
         system_prompt += (
             "\n自动摘要如提供 /conversation_history/ 下的 Markdown 路径，原始资料仍保存在当前会话的虚拟历史文件中。"
             "摘要未保留审查所需细节时，用 read_file 分段回读原文；历史原文长行会软换行，每页最多 8192 字符，按返回的 next_offset 继续直到 EOF；"

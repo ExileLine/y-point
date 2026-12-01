@@ -286,6 +286,9 @@ class BaseConfig(BaseSettings):
     # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
 
+    # 个人记忆配置参数
+    MEMORY_EMBEDDING_MODEL_ID: int | None = Field(default=None, gt=0, description="显式指定个人记忆使用的已验证嵌入模型 ID", examples=[None, 12])
+
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
     def normalize_optional_model_timeout(cls, value):

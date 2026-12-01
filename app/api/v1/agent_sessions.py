@@ -43,6 +43,7 @@ from app.schemas.agent_session import (
 )
 from app.schemas.run import RunOut
 from app.services.identity import audit
+from app.services.personal_memory import purge_session_memories
 from app.services.session_approval import revoke_session_grants, session_policy_output
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES
 from app.services.message_attachments import (
@@ -341,6 +342,7 @@ async def delete_session(agent_id: int, session_id: str, actor: Admin = Depends(
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail="会话版本已变化")
     audit(db, "session.deleted", actor_id=actor.id, target_id=agent_id, subject=session_id)
+    await purge_session_memories(db, actor.id, session_id)
     await db.commit()
     return api_response(message="会话已删除")
 

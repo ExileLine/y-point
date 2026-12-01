@@ -64,6 +64,8 @@ from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
 from app.services.knowledge_policy import load_knowledge_scope
+from app.services.memory_retrieval import MEMORY_TOOL_NAME, prepare_memory_request, record_memory_search
+from app.models.personal_memory import MemorySettings
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolCapacityError, tool_execution_slot
@@ -296,6 +298,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         session_allowed_names: set[str] | None = None,
         approved_call_ids: set[str] | None = None,
         provider_id: int | None = None,
+        memory_context: ToolContext | None = None,
     ) -> None:
         """固定当前运行的工具授权、计数与单次执行时限。"""
         config = get_config()
@@ -310,6 +313,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.tool_timeout_seconds = tool_timeout_seconds
         self.model_timeout_seconds = model_timeout_seconds
         self.provider_id = provider_id
+        self.memory_context = memory_context
         self.model_usage = model_usage if model_usage is not None else []
         self.max_total_tokens = max_total_tokens
         self.max_estimated_cost = max_estimated_cost
@@ -340,6 +344,10 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             denied_tools = await denied_tool_names(db, self.run_id, self.allowed_names)
             current_run = await db.get(AgentRun, self.run_id)
             allowed = await allowed_session_tools(db, current_run) if current_run else {}
+            if current_run is not None and MEMORY_TOOL_NAME in self.allowed_names:
+                preferences = await db.get(MemorySettings, current_run.owner_id)
+                if not preferences or not preferences.allow_use:
+                    denied_tools.add(MEMORY_TOOL_NAME)
             self.session_allowed_names.clear()
             self.session_allowed_names.update(allowed)
         selected = selected_mcp_tools(request.state, self.run_id)
@@ -354,6 +362,12 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         ]
 
         return request.override(tools=visible_tools)
+
+    async def prepare_private_tool_results(self, request: ModelRequest, input_budget: int | None) -> ModelRequest:
+        """只在最后一次模型请求准备中读取带版本的私有工具结果。"""
+        if self.memory_context is None:
+            return request
+        return await prepare_memory_request(self.memory_context, request, input_budget)
 
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelResponse:
         """请求模型前计数，再次复核本轮可见工具集合。"""
@@ -491,6 +505,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         skill_phase = None
         call_kind = RunCallKind.KNOWLEDGE if tool_name == "search_knowledge_base" else RunCallKind.TOOL
         display_name = "知识库检索" if call_kind == RunCallKind.KNOWLEDGE else tool_name
+        if tool_name == MEMORY_TOOL_NAME:
+            call_kind, display_name = RunCallKind.MEMORY, "个人记忆检索"
         async with self.sessions.begin() as db:
             run = await db.get(AgentRun, self.run_id)
             if await denied_in_run(db, self.run_id, tool_name, request.tool_call["id"], request.tool_call.get("args", {})):
@@ -654,6 +670,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
         result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and event_type == RunEventType.TOOL_FAILED and not argument_error
         async with self.sessions.begin() as db:
+            if tool_name == MEMORY_TOOL_NAME and self.memory_context is not None and isinstance(result, ToolMessage) and isinstance(result.artifact, dict):
+                await record_memory_search(db, self.memory_context, tool_call_id, result.artifact)
             await append_tool_event(
                 db,
                 self.run_id,
@@ -1218,6 +1236,7 @@ async def execute_text_run(
                             session_allowed_names=session_allowed_names,
                             approved_call_ids=original_calls,
                             provider_id=catalog_model.provider_id if catalog_model is not None else None,
+                            memory_context=ToolContext(sessions, run_id, run.owner_id, lease_token) if run.session_id is not None else None,
                         ),
                     ],
                     summarizer=summarize_history,

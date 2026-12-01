@@ -55,6 +55,9 @@ from app.services.worker_tools import make_worker_tool_resolver
 from app.services.tool_environments import prepare_next_tool_environment
 from app.services.tool_resources import prune_tool_resources
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.services.memory_embeddings import process_next_memory_embedding
+from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
+from app.services.personal_memory import prune_inactive_memories
 
 DEFAULT_CHECKPOINT_PATH = Path(__file__).resolve().parents[2] / ".run-private" / "checkpoints.sqlite"
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
@@ -114,6 +117,34 @@ async def _knowledge_loop(idle_seconds: float) -> None:
             await asyncio.sleep(idle_seconds)
 
 
+async def _memory_loop(idle_seconds: float) -> None:
+    """在独立协程处理提炼和失效来源清理。"""
+    next_cleanup = 0.0
+    while True:
+        try:
+            if time.monotonic() >= next_cleanup:
+                async with AsyncSessionLocal.begin() as db:
+                    await prune_inactive_memories(db)
+                await prune_memory_job_metadata(AsyncSessionLocal)
+                next_cleanup = time.monotonic() + 60
+            if await process_next_memory_job(AsyncSessionLocal):
+                continue
+        except Exception as exc:
+            logger.error("记忆提炼调度失败：{}", type(exc).__name__)
+        await asyncio.sleep(idle_seconds)
+
+
+async def _memory_embedding_loop(idle_seconds: float) -> None:
+    """独立补建记忆向量，供应商等待期间继续调度对话和提炼。"""
+    while True:
+        try:
+            if await process_next_memory_embedding(AsyncSessionLocal):
+                continue
+        except Exception as exc:
+            logger.error("个人记忆向量调度失败：{}", type(exc).__name__)
+        await asyncio.sleep(idle_seconds)
+
+
 async def run_worker(
     checkpoint_path: Path,
     *,
@@ -136,6 +167,8 @@ async def run_worker(
     environment_task = None
     resource_task = None
     knowledge_task = None
+    memory_task = None
+    memory_embedding_task = None
     if worker_id is not None:
         async with AsyncSessionLocal.begin() as db:
             await register_worker(db, worker_id)
@@ -144,6 +177,9 @@ async def run_worker(
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
         resource_task = asyncio.create_task(_tool_resource_loop())
         knowledge_task = asyncio.create_task(_knowledge_loop(idle_seconds))
+        memory_task = asyncio.create_task(_memory_loop(idle_seconds))
+        if get_config().MEMORY_EMBEDDING_MODEL_ID is not None:
+            memory_embedding_task = asyncio.create_task(_memory_embedding_loop(idle_seconds))
     mcp_task = None
     mcp_cleanup_task = None
     try:
@@ -158,6 +194,8 @@ async def run_worker(
                     await prepare_next_tool_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
                     await process_next_knowledge_job(AsyncSessionLocal)
+                    await process_next_memory_job(AsyncSessionLocal)
+                    await process_next_memory_embedding(AsyncSessionLocal)
                 elif environment_task is None:
                     environment_task = asyncio.create_task(_tool_environment_loop(idle_seconds))
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
@@ -232,6 +270,14 @@ async def run_worker(
             knowledge_task.cancel()
             with suppress(asyncio.CancelledError):
                 await knowledge_task
+        if memory_task is not None:
+            memory_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await memory_task
+        if memory_embedding_task is not None:
+            memory_embedding_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await memory_embedding_task
         if resource_task is not None:
             resource_task.cancel()
             with suppress(asyncio.CancelledError):

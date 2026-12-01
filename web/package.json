@@ -39,6 +39,8 @@
     "verify:mcp-sync": "node scripts/verify-mcp-sync.mjs",
     "verify:mcp": "node scripts/verify-mcp-connections.mjs",
     "verify:mcp-results": "node scripts/verify-mcp-results.mjs",
+    "verify:memories": "node scripts/verify-memories.mjs",
+    "verify:memory-retrieval": "node scripts/verify-memory-retrieval.mjs",
     "verify:callability": "node scripts/verify-tool-callability.mjs"
   },
   "dependencies": {

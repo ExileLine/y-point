@@ -1,0 +1,42 @@
+.memory-page,
+.memory-stack {
+  display: grid;
+  gap: var(--yp-space-4);
+  min-width: 0;
+}
+
+.memory-settings-row,
+.memory-list-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--yp-space-3);
+}
+
+.memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--yp-space-2);
+}
+
+.memory-scope-picker {
+  width: 100%;
+}
+
+.memory-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: var(--yp-space-2) 0 0;
+}
+
+.memory-title {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  .memory-page .ant-btn,
+  .memory-drawer .ant-btn {
+    min-height: var(--yp-touch-target);
+  }
+}
