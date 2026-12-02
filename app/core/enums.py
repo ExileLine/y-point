@@ -163,6 +163,15 @@ class RecoveryPolicy(StrEnum):
     MANUAL = "manual"
 
 
+class ScriptResultCacheOutcome(StrEnum):
+    """正式脚本结果缓存的诊断结果。"""
+
+    HIT = "hit"
+    MISS = "miss"
+    INVALIDATED = "invalidated"
+    UNAVAILABLE = "unavailable"
+
+
 class ToolInvocationState(StrEnum):
     """用户工具调用的审计状态。"""
 

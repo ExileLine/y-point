@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from loguru import logger
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -283,6 +283,21 @@ class BaseConfig(BaseSettings):
     TOOL_STORAGE_MIN_FREE_BYTES: int = Field(default=1024**3, ge=0, description="准备前必须保留的文件系统可用字节", examples=[1073741824])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
+    TOOL_REUSE_PROBE_TARGET: str = Field(
+        default="",
+        pattern=r"^(?:[1-9][0-9]*:[1-9][0-9]*)?$",
+        description="估算结果复用率的私有脚本 Tool ID 和版本号，格式为 ID:版本号，留空关闭",
+        examples=["42:1"],
+    )
+    TOOL_REUSE_PROBE_HMAC_KEY: SecretStr = Field(default=SecretStr(""), description="调用指纹专用随机密钥，至少 32 个字符，留空关闭")
+    TOOL_RESULT_CACHE_TARGET: str = Field(
+        default="",
+        pattern=r"^(?:[1-9][0-9]*:[1-9][0-9]*)?$",
+        description="启用结果缓存的私有脚本 Tool ID 和版本号，格式为 ID:版本号，留空关闭",
+        examples=["42:1"],
+    )
+    TOOL_RESULT_CACHE_KEY: SecretStr = Field(default=SecretStr(""), description="结果缓存使用的独立 32 字节随机密钥，以 64 个十六进制字符表示")
+    TOOL_RESULT_CACHE_TTL_SECONDS: int = Field(default=60, ge=1, le=300, description="脚本结果缓存固定有效期，单位为秒", examples=[60])
 
     # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")

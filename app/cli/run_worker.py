@@ -45,6 +45,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     _redirect_output_to_log()
 
 from app.db.session import AsyncSessionLocal, close_db
+from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
@@ -298,11 +299,20 @@ async def run_worker(
 
 
 async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, heartbeat_seconds: float) -> None:
-    """在执行器退出时于同一事件循环关闭数据库连接池。"""
+    """按需初始化 Redis，并在同一事件循环内释放连接池。"""
+    config = get_config()
     try:
+        if config.REDIS_ENABLED and config.TOOL_RESULT_CACHE_TARGET:
+            try:
+                await create_redis_connection_pool()
+            except (ValueError, RuntimeError) as exc:
+                logger.warning("脚本结果缓存连接初始化失败：{}", type(exc).__name__)
         await run_worker(checkpoint_path, once=once, idle_seconds=idle_seconds, heartbeat_seconds=heartbeat_seconds)
     finally:
-        await close_db()
+        try:
+            await close_redis_connection_pool()
+        finally:
+            await close_db()
 
 
 def main() -> None:

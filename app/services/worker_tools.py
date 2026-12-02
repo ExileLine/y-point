@@ -11,9 +11,12 @@ import json
 import os
 import stat
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from time import perf_counter
 
 from botocore.exceptions import BotoCoreError, ClientError
 from langchain_core.tools import BaseTool, ToolException, tool
+from loguru import logger
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -24,6 +27,7 @@ from app.core.enums import (
     ModelCapability,
     RecoveryPolicy,
     RunState,
+    ScriptResultCacheOutcome,
     ToolEffect,
     ToolFeedbackFailure,
     ToolKind,
@@ -51,6 +55,8 @@ from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tool_delivery import ToolNotSentError, mark_request_not_sent
 from app.services.tool_results import deliver_script_result, result_reader_tool
+from app.services.tool_reuse_probe import measure_script_reuse
+from app.services.script_result_cache import script_result_cache
 from langchain_core.tools import StructuredTool
 
 MAX_TOOL_TEXT_BYTES = 64 * 1024
@@ -498,16 +504,26 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
 
             async def invoke(_tool_id=definition.id, _tool_name=tool_name, **arguments):
                 """执行前复核本轮 Tool 授权与参数结构。"""
+                context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+
+                async def resolve_current(db: AsyncSession):
+                    """读取当前租约、访问权限和本轮固定的 Tool 版本。"""
+                    try:
+                        current = await context.require_active(db, enabled=lambda item: item.id == run.id)
+                        available = await load_run_tools(db, run.id, run.owner_id)
+                        match = next((item for item in available if item[0].id == _tool_id), None)
+                        if match is None:
+                            raise ValueError("Tool 授权已失效")
+                        return current, *match
+                    except asyncio.CancelledError as exc:
+                        mark_request_not_sent(exc)
+                        raise
+                    except Exception as exc:
+                        raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
+
                 try:
                     async with sessions() as current_db:
-                        current = await current_db.get(AgentRun, run.id)
-                        context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
-                        await context.require_active(current_db, enabled=lambda item: item.id == run.id)
-                        available = await load_run_tools(current_db, run.id, run.owner_id)
-                        match = next((item for item in available if item[0].id == _tool_id), None)
-                        if match is None or current is None:
-                            raise ValueError("Tool 授权已失效")
-                        selected, selected_version = match
+                        current, selected, selected_version = await resolve_current(current_db)
                         timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
                         if selected.kind == ToolKind.MCP:
                             if selected_version.effect == ToolEffect.WRITE:
@@ -536,12 +552,13 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
                             validate_tool_arguments(selected_version.input_schema, arguments)
                             language, source = selected_version.script_language, selected_version.source_code
                             environment = await require_script_environment(selected_version)
+                            cache = await script_result_cache(current_db, current, selected, selected_version, arguments)
                             package_options = {}
                             if selected.skill_id is not None:
                                 from app.services.skill_package_runtime import managed_script_resources
 
                                 package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
-                except ToolArgumentsError:
+                except (ToolArgumentsError, ToolNotSentError):
                     raise
                 except asyncio.CancelledError as exc:
                     mark_request_not_sent(exc)
@@ -573,8 +590,23 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
                         if environment is not None
                         else {}
                     )
+                    output = None
+                    outcome = None
+                    started = perf_counter()
                     try:
-                        output = await run_script(language, source, arguments, timeout, **options, **package_options)
+                        if cache is not None:
+                            outcome, output = await cache.read()
+                            if output is not None:
+                                async with sessions() as current_db:
+                                    snapshot = await resolve_current(current_db)
+                                    checked = await script_result_cache(current_db, *snapshot, arguments)
+                                if checked is None or checked.key != cache.key:
+                                    outcome, output = ScriptResultCacheOutcome.INVALIDATED, None
+                        if output is None:
+                            with measure_script_reuse(current, selected, selected_version, arguments):
+                                output = await run_script(language, source, arguments, timeout, **options, **package_options)
+                            if cache is not None and outcome == ScriptResultCacheOutcome.MISS and await cache.fill(output) is False:
+                                outcome = ScriptResultCacheOutcome.UNAVAILABLE
                     except ScriptInputRejected as exc:
                         if selected_version.effect != ToolEffect.READ:
                             raise
@@ -590,6 +622,9 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
                                 ensure_ascii=False,
                             ),
                         ) from None
+                    if outcome is not None:
+                        with suppress(Exception):
+                            logger.info("script_result_cache outcome={} elapsed_ms={:.3f}", outcome, (perf_counter() - started) * 1000)
                     if len(output.encode(errors="backslashreplace")) > get_config().SCRIPT_RESULT_PREVIEW_BYTES:
                         await confirm_success()
                     return await deliver_script_result(output, context, tool_id=selected.id, tool_name=_tool_name)

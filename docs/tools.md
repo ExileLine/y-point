@@ -221,6 +221,45 @@ uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --us
 
 若频繁满额且目标主机仍有足够余量，先验证调整现有配额的效果。宿主资源持续争用或部署要求收回 API/worker 的 Docker 管理权限时，进入独立执行服务验证。容器启动持续占主要耗时再评估预热。
 
+### 脚本结果复用率测量
+
+复用率测量默认关闭。选择一个由使用者本人持有的私有独立脚本 Tool，固定 Agent 绑定的已验证只读版本。在 Worker 使用的私有配置中设置 `TOOL_REUSE_PROBE_TARGET`（例如 `42:1`，分别对应 Tool ID 和版本号）及 `TOOL_REUSE_PROBE_HMAC_KEY`（独立随机密钥，至少 32 个字符，可用 `openssl rand -hex 32` 生成），然后重启 Worker。同一部署参与测量的 Worker 使用相同密钥，并保持系统时钟同步。
+
+测量对象应对相同输入稳定返回相同结果。固定数据可内嵌在 Tool 版本中，也可作为明确的版本参数随调用传入。比如一个按地区汇总固定快照的脚本，可以在版本 1 内固定快照内容，更新快照时发布新 Tool 版本。脚本逻辑应与 JSON 对象字段顺序无关。采样覆盖正式 Run 中通过当前授权、参数和执行环境检查并顺利完成的沙箱执行。日志记录沙箱开始时间、耗时和 HMAC 指纹。指纹包含调用者、Agent、Tool 版本及摘要、镜像、依赖环境和规范化参数。原始参数和结果正文留在原有执行链路。采集结束后清空目标配置并重启 Worker。
+
+本地默认 Worker 日志位于 `.logs/worker.log`。容器部署可使用 `docker compose logs --no-color` 导出同一采样时间窗口内的 Worker 日志，再从仓库根目录运行汇总命令。可传入多个文件，重叠样本会去重。
+
+```bash
+uv run python -m scripts.report_tool_reuse --ttl-seconds 300 .logs/worker.log
+```
+
+报告给出成功样本数、潜在命中数、估算命中率、沙箱执行 P95 及潜在可省的累计沙箱耗时。估算从首次未命中执行成功完成时起算有效期。先于该完成时间发起的并发请求计为未命中，命中也不会延长有效期。报告范围是所给日志里的成功样本。以相同负载对比多个候选有效期时，使用同一组日志。实际试点还需测量授权和读缓存的开销、整轮延迟，并验证撤权及删除时的失效行为。
+
+### 启用私有脚本结果缓存
+
+在 Worker 使用的私有配置中设置以下变量，部署包含缓存实现的 Worker 版本并重启。每个环境生成自己的密钥。同一环境的 Worker 使用同一组配置。
+
+| 配置 | 用途 |
+| --- | --- |
+| `REDIS_ENABLED` | 设为 `true` 并沿用部署的 Redis 连接配置。 |
+| `TOOL_RESULT_CACHE_TARGET` | 指定单个 Tool ID 和版本号，例如 `42:1`。默认留空。 |
+| `TOOL_RESULT_CACHE_KEY` | 使用 `openssl rand -hex 32` 生成缓存专用密钥。 |
+| `TOOL_RESULT_CACHE_TTL_SECONDS` | 1～300 秒，默认 60 秒，从首次填充起算。 |
+
+适用对象是所有者本人通过其自有 Agent 直接绑定并调用的私有独立只读脚本。选择仅依赖工具版本内固定数据及显式输入的确定性脚本，例如按地区汇总编入脚本版本的订单快照。快照更新时发布 Tool 新版本并升级 Agent 的绑定，随后按新版本配置试点。缓存键包含用户、Agent 配置、当前 Tool 版本、固定镜像和依赖环境、脚本收到的 JSON 参数及有效期。
+
+每次调用沿用正式 Run 的参数、审批、环境和授权检查。命中后再次复核租约、授权和绑定版本才交付。Tool 删除、停用、转为共享或发布新版本时，旧条目立即停止用于该 Tool。Agent 删除、禁用或修改绑定也会使旧条目失效。历史 Run 的固定版本沿用正常的执行规则。缓存只保存符合模型预览上限且不超过 8 KiB 的成功 JSON，键使用 HMAC，内容采用带完整性校验的密文。Redis 过期回收不可再访问的条目。
+
+并发冷请求可以各自执行，第一个填充完成的请求通过 Redis `SET NX EX` 确定有效期。后续填充和命中均保持原期限。Redis 查询和填充各有 75 ms 等待上限。连接失败、超时或密文认证失败时走正常脚本执行与结果交付。清空 `TOOL_RESULT_CACHE_TARGET` 并重启 Worker 即可关闭试点，现有密文按原有效期到期。
+
+Worker 事件 `script_result_cache` 的 `outcome` 记录命中、未命中、读取后失效和缓存不可用。对成功取得结果的试点调用，以 `hit / (hit + miss + invalidated + unavailable)` 计算实际命中率。`elapsed_ms` 计算缓存查找、命中后的复核或沙箱执行及填充耗时。整轮耗时读取 Run 诊断。命中仍记一条正常工具调用并计入工具调用预算，模型费用继续按实际模型调用的用量计量。模型响应缓存应单独评估。
+
+本地复现需要 `redis-server` 和已构建的沙箱镜像。测试启动临时 Redis，以受控模型在真实 Run 中重复查询固定快照，输出执行次数、整轮耗时中位数和命中阶段 P95。
+
+```bash
+uv run pytest -q -s tests/test_user_tools.py::test_private_script_result_cache
+```
+
 ### 调用审批设置
 
 脚本 Tool 继续使用 `requires_approval` 开关：创建默认 `false`，更新省略保留。MCP 使用下述分层审批；旧客户端仍可提交该布尔值，`true` 转为工具 `always`，`false` 转为工具 `writes`，因此旧布尔开关不能表达 `never`；需免审批时显式设置 `approval_mode=never`，仍受部署、Run 与共享使用约束。一次请求不能同时提交 `requires_approval` 与 `approval_mode`。
