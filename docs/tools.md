@@ -201,6 +201,26 @@ docker load -i y-point-script-sandbox.tar
 
 脚本执行容器读取退出状态后，由执行器在所有退出路径显式删除，以便在删除前确认 OOM；依赖准备容器继续使用 Docker `--rm`，取消、超时或异常时还会尝试强制移除容器并回收代理及临时网络。worker 被强杀时，容器内仍有独立时限；新建容器、代理和网络带部署作用域及到期标签，临时目录有持久化标记。常驻 worker 默认每 60 秒核对，过期后保留 300 秒宽限再回收。历史版本引用的环境始终保留；旧版本未标记资源仍需维护者人工核对。API 和全部 worker 需共享 `SCRIPT_DEPENDENCY_STORAGE_DIR` 并保有固定镜像；新缓存在发布前写入清理标记，并纳入完整性摘要。发布后尚未提交数据库引用的孤立缓存可在过期后回收；有任意历史版本引用的缓存和未标记历史目录继续保留。当前没有跨主机环境分发，也不会按保留期自动淘汰历史版本引用的缓存。备份应包含业务库、环境目录和基础镜像，不要删除仍被历史 Tool/Run 引用的缓存。
 
+### 脚本沙箱容量基线
+
+在目标机的项目根目录运行以下命令。Docker 引擎需要能挂载本次创建的临时目录，并已有配置指定的脚本镜像。压测沿用应用配置中的 CPU、内存和并发上限。
+
+```bash
+mkdir -p .run-private/it13
+uv run python -m scripts.benchmark_script_sandbox --concurrency 20 --waves 3 --users 4 --hold-ms 1000 > .run-private/it13/capacity-baseline.json
+uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --users 4 --hold-ms 0 > .run-private/it13/capacity-startup.json
+```
+
+每次比较串行和指定并发的固定 Python 负载。脚本固定实际镜像 ID，使用临时 SQLite 和独立资源标签，每批检查容器与租约是否释放。JSON 包含请求数、准入拒绝率、成功吞吐、各计时样本数、中位数和最大值，以及脚本进程的 CPU 时间和峰值 RSS。吞吐按各批请求完成的时间计算。容器启动样本从 Docker 的 `create` 事件起算，容器运行样本从 `start` 到 `die`，包含 `--hold-ms`。Docker 事件窗口缺少样本或脚本失败时，命令返回非零。对比时保留相同的镜像 ID、参数和资源配置。
+
+业务环境可以结合以下信号判断瓶颈。
+
+- Run 排队深度和最老等待读取管理员运行监控，单次 Run 的排队耗时读取本人诊断。 [运行诊断](runs-and-sessions.md#运行诊断与队列监控)
+- API 与 worker 日志中的 `tool_admission kind=call` 记录共享工具配额的准入结果。以 `capacity_rejected / (accepted + capacity_rejected)` 计算拒绝率，`channel=api` 包含脚本试跑和 MCP 发现，`channel=run` 包含正式运行的所有工具。日志的 `elapsed_ms` 是进入准入到数据库事务完成或拒绝的耗时。
+- 脚本容器带 `y-point.operation=script` 标签，可用 Docker 事件的容器 ID 和时间戳对齐同一容器的 `create`、`start` 和 `die`。基线中的 RSS 是 Python 进程值，目标主机的整机 CPU、内存和磁盘余量需从宿主机监控采集。
+
+若频繁满额且目标主机仍有足够余量，先验证调整现有配额的效果。宿主资源持续争用或部署要求收回 API/worker 的 Docker 管理权限时，进入独立执行服务验证。容器启动持续占主要耗时再评估预热。
+
 ### 调用审批设置
 
 脚本 Tool 继续使用 `requires_approval` 开关：创建默认 `false`，更新省略保留。MCP 使用下述分层审批；旧客户端仍可提交该布尔值，`true` 转为工具 `always`，`false` 转为工具 `writes`，因此旧布尔开关不能表达 `never`；需免审批时显式设置 `approval_mode=never`，仍受部署、Run 与共享使用约束。一次请求不能同时提交 `requires_approval` 与 `approval_mode`。

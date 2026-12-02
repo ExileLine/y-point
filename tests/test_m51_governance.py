@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from loguru import logger
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -402,6 +403,16 @@ def test_tool_slots_enforce_each_scope_and_release_on_cancel(tmp_path, monkeypat
                         await acquire_tool_slot(db, owner, run, ToolLeaseKind.CALL, 10)
             async with sessions.begin() as db:
                 preparation = await acquire_tool_slot(db, 1, None, ToolLeaseKind.PREPARATION, 10)
+            # 使用正式上下文验证满额日志，阻断后不得进入执行体。
+            messages = []
+            sink = logger.add(messages.append, format="{message}", filter=lambda record: record["function"] == "tool_execution_slot")
+            try:
+                with pytest.raises(ToolCapacityError):
+                    async with tool_execution_slot(sessions, 3, "run-c", ToolLeaseKind.CALL, 10):
+                        pytest.fail("满额调用不能进入执行体")
+            finally:
+                logger.remove(sink)
+            assert len(messages) == 1 and messages[0].startswith("tool_admission kind=call channel=run outcome=capacity_rejected elapsed_ms=")
             with pytest.raises(ToolCapacityError):
                 async with sessions.begin() as db:
                     await acquire_tool_slot(db, 2, None, ToolLeaseKind.PREPARATION, 10)

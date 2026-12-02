@@ -12,13 +12,14 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 const direct = { status: "direct", reason: null, message: "可直接调用", action: null,
   policy: { mode: "writes", source: "connection", requires_approval: false, constraints: [], tool_policy_version: 1, connection_policy_version: 3 } };
 const blocked = { status: "blocked", reason: "credentials_revoked", message: "连接凭据已轮换，此版本已撤销", action: "使用新凭据重新发布工具", policy: null };
+const longDescription = "工单说明".repeat(50) + "UnbrokenDescription".repeat(15);
 try {
   for (const width of [1280, 375]) {
     const context = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
     await context.addInitScript(() => sessionStorage.setItem("yp.access_token", "fixture-token"));
     const page = await context.newPage(), errors = [], unexpected = [], toolSaves = [], agentSaves = [];
     page.on("pageerror", error => errors.push(error.message));
-    let tool = { id: 1, owner_id: 1, name: "lookup", display_name: "工单查询", model_name: "user_tool_1_lookup", description: "查询工单",
+    let tool = { id: 1, owner_id: 1, name: "lookup", display_name: "工单查询", model_name: "user_tool_1_lookup", description: longDescription,
       kind: "mcp", visibility: "private", enabled: true, current_version: 1, verified: true, input_schema: { type: "object", properties: {} },
       mcp_connection_id: 1, mcp_connection_version: 1, mcp_tool_name: "lookup", effect: "read", effect_source: "remote_read", approval_mode: "inherit", requires_approval: false,
       callability: direct, callability_checked_at: "2026-11-23T18:00:00+08:00" };
@@ -32,7 +33,8 @@ try {
       const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
       const send = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code: status, message: status < 400 ? "操作成功" : data, data: status < 400 ? data : null }) });
       if (path === "/api/v1/auth/me") return send({ id: 1, username: "owner", role: "admin" });
-      if (path === "/api/v1/tools/catalog") return failTools ? send("工具目录暂时不可用", 503) : send({ builtin: [], user_tools: [tool] });
+      if (path === "/api/v1/tools/catalog") return failTools ? send("工具目录暂时不可用", 503) :
+        send({ builtin: [{ model_name: "builtin_lookup", description: longDescription }], user_tools: [tool] });
       if (path === "/api/v1/tools/1" && method === "PUT") { toolSaves.push(req.postDataJSON()); return send("发布版本已变化，请刷新后重试", 409); }
       if (path === "/api/v1/tools/1") {
         const snapshot = structuredClone(tool);
@@ -60,6 +62,25 @@ try {
     });
     await page.goto(`${base}/tools`);
     await page.getByText("工单查询", { exact: true }).waitFor();
+    if (width === 1280) {
+      const description = page.locator(".tool-description-cell");
+      assert.equal(await description.getAttribute("title"), longDescription, "悬停时保留完整用途说明");
+      assert.ok(await description.evaluate(element => element.scrollWidth > element.clientWidth), "长用途应在单元格内截断");
+      const editButton = await page.getByRole("button", { name: "编辑", exact: true }).boundingBox();
+      assert.ok(editButton && editButton.x + editButton.width <= width, "用途说明过长时编辑按钮仍在视野内");
+    } else {
+      assert.equal(await page.locator(".resource-card-description").textContent(), longDescription);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "手机卡片应换行显示用途");
+    }
+    await page.getByRole("tab", { name: /内置 Tool/ }).click();
+    await page.getByText("builtin_lookup", { exact: true }).waitFor();
+    if (width === 1280) {
+      const description = page.locator(".tool-description-cell");
+      assert.equal(await description.getAttribute("title"), longDescription);
+      assert.ok(await description.evaluate(element => element.scrollWidth > element.clientWidth), "内置 Tool 的用途也应截断");
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.getByRole("tab", { name: /用户 Tool/ }).click();
     await page.getByText("可直接调用", { exact: true }).click();
     await page.getByRole("tooltip").filter({ hasText: "判断时间" }).waitFor();
     await page.getByText("可直接调用", { exact: true }).click();

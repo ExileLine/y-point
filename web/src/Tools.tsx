@@ -16,6 +16,12 @@ import { PageHeader, ResourceCard, ResourceCollection } from "./components/Resou
 const emptyCatalog: ToolCatalog = { builtin: [], user_tools: [] };
 const defaultSchema = JSON.stringify({ type: "object", properties: {}, additionalProperties: false }, null, 2);
 const defaultSource = "import json\nimport sys\n\nargs = json.load(sys.stdin)\nprint(json.dumps({\"result\": args}, ensure_ascii=False))\n";
+const toolDescriptionColumn = {
+  title: "用途",
+  dataIndex: "description",
+  ellipsis: { showTitle: false },
+  render: (description: string) => <span className="tool-description-cell" title={description}>{description}</span>,
+};
 
 type Editor = {
   item: UserTool | null;
@@ -328,14 +334,14 @@ export default function Tools({ userId }: { userId: number }) {
         empty={<Empty description={catalog.user_tools.length ? "没有匹配的 Tool，请调整筛选条件" : "暂无工具。可新建脚本工具，或从「MCP 连接」发布远端函数。"} />}
         columns={[
           { title: "显示名称", render: (_: unknown, item: UserTool) => <span className="resource-title-cell">{toolIcon(item)}<strong>{toolDisplayName(item)}</strong></span> },
-          { title: "用途", dataIndex: "description", ellipsis: true },
+          toolDescriptionColumn,
           { title: "类型", dataIndex: "kind", render: (value: string) => value === "mcp" ? "MCP" : "脚本" },
           { title: "状态", render: (_: unknown, item: UserTool) => <div className="resource-tags">{tags(item)}</div> },
           { title: "版本", dataIndex: "current_version", render: (value: number) => `v${value}` },
           { title: "操作", render: (_: unknown, item: UserTool) => actions(item) },
         ]} renderCard={(item) => <ResourceCard icon={toolIcon(item)} title={toolDisplayName(item)} description={item.description} tags={tags(item)} meta={`${item.kind === "mcp" ? "MCP" : item.script_language === "bash" ? "Bash 脚本" : "Python 脚本"} · v${item.current_version}`} actions={actions(item)} />} />
         : <ResourceCollection rowKey="model_name" items={builtins} loading={loading} empty={<Empty description="没有匹配的内置工具" />}
-          columns={[{ title: "名称", dataIndex: "model_name" }, { title: "用途", dataIndex: "description" }]}
+          columns={[{ title: "名称", dataIndex: "model_name" }, toolDescriptionColumn]}
           renderCard={(item) => <ResourceCard icon={<Wrench size={20} />} title={item.model_name} description={item.description} tags={<Tag>系统内置</Tag>} />} />)}
       <p className="resource-note">{callabilityNotice}{(error || loading) && " 当前目录正在核对或查询失败，已显示结果可能过期。"}脚本保存后需通过试运行才能启用。</p>
     </section>

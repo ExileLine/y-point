@@ -9,6 +9,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from time import perf_counter
 from uuid import uuid4
 
 from loguru import logger
@@ -95,9 +96,16 @@ async def release_tool_slot(sessions: async_sessionmaker[AsyncSession], token: s
 @asynccontextmanager
 async def tool_execution_slot(sessions: async_sessionmaker[AsyncSession], owner_id: int, run_id: str | None, kind: ToolLeaseKind, timeout_seconds: int):
     """在成功、异常及取消路径释放名额，强杀后依靠持久化到期时间回收。"""
-    async with sessions.begin() as db:
-        token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds)
+    started = perf_counter()
+    channel = "run" if run_id is not None else "api"
     try:
+        async with sessions.begin() as db:
+            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds)
+    except ToolCapacityError:
+        logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
+        raise
+    try:
+        logger.info("tool_admission kind={} channel={} outcome=accepted elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
         yield token
     finally:
         task = asyncio.create_task(release_tool_slot(sessions, token))

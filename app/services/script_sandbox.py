@@ -165,6 +165,8 @@ async def run_script(
             "--name",
             container_name,
             *resource_labels(timeout_seconds),
+            "--label",
+            "y-point.operation=script",
             "--interactive",
             "--network=none",
             "--read-only",

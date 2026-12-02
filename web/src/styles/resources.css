@@ -15,6 +15,7 @@
 .resource-title-cell { display: flex; align-items: center; gap: var(--yp-space-2); min-width: 0; }
 .resource-title-cell svg { flex: none; color: var(--yp-color-brand); }
 .resource-title-cell strong { overflow-wrap: anywhere; }
+.tool-description-cell { display: block; max-inline-size: clamp(9rem, 24vw, 18rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-muted { color: var(--yp-color-text-secondary); }
 .resource-card { width: 100%; min-width: 0; }
 .resource-card-heading { display: flex; align-items: center; gap: var(--yp-space-3); min-width: 0; }
