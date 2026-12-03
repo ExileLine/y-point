@@ -3,14 +3,20 @@
 # @Author  : yangyuexiong
 # @File    : test_m0.py
 
+import asyncio
 import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
+import httpx
+import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from loguru import logger
 
+from app.core.middleware import RequestLoggingMiddleware
 from app.main import app
 from app.models.base import Base
 from app.core import config
@@ -64,3 +70,38 @@ def test_development_local_secret_overrides_example(tmp_path: Path, monkeypatch)
     files = config.resolve_env_files("development")
     settings = config.BaseConfig(_env_file=[str(path) for path in files])
     assert settings.SECRET_KEY == "local-testing-secret-with-more-than-32-bytes"
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> None:
+    """对话请求在调试和部署日志中都保留关联标识，且可被处理器完整读取。"""
+    test_app = FastAPI()
+    test_app.add_middleware(RequestLoggingMiddleware, log_body=debug, log_headers=debug)
+    marker = "synthetic-chat-log-marker-8a142e"
+
+    @test_app.post("/{path:path}")
+    async def receive(request: Request) -> dict:
+        """确认中间件没有消费处理器需要读取的正文。"""
+        assert (await request.json())["message"] == marker
+        return {"run_id": request.state.request_id}
+
+    async def exercise():
+        """用同一个探针验证 Agent、工作区分发和工作区指定成员提交。"""
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+            for index, path in enumerate((
+                "/api/v1/agents/1/ag-ui",
+                "/api/v1/workspace/threads/test/dispatch",
+                "/api/v1/workspace/threads/test/ag-ui",
+            )):
+                request_id = f"chat-log-test-{index}"
+                response = await client.post(path, headers={"x-request-id": request_id}, json={"message": marker})
+                assert response.headers["x-request-id"] == response.json()["run_id"] == request_id
+
+    logs = []
+    sink = logger.add(logs.append, format="{message}")
+    try:
+        asyncio.run(exercise())
+    finally:
+        logger.remove(sink)
+    assert all(f"rid=chat-log-test-{index}" in "".join(logs) for index in range(3))
+    assert marker not in "".join(logs)

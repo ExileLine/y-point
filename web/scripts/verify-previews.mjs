@@ -26,11 +26,10 @@ try {
   for (const [layout, width] of [['desktop', 1280], ['mobile', 375]]) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, acceptDownloads: true, permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();
-    await context.addInitScript(() => { if (window.top !== window) return; sessionStorage.setItem('yp.access_token', 'fixture'); sessionStorage.setItem('yp.refresh_token', 'fixture-refresh'); });
     const errors = [], unexpected = [], requests = [], remote = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', req => { if (req.url().includes('preview-remote.example')) remote.push(req.url()); });
-    let retryAllowed = false, releaseSlow, slowSeen;
+    let renewalCount = 0, retryAllowed = false, releaseSlow, slowSeen;
     const slowGate = new Promise(resolve => { releaseSlow = resolve; });
     const slowStarted = new Promise(resolve => { slowSeen = resolve; });
     const session = { id: 'preview', agent_id: 11, title: '产物预览验证', archived: false, version: 1, create_time: now, update_time: now };
@@ -42,8 +41,9 @@ try {
       if (/\/sessions\/[^/]+\/metrics$/.test(path)) return send({ run_count: 0, active_run_count: 0, elapsed_ms: 0, total_tokens: 0, missing_duration_runs: 0, calculated_at: new Date().toISOString() });
       if (path.endsWith('/runtime-limits')) return send({ upload_max_bytes: 10485760, context_max_bytes: 20971520, max_files: 5 });
       if (path.endsWith('/ag-ui/snapshot')) return send({ run: { id: path.split('/')[4], state: 'completed' }, events: [], latest_sequence: 0, next_after: 0, has_more: false });
+      if (path === '/api/v1/auth/me' && !request.headers().authorization) return send('未登录', 401);
       if (path === '/api/v1/auth/me') return send({ id: 1, username: 'preview-tester', role: 'user' });
-      if (path === '/api/v1/auth/refresh') return send({ access_token: 'renewed', refresh_token: 'fixture-refresh', expires_in: 3600 });
+      if (path === '/api/v1/auth/browser/refresh') return send({ access_token: ++renewalCount === 1 ? 'fixture' : 'renewed', session_id: 'fixture-session', expires_in: 900 });
       if (path === '/api/v1/agents/11') return send({ id: 11, name: '预览验证', enabled: true, default_model_id: 1 });
       if (path === '/api/v1/agents/11/sessions') return send({ items: [session], total: 1, page: 1, page_size: 20 });
       if (/\/sessions\/[^/]+\/models$/.test(path)) return send([]);
@@ -126,7 +126,7 @@ try {
       await close();
     }
     await open('续期.md'); await drawer().getByRole('heading', { name: '续期成功', exact: true }).waitFor();
-    assert.equal(requests.filter(req => req.path === '/api/v1/auth/refresh').length, 1); checks++;
+    assert.equal(requests.filter(req => req.path === '/api/v1/auth/browser/refresh').length, 2); checks++;
     assert.equal(requests.filter(req => req.path.endsWith('/expired/preview')).at(-1).auth, 'Bearer renewed'); checks++;
     await close();
     const priorMarkdownReads = requests.filter(req => req.path.endsWith('/markdown/preview')).length;

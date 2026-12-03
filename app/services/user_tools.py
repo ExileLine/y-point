@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import socket
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
@@ -18,6 +19,7 @@ from jsonschema.exceptions import SchemaError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums import RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
 from app.core.custom_exception import CustomException
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
@@ -27,6 +29,10 @@ from app.services.tool_environments import normalize_requirements
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_SOURCE_BYTES = 64 * 1024
 MAX_SCHEMA_BYTES = 16 * 1024
+
+
+class McpEndpointDenied(ValueError):
+    """部署出站策略拒绝 MCP 目标。"""
 
 
 def tool_display_name(tool: UserTool) -> str:
@@ -62,7 +68,7 @@ def skill_tool_catalog(tools: list[UserTool], aliases: dict[str, str]) -> str:
 
 
 def validate_mcp_url(url: str) -> str:
-    """允许 HTTP/HTTPS MCP 端点，按实际端口解析并返回固定连接 IP。"""
+    """解析实际端口并固定到公网地址，内网端点必须匹配管理员登记的 URL 和 IP。"""
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -85,7 +91,17 @@ def validate_mcp_url(url: str) -> str:
         raise ValueError("MCP 域名无法解析") from exc
     if not addresses:
         raise ValueError("MCP 域名无法解析")
-    return addresses[0][4][0]
+    approved = {ip_address(value) for value in get_config().MCP_PRIVATE_ENDPOINTS.get(url, [])}
+    resolved = [ip_address(entry[4][0].split("%", 1)[0]) for entry in addresses]
+    resolved = [getattr(address, "ipv4_mapped", None) or address for address in resolved]
+    for address in resolved:
+        if address.is_link_local or address.is_unspecified or address.is_multicast or (address.is_reserved and not address.is_loopback):
+            raise McpEndpointDenied("MCP 地址解析到禁止访问的网络目标")
+        if not address.is_global and address not in approved:
+            raise McpEndpointDenied("MCP 内网端点须由管理员批准")
+        if approved and address not in approved:
+            raise McpEndpointDenied("MCP 端点解析地址与管理员登记不一致")
+    return str(resolved[0])
 
 
 def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, str, bool, str]:

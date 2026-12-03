@@ -269,8 +269,13 @@ class RequestLoggingMiddleware:
         scope.setdefault("state", {})["request_id"] = request_id
 
         body = b""
-        private_memory = path == "/api/v1/memories" or path.startswith("/api/v1/memories/")
-        if not private_memory and self._should_read_body(method, headers):
+        route = path.rstrip("/")
+        private_body = (
+            route == "/api/v1/memories"
+            or route.startswith(("/api/v1/memories/", "/api/v1/workspace/threads/"))
+            or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
+        )
+        if not private_body and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)
             receive = self._build_receive(body, receive, disconnected)
 
@@ -302,7 +307,7 @@ class RequestLoggingMiddleware:
             full_path = f"{path}?{masked_query}" if query_string else path
             ip = _get_client_ip(headers, client)
             logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
-            if self.log_headers:
+            if self.log_headers and not private_body:
                 logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
             if self.log_body and body:
                 content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()

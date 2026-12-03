@@ -21,13 +21,9 @@ const files = [
 ];
 let assertions = 0;
 async function fixture(page, refreshAllowed = true) {
-  await page.addInitScript(() => {
-    sessionStorage.setItem('yp.access_token', 'fixture');
-    sessionStorage.setItem('yp.refresh_token', 'refresh-fixture');
-  });
   const session = { id: 'downloads', agent_id: 11, title: '产物下载验证', archived: false, version: 1, create_time: now, update_time: now };
   const calls = [], unexpected = [];
-  let releaseReport, reportSeen, delayed = true, retry = 0, late = false;
+  let releaseReport, reportSeen, delayed = true, retry = 0, late = false, renewalCount = 0;
   const reportReady = new Promise(resolve => { reportSeen = resolve; });
   const reportGate = new Promise(resolve => { releaseReport = resolve; });
   await page.route('**/api/v1/**', async route => {
@@ -39,11 +35,13 @@ async function fixture(page, refreshAllowed = true) {
     else if (/\/sessions\/[^/]+\/models$/.test(path)) data = [];
     else if (path.endsWith('/runtime-limits')) data = { upload_max_bytes: 10485760, context_max_bytes: 20971520, max_files: 5 };
     else if (path.endsWith('/ag-ui/snapshot')) data = { run: { id: path.split('/')[4], state: 'completed' }, events: [], latest_sequence: 0, next_after: 0, has_more: false };
+    else if (path === '/api/v1/auth/me' && !req.headers().authorization) return route.fulfill({ status: 401, json: { code: 401, message: '未登录' } });
     else if (path === '/api/v1/auth/me') data = { id: 1, username: 'tester', role: 'user' };
-    else if (path === '/api/v1/auth/refresh') {
-      assert.equal(req.postDataJSON().refresh_token, 'refresh-fixture'); assertions++;
-      if (!refreshAllowed) return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ code: 10001, message: '登录已过期' }) });
-      data = { access_token: 'renewed-fixture', refresh_token: 'refresh-fixture', expires_in: 3600 };
+    else if (path === '/api/v1/auth/browser/refresh') {
+      assert.equal(req.headers()['x-yp-browser'], '1'); assertions++;
+      renewalCount++;
+      if (renewalCount > 1 && !refreshAllowed) return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ code: 10001, message: '登录已过期' }) });
+      data = { access_token: renewalCount === 1 ? 'fixture' : 'renewed-fixture', session_id: 'fixture-session', expires_in: 900 };
     } else if (path === '/api/v1/agents/11') data = { id: 11, name: '下载验证', enabled: true, default_model_id: 1 };
     else if (path === '/api/v1/agents/11/sessions') data = { items: [session], total: 1, page: 1, page_size: 20 };
     else if (path.endsWith('/sessions/downloads')) data = session;
@@ -113,7 +111,7 @@ try {
       const result = await download;
       assert.equal(result.suggestedFilename(), name); assert.equal((await bytes(result)).toString(), content); assertions += 2;
     }
-    assert.equal(f.calls.filter(call => call.path === '/api/v1/auth/refresh').length, 1);
+    assert.equal(f.calls.filter(call => call.path === '/api/v1/auth/browser/refresh').length, 2);
     assert.equal(f.calls.filter(call => call.path.endsWith('/expired/download')).at(-1).auth, 'Bearer renewed-fixture'); assertions += 2;
     for (const [label, error] of [['已清理.txt', '文件不存在'], ['权限变化.txt', '无权下载文件'], ['网络故障.txt', '无法连接服务端'], ['重试.txt', '文件不存在']]) {
       const count = downloads.length;
@@ -147,7 +145,7 @@ try {
   assert.equal(await expiredPage.evaluate(() => sessionStorage.getItem('yp.access_token')), null);
   assert.equal(await expiredPage.evaluate(() => sessionStorage.getItem('yp.refresh_token')), null);
   assert.equal(expiredFixture.calls.filter(call => call.path.endsWith('/expired/download')).length, 1);
-  assert.equal(expiredFixture.calls.filter(call => call.path === '/api/v1/auth/refresh').length, 1);
+  assert.equal(expiredFixture.calls.filter(call => call.path === '/api/v1/auth/browser/refresh').length, 2);
   assert.equal(expiredDownloads.length, 0); assertions += 5;
   await expiredContext.close();
   console.log(`产物下载浏览器契约回归通过：${assertions} 项断言；使用虚构接口响应，不访问真实业务数据。`);

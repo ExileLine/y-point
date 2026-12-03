@@ -32,7 +32,6 @@ try {
   for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 920 } });
     await page.routeWebSocket('**', socket => socket.close());
-    await page.addInitScript(() => { sessionStorage.setItem('yp.access_token', 'fixture'); sessionStorage.setItem('yp.refresh_token', 'fixture'); });
     const errors = [], unexpected = [], requests = [];
     let denied = false;
     page.on('pageerror', error => errors.push(error.message));
@@ -54,6 +53,8 @@ try {
       const request = route.request(), path = new URL(request.url()).pathname;
       requests.push({ path, raw: request.postData() || '', auth: request.headers().authorization });
       const send = (data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ code: status, message: status === 404 ? '知识引用不存在' : '操作成功', data }) });
+      if (path.endsWith('/auth/browser/refresh')) return send({ access_token: 'fixture', session_id: 'fixture-session', expires_in: 900 });
+      if (path.endsWith('/auth/me') && !request.headers().authorization) return send(null, 401);
       if (path.endsWith('/auth/me')) return send({ id: 1, role: 'admin', username: 'pdf-reviewer' });
       if (path === '/api/v1/knowledge-bases/1') return send(base);
       if (path.endsWith('/documents/1/processing-preview')) return send({ index_id: 2, current_version: 1, indexed_version: 1, processing_options: document.processing_options,

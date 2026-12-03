@@ -231,7 +231,17 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 
 当前可直接核对的实现位置：`app/core/config.py`、`app/schemas/agent.py`、`app/schemas/provider.py`、`app/schemas/runtime_limits.py`、`app/services/call_timeouts.py`、`app/services/model_adapter.py`、`app/services/session_models.py`、`app/services/run_manager.py` 与 `app/services/run_executor.py`。本文中的建议用于选择可解释的配置，不保证供应商、网络、工具契约或模型生成必定成功。
 
+## 工作区整轮模型额度
+
+新轮次默认最多预留 48 次模型请求，由 `WORKSPACE_CHAT_MAX_MODEL_CALLS` 控制。路由分批、子 Run、补证及汇总共用此额度，连接重试也占一个名额。审批恢复或 Worker 重启会沿用已保存的额度。未产生的汇总会保留已完成的成员交付。
+
+可用 `WORKSPACE_CHAT_MAX_RESERVED_TOKENS` 和 `WORKSPACE_CHAT_MAX_RESERVED_COST` 启用保守预留。每次调用分别按模型目录窗口预留输入与输出，按目录的同币种输入、输出价格估价。成本币种由 `WORKSPACE_CHAT_BUDGET_CURRENCY` 指定。请求未完成时仍保留额度。额度数值以预留为准，实际用量和账单另行查看。部署改动应用于新轮次。
+
 ## MCP 审批部署约束
+
+HTTP MCP 默认可连接公网地址。内网和回环服务需由部署管理员在 `MCP_PRIVATE_ENDPOINTS` 中登记完整 URL 及允许的 IP 列表，例如 `{"http://tools.internal/mcp":["10.0.0.8"]}`。发现、执行及回收共用策略，固定连接到通过校验的解析地址。解析结果含未登记地址时拒绝。链路本地、未指定、组播及保留地址受硬限制。升级已有内网连接前，请在 API 和 Worker 配置中同时登记。
+
+`MCP_TRUSTED_READ_ENDPOINTS` 默认为空。管理员可登记完整 HTTPS MCP 端点，例如 `["https://tools.example.com/mcp"]`，允许使用者按基础策略采信该固定执行版本的远端只读声明。撤销信任并重启 API 和 Worker 后，旧免审快照无法继续调用受影响的工具，需要重新提交运行。
 
 `MCP_FORCE_APPROVAL=false` 为默认值。设为 `true` 后全部 MCP 调用均要求审批，连接和工具的 `never` 不能覆盖。API 与所有 Worker 使用一致配置，运行提交和实际调用前均核对有效策略；启用更严格部署要求后，旧免审批运行不能继续绕过，需重新提交。普通写操作的审批按所有者配置决定；幂等契约只用于恢复，结果未知不自动重放。具体模式、兼容开关、只读确认和快照见 [MCP 工具说明](tools.md#mcp-审批声明与可调用状态)。
 

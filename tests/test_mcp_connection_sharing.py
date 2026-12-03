@@ -454,7 +454,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                 for entry in directory[0]["tools"]:
                     summary = next(item for item in tool_catalog["user_tools"] if item["id"] == entry["tool_id"])
                     assert entry["callability"] == summary["callability"]
-                    assert entry["callability"]["status"] == "direct"
+                    assert entry["callability"]["status"] == "approval_required"
                     assert entry["mcp_connection_version"] == summary["mcp_connection_version"]
                 async with sessions.begin() as db:
                     run = await create_run(db, 2, agent_id=rid, input_text="recipient")

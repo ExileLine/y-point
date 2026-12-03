@@ -16,14 +16,15 @@ import sys
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, RunState
+from app.core.enums import KnowledgeAnswerMode, MessageRole, RunState
 from app.models.agent_run import AgentRun
+from app.models.agent_run_message import AgentRunMessage
 from app.models.knowledge import KnowledgeRetrieval, RunKnowledgeBase
-from app.services.knowledge_policy import load_knowledge_scope
+from app.services.knowledge_policy import KNOWLEDGE_INSUFFICIENT, load_knowledge_scope
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import RunConflictError, create_run
 from app.services.worker_tools import make_worker_tool_resolver
@@ -39,6 +40,7 @@ from tests.test_m51_governance import _database, _http_platform
         (KnowledgeAnswerMode.AUTO, "公司的研发部门审批额度是多少？", "研发部门审批额度", "未找到研发部门审批额度的相关规定，请补充制度资料。"),
         (KnowledgeAnswerMode.KNOWLEDGE_ONLY, "怎么看夷陵之战的刘备？", "夷陵之战", "未找到与夷陵之战相关的知识库资料。"),
         (KnowledgeAnswerMode.KNOWLEDGE_ONLY, "你好", None, "你好，请告诉我想查询的资料。"),
+        (KnowledgeAnswerMode.KNOWLEDGE_ONLY, "报销期限？", None, "报销期限为九十九个工作日。"),
     ],
 )
 def test_knowledge_answer_policy_through_run(tmp_path, monkeypatch, mode, question, query, answer) -> None:
@@ -76,6 +78,8 @@ def test_knowledge_answer_policy_through_run(tmp_path, monkeypatch, mode, questi
                 assert "不用一般知识补全答案" in system
             assert any("十五个工作日" in str(message.content) for message in messages[1:])
             observed.append("model")
+            if mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY and question == "你好":
+                return await KnowledgeModel(responses=[AIMessage(content="greeting")])._agenerate(messages)
             return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
     def search(query_text: str, call_id: str) -> AIMessage:
@@ -202,6 +206,87 @@ def test_knowledge_answer_policy_through_run(tmp_path, monkeypatch, mode, questi
                     assert audit.hit_count == 0 and audit.references == []
                 first_run = await db.get(AgentRun, first["id"])
                 assert first_run.agent_knowledge_mode == KnowledgeAnswerMode.AUTO
+                if mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY:
+                    delivered = await db.scalar(select(AgentRunMessage.content).where(
+                        AgentRunMessage.run_id == result.id,
+                        AgentRunMessage.role == MessageRole.ASSISTANT,
+                    ))
+                    assert delivered == ("你好，请告诉我想查询的资料。" if question == "你好" else KNOWLEDGE_INSUFFICIENT)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_knowledge_only_publishes_conflicting_excerpts_if_still_authorized(tmp_path, monkeypatch, revoke) -> None:
+    """正式检索返回冲突制度后，只交付仍有授权的原文。"""
+    monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
+    excerpts = {"旧制度.txt": "报销期限为十五个工作日。", "新制度.txt": "报销期限为三十个工作日。"}
+
+    async def exercise():
+        """在检索与最终答复之间撤销共享，验证最终写入的消息。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
+            owner, member = headers
+            await _seed_models(sessions)
+            kb = await _create_kb(client, owner)
+            kb_path = f"/api/v1/knowledge-bases/{kb['id']}"
+            for filename, excerpt in excerpts.items():
+                await _upload(client, owner, kb, filename, excerpt.encode())
+                await _drain(sessions)
+            assert (await client.post(kb_path + "/shares", headers=owner, json={"user_id": 2})).status_code == 200
+            created = await client.post("/api/v1/agents", headers=owner, json={
+                "name": "制度查阅",
+                "default_model_id": 1,
+                "knowledge_mode": KnowledgeAnswerMode.KNOWLEDGE_ONLY,
+                "knowledge_base_ids": [kb["id"]],
+            })
+            assert created.status_code == 201, created.text
+            agent_path = f"/api/v1/agents/{created.json()['data']['id']}"
+            assert (await client.post(agent_path + "/shares", headers=owner, json={"user_id": 2})).status_code == 200
+            session = await client.post(agent_path + "/sessions", headers=member, json={"title": "核对制度"})
+            assert session.status_code == 201, session.text
+            submitted = await submit_agent_run(
+                client,
+                agent_path + f"/sessions/{session.json()['data']['id']}/runs",
+                headers=member,
+                json={"input_text": "报销期限有几种规定？", "request_key": "strict-evidence"},
+            )
+            assert submitted.status_code == 201, submitted.text
+            run_id = submitted.json()["data"]["id"]
+
+            class ExtractModel(KnowledgeModel):
+                """以真实检索审计中的片段标识模拟供应商输出。"""
+
+                async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+                    """在收到真实检索结果后准备对应摘录。"""
+                    if isinstance(messages[-1], ToolMessage):
+                        async with sessions() as db:
+                            audit = await db.scalar(select(KnowledgeRetrieval).where(KnowledgeRetrieval.run_id == run_id))
+                            assert audit.hit_count == 2
+                        result = json.loads(messages[-1].content)
+                        assert {hit["filename"] for hit in result["hits"]} == set(excerpts)
+                        self.responses[1] = AIMessage(content=json.dumps([
+                            {"citation": hit["citation"], "quote": excerpts[hit["filename"]]} for hit in result["hits"]
+                        ], ensure_ascii=False))
+                        if revoke:
+                            assert (await client.delete(kb_path + "/shares/2", headers=owner)).status_code == 200
+                    return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+            lookup = AIMessage(content="", tool_calls=[
+                {"id": "strict-search", "name": "search_knowledge_base", "args": {"query": "报销期限"}},
+            ])
+            model = ExtractModel(responses=[lookup, AIMessage(content="")])
+            run = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", resolve_tools=make_worker_tool_resolver(sessions))
+            assert run.state == (RunState.CANCELLED if revoke else RunState.COMPLETED), run.failure_code
+            async with sessions() as db:
+                delivered = await db.scalar(select(AgentRunMessage.content).where(
+                    AgentRunMessage.run_id == run_id,
+                    AgentRunMessage.role == MessageRole.ASSISTANT,
+                ))
+            if revoke:
+                assert delivered is None
+            else:
+                for filename, excerpt in excerpts.items():
+                    assert excerpt in delivered and f"来源：《{filename.removesuffix('.txt')}\\.txt》" in delivered
 
     asyncio.run(exercise())
 

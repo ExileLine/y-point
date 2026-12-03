@@ -6,8 +6,9 @@
 """工作区私有主对话。"""
 
 from datetime import datetime
+from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, Index, Integer, String, Text, UniqueConstraint, false
+from sqlalchemy import JSON, BigInteger, Boolean, Index, Integer, Numeric, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
@@ -63,3 +64,27 @@ class WorkspaceDispatch(CustomBaseModel):
     summary: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), comment="附来源的综合答复与缺项")
     lease_token: Mapped[str | None] = mapped_column(String(36), comment="汇总 Worker 的租约令牌")
     lease_until: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), comment="汇总租约截止时间")
+
+
+class WorkspaceTurnBudget(CustomBaseModel):
+    """按主对话版本固定供应商请求额度。"""
+
+    __table_name__ = "workspace_turn_budget"
+    __table_args__ = (
+        {
+            "comment": "工作区整轮模型请求额度",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    thread_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="主对话 ID")
+    turn: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="主轮次序号")
+    max_calls: Mapped[int] = mapped_column(Integer, comment="模型请求数量上限")
+    calls: Mapped[int] = mapped_column(Integer, default=0, comment="已预留的模型请求数量")
+    max_tokens: Mapped[int | None] = mapped_column(BigInteger, comment="预留 Token 上限")
+    reserved_tokens: Mapped[int] = mapped_column(BigInteger, default=0, comment="已预留 Token 上界")
+    max_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 12), comment="预留估算成本上限")
+    reserved_cost: Mapped[Decimal] = mapped_column(Numeric(24, 12), default=Decimal(0), comment="已预留估算成本上界")
+    currency: Mapped[str] = mapped_column(String(3), comment="估算成本币种")

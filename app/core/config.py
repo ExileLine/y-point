@@ -4,6 +4,7 @@
 # @File    : config.py
 
 import os
+from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -257,6 +258,16 @@ class BaseConfig(BaseSettings):
         ],
     )
     MCP_SESSION_ALLOW_ALL: bool = Field(default=True, description="允许用户在审批时授权本会话当前已选 MCP 工具集合", examples=[True])
+    MCP_PRIVATE_ENDPOINTS: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="管理员批准的 MCP 内网端点，键为完整 URL，值为该端点允许使用的固定 IP",
+        examples=[{"http://tools.internal/mcp": ["10.0.0.8"]}],
+    )
+    MCP_TRUSTED_READ_ENDPOINTS: list[str] = Field(
+        default_factory=list,
+        description="可采信远端只读声明的完整 HTTPS MCP 端点",
+        examples=[["https://tools.example.com/mcp"]],
+    )
 
     # 知识库配置参数
     KNOWLEDGE_VECTOR_BACKEND: KnowledgeVectorBackend = Field(
@@ -314,6 +325,10 @@ class BaseConfig(BaseSettings):
     # 工作区对话配置参数
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
     WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
+    WORKSPACE_CHAT_MAX_MODEL_CALLS: int = Field(default=48, ge=1, le=1024, description="工作区单轮全部模型调用次数上限", examples=[48])
+    WORKSPACE_CHAT_MAX_RESERVED_TOKENS: int | None = Field(default=None, gt=0, description="工作区单轮按模型窗口预留的总 Token 上限", examples=[1000000])
+    WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
+    WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])
 
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod

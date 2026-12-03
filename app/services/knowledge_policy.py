@@ -6,14 +6,68 @@
 """为原有模型调用提供有界授权目录及知识回答规则，不额外发起路由模型请求。"""
 
 import json
+import re
+from string import punctuation
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import KnowledgeAnswerMode
+from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
-from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, RunKnowledgeBase
-from app.services.knowledge import allowed_knowledge_indices, knowledge_access
+from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeRetrieval, RunKnowledgeBase
+from app.services.knowledge import allowed_knowledge_indices, knowledge_access, read_knowledge_citation
+
+KNOWLEDGE_INSUFFICIENT = "未找到足以回答本题的可用知识库资料。请补充资料或明确要查询的范围。"
+
+
+async def verified_knowledge_answer(db: AsyncSession, run: AgentRun, question: str, candidate: str) -> str:
+    """仅展示本轮检索且当前可访问的真实原句，来源由服务端生成。"""
+    if candidate.strip() == "greeting":
+        if re.fullmatch(r"\s*(?:你好|您好|嗨|hi|hello)[!！。\s]*", question, re.I):
+            return "你好，请告诉我想查询的资料。"
+        return KNOWLEDGE_INSUFFICIENT
+    if len(candidate) > 20000:
+        return KNOWLEDGE_INSUFFICIENT
+    try:
+        excerpts = json.loads(candidate)
+    except (ValueError, RecursionError):
+        return KNOWLEDGE_INSUFFICIENT
+    if not isinstance(excerpts, list) or not 1 <= len(excerpts) <= 5:
+        return KNOWLEDGE_INSUFFICIENT
+    retrieved = set()
+    references = await db.scalars(
+        select(KnowledgeRetrieval.references).where(KnowledgeRetrieval.run_id == run.id, KnowledgeRetrieval.owner_id == run.owner_id),
+    )
+    for batch in references:
+        for ref in batch:
+            retrieved.add((ref["knowledge_base_id"], ref["index_id"], ref["chunk_id"]))
+    result = []
+    for item in excerpts:
+        if not isinstance(item, dict) or set(item) != {"citation", "quote"} or not isinstance(item["citation"], str):
+            return KNOWLEDGE_INSUFFICIENT
+        quote = item["quote"]
+        match = re.fullmatch(r"kb:([0-9]{1,20}):i:([0-9]{1,20}):c:([0-9]{1,20})", item["citation"])
+        if match is None or not isinstance(quote, str) or not 1 <= len(quote.strip()) <= 2000:
+            return KNOWLEDGE_INSUFFICIENT
+        base_id, index_id, chunk_id = map(int, match.groups())
+        if (base_id, index_id, chunk_id) not in retrieved:
+            return KNOWLEDGE_INSUFFICIENT
+        try:
+            source = await read_knowledge_citation(db, run.owner_id, base_id, chunk_id)
+        except CustomException:
+            return KNOWLEDGE_INSUFFICIENT
+        if source["index_id"] != index_id or quote.strip() not in source["content"]:
+            return KNOWLEDGE_INSUFFICIENT
+        excerpt = "\n".join("> " + markdown_literal(line) for line in quote.strip().splitlines())
+        filename = markdown_literal(" ".join(source["filename"].splitlines()))
+        result.append(f"{excerpt}\n\n来源：《{filename}》")
+    return "\n\n".join(dict.fromkeys(result))
+
+
+def markdown_literal(value: str) -> str:
+    """转义文档摘录中的 Markdown 标点，按正文展示外部资料。"""
+    return value.translate(str.maketrans({char: "\\" + char for char in punctuation}))
 
 
 async def load_knowledge_scope(db: AsyncSession, run: AgentRun) -> str:
@@ -82,7 +136,9 @@ def knowledge_answer_prompt(mode: KnowledgeAnswerMode, scope: str, tool_availabl
         policy = (
             "当前模式：仅知识库。回答事实性问题前应检索核对，只依据实际知识库证据作答；"
             "无相关命中、证据不足或知识工具不可用时，简洁说明未找到可用资料，不用一般知识补全答案。"
-            "普通问候、询问使用方法或请求澄清不必检索，也不要编造业务事实。"
+            "最终输出使用机器可读格式，覆盖上述面向用户的引用格式：输出 JSON 数组，每项只有 citation 与 quote。"
+            "citation 使用本轮检索返回的完整 kb: 标识，quote 逐字复制支持答复的连续原文，每条最多 2000 字符，最多五条。"
+            "资料相互冲突时分别引用各份原文。缺证或需要澄清时输出 []。收到纯问候时输出 greeting。"
         )
     else:
         policy = (

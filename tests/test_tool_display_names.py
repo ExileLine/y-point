@@ -51,6 +51,7 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    from app.core.config import get_config
     from app.core.security import get_current_admin
     from app.db.session import get_db_session
     from app.main import app
@@ -75,6 +76,7 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
+    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {"http://127.0.0.1:8000/mcp": ["127.0.0.1"]})
 
     async def exercise():
         """通过真实 ASGI 接口验证名称校验、冲突、目录与旧客户端。"""

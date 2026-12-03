@@ -38,6 +38,7 @@ from app.core.enums import (
     McpToolSchemaMode,
     ArtifactOrigin,
     ArtifactState,
+    KnowledgeAnswerMode,
     MessageRole,
     ModelCapability,
     ModelThinkingMode,
@@ -63,7 +64,7 @@ from app.services.model_adapter import classify_model_failure, is_model_context_
 from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
-from app.services.knowledge_policy import load_knowledge_scope
+from app.services.knowledge_policy import load_knowledge_scope, verified_knowledge_answer
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, prepare_memory_request, record_memory_search
 from app.models.personal_memory import MemorySettings
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
@@ -1027,6 +1028,8 @@ async def execute_text_run(
         if run.agent_id is None and run.session_id is None:
             workspace_thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
         enforce_artifact = run.session_id is not None or (workspace_thread_id is not None and run.enable_text_artifact_tool)
+        knowledge_question = input_text
+        strict_knowledge = run.agent_knowledge_mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY
         required_artifact_suffixes = requested_artifact_suffixes(input_text) if enforce_artifact else None
         if required_report_ids:
             required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
@@ -1395,9 +1398,11 @@ async def execute_text_run(
                         sessions,
                         run_id,
                         lease_token,
-                        publish_text=(run.max_total_tokens is None and run.max_estimated_cost is None and (required_artifact_suffixes is None)),
+                        publish_text=(
+                            not strict_knowledge and run.max_total_tokens is None and run.max_estimated_cost is None and required_artifact_suffixes is None
+                        ),
                         check_skill_reports=any(tool.name == "render_skill_document" for tool in tools),
-                        publish_reasoning=run.agent_thinking_mode != ModelThinkingMode.DISABLED,
+                        publish_reasoning=not strict_knowledge and run.agent_thinking_mode != ModelThinkingMode.DISABLED,
                     ),
                 )
                 watcher = asyncio.create_task(_watch_run(sessions, run_id, lease_token, task, poll_seconds=poll_seconds, lease_seconds=lease_seconds))
@@ -1477,7 +1482,7 @@ async def execute_text_run(
                         continue
                 break
             final_text = str(messages[-1].text) if messages and isinstance(messages[-1], AIMessage) else ""
-            if not final_text.strip():
+            if not final_text.strip() and not strict_knowledge:
                 return await _finish_interrupted(
                     sessions,
                     run_id,
@@ -1501,7 +1506,9 @@ async def execute_text_run(
                         result = await fail_run(db, run_id, lease_token, "artifact_required", checkpoint_id=checkpoint_id)
                         _record_runtime_call(db, run, catalog_model, started, failure="artifact_required", messages=new_messages)
                         return result
-                if run.max_total_tokens is not None or run.max_estimated_cost is not None or required_artifact_suffixes is not None:
+                if strict_knowledge:
+                    final_text = await verified_knowledge_answer(db, run, knowledge_question, final_text)
+                if strict_knowledge or run.max_total_tokens is not None or run.max_estimated_cost is not None or required_artifact_suffixes is not None:
                     for offset in range(0, len(final_text), 2048):
                         await append_text_delta(db, run_id, lease_token, final_text[offset : offset + 2048])
                 result = await complete_run(db, run_id, lease_token, checkpoint_id=checkpoint_id, final_text=final_text)

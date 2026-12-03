@@ -42,6 +42,7 @@ from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, request_cancel
+from app.services.workspace_budget import initialize_workspace_budget
 
 router = APIRouter(prefix="/workspace", tags=["workspace-chat"])
 
@@ -482,6 +483,7 @@ async def submit_turn(
         if not claim:
             raise protocol_conflict("主对话已更新，请刷新后提交")
         await ensure_idle(db, thread)
+        await initialize_workspace_budget(db, thread.id, version)
         content = body.messages[0].content
         if not isinstance(content, str) or not content.strip():
             raise protocol_conflict("请输入本轮任务")
@@ -593,6 +595,7 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
         routing=dict(plan, resumed_from=turn, reused_run_ids=reuse_ids),
     )
     db.add(dispatch)
+    await initialize_workspace_budget(db, thread.id, dispatch.turn)
     if ordinary:
         if not retries:
             raise protocol_conflict("原轮次已经结束")
@@ -736,7 +739,13 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     elif body.consult_all:
         decision = Decision(assignments=[Assignment(agent_id=agent_id, task="独立回答本轮问题") for agent_id in body.member_ids], question="")
     else:
-        decision = await plan_workspace_tasks(db, body.mode, body.message, candidates, recent)
+        if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True):
+            existing = await dispatch_response(db, thread.id, body, fingerprint)
+            if existing:
+                return existing
+            raise protocol_conflict("匹配期间主对话已更新，请刷新后发送")
+        await db.commit()
+        decision = await plan_workspace_tasks(db, body.mode, body.message, candidates, recent, budget_identity=(thread.id, body.expected_version))
     if decision.agent_catalog and not decision.assignments and not body.artifact_ids and not body.context_artifact_ids:
         return await record_workspace_catalog(db, thread, body, fingerprint)
     if decision.question or (not continuing and not decision.assignments and (body.mode == WorkspaceMode.COLLABORATE or decision.missing)):
@@ -783,6 +792,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         ),
     )
     db.add(dispatch)
+    await initialize_workspace_budget(db, thread.id, dispatch.turn)
     if not decision.assignments:
         run = await create_fallback_run(db, thread, body)
         run.workspace_source_ids = source_ids or None
@@ -809,6 +819,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
                 instruction += f"本阶段预期交付：{assignment.deliverable}。请注明未取得的产物和未实际执行的验证。"
             if dispatch.allow_followup:
                 instruction += "确需另一成员的具体证据时，若补证工具可用，请用它提出问题，并继续交付已核实结果。"
+            if multiple:
+                instruction += "若交付可复核的数值，每个已明确期间、单位和口径的数值另起一行：对账项 | 指标 | 期间 | 单位或币种 | 口径 | 数值。"
             text = f"本轮你负责：{assignment.task}\n{instruction}\n用户原始需求：\n{body.message}"
             if len(text) > 32768:
                 raise protocol_conflict("分工与消息合计超过输入上限，请拆分长文本或作为附件发送")

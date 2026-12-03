@@ -14,7 +14,7 @@ from typing import Annotated
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
@@ -23,6 +23,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
 
 BATCH_SIZE = 24
 CATALOG_REQUESTS = (
@@ -141,7 +142,15 @@ async def workspace_text_models(db: AsyncSession, model_id: int | None = None, *
     return [(model, provider) for model, provider in await db.execute(statement) if ModelCapability.TEXT in (model.verified_capabilities or [])]
 
 
-async def plan_workspace_tasks(db: AsyncSession, mode: WorkspaceMode, message: str, members: list[dict], recent: list[dict]) -> Decision:
+async def plan_workspace_tasks(
+    db: AsyncSession,
+    mode: WorkspaceMode,
+    message: str,
+    members: list[dict],
+    recent: list[dict],
+    *,
+    budget_identity: tuple[str, int] | None = None,
+) -> Decision:
     """分批语义召回后选择成员，目录超过单次窗口时也覆盖全部候选。"""
     direct = exact_workspace_mention(message, members) if mode == WorkspaceMode.AUTO else None
     if direct is not None:
@@ -164,6 +173,14 @@ async def plan_workspace_tasks(db: AsyncSession, mode: WorkspaceMode, message: s
     if pair is None:
         raise CustomException(status_code=503, custom_code=10005, detail="缺少可用的已验证文本模型，请检查模型目录")
     model = build_chat_model(*pair, max_output_tokens=4096)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def invoke(messages):
+        """为并发路由请求独立提交额度，再调用供应商。"""
+        if budget_identity is not None:
+            async with sessions.begin() as budget_db:
+                await reserve_workspace_model(budget_db, budget_identity, pair[0], routing=True)
+        return await model.ainvoke(messages)
 
     async def choose(
         candidates: list[dict],
@@ -194,7 +211,7 @@ async def plan_workspace_tasks(db: AsyncSession, mode: WorkspaceMode, message: s
         if only_phase is not None:
             instruction += " 以下候选都是同一执行阶段的入围者，只为 phase_task 选最合适的一位，返回恰好一项 assignment。"
             data["phase_task"] = only_phase.task
-        reply = await model.ainvoke([SystemMessage(content=instruction), HumanMessage(content=json.dumps(data, ensure_ascii=False))])
+        reply = await invoke([SystemMessage(content=instruction), HumanMessage(content=json.dumps(data, ensure_ascii=False))])
         decision = Decision.model_validate_json(reply.text.strip().removeprefix("```json").removesuffix("```").strip())
         ids = [item.agent_id for item in decision.assignments]
         allowed = {candidate["id"] for candidate in candidates}
@@ -222,14 +239,17 @@ async def plan_workspace_tasks(db: AsyncSession, mode: WorkspaceMode, message: s
         batches = [candidates[start : start + BATCH_SIZE] for start in range(0, len(candidates), BATCH_SIZE)]
         decisions = []
         for start in range(0, len(batches), 3):
-            async with asyncio.TaskGroup() as group:
-                jobs = [group.create_task(choose(batch, **options)) for batch in batches[start : start + 3]]
+            try:
+                async with asyncio.TaskGroup() as group:
+                    jobs = [group.create_task(choose(batch, **options)) for batch in batches[start : start + 3]]
+            except* WorkspaceBudgetExceeded as exc:
+                raise WorkspaceBudgetExceeded(str(exc.exceptions[0])) from exc
             decisions.extend(job.result() for job in jobs)
         return decisions
 
     async def choose_wide(candidates: list[dict]) -> Decision:
         """对超出单批的入围者按同一组阶段匹配，并合并各批分工。"""
-        reply = await model.ainvoke([
+        reply = await invoke([
             SystemMessage(content=(
                 '按用户希望交付的结果拆分阶段，输出 JSON {"execution":"parallel","phases":[{"task":"阶段目标","multiple":false}]}。'
                 "相互依赖时按执行顺序列出并设为 sequential。每阶段默认需要一位合适成员。"
@@ -286,6 +306,8 @@ async def plan_workspace_tasks(db: AsyncSession, mode: WorkspaceMode, message: s
             if members:
                 return await choose(members)
             return Decision(assignments=[], question="")
+    except WorkspaceBudgetExceeded as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except (TimeoutError, ValidationError, ValueError, RuntimeError, OSError) as exc:
         raise CustomException(status_code=503, custom_code=10005, detail="语义匹配暂未完成，请重试") from exc
     except Exception as exc:

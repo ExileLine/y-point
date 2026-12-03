@@ -1,8 +1,10 @@
 import type { Message, RunAgentInput } from "@ag-ui/core";
 import type { AgUiFrame } from "./ag-ui";
 const API_ROOT = "/api/v1";
-const ACCESS_KEY = "yp.access_token";
-const REFRESH_KEY = "yp.refresh_token";
+const browserAuthHeaders = { "X-YP-Browser": "1" };
+const sessionChannel = new BroadcastChannel("yp:auth");
+sessionStorage.removeItem("yp.access_token");
+sessionStorage.removeItem("yp.refresh_token");
 
 type Envelope<T> = { code: number; message: string; data: T };
 
@@ -117,7 +119,7 @@ export type ProbeResult = { available: boolean; latency_ms: number; upstream_sta
 export type DiscoveryResult = ProbeResult & { models: { external_id: string; display_name: string; already_added: boolean }[] };
 export type CapabilityTestResult = { capability: string; result: ProbeResult; verified_capabilities: string[] };
 
-type Tokens = { access_token: string; refresh_token: string; expires_in: number };
+type Tokens = { access_token: string; session_id: string; expires_in: number };
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code?: number, public data?: unknown) {
@@ -126,13 +128,15 @@ export class ApiError extends Error {
   }
 }
 
-export function hasSession(): boolean {
-  return Boolean(sessionStorage.getItem(ACCESS_KEY) || sessionStorage.getItem(REFRESH_KEY));
-}
+let accessToken: string | null = null;
+let browserSessionId: string | null = null;
+let sessionGeneration = 0;
 
 export function clearSession(): void {
-  sessionStorage.removeItem(ACCESS_KEY);
-  sessionStorage.removeItem(REFRESH_KEY);
+  accessToken = null;
+  browserSessionId = null;
+  sessionGeneration += 1;
+  refreshing = null;
 }
 
 function expireSession(): void {
@@ -140,10 +144,7 @@ function expireSession(): void {
   window.dispatchEvent(new Event("yp:session-expired"));
 }
 
-function saveTokens(tokens: Tokens): void {
-  sessionStorage.setItem(ACCESS_KEY, tokens.access_token);
-  sessionStorage.setItem(REFRESH_KEY, tokens.refresh_token);
-}
+sessionChannel.onmessage = () => expireSession();
 
 async function readResponse<T>(response: Response): Promise<T> {
   let payload: Envelope<T> | undefined;
@@ -161,34 +162,42 @@ async function readResponse<T>(response: Response): Promise<T> {
 let refreshing: Promise<boolean> | null = null;
 
 async function refreshSession(): Promise<boolean> {
-  const refreshToken = sessionStorage.getItem(REFRESH_KEY);
-  if (!refreshToken) return false;
   if (!refreshing) {
-    refreshing = fetch(`${API_ROOT}/auth/refresh`, {
+    const generation = sessionGeneration;
+    const request = fetch(`${API_ROOT}/auth/browser/refresh`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refreshToken }),
+      headers: browserAuthHeaders,
     })
       .then(readResponse<Tokens>)
       .then((tokens) => {
-        saveTokens(tokens);
+        if (generation !== sessionGeneration) return false;
+        if (browserSessionId !== null && browserSessionId !== tokens.session_id) {
+          expireSession();
+          return false;
+        }
+        browserSessionId = tokens.session_id;
+        accessToken = tokens.access_token;
         return true;
       })
-      .catch(() => {
-        clearSession();
+      .catch((error: unknown) => {
+        if (generation === sessionGeneration && error instanceof ApiError && error.status === 401) {
+          expireSession();
+        }
         return false;
       })
       .finally(() => {
-        refreshing = null;
+        if (refreshing === request) refreshing = null;
       });
+    refreshing = request;
   }
   return refreshing;
 }
 
 async function authorizedFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
-  const accessToken = sessionStorage.getItem(ACCESS_KEY);
+  const sentToken = accessToken;
+  const generation = sessionGeneration;
   const headers = new Headers(init.headers);
-  if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
+  if (sentToken) headers.set("Authorization", `Bearer ${sentToken}`);
   if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
   let response: Response;
   try {
@@ -196,10 +205,11 @@ async function authorizedFetch(path: string, init: RequestInit = {}, retry = tru
   } catch {
     throw new ApiError("无法连接服务端", 0);
   }
-  if (response.status === 401 && retry && (await refreshSession())) {
+  if (response.status === 401 && retry && generation === sessionGeneration
+    && ((accessToken !== null && accessToken !== sentToken) || await refreshSession())) {
     return authorizedFetch(path, init, false);
   }
-  if (response.status === 401 && accessToken && path !== "/auth/login") {
+  if (response.status === 401 && generation === sessionGeneration && sentToken && sentToken === accessToken && path !== "/auth/login") {
     expireSession();
   }
   return response;
@@ -210,11 +220,15 @@ export async function request<T>(path: string, init: RequestInit = {}, retry = t
 }
 
 export async function login(identifier: string, password: string): Promise<User> {
+  clearSession();
   const tokens = await request<Tokens>("/auth/login", {
     method: "POST",
+    headers: browserAuthHeaders,
     body: JSON.stringify({ identifier, password }),
   }, false);
-  saveTokens(tokens);
+  accessToken = tokens.access_token;
+  browserSessionId = tokens.session_id;
+  sessionChannel.postMessage("changed");
   try {
     return await getMe();
   } catch (error) {
@@ -228,11 +242,26 @@ export function getMe(): Promise<User> {
 }
 
 export async function logout(): Promise<void> {
-  try {
-    await request<void>("/auth/logout", { method: "POST" }, false);
-  } finally {
-    clearSession();
-  }
+  await request<void>("/auth/browser/logout", { method: "POST", headers: browserAuthHeaders }, false);
+  clearSession();
+  sessionChannel.postMessage("changed");
+}
+
+export type ManagedUser = User & { mail: string | null; status: number | null; last_login_at: string | null };
+export type AuditEvent = { id: number; actor_id: number | null; target_id: number | null; action: string; create_time: string };
+
+export const listUsers = (page: number): Promise<{ items: ManagedUser[]; total: number }> => request(`/users?page=${page}&page_size=20`);
+export const listAuditEvents = (): Promise<AuditEvent[]> => request("/users/audit/events");
+export const createUser = (draft: { username: string; password: string; role: string; nickname?: string; mail?: string }): Promise<ManagedUser> =>
+  request("/users", { method: "POST", body: JSON.stringify(draft) });
+export const setUserStatus = (id: number, status: 0 | 1): Promise<ManagedUser> =>
+  request(`/users/${id}`, { method: "PUT", body: JSON.stringify({ status }) });
+export const resetUserPassword = (id: number, password: string): Promise<void> =>
+  request(`/users/${id}/reset-password`, { method: "POST", body: JSON.stringify({ new_password: password }) });
+export async function changePassword(current: string, password: string): Promise<void> {
+  await request("/auth/password", { method: "POST", body: JSON.stringify({ current_password: current, new_password: password }) });
+  expireSession();
+  sessionChannel.postMessage("changed");
 }
 
 export function listAgents(page: number): Promise<AgentPage> {
@@ -390,17 +419,7 @@ export const updateSkill = (id: number, draft: { expected_version: number; files
 export const deleteSkill = (id: number): Promise<void> => request(`/skills/${id}`, { method: "DELETE" });
 
 async function fileRequest(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
-  const headers = new Headers(init.headers);
-  const access = sessionStorage.getItem(ACCESS_KEY);
-  if (access) headers.set("Authorization", `Bearer ${access}`);
-  let response: Response;
-  try {
-    response = await fetch(`${API_ROOT}${path}`, { ...init, headers });
-  } catch {
-    throw new ApiError("无法连接服务端", 0);
-  }
-  if (response.status === 401 && retry && await refreshSession()) return fileRequest(path, init, false);
-  if (response.status === 401 && access) expireSession();
+  const response = await authorizedFetch(path, init, retry);
   if (!response.ok) {
     await readResponse(response);
     throw new ApiError("文件操作失败", response.status);

@@ -75,8 +75,9 @@ def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
         finally:
             await engine.dispose()
 
-    migrate("upgrade", "068")
+    migrate("upgrade", "head")
     asyncio.run(seed())
+    migrate("downgrade", "068")
     with sqlite3.connect(database) as db:
         history = db.execute("SELECT id, state, expires_at, decision FROM yp_run_approval WHERE state != 'pending' ORDER BY id").fetchall()
         runs = db.execute("SELECT id, state, failure_code, version, event_seq FROM yp_agent_run ORDER BY id").fetchall()

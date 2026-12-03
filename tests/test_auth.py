@@ -396,6 +396,51 @@ def test_auth_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(exercise_auth(tmp_path / "auth.db"))
 
 
+def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path) -> None:
+    """验证 HTTPS Cookie 属性、跨源拒绝、并发恢复、令牌期限及已签发票据的撤销。"""
+    from app.core.security import BROWSER_ACCESS_TOKEN_SECONDS
+    from app.services.run_manager import create_run
+    from tests.test_m51_governance import _database, _http_platform
+
+    async def exercise() -> None:
+        """通过实际 ASGI 路由，不替换身份和会话存储。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions):
+            origin = "https://test:18443"
+            headers = {"Origin": origin, "X-YP-Browser": "1", "Sec-Fetch-Site": "same-origin"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                auth = "/api/v1/auth"
+                draft = {"identifier": "governance-a", "password": PASSWORD}
+                denied = await client.post(auth + "/login", headers=dict(headers, Origin="https://other.invalid"), json=draft)
+                assert denied.status_code == 403
+                logged_in = await client.post(auth + "/login", headers=headers, json=draft)
+                assert logged_in.status_code == 200, logged_in.text
+                cookie = logged_in.headers["set-cookie"].lower()
+                assert all(value in cookie for value in ("httponly", "secure", "samesite=strict", "path=/api/v1/auth"))
+                data = response_data(logged_in)
+                assert "refresh_token" not in data and logged_in.headers["cache-control"] == "no-store"
+                claims = jwt.decode(data["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
+                assert claims["exp"] - claims["iat"] == BROWSER_ACCESS_TOKEN_SECONDS
+                refresh_path = auth + "/browser/refresh"
+                assert (await client.post(refresh_path)).status_code == 403
+                assert (await client.post(refresh_path, headers=dict(headers, **{"Sec-Fetch-Site": "same-site"}))).status_code == 403
+                recovered = await asyncio.gather(*(client.post(refresh_path, headers=headers) for _ in range(3)))
+                assert all(response.status_code == 200 and response_data(response)["session_id"] == claims["sid"] for response in recovered)
+                token = {"Authorization": f"Bearer {data['access_token']}"}
+                assert (await client.get("/api/v1/users", headers=token)).status_code == 403
+                async with sessions.begin() as db:
+                    run = await create_run(db, int(claims["sub"]), input_text="浏览器续流")
+                stream = f"/api/v1/runs/{run.id}"
+                assert (await client.post(stream + "/stream-ticket", headers=token)).status_code == 200
+                renewed_token = {"Authorization": f"Bearer {response_data(recovered[0])['access_token']}"}
+                assert (await client.post(stream + "/stream-ticket", headers=renewed_token)).status_code == 200
+                assert (await client.post(auth + "/browser/logout", headers=headers)).status_code == 200
+                assert (await client.get(auth + "/me", headers=token)).status_code == 401
+                assert (await client.get(stream + "/stream")).status_code == 401
+                assert (await client.post(refresh_path, headers=headers)).status_code == 401
+
+    asyncio.run(exercise())
+
+
 def test_login_rate_limit(tmp_path: Path) -> None:
     """运行数据库登录限流用例。"""
     asyncio.run(exercise_login_limit(tmp_path / "rate.db"))

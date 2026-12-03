@@ -45,7 +45,7 @@ from app.services.tool_delivery import ToolNotSentError
         ("read", "remote_read", "never", "inherit", 1, False, True, True),
         ("read", "owner_read", "writes", "inherit", 1, False, False, False),
         ("read", "owner_read", "never", "never", 2, False, False, True),
-        ("read", "remote_read", "writes", "inherit", 2, False, False, False),
+        ("read", "remote_read", "writes", "inherit", 2, False, False, True),
         ("read", None, "writes", "inherit", 2, False, False, True),
         ("write", "unknown", "never", "inherit", 1, False, False, False),
         ("write", "unknown", "never", "inherit", 2, False, False, True),
@@ -73,6 +73,21 @@ def test_mcp_policy_decision_table(monkeypatch, effect, source, connection_mode,
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", True)
     forced = approval_policy(tool, version, actor_id, connection=connection)
     assert forced["requires_approval"] is True and "deployment_requires_approval" in forced["constraints"]
+
+
+def test_trusted_read_requires_the_fixed_endpoint_and_current_deployment_trust(monkeypatch) -> None:
+    """旧绑定仍使用固定执行地址，撤销部署信任后原版本重新要求审批。"""
+    trusted = "https://approved.example/mcp"
+    monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
+    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", [trusted])
+    tool = UserTool(id=1, owner_id=1, kind="mcp")
+    old = UserToolVersion(version=1, effect="read", effect_source="remote_read", mcp_url="https://old.example/mcp", approval_mode="inherit")
+    new = UserToolVersion(version=2, effect="read", effect_source="remote_read", mcp_url=trusted, approval_mode="inherit")
+    connection = McpConnection(version=2, approval_mode="writes")
+    assert approval_policy(tool, old, 2, connection=connection, policy_version=new)["requires_approval"] is True
+    assert approval_policy(tool, new, 2, connection=connection)["requires_approval"] is False
+    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", [])
+    assert approval_policy(tool, new, 2, connection=connection)["requires_approval"] is True
 
 
 async def assert_callability_entries(client: httpx.AsyncClient, tool_id: int, expected: str, connection_id: int | None = None) -> dict:

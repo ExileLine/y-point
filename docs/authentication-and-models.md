@@ -14,6 +14,8 @@ uv run python -m app.cli.create_admin admin --mail admin@example.com
 
 `POST /api/v1/auth/login` 使用用户名或邮箱及密码，返回访问令牌和轮换式刷新令牌。访问令牌有效期 7 天，刷新令牌有效期 30 天；服务端仅保存刷新令牌的 SHA-256 摘要。`POST /api/v1/auth/refresh`、`POST /api/v1/auth/logout`、`GET/PUT /api/v1/auth/me`、`POST /api/v1/auth/password` 管理会话与个人资料。每次 Bearer 请求都会核对用户状态、令牌版本和登录会话。普通用户只能访问自己的资源或被指定共享的 Agent；管理员可通过 `/api/v1/users` 管理用户，并读取 `/api/v1/users/audit/events`。成功响应统一包含 `code`、`message` 和可选的 `data`，业务错误保留相应 HTTP 状态与错误码。
 
+Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分钟，只保存在页面内存。30 天的浏览器会话凭证通过 HttpOnly、SameSite=Strict Cookie 保存，HTTPS 部署同时启用 Secure。各标签页通过 `POST /api/v1/auth/browser/refresh` 使用同一凭证恢复各自的访问令牌。`POST /api/v1/auth/browser/logout` 撤销登录会话及关联 SSE 票据。浏览器入口校验 Origin，反向代理须保留公开 Host 和端口。旧版 Web 的令牌迁移需要用户重新登录。
+
 管理员通过 `/api/v1/providers` 管理供应商连接，通过 `/api/v1/models` 管理模型。`GET /api/v1/providers/kinds` 返回各类型的配置字段；支持 `openai_compatible`、`openai`、`anthropic`、`ollama`、`azure_openai`、`gemini` 和 `bedrock`。Ollama 可使用 `http://127.0.0.1:11434/v1`。模型记录外部 ID、能力、上下文窗口以及每百万 Token 的输入/输出价格；人工填写或导入的能力不等于已验证能力。
 
 模型录入通常依次调用：

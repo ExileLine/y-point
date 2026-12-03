@@ -61,12 +61,19 @@ def approval_policy(
     if mode not in (ToolApprovalMode.ALWAYS, ToolApprovalMode.WRITES, ToolApprovalMode.NEVER):
         mode, source = ToolApprovalMode.ALWAYS, "invalid_policy"
     readonly = version.effect == ToolEffect.READ
+    endpoint = (version.mcp_config or {}).get("url") if version.mcp_config else version.mcp_url
+    trusted_remote_read = (
+        version.effect_source == ToolEffectSource.REMOTE_READ
+        and endpoint is not None
+        and endpoint.startswith("https://")
+        and endpoint in get_config().MCP_TRUSTED_READ_ENDPOINTS
+    )
     required = mode == ToolApprovalMode.ALWAYS or mode == ToolApprovalMode.WRITES and not readonly
     constraints = []
     if actor_id != tool.owner_id and not readonly:
         required = True
         constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
-    if actor_id != tool.owner_id and readonly and version.effect_source != ToolEffectSource.REMOTE_READ:
+    if actor_id != tool.owner_id and readonly and not trusted_remote_read:
         required = True
         constraints.append(McpApprovalConstraint.UNTRUSTED_READ)
     if require_all:

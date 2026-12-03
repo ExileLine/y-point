@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Grid, Layout, Menu, Spin, Tooltip } from "antd";
+import { Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Grid, Layout, Menu, Spin, Tooltip, message } from "antd";
 import type { MenuProps } from "antd";
 import {
   Activity,
@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import Login from "./Login";
-import { clearSession, getMe, hasSession, logout, type User } from "./api";
+import { clearSession, getMe, logout, type User } from "./api";
 
 const Agents = lazy(() => import("./Agents"));
 const ModelCatalog = lazy(() => import("./ModelCatalog"));
@@ -31,6 +31,8 @@ const Tools = lazy(() => import("./Tools"));
 const Knowledge = lazy(() => import("./Knowledge"));
 const RunMonitor = lazy(() => import("./RunMonitor"));
 const Memories = lazy(() => import("./Memories"));
+const Users = lazy(() => import("./Users"));
+const AccountSettings = lazy(() => import("./AccountSettings"));
 
 const { Header, Sider, Content } = Layout;
 const { useBreakpoint } = Grid;
@@ -51,7 +53,7 @@ const menuItems: MenuProps["items"] = [
     type: "group",
     label: "管理",
     children: [
-      { key: "users", icon: <UsersRound size={18} />, label: "用户", disabled: true },
+      { key: "users", icon: <UsersRound size={18} />, label: "用户" },
       { key: "models", icon: <Database size={18} />, label: "模型与供应商" },
       { key: "run-monitor", icon: <Activity size={18} />, label: "运行监控" },
     ],
@@ -61,7 +63,7 @@ const menuItems: MenuProps["items"] = [
     label: "账户",
     children: [
       { key: "memories", icon: <NotebookPen size={18} />, label: "个人记忆" },
-      { key: "settings", icon: <Settings2 size={18} />, label: "个人设置", disabled: true },
+      { key: "settings", icon: <Settings2 size={18} />, label: "个人设置" },
     ],
   },
 ];
@@ -72,7 +74,7 @@ function readToken(name: string): string {
 
 function pageKey(pathname: string) {
   const [, section] = pathname.split("/");
-  return ["chat", "models", "run-monitor", "skills", "tools", "knowledge-bases", "memories"].includes(section) ? section : "agents";
+  return ["chat", "models", "run-monitor", "skills", "tools", "knowledge-bases", "memories", "users", "settings"].includes(section) ? section : "agents";
 }
 
 function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAdmin: boolean; onSelect: () => void }) {
@@ -86,7 +88,7 @@ function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAd
       </Link>
       <Menu className="navigation-menu" mode="inline" inlineCollapsed={collapsed} selectedKeys={[pageKey(location.pathname)]}
         items={menuItems?.map(group => group && group.type === "group" ? {
-          ...group, children: group.children?.filter(item => isAdmin || item?.key !== "models" && item?.key !== "run-monitor"),
+          ...group, children: group.children?.filter(item => isAdmin || !["users", "models", "run-monitor"].includes(String(item?.key))),
         } : group)} onClick={({ key }) => { navigate(`/${key}`); onSelect(); }} />
     </div>
   );
@@ -97,7 +99,8 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const location = useLocation();
   const section = pageKey(location.pathname);
   const pageTitles: Record<string, string> = {
-    chat: "对话", models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库", memories: "个人记忆",
+    chat: "对话", models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库",
+    memories: "个人记忆", users: "用户", settings: "个人设置",
   };
   const currentPage = pageTitles[section] || "Agent";
   const isSessionPage = section === "chat" || /^\/agents\/[^/]+\/sessions(?:\/[^/]+)?\/?$/.test(location.pathname);
@@ -126,7 +129,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
             />
           </Tooltip>
           {isMobile && <img className="header-wordmark" src="/brand-wordmark.png" alt="Y-Point" />}
-          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: section === "memories" ? "账户" : ["models", "run-monitor"].includes(section) ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
+          {!isMobile && <Breadcrumb className="header-title" aria-label="当前位置" items={[{ title: ["memories", "settings"].includes(section) ? "账户" : ["users", "models", "run-monitor"].includes(section) ? "管理" : "工作区" }, { title: currentPage }, ...(location.pathname.includes("/sessions") ? [{ title: "会话" }] : [])]} />}
           <Dropdown menu={{ items: [{ key: "logout", label: "退出登录" }], onClick: onSignOut }} placement="bottomRight">
             <Button className="account-button" type="text" icon={<img className="account-brand-icon" src="/brand-icon.png" alt="" />} aria-label={`账户：${displayName}`}>
               <span className="account-name">{displayName}</span><ChevronDown className="account-chevron" size={14} aria-hidden />
@@ -148,6 +151,8 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
               <Route path="/skills/:skillId" element={<SkillWorkspace />} />
               <Route path="/tools" element={<Tools userId={user.id} />} />
               <Route path="/memories" element={<Memories key={user.id} />} />
+              <Route path="/users" element={user.role === "admin" ? <Users currentUserId={user.id} /> : <Navigate to="/agents" replace />} />
+              <Route path="/settings" element={<AccountSettings key={user.id} />} />
               <Route path="*" element={<Navigate to="/agents" replace />} />
             </Routes>
           </Suspense>
@@ -172,7 +177,7 @@ function App() {
   const screens = useBreakpoint();
   const isMobile = !screens.md;
   const [user, setUser] = useState<User | null>(null);
-  const [restoring, setRestoring] = useState(hasSession);
+  const [restoring, setRestoring] = useState(true);
   const [reducedMotion, setReducedMotion] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
   useEffect(() => {
@@ -183,11 +188,10 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!hasSession()) return;
     let active = true;
     getMe()
       .then((current) => { if (active) setUser(current); })
-      .catch(() => { clearSession(); })
+      .catch(() => { if (active) clearSession(); })
       .finally(() => { if (active) setRestoring(false); });
     return () => { active = false; };
   }, []);
@@ -201,10 +205,9 @@ function App() {
   async function signOut() {
     try {
       await logout();
-    } catch {
-      clearSession();
-    } finally {
       setUser(null);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "退出失败，请重试");
     }
   }
 

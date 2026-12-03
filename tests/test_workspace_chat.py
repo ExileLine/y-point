@@ -9,6 +9,7 @@ import asyncio
 from copy import deepcopy
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import func, select
 
 from app.core.enums import RunState
@@ -18,6 +19,122 @@ from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
 from tests.test_ag_ui import environment
 from tests.test_ag_ui_version_history import complete_on_stream, request_body
+
+
+def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_path, monkeypatch):
+    """路由和成员共用额度，重新打开数据库后仍能交付已完成部分。"""
+    from langchain_core.messages import AIMessage
+
+    from app.core.config import get_config
+    from app.models.workspace_thread import WorkspaceTurnBudget
+    from app.services import workspace_coordination, workspace_routing
+    from app.services.run_executor import execute_text_run
+    from tests.test_knowledge import KnowledgeModel
+
+    class Router:
+        """向正式路由返回两份分工。"""
+
+        async def ainvoke(self, _messages):
+            """消耗一个正式路由预算名额。"""
+            return AIMessage(content='{"assignments":[{"agent_id":1,"task":"查账"},{"agent_id":2,"task":"复核"}],"question":""}')
+
+    class Summary:
+        """预算耗尽时禁止调用汇总模型。"""
+
+        async def ainvoke(self, _messages):
+            """记录有缺陷的额外调用。"""
+            summary_calls.append(True)
+            raise AssertionError("汇总不应调用模型")
+
+    summary_calls = []
+    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_MODEL_CALLS", 2)
+    monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: Router())
+    monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
+
+    async def exercise():
+        """并发执行两个成员，再以新 Worker 会话尝试汇总。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            async with sessions.begin() as db:
+                db.add(AgentConfig(id=2, owner_id=1, name="复核", default_model_id=1))
+            url, identity = await create(client, headers)
+            response = await client.post(
+                url + "/dispatch",
+                headers=headers,
+                json=dict(mode="collaborate", request_id=str(uuid4()), expected_version=1, message="部门账务核对"),
+            )
+            assert response.status_code == 201, response.text
+            snapshot = (await client.get(url, headers=headers)).json()["data"]
+            results = await asyncio.gather(*(
+                execute_text_run(sessions, turn["run_id"], KnowledgeModel(responses=[AIMessage(content="已交付。")]), tmp_path / "checkpoint.db")
+                for turn in snapshot["turns"]
+            ))
+            assert {run.state for run in results} == {RunState.COMPLETED, RunState.FAILED}
+            failed = next(run for run in results if run.state == RunState.FAILED)
+            assert failed.failure_code == "model_call_budget_exceeded"
+            async with sessions() as db:
+                budget = await db.get(WorkspaceTurnBudget, (identity, 1))
+                assert budget.calls == budget.max_calls == 2
+            assert await workspace_coordination.coordinate_workspace_turn(sessions)
+            summary = (await client.get(url, headers=headers)).json()["data"]["coordination"]["1"]["summary"]
+            assert len(summary["sources"]) == len(summary["missing"]) == 1
+            assert "额度已用完" in summary["answer"] and not summary_calls
+
+    asyncio.run(exercise())
+
+
+def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatch):
+    """SQLite 中连续预留到预算的精确边界时，最后一个名额仍可用。"""
+    from decimal import Decimal
+
+    from app.core.config import get_config
+    from app.models.model_catalog import ModelCatalog
+    from app.models.workspace_thread import WorkspaceTurnBudget
+    from app.services.workspace_budget import WorkspaceBudgetExceeded, initialize_workspace_budget, reserve_workspace_model
+
+    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_RESERVED_COST", Decimal("0.0048"))
+    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_BUDGET_CURRENCY", "USD")
+
+    async def exercise():
+        """预留三次 0.0016，第四次超过成本上限。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            _, thread_id = await create(client, headers)
+            identity = (thread_id, 1)
+            model = ModelCatalog(context_window=400, input_price=Decimal(1), output_price=Decimal(3), price_currency="USD")
+            async with sessions.begin() as db:
+                assert await initialize_workspace_budget(db, *identity, before_claim=True)
+            for _ in range(3):
+                async with sessions.begin() as db:
+                    await reserve_workspace_model(db, identity, model)
+            with pytest.raises(WorkspaceBudgetExceeded):
+                async with sessions.begin() as db:
+                    await reserve_workspace_model(db, identity, model)
+            async with sessions() as db:
+                budget = await db.get(WorkspaceTurnBudget, identity)
+                assert (budget.calls, budget.reserved_tokens, budget.reserved_cost) == (3, 2400, Decimal("0.0048"))
+
+    asyncio.run(exercise())
+
+
+def test_workspace_summary_rejects_invented_amount_and_recalculates_matching_records():
+    """来源编号无法为虚构金额背书，差额仅由匹配期间与口径的来源计算。"""
+    from langchain_core.messages import AIMessage
+
+    from app.services.workspace_coordination import summarize_workspace
+
+    class Summary:
+        """模拟带真实来源编号的虚构摘录。"""
+
+        async def ainvoke(self, _messages):
+            """提供超出原文的金额。"""
+            return AIMessage(content='[{"source":1,"quote":"合计 500 元。"}]')
+
+    sources = [
+        {"answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 10"},
+        {"answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 20"},
+        {"answer": "对账项 | 已收收入 | 2026-10 | CNY | 已入账 | 50"},
+    ]
+    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
+    assert "差额 10" in answer and "待核实" in answer and "500" not in answer
 
 
 def task(thread_id: str, version: int = 1) -> dict:
@@ -272,7 +389,7 @@ def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
                 db.add(AgentConfig(id=2, owner_id=2, name="复核", default_model_id=1))
                 db.add(AgentShare(agent_id=2, user_id=1))
 
-            async def choose(db, mode, message, candidates, recent):
+            async def choose(db, mode, message, candidates, recent, **kwargs):
                 """模拟路由推理期间发生共享撤销。"""
                 assert {item["id"] for item in candidates} == {1, 2}
                 async with sessions.begin() as other:
@@ -679,7 +796,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
     from app.services.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
-    async def plan(*args):
+    async def plan(*args, **kwargs):
         """安排销售与财务，两方先独立交付。"""
         return workspace_routing.Decision(
             assignments=[workspace_routing.Assignment(agent_id=1, task="查销售额"), workspace_routing.Assignment(agent_id=2, task="对账")],
@@ -693,7 +810,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
         async def ainvoke(self, messages):
             """确认补证和复核的实际交付进入汇总。"""
             assert "凭据 R17" in messages[-1].content and "差额核实为 20" in messages[-1].content
-            return AIMessage(content="根据销售凭据 [3] 和财务复核 [4]，差额为 20。")
+            return AIMessage(content='[{"source":4,"quote":"差额核实为 20。"}]')
 
     monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
@@ -746,7 +863,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
             assert results.count(True) == 1
             finished = (await client.get(url, headers=headers)).json()["data"]
             assert finished["coordination"]["1"]["state"] == "completed"
-            assert "差额为 20" in finished["coordination"]["1"]["summary"]["answer"]
+            assert "差额核实为 20" in finished["coordination"]["1"]["summary"]["answer"]
             assert {item["run_id"] for item in finished["coordination"]["1"]["summary"]["sources"]} == {first.id, second.id, evidence.id, review.id}
 
     asyncio.run(exercise())
@@ -760,7 +877,7 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
     from app.services.run_executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
-    async def plan(db, mode, message, candidates, recent):
+    async def plan(db, mode, message, candidates, recent, **kwargs):
         """仅在比较任务中引用此前已完成的销售结果。"""
         if not recent:
             return workspace_routing.Decision(assignments=[workspace_routing.Assignment(agent_id=1, task="取销售额")], question="")
@@ -821,7 +938,7 @@ def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypa
     from app.services.run_dispatcher import dispatch_next_run
     from app.services.workspace_coordination import coordinate_workspace_turn
 
-    async def invalid_router(*args):
+    async def invalid_router(*args, **kwargs):
         """同题征询直接使用参与者范围。"""
         raise AssertionError("同题征询不需要语义分流")
 
@@ -868,7 +985,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
     """停止后输入继续，保留已交付的阶段并恢复剩余任务。"""
     from app.services.workspace_routing import Decision
 
-    async def plan(db, mode, message, members, recent):
+    async def plan(db, mode, message, members, recent, **kwargs):
         """只接受原始需求，确保继续命令不进入语义路由。"""
         assert message == "现在收到一个需求，需要开发一个登录功能。"
         return Decision.model_validate(dict(
@@ -950,7 +1067,7 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
     from app.models.agent_run_event import AgentRunEvent
     from app.services.workspace_routing import Assignment, Decision
 
-    async def plan(db, mode, message, members, recent):
+    async def plan(db, mode, message, members, recent, **kwargs):
         """每条原始任务派给同一个可用成员。"""
         return Decision(assignments=[Assignment(agent_id=1, task=message)], question="")
 
@@ -993,7 +1110,7 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
 def test_workspace_agent_catalog_is_authorized_and_needs_no_run(tmp_path, monkeypatch):
     """主对话直接查询本人及获共享的 Agent，并随权限变化刷新历史目录。"""
 
-    async def unexpected_plan(*args):
+    async def unexpected_plan(*args, **kwargs):
         """目录查询直接使用业务数据。"""
         raise AssertionError("目录查询依赖了路由模型")
 

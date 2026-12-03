@@ -318,8 +318,8 @@ function AgentEditor({
           <Select mode="multiple" maxCount={8} loading={knowledgeLoading} disabled={knowledgeLoading || Boolean(knowledgeError)} optionFilterProp="label" placeholder="关联可访问的知识库"
             options={[...knowledgeBases.map((item) => ({ value: item.id, label: `${item.name}${item.active_index_id === null ? " · 未发布索引" : ""}` })), ...(agent?.knowledge_base_ids || []).filter((id) => !knowledgeBases.some((item) => item.id === id)).map((id) => ({ value: id, label: `知识库 #${id} · 当前不可访问` }))]} />
         </Form.Item>
-        <Form.Item name="knowledge_mode" label="知识回答模式" rules={[{ required: true }]} extra="智能融合按问题相关性检索，一般问题直接回答；内部制度缺少证据时仍会说明。仅知识库适合严格依据资料回答的场景。保存后仅影响新提交的消息。">
-          <Select options={[{ value: "auto", label: "智能融合 · 按需检索" }, { value: "knowledge_only", label: "仅知识库 · 依据资料回答" }]} />
+        <Form.Item name="knowledge_mode" label="知识回答模式" rules={[{ required: true }]} extra="智能融合按需检索。仅知识库展示经过校验的本轮检索原文，证据不足时提示补充资料。保存后应用于新提交的消息。">
+          <Select options={[{ value: "auto", label: "智能融合 · 按需检索" }, { value: "knowledge_only", label: "仅知识库 · 引用资料原文" }]} />
         </Form.Item>
         <Form.Item name="welcome_message" label="欢迎语"><Input.TextArea rows={3} maxLength={2048} /></Form.Item>
         <Collapse ghost items={[{ key: "runtime", label: "运行设置", forceRender: true, children: <>

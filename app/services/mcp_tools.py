@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import anyio
+from loguru import logger
 from mcp.types import ClientNotification, CancelledNotification, CancelledNotificationParams
 from mcp import ClientSession as SDKClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
@@ -20,7 +21,7 @@ from mcp.client.streamable_http import streamable_http_client
 from app.core.config import get_config
 from app.core.enums import McpTransport, ToolResultDelivery
 from app.services.mcp_stdio import stdio_connection
-from app.services.user_tools import validate_mcp_url
+from app.services.user_tools import McpEndpointDenied, validate_mcp_url
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_arguments import MCPReadToolError
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
@@ -173,7 +174,7 @@ async def _mcp_http_client(url: str | dict, bearer_token: str | None, read_timeo
         url = url["url"]
     else:
         headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
-    address = validate_mcp_url(url)
+    address = await asyncio.to_thread(validate_mcp_url, url)
     parts = urlsplit(url)
     async with httpx.AsyncClient(
         headers={**headers, "Accept-Encoding": "identity"},
@@ -428,6 +429,16 @@ async def invoke_mcp_tool(
                 raise
             if isinstance(exc, TimeoutError):
                 raise ToolNotSentTimeoutError("MCP 业务调用发送前超时") from None
+            if isinstance(exc, McpEndpointDenied):
+                identity = session_identity or {}
+                logger.warning(
+                    "MCP 出站拒绝 run_id={} actor_id={} connection_id={} reason={}",
+                    identity.get("run_id"),
+                    identity.get("owner_id"),
+                    identity.get("connection_id"),
+                    str(exc),
+                )
+                raise ToolNotSentError(str(exc)) from exc
             if isinstance(exc, Exception):
                 raise ToolNotSentError("MCP 业务调用尚未发送，请检查连接或重新发布工具") from exc
         raise

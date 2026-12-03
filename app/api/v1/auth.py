@@ -4,6 +4,7 @@
 # @File    : auth.py
 
 import hashlib
+from hmac import compare_digest
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import update
@@ -12,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
-from app.core.security import ACCESS_TOKEN_SECONDS, get_current_admin, make_access_token, new_refresh_token, unauthorized, utc_now
+from app.core.security import ACCESS_TOKEN_SECONDS, BROWSER_ACCESS_TOKEN_SECONDS, REFRESH_DAYS
+from app.core.security import get_current_admin, make_access_token, new_refresh_token, unauthorized, utc_now
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.auth_session import AuthSession
@@ -32,11 +34,52 @@ from app.services.identity import (
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+BROWSER_REFRESH_COOKIE = "yp_browser_refresh"
+BROWSER_COOKIE_PATH = "/api/v1/auth"
+
+
+def require_browser_origin(request: Request) -> None:
+    """浏览器 Cookie 入口只接受同源 POST 与应用专用请求头。"""
+    origin = request.headers.get("origin", "")
+    expected = f"{request.url.scheme}://{request.url.netloc}"
+    if (
+        request.headers.get("x-yp-browser") != "1"
+        or origin.lower() != expected.lower()
+        or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+    ):
+        raise CustomException(status_code=403, custom_code=403, detail="浏览器会话请求来源无效")
+
+
+def browser_token_response(admin: Admin, session_id: str):
+    """只返回短期访问令牌，禁止缓存浏览器认证响应。"""
+    response = api_response(data=dict(
+        access_token=make_access_token(admin, session_id, expires_in=BROWSER_ACCESS_TOKEN_SECONDS),
+        session_id=session_id,
+        expires_in=BROWSER_ACCESS_TOKEN_SECONDS,
+        token_type="bearer",
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def browser_session(db: AsyncSession, request: Request) -> AuthSession | None:
+    """通过 HttpOnly Cookie 复核当前浏览器的有效会话。"""
+    session_id, sep, secret = request.cookies.get(BROWSER_REFRESH_COOKIE, "").partition(".")
+    if not sep or not session_id or len(session_id) != 36 or not secret:
+        return None
+    session = await db.get(AuthSession, session_id)
+    if session is None or session.revoked_at is not None or session.expires_at <= utc_now():
+        return None
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    return session if compare_digest(session.refresh_hash, digest) else None
 
 
 @router.post("/login", summary="用户登录")
 async def login(body: LoginIn, request: Request, db: AsyncSession = Depends(get_db_session)):
     """校验密码，创建登录会话并返回访问与刷新令牌。"""
+    browser = request.headers.get("x-yp-browser") is not None
+    if browser:
+        require_browser_origin(request)
     identifier = body.identifier.strip().lower()
     client_ip = request.client.host if request.client else "unknown"
     await check_login_limit(db, identifier, client_ip)
@@ -45,12 +88,53 @@ async def login(body: LoginIn, request: Request, db: AsyncSession = Depends(get_
         await record_login_failure(db, identifier, client_ip)
         raise CustomException(status_code=401, custom_code=401, detail="用户名或密码错误")
     await clear_login_limit(db, identifier, client_ip)
+    if browser and (prior := await browser_session(db, request)) is not None:
+        prior.revoked_at = utc_now()
     admin.last_login_at = utc_now()
     session, refresh_token = await create_session(db, admin)
     audit(db, "auth.login", actor_id=admin.id, target_id=admin.id)
     await db.commit()
+    if browser:
+        response = browser_token_response(admin, session.id)
+        response.set_cookie(
+            BROWSER_REFRESH_COOKIE,
+            refresh_token,
+            max_age=REFRESH_DAYS * 86400,
+            path=BROWSER_COOKIE_PATH,
+            secure=request.url.scheme == "https",
+            httponly=True,
+            samesite="strict",
+        )
+        return response
     data = TokenOut(access_token=make_access_token(admin, session.id), refresh_token=refresh_token, expires_in=ACCESS_TOKEN_SECONDS)
     return api_response(data=data.model_dump())
+
+
+@router.post("/browser/refresh", summary="恢复浏览器登录会话")
+async def refresh_browser(request: Request, db: AsyncSession = Depends(get_db_session)):
+    """用长期会话 Cookie 签发短期访问令牌，并允许多个标签页并发恢复。"""
+    require_browser_origin(request)
+    session = await browser_session(db, request)
+    if session is None:
+        raise unauthorized()
+    admin = await db.get(Admin, session.admin_id)
+    if admin is None or admin.status != 1 or admin.is_deleted != 0:
+        raise unauthorized()
+    return browser_token_response(admin, session.id)
+
+
+@router.post("/browser/logout", summary="撤销浏览器登录会话")
+async def logout_browser(request: Request, db: AsyncSession = Depends(get_db_session)):
+    """撤销 Cookie 关联的当前会话，访问令牌已过期时也可退出。"""
+    require_browser_origin(request)
+    session = await browser_session(db, request)
+    if session is not None:
+        session.revoked_at = utc_now()
+        audit(db, "auth.logout", actor_id=session.admin_id, target_id=session.admin_id)
+        await db.commit()
+    response = api_response(message="退出成功")
+    response.delete_cookie(BROWSER_REFRESH_COOKIE, path=BROWSER_COOKIE_PATH, secure=request.url.scheme == "https", httponly=True, samesite="strict")
+    return response
 
 
 @router.post("/refresh", summary="刷新登录令牌")

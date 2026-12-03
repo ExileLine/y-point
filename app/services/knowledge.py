@@ -295,7 +295,12 @@ async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_bas
                 KnowledgeChunk.id == chunk_id,
                 KnowledgeIndex.knowledge_base_id == knowledge_base_id,
                 KnowledgeIndex.state == KnowledgeIndexState.READY,
+                KnowledgeIndex.is_deleted == 0,
+                KnowledgeIndex.status == 1,
                 KnowledgeDocument.is_deleted == 0,
+                KnowledgeDocument.status == 1,
+                KnowledgeDocumentVersion.is_deleted == 0,
+                KnowledgeDocumentVersion.status == 1,
             ),
         )
     ).first()

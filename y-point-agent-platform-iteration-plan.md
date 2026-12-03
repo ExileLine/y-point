@@ -4,7 +4,7 @@
 - 当前进度更新于 2026-12-03，见第 3 节批次总览。
 - 建议来源：同日《Agent 核心能力缺口》（本地文件 `agent-os-gap.md`）及本次讨论。
 - 项目依据：[README](README.md)、[后端编码规范](y-point-backend-coding-standards.md)、[服务端 TODO](y-point-server-todo.md)、[前端 TODO](y-point-web-todo.md)。
-- IT-07 沿用自动化专项的 Agent / Shell / Python 范围及 A～E 批次。当前仓库缺少原引用文件 `y-point-automation-plan.md`，批次概要见 IT-07。
+- [IT-07 的范围与验收](#it-07主动调度与独立后台作业)记录自动化专项的 Agent / Shell / Python 范围及 A～E 批次。
 
 ## 1. 目标、状态与维护方式
 

@@ -44,6 +44,9 @@ from app.models.run_approval import RunApproval
 from app.models.tool import ToolInvocation
 from app.models.workspace_thread import WorkspaceDispatch
 from app.models.base import shanghai_now
+from app.models.model_catalog import ModelCatalog
+from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
+from app.services.workspace_handoff import workspace_origin
 
 WORKSPACE_PARALLEL_LIMIT = 2
 WORKSPACE_SLOT_STATES = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
@@ -292,6 +295,14 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) ->
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount == 1:
+        run = await db.get(AgentRun, run_id)
+        identity = await workspace_origin(db, run)
+        if identity is not None:
+            model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+            try:
+                await reserve_workspace_model(db, identity, model)
+            except WorkspaceBudgetExceeded as exc:
+                raise ModelCallBudgetExceeded(str(exc)) from exc
         return
     run = await db.get(AgentRun, run_id)
     if (

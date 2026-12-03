@@ -22,6 +22,7 @@ from app.models.auth_session import AuthSession
 
 
 ACCESS_TOKEN_SECONDS = 7 * 24 * 60 * 60
+BROWSER_ACCESS_TOKEN_SECONDS = 15 * 60
 REFRESH_DAYS = 30
 STREAM_TICKET_SECONDS = 5 * 60
 STREAM_COOKIE_NAME = "yp_stream_ticket"
@@ -51,7 +52,7 @@ def new_refresh_token() -> tuple[str, str]:
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
-def make_access_token(admin: Admin, session_id: str) -> str:
+def make_access_token(admin: Admin, session_id: str, *, expires_in: int = ACCESS_TOKEN_SECONDS) -> str:
     """为指定用户和会话签发访问令牌。"""
     now = datetime.now(timezone.utc)
     return jwt.encode(
@@ -61,7 +62,7 @@ def make_access_token(admin: Admin, session_id: str) -> str:
             "ver": admin.token_version,
             "type": "access",
             "iat": now,
-            "exp": now + timedelta(seconds=ACCESS_TOKEN_SECONDS),
+            "exp": now + timedelta(seconds=expires_in),
             "jti": str(uuid4()),
         },
         get_config().SECRET_KEY,

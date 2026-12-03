@@ -8,6 +8,7 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query
+from loguru import logger
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -32,6 +33,7 @@ from app.services.mcp_connections import (
 )
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.user_tools import McpEndpointDenied
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 
@@ -86,6 +88,9 @@ async def create_connection(body: McpConnectionCreateIn, actor: Admin = Depends(
             _, headers = decrypt_credentials(secret)
             if headers:
                 config["sensitive_header_names"] = sorted(headers)
+    except McpEndpointDenied as exc:
+        logger.warning("MCP 出站拒绝 owner_id={} reason={}", actor.id, str(exc))
+        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     item = McpConnection(
@@ -133,6 +138,9 @@ async def update_connection(
             config["sensitive_header_names"] = sorted(env)
         if config["transport"] == "stdio" and env and not set(env) <= set(config.get("env_keys", [])):
             raise ValueError("当前凭据不适用于新启动配置，请替换或清除凭据")
+    except McpEndpointDenied as exc:
+        logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", item.owner_id, item.id, str(exc))
+        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     rotated = secret != item.encrypted_credentials
@@ -219,6 +227,9 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
             return await discover_mcp_tools(item.config, item.encrypted_credentials)
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
+    except McpEndpointDenied as exc:
+        logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", item.owner_id, item.id, str(exc))
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except Exception as exc:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 发现失败，请检查鉴权、Headers 与运行环境") from exc
 

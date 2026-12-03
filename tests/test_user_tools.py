@@ -432,6 +432,7 @@ def test_mcp_address_is_pinned_to_resolved_ip(monkeypatch: pytest.MonkeyPatch) -
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
 
     monkeypatch.setattr(socket, "getaddrinfo", private_address)
+    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {"https://mcp.example.com/mcp": ["127.0.0.1"]})
     assert validate_mcp_url("https://mcp.example.com/mcp") == "127.0.0.1"
 
     async def exercise() -> None:
@@ -498,7 +499,7 @@ def test_terminal_run_marks_unfinished_tool_call_unknown(tmp_path: Path) -> None
 
 @pytest.mark.parametrize("requires_approval", [False, True])
 def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_approval: bool) -> None:
-    """公开且无凭据的 MCP Tool 可供其他用户直接关联和调用。"""
+    """已登记的公开 MCP 保留版本审批要求，其他用户无需绑定凭据。"""
 
     async def fake_invoke(url, name, arguments, token, timeout, schema, **kwargs):
         """代替外部 MCP 服务，保留运行时授权检查。"""
@@ -509,6 +510,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
         return '{"ok": true}'
 
     monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", fake_invoke)
+    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
 
     async def exercise() -> None:
         """在隔离业务库中领取 Run 并执行真实注册的用户 Tool。"""
@@ -1274,21 +1276,38 @@ def test_mcp_transport_pins_scheme_host_and_port(scheme, port, address, host) ->
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
-def test_mcp_nonpublic_dns_is_allowed_for_both_schemes(monkeypatch, scheme) -> None:
-    """HTTP 和 HTTPS 允许内网、回环、链路本地及保留地址，并固定本次首个解析结果。"""
-    for private in ("127.0.0.1", "10.0.0.1", "192.168.1.2", "169.254.169.254", "192.0.2.1", "::1", "fc00::1"):
+def test_mcp_private_dns_requires_the_approved_endpoint_and_ip(monkeypatch, scheme) -> None:
+    """HTTP 与 HTTPS 均拒绝未批准地址、多地址变更和禁止网段。"""
+    endpoint = f"{scheme}://mcp.example.com:8080/mcp"
+    for private in ("127.0.0.1", "10.0.0.1", "192.168.1.2", "::1", "fc00::1"):
         monkeypatch.setattr(
             socket,
             "getaddrinfo",
-            lambda *args, **kwargs: [
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (private, 8080)),
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 8080)),
-            ],
+            lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (private, 8080))],
         )
-        assert validate_mcp_url(f"{scheme}://mcp.example.com:8080/mcp") == private
+        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {})
+        with pytest.raises(ValueError, match="须由管理员批准"):
+            validate_mcp_url(endpoint)
+        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [private]})
+        assert validate_mcp_url(endpoint) == private
+        with pytest.raises(ValueError, match="须由管理员批准"):
+            validate_mcp_url(endpoint + "/other")
+    for prohibited in ("169.254.169.254", "ff02::1", "0.0.0.0"):
+        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [prohibited]})
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (prohibited, 8080))])
+        with pytest.raises(ValueError, match="禁止访问"):
+            validate_mcp_url(endpoint)
+    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: ["10.0.0.1"]})
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8080)) for address in ("10.0.0.1", "1.1.1.1")],
+    )
+    with pytest.raises(ValueError, match="登记不一致"):
+        validate_mcp_url(endpoint)
 
 
-def test_mcp_loopback_discovery_and_call_over_real_http() -> None:
+def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
     """通过真实回环 HTTP 端口完成官方 SDK 初始化、工具发现及调用。"""
     import uvicorn
     from mcp.server.fastmcp import FastMCP
@@ -1321,6 +1340,9 @@ def test_mcp_loopback_discovery_and_call_over_real_http() -> None:
                     "transport": "streamable_http",
                     "url": f"http://127.0.0.1:{port}/mcp",
                 }
+                with pytest.raises(ValueError, match="须由管理员批准"):
+                    await discover_mcp_tools(target)
+                monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {target["url"]: ["127.0.0.1"]})
                 tools = await discover_mcp_tools(target)
                 assert [item["name"] for item in tools] == ["echo"]
                 result = await invoke_mcp_tool(

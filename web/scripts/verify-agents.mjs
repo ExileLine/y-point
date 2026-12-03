@@ -182,7 +182,7 @@ try {
     await page.getByRole("textbox", { name: "名称" }).click();
     await page.getByRole("textbox", { name: "名称" }).fill("需求分析助手新版");
     await page.getByRole("combobox", { name: "知识回答模式" }).press("ArrowDown");
-    await page.getByText("仅知识库 · 依据资料回答", { exact: true }).click();
+    await page.getByText("仅知识库 · 引用资料原文", { exact: true }).click();
     await page.locator(".ant-form-item").filter({ has: page.locator("#knowledge_mode") }).screenshot({ path: `${screenshotDir}/web-agent-knowledge-mode-${name}.png` });
     await page.getByText("运行设置", { exact: true }).click();
     await page.getByRole("spinbutton", { name: "单次模型超时（秒）", exact: true }).fill("");
@@ -259,7 +259,7 @@ try {
     contentType: "application/json",
     body: JSON.stringify({ code: 401, message: "未授权或令牌已失效" }),
   }));
-  await expiredPage.route("**/api/v1/auth/refresh", (route) => route.fulfill({
+  await expiredPage.route("**/api/v1/auth/browser/refresh", (route) => route.fulfill({
     status: 401,
     contentType: "application/json",
     body: JSON.stringify({ code: 401, message: "未授权或令牌已失效" }),
