@@ -61,6 +61,7 @@ from app.services.run_presentation import load_run_presentation, load_session_me
 from app.services.skills import snapshot_run_skills
 from app.services.knowledge import snapshot_run_knowledge
 from app.services.user_tools import snapshot_run_tools
+from app.services.workspace_handoff import workspace_run_visible
 from app.services.session_models import effective_session_model, session_model_conflict, session_model_options, validate_session_model
 
 
@@ -88,6 +89,11 @@ async def _session(db: AsyncSession, agent_id: int, session_id: str, owner_id: i
     )
     if session is None:
         raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
+    if session.workspace_thread_id:
+        runs = await db.scalars(select(AgentRun).where(AgentRun.session_id == session.id, AgentRun.owner_id == owner_id))
+        for run in runs:
+            if not await workspace_run_visible(db, run):
+                raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
     return session
 
 
@@ -301,7 +307,12 @@ async def list_sessions(
 ):
     """仅返回当前用户在指定 Agent 下的可见会话。"""
     await _agent(db, agent_id, actor.id)
-    conditions = [AgentSession.owner_id == actor.id, AgentSession.agent_id == agent_id, AgentSession.is_deleted == 0]
+    conditions = [
+        AgentSession.owner_id == actor.id,
+        AgentSession.agent_id == agent_id,
+        AgentSession.is_deleted == 0,
+        AgentSession.workspace_thread_id.is_(None),
+    ]
     if archived is not None:
         conditions.append(AgentSession.archived == archived)
     if search:
@@ -346,6 +357,8 @@ async def update_session(
 ):
     """按版本更新空闲会话；切换模型创建新线程，保留同一会话的历史。"""
     session = await _session(db, agent_id, session_id, actor.id)
+    if session.workspace_thread_id:
+        raise CustomException(status_code=409, custom_code=10005, detail="工作区轮次由所属主对话管理")
     # 与提交接口按同一顺序锁定 Agent，避免切换检查后又插入旧线程运行。
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id).with_for_update().execution_options(populate_existing=True))
     if agent is None or not await can_use_agent(db, agent_id, actor.id):
@@ -391,6 +404,8 @@ async def update_session(
 async def delete_session(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """无未结束 Run 时逻辑删除会话，保留历史 Run 以供审计。"""
     session = await _session(db, agent_id, session_id, actor.id)
+    if session.workspace_thread_id:
+        raise CustomException(status_code=409, custom_code=10005, detail="工作区轮次由所属主对话管理")
     await _lock_branch_source(db, session)
     if await db.scalar(select(AgentSession.id).where(AgentSession.source_session_id == session_id, AgentSession.is_deleted == 0).limit(1)) is not None:
         raise branch_conflict("此会话仍有分支引用，请先删除其分支或归档此会话")
@@ -413,6 +428,25 @@ async def delete_session(agent_id: int, session_id: str, actor: Admin = Depends(
     await purge_session_memories(db, actor.id, session_id)
     await db.commit()
     return api_response(message="会话已删除")
+
+
+async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Artifact], context_ids: set[str]) -> None:
+    """按提交顺序保存用户消息的已授权附件。"""
+    message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
+    db.add_all(
+        [
+            AgentMessageAttachment(
+                message_id=message_id,
+                artifact_id=item.id,
+                position=position,
+                filename=item.filename,
+                media_type=item.media_type,
+                byte_size=item.byte_size,
+                included_in_context=item.id in context_ids,
+            )
+            for position, item in enumerate(artifacts)
+        ],
+    )
 
 
 async def _check_context_files(artifacts: list[Artifact], context_ids: set[str], model: ModelCatalog) -> int:
@@ -471,6 +505,7 @@ async def create_session_run(
     actor: Admin,
     db: AsyncSession,
     *,
+    commit: bool = True,
     protocol_run_id: str | None = None,
     protocol_user_message_id: str | None = None,
 ) -> AgentRun:
@@ -567,23 +602,14 @@ async def create_session_run(
         await snapshot_run_tools(db, run.id, agent_id, owner_id)
         await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:
-            message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
-            db.add_all(
-                [
-                    AgentMessageAttachment(
-                        message_id=message_id,
-                        artifact_id=item.id,
-                        position=position,
-                        filename=item.filename,
-                        media_type=item.media_type,
-                        byte_size=item.byte_size,
-                        included_in_context=item.id in context_ids,
-                    )
-                    for position, item in enumerate(artifacts)
-                ],
-            )
-        await db.commit()
+            await save_run_attachments(db, run.id, artifacts, context_ids)
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
     except (IntegrityError, RunConflictError, ValueError):
+        if not commit:
+            raise
         await db.rollback()
         existing = await _matching_retry(db, owner_id, session_id, body)
         if existing is not None:

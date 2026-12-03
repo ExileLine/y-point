@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from sqlalchemy import func, select
 
 from app.services.run_executor import execute_text_run
 from app.models.provider_connection import ProviderConnection
@@ -75,6 +76,69 @@ def test_completed_opted_in_turn_creates_one_grounded_memory(tmp_path):
             assert [(item["title"], item["memory_text"], item["source"], item["agent_id"], item["source_run_id"]) for item in items] == [
                 ("周报格式", FACT, "extracted", 1, run_id),
             ]
+
+    asyncio.run(exercise())
+
+
+def test_worker_extracts_memories_concurrently_and_deduplicates(tmp_path, monkeypatch):
+    """两个提炼请求可同时等待同一供应商，同一用户的重复偏好只发布一次。"""
+    from app.cli import run_worker as worker_module
+    from app.core.enums import MemoryExtractionState
+    from app.models.personal_memory import MemoryExtractionJob
+    from app.services.memory_extraction import process_next_memory_job
+
+    async def exercise():
+        """通过常驻 Worker 执行真实领取与发布，仅控制模型返回时机。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            await set_preferences(client, headers)
+            checkpoint = tmp_path / "checkpoint.db"
+            path = "/api/v1/agents/1/sessions/session/runs"
+            run_ids = {await complete_turn(client, headers, sessions, checkpoint, path, FACT) for _ in range(2)}
+            assert len(run_ids) == 2
+            arrived = asyncio.Queue()
+            release = asyncio.Event()
+
+            class WaitingModel:
+                """记录每条提炼请求抵达的 Run ID。"""
+
+                def __init__(self, run_id):
+                    """绑定该次提炼的来源。"""
+                    self.run_id = run_id
+
+                async def ainvoke(self, messages):
+                    """等两个模型请求抵达后再返回相同的偏好。"""
+                    arrived.put_nowait(self.run_id)
+                    await release.wait()
+                    return AIMessage(content=json.dumps([dict(title="周报格式", evidence=FACT)]))
+
+            async def resolve(_db, run):
+                """为每条 Run 创建可控模型。"""
+                return WaitingModel(run.id)
+
+            async def extract(worker_sessions):
+                """保留提炼服务的领取、授权和发布流程。"""
+                return await process_next_memory_job(worker_sessions, resolve_model=resolve)
+
+            monkeypatch.setattr(worker_module, "AsyncSessionLocal", sessions)
+            monkeypatch.setattr(worker_module, "process_next_memory_job", extract)
+            monkeypatch.setattr(worker_module.get_config(), "WORKER_MEMORY_EXTRACTION_CONCURRENCY", 2)
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                worker = tasks.create_task(worker_module.run_worker(checkpoint, idle_seconds=0.05, artifact_path=tmp_path / "artifacts"))
+                assert {await arrived.get(), await arrived.get()} == run_ids
+                assert await list_memories(client, headers) == []
+                release.set()
+                while True:
+                    async with sessions() as db:
+                        completed = await db.scalar(select(func.count()).select_from(MemoryExtractionJob).where(
+                            MemoryExtractionJob.run_id.in_(run_ids),
+                            MemoryExtractionJob.state == MemoryExtractionState.COMPLETED,
+                        ))
+                    if completed == 2:
+                        break
+                    await asyncio.sleep(0.05)
+                assert arrived.empty()
+                assert [item["memory_text"] for item in await list_memories(client, headers)] == [FACT]
+                worker.cancel()
 
     asyncio.run(exercise())
 

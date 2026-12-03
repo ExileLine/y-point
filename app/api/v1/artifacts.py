@@ -45,6 +45,7 @@ from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_pr
 from app.services.message_attachments import load_run_context_artifact_ids
 from app.services.private_blob_store import delete_blob, read_blob, using_s3
 from app.services.tool_results import read_result_page
+from app.services.workspace_handoff import workspace_origin, workspace_run_visible
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
@@ -65,6 +66,10 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, 
         and not await can_access_result_source(db, artifact.run_id, owner_id, artifact.tool_result)
     ):
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+    if artifact.run_id is not None:
+        run = await db.get(AgentRun, artifact.run_id)
+        if run and await workspace_origin(db, run) and not await workspace_run_visible(db, run):
+            raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     return artifact
 
 
@@ -164,7 +169,7 @@ async def read_artifact(artifact_id: str, actor: Admin = Depends(get_current_adm
 async def list_run_artifacts(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只向运行所有者列出仍有效的已发布产物引用。"""
     run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != actor.id:
+    if run is None or run.owner_id != actor.id or (await workspace_origin(db, run) and not await workspace_run_visible(db, run)):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     statement = (
         select(Artifact)

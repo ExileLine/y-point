@@ -18,6 +18,7 @@ from app.models.agent_session import AgentSession
 from app.models.knowledge import AgentKnowledgeBase
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.models.workspace_thread import WorkspaceDispatch
 from app.services.model_availability import model_availability_notice
 from app.services.run_recovery import cancelled_run_messages
 from app.services.model_adapter import thinking_request_options, validate_output_token_setting
@@ -26,6 +27,7 @@ from app.models.mcp_connection import AgentMcpTool
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.workspace_handoff import workspace_run_visible
 
 MAX_HANDOFF_TURNS = 100
 MAX_HANDOFF_CHARACTERS = 262144
@@ -146,10 +148,16 @@ async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -
     return await db.scalar(select(AgentSession.branch_messages).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id)) or []
 
 
-async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]:
+async def handoff_messages(db: AsyncSession, run: AgentRun, *, workspace_thread_id: str | None = None) -> list[BaseMessage]:
     """新线程继承成功轮次文字和带中断标记的取消轮，不迁移失败轮、工具调用、附件或供应商私有状态。"""
-    if run.session_id is None:
+    if run.session_id is None and workspace_thread_id is None:
         return []
+    if workspace_thread_id is None:
+        scope = AgentRun.session_id == run.session_id
+    else:
+        scope = AgentRun.id.in_(
+            select(WorkspaceDispatch.fallback_run_id).where(WorkspaceDispatch.thread_id == workspace_thread_id),
+        )
     current_message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     if current_message_id is None:
         return []
@@ -160,7 +168,7 @@ async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]
             .where(
                 AgentRunMessage.role == MessageRole.USER,
                 AgentRunMessage.id < current_message_id,
-                AgentRun.session_id == run.session_id,
+                scope,
                 AgentRun.owner_id == run.owner_id,
                 AgentRun.agent_id == run.agent_id,
                 AgentRun.state.in_((RunState.COMPLETED, RunState.CANCELLED)),
@@ -170,7 +178,9 @@ async def handoff_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]
             .limit(MAX_HANDOFF_TURNS + 1),
         )
     ).all()
-    prefix = await inherited_messages(db, run.session_id, run.owner_id)
+    if workspace_thread_id is not None:
+        previous_runs = [previous for previous in previous_runs if await workspace_run_visible(db, previous)]
+    prefix = await inherited_messages(db, run.session_id, run.owner_id) if run.session_id is not None else []
     if not previous_runs:
         return [(HumanMessage if item["role"] == MessageRole.USER else AIMessage)(content=item["content"]) for item in prefix]
     rows = (

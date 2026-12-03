@@ -48,6 +48,7 @@ const failureLabels: Record<string, string> = {
   empty_response: "模型未返回可展示的正文，请重新发送或切换模型",
   ...modelAccessFailures,
   model_error: "模型请求失败，请检查模型测试结果及供应商连接；确认原因后再重试",
+  workspace_handoff_unavailable: "前序步骤的交付或访问权限已变化，本步骤无法继续",
   tool_error: "工具执行失败，请展开失败的工具调用查看原因，并检查工具参数、服务状态或配置",
   summary_error: "上下文摘要失败", checkpoint_mismatch: "会话状态不一致", attachment_unavailable: "附件不可用",
   artifact_required: "需要文件", context_window_exceeded: "超出模型上下文窗口",
@@ -77,7 +78,7 @@ function PartialRunNotice({ state, failureCode }: { state?: string | null; failu
 }
 
 const MessageHistory = memo(function MessageHistory({ items, pendingRunId, streamCache, ownedAgent, onBranch }: {
-  onBranch: (runId: string) => void;
+  onBranch?: (runId: string) => void;
   ownedAgent?: number;
   items: SessionMessage[]; pendingRunId: string | null; streamCache: React.MutableRefObject<{ runId: string; text: string } | null>;
 }) {
@@ -90,7 +91,7 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, strea
         {item.role === "assistant" && !item.inherited && <><HistoricalRunActivity runId={item.run_id} /></>}
         <div className="session-message-content">{item.role === "assistant" ? streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} /> : <MessageContent text={item.content} runId={item.run_id} /> : item.content}</div>
         <MessageActions text={item.content} assistant={item.role === "assistant"}
-          onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited ? () => onBranch(item.run_id) : undefined} />
+          onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch ? () => onBranch(item.run_id) : undefined} />
         {item.role === "assistant" && item.run_id && <RunKnowledgeEvidence runId={item.run_id} />}
         <MessageFiles files={item.attachments} />
         <MessageFiles files={item.artifacts} generated />
@@ -110,9 +111,12 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, strea
   </div>;
 });
 
-export default function Sessions() {
-  const { agentId: agentIdParam, sessionId } = useParams();
-  const agentId = Number(agentIdParam);
+type WorkspaceTask = { agentId: number; sessionId: string; initial?: AgUiStream; onState: (runId: string, state: string) => void };
+
+export default function Sessions({ task }: { task?: WorkspaceTask }) {
+  const { agentId: agentIdParam, sessionId: routeSessionId } = useParams();
+  const sessionId = task?.sessionId ?? routeSessionId;
+  const agentId = task?.agentId ?? Number(agentIdParam);
   const navigate = useNavigate();
   const screens = Grid.useBreakpoint();
   const isMobile = !screens.md;
@@ -158,6 +162,7 @@ export default function Sessions() {
   const [pendingDraft, setPendingDraft] = useState<RunAgentInput | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const pendingStream = useRef<AgUiStream | null>(null);
+  const consumedWorkspaceStream = useRef<AgUiStream>();
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const pendingResume = useRef<RunAgentInput | null>(null);
@@ -282,7 +287,7 @@ export default function Sessions() {
   }, [searchInput]);
 
   useEffect(() => {
-    if (!Number.isInteger(agentId) || agentId <= 0 || !agent) return;
+    if (task || !Number.isInteger(agentId) || agentId <= 0 || !agent) return;
     let active = true;
     setDirectoryLoading(true);
     setDirectoryError("");
@@ -414,8 +419,13 @@ export default function Sessions() {
     let state = emptyProcess();
     setStreamText(null);
     setProcess({ runId, state });
-    const initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
+    const workspaceStream = task?.initial;
+    let initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
     if (initial) pendingStream.current = null;
+    else if (workspaceStream?.runId === runId && consumedWorkspaceStream.current !== workspaceStream && !workspaceStream.response.body?.locked) {
+      initial = workspaceStream;
+      consumedWorkspaceStream.current = workspaceStream;
+    }
     const stop = observeProcess(runId, {
       onFrame: (frame, replay) => {
         state = reduceProcess(state, frame);
@@ -470,6 +480,18 @@ export default function Sessions() {
   }, [lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact]);
 
   const currentRun = activeRun || lastRun;
+  useEffect(() => {
+    const initial = task?.initial;
+    if (initial && currentRun?.id === initial.runId && terminalStates.has(currentRun.state) && consumedWorkspaceStream.current !== initial) {
+      consumedWorkspaceStream.current = initial;
+      void initial.response.body?.cancel().catch(() => undefined);
+    }
+  }, [task?.initial, currentRun?.id, currentRun?.state]);
+  const reportState = task?.onState;
+  useEffect(() => {
+    if (currentRun) reportState?.(currentRun.id, currentRun.state);
+  }, [currentRun?.id, currentRun?.state, reportState]);
+
   const preview = streamText && (activeRun?.id === streamText.runId || (lastRun?.id === streamText.runId && terminalStates.has(lastRun.state))) && !messages.some((item) => item.role === "assistant" && item.run_id === streamText.runId) ? streamText : null;
   const pendingRunId = preview?.runId || (activeRun && !messages.some(item => item.role === "assistant" && item.run_id === activeRun.id) ? activeRun.id : null);
   const selectedModelIssue = models.find(item => item.id === selected?.model_id && !item.selectable);
@@ -729,6 +751,37 @@ export default function Sessions() {
     ];
   }
 
+  const history = selected && <>
+          <div className="sessions-history" ref={historyRef} onScroll={trackScroll}>
+            <div className="sessions-history-content" ref={historyContentRef}>
+            {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
+            {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
+            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
+            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} /><RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} assistant copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
+            <div className="sessions-message-details">
+              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
+                onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
+              {currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
+              {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
+                <RunDiagnosticStatus run={currentRun} />
+                {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
+                {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
+              </div>}
+              {activeRun && diagnosticError && <Alert className="sessions-alert" type="warning" showIcon message="运行诊断暂未更新"
+                description={`当前为上次可用状态。${diagnosticError}`}
+                action={<Button size="small" onClick={() => diagnosticPoll.current?.refresh()}>重试诊断</Button>} />}
+              {runError && <Alert className="sessions-alert" type="error" showIcon message={runError} />}
+            </div>
+            </div>
+          </div>
+          {!task && !following && <div className="sessions-jump"><Button icon={<ArrowDown size={16} />} onClick={followLatest}>回到最新消息</Button></div>}
+  </>;
+
+  if (task) {
+    const failure = agentError || selectedError;
+    return failure ? <Alert type="error" showIcon message={failure} /> : history || <Spin aria-label="加载任务" />;
+  }
+
   const agentHeading = <div className="sessions-page-heading">
     <Tooltip title="返回 Agent 列表"><Button type="text" icon={<ArrowLeft size={18} />} aria-label="返回 Agent 列表" onClick={() => navigate("/agents")} /></Tooltip>
     <div><h1 title={agent?.name}>{agent?.name || "会话"}</h1></div>
@@ -770,29 +823,7 @@ export default function Sessions() {
             </div>
           </div>
           <SessionMetrics key={`${agentId}:${selected.id}`} agentId={agentId} sessionId={selected.id} refreshKey={messageRevision} active={Boolean(activeRun)} />
-          <div className="sessions-history" ref={historyRef} onScroll={trackScroll}>
-            <div className="sessions-history-content" ref={historyContentRef}>
-            {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
-            {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
-            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={branchFrom} items={messages} pendingRunId={pendingRunId} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
-            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} /><RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} assistant copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
-            <div className="sessions-message-details">
-              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
-                onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
-              {currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
-              {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
-                <RunDiagnosticStatus run={currentRun} />
-                {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
-                {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
-              </div>}
-              {activeRun && diagnosticError && <Alert className="sessions-alert" type="warning" showIcon message="运行诊断暂未更新"
-                description={`当前为上次可用状态。${diagnosticError}`}
-                action={<Button size="small" onClick={() => diagnosticPoll.current?.refresh()}>重试诊断</Button>} />}
-              {runError && <Alert className="sessions-alert" type="error" showIcon message={runError} />}
-            </div>
-            </div>
-          </div>
-          {!following && <div className="sessions-jump"><Button icon={<ArrowDown size={16} />} onClick={followLatest}>回到最新消息</Button></div>}
+          {history}
           <div className="sessions-composer">
             <div className="sessions-composer-context">
               <div className="sessions-composer-tools">

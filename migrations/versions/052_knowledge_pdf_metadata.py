@@ -20,9 +20,10 @@ depends_on = None
 
 def upgrade() -> None:
     """新增解析摘要，旧版本为空摘要且保留原文和已发布索引。"""
+    empty_object = sa.text("('{}')") if op.get_context().dialect.name in {"mysql", "mariadb"} else sa.text("'{}'")
     op.add_column(
         "yp_knowledge_document_version",
-        sa.Column("processing_metadata", sa.JSON(), nullable=False, server_default=sa.text("'{}'"), comment="文档解析摘要及 PDF 逐页分类、OCR 质量与布局提示"),
+        sa.Column("processing_metadata", sa.JSON(), nullable=False, server_default=empty_object, comment="文档解析摘要及 PDF 逐页分类、OCR 质量与布局提示"),
     )
 
 

@@ -32,6 +32,7 @@ from app.core.enums import (
     RunState,
     RunTimeoutReason,
     ToolInvocationState,
+    WorkspaceCoordination,
 )
 from app.core.config import get_config
 from app.models.agent_run import AgentRun
@@ -41,7 +42,11 @@ from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
 from app.models.run_approval import RunApproval
 from app.models.tool import ToolInvocation
+from app.models.workspace_thread import WorkspaceDispatch
 from app.models.base import shanghai_now
+
+WORKSPACE_PARALLEL_LIMIT = 2
+WORKSPACE_SLOT_STATES = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
 
 
 class RunConflictError(Exception):
@@ -487,6 +492,14 @@ async def _change_state(
     )
     await db.flush()
     await db.refresh(run)
+    if run.workspace_step is not None and state in TERMINAL_STATES and state != RunState.COMPLETED:
+        next_step = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.workspace_predecessor_id == run.id, AgentRun.owner_id == run.owner_id, AgentRun.state == RunState.QUEUED)
+            .with_for_update(),
+        )
+        if next_step is not None:
+            await _change_state(db, next_step, RunState.CANCELLED, now=now, failure_code=RunRuntimeFailureReason.WORKSPACE_DEPENDENCY_FAILED)
     return run
 
 
@@ -495,7 +508,45 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
+    if run.workspace_predecessor_id:
+        predecessor = await db.get(AgentRun, run.workspace_predecessor_id)
+        if predecessor is None or predecessor.owner_id != run.owner_id or predecessor.state != RunState.COMPLETED:
+            raise RunConflictError("前置任务尚未完成")
+    await reserve_workspace_slot(db, run)
     return await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+
+
+async def reserve_workspace_slot(db: AsyncSession, run: AgentRun) -> None:
+    """串行占用主轮次并核对执行槽，审批等待期间归还槽位。"""
+    if run.session_id is None:
+        return
+    session = await db.get(AgentSession, run.session_id)
+    if session is None or session.workspace_thread_id is None or session.workspace_turn is None:
+        return
+    conditions = (WorkspaceDispatch.thread_id == session.workspace_thread_id, WorkspaceDispatch.turn == session.workspace_turn)
+    dispatch = await db.get(WorkspaceDispatch, (session.workspace_thread_id, session.workspace_turn))
+    if dispatch is None or dispatch.coordination is None:
+        return
+    locked = await db.execute(
+        update(WorkspaceDispatch)
+        .where(*conditions, WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING)
+        .values(coordination=WorkspaceCoordination.PENDING),
+    )
+    if not locked.rowcount:
+        raise RunConflictError("协作轮次已停止")
+    siblings = select(AgentSession.id).where(
+        AgentSession.workspace_thread_id == session.workspace_thread_id,
+        AgentSession.workspace_turn == session.workspace_turn,
+        AgentSession.owner_id == run.owner_id,
+    )
+    occupied = await db.scalars(
+        select(AgentRun.id)
+        .where(AgentRun.session_id.in_(siblings), AgentRun.state.in_(WORKSPACE_SLOT_STATES))
+        .limit(WORKSPACE_PARALLEL_LIMIT)
+        .with_for_update(),
+    )
+    if len(occupied.all()) >= WORKSPACE_PARALLEL_LIMIT:
+        raise RunConflictError("工作区协作执行槽已满")
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -1041,6 +1092,7 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
     approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
     if approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}:
         raise RunConflictError("审批尚未同意")
+    await reserve_workspace_slot(db, run)
     resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
     if approval.ag_ui_run_id:
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == resumed.event_seq))

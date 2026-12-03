@@ -58,6 +58,37 @@ def _workbook() -> bytes:
     return stream.getvalue()
 
 
+def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """某用户的准备名额已满时，其他用户的排队索引仍可领取。"""
+    from app.core.enums import ToolLeaseKind
+    from app.services import knowledge_jobs
+    from app.services.tool_execution import acquire_tool_slot, release_tool_slot
+
+    async def exercise() -> None:
+        """使用真实数据库名额和队列领取，仅替换索引构建。"""
+        monkeypatch.setattr(get_config(), "TOOL_PREPARATION_GLOBAL_LIMIT", 2)
+        monkeypatch.setattr(get_config(), "TOOL_PREPARATION_USER_LIMIT", 1)
+        async with _database(tmp_path) as sessions:
+            async with sessions.begin() as db:
+                db.add_all([KnowledgeJob(id=1, index_id=1, owner_id=1), KnowledgeJob(id=2, index_id=2, owner_id=2)])
+                held = await acquire_tool_slot(db, 1, None, ToolLeaseKind.PREPARATION, 180)
+            built = []
+
+            async def build(_sessions, job_id, _lease):
+                """记录领取的任务，保留真实的准备名额释放流程。"""
+                built.append(job_id)
+
+            monkeypatch.setattr(knowledge_jobs, "_build_knowledge_index", build)
+            assert await process_next_knowledge_job(sessions)
+            assert built == [2]
+            assert not await process_next_knowledge_job(sessions)
+            await release_tool_slot(sessions, held)
+            assert await process_next_knowledge_job(sessions)
+            assert built == [2, 1]
+
+    asyncio.run(exercise())
+
+
 def test_xlsx_record_structure_merges_formulas_and_source() -> None:
     """多级合并表头沿列传播，隐藏内容不进入证据，公式只展示表达式与缓存状态。"""
     parsed = parse_knowledge(

@@ -21,6 +21,7 @@ export type Agent = {
   id: number;
   name: string;
   description: string | null;
+  workspace_aliases?: string[] | null;
   icon: string | null;
   system_prompt: string;
   prompt_version?: number;
@@ -276,6 +277,7 @@ export const importModels = (provider_id: number, models: { external_id: string;
 export type AgentDraft = {
   name: string;
   description?: string | null;
+  workspace_aliases?: string[] | null;
   system_prompt: string;
   welcome_message?: string | null;
   default_model_id?: number;
@@ -602,8 +604,11 @@ export const getAgUiThread = (agentId: number, sessionId: string, signal?: Abort
   request(`/agents/${agentId}/ag-ui/threads/${encodeURIComponent(sessionId)}`, { signal });
 
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
-export async function openAgUiRun(agentId: number, input: RunAgentInput): Promise<AgUiStream> {
-  const response = await authorizedFetch(`/agents/${agentId}/ag-ui`, {
+export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
+export const openWorkspaceRun = (input: RunAgentInput) => openAgUiStream(`/workspace/threads/${encodeURIComponent(input.threadId)}/ag-ui`, input);
+
+async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiStream> {
+  const response = await authorizedFetch(path, {
     method: "POST", headers: { Accept: "text/event-stream" }, body: JSON.stringify(input),
   });
   if (!response.ok) await readResponse<never>(response);

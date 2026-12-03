@@ -324,6 +324,8 @@ class RunRuntimeFailureReason(StrEnum):
     TOOL_CAPACITY = "tool_capacity_exceeded"
     TOOL = "tool_error"
     MCP_SESSION_LOST = "mcp_session_lost"
+    WORKSPACE_DEPENDENCY_FAILED = "workspace_dependency_failed"
+    WORKSPACE_HANDOFF_UNAVAILABLE = "workspace_handoff_unavailable"
 
 
 class RunModelFailureReason(StrEnum):
@@ -746,3 +748,34 @@ class McpToolSchemaMode(StrEnum):
 
     STATIC = "static"
     DYNAMIC = "dynamic"
+
+
+class WorkspaceMode(StrEnum):
+    """主对话按消息语义安排执行者的模式。"""
+
+    AUTO = "auto"
+    COLLABORATE = "collaborate"
+    MANUAL = "manual"
+
+
+class WorkspaceExecution(StrEnum):
+    """同一轮分工的执行关系。"""
+
+    PARALLEL = "parallel"
+    SEQUENTIAL = "sequential"
+
+
+class WorkspaceCoordination(StrEnum):
+    """工作区协作轮次由 Worker 推进的状态。"""
+
+    PENDING = "pending"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+class WorkspaceFollowup(StrEnum):
+    """成员补证请求的派发结果。"""
+
+    REQUESTED = "requested"
+    DISPATCHED = "dispatched"
+    UNRESOLVED = "unresolved"

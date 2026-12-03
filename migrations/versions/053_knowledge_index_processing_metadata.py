@@ -20,9 +20,10 @@ depends_on = None
 
 def upgrade() -> None:
     """新增索引摘要快照，旧索引保持空值直至新代成功发布。"""
+    empty_object = sa.text("('{}')") if op.get_context().dialect.name in {"mysql", "mariadb"} else sa.text("'{}'")
     op.add_column(
         "yp_knowledge_index",
-        sa.Column("processing_metadata", sa.JSON(), nullable=False, server_default=sa.text("'{}'"), comment="按文档版本 ID 固定的已发布解析摘要"),
+        sa.Column("processing_metadata", sa.JSON(), nullable=False, server_default=empty_object, comment="按文档版本 ID 固定的已发布解析摘要"),
     )
 
 

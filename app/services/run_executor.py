@@ -71,6 +71,7 @@ from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolCapacityError, tool_execution_slot
 from app.core.config import get_config
 from app.models.admin import Admin
+from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.tool import ToolInvocation
 from app.models.agent_run_message import AgentRunMessage
@@ -110,12 +111,14 @@ from app.services.run_manager import (
     timeout_run,
 )
 from app.services.session_models import handoff_messages
+from app.models.workspace_thread import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext
 from app.services.skills import load_run_skill_files
 from app.services.user_tools import load_run_tools, model_tool_name, tool_display_name, skill_tool_catalog, tool_name_aliases
+from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_handoff_text, workspace_predecessors
 
 ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel]]
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
@@ -913,7 +916,11 @@ async def _watch_run(
                     should_cancel = True
                 else:
                     user = await db.get(Admin, run.owner_id)
-                    if user is None or user.status != 1 or user.is_deleted != 0 or not await can_access_run_agent(db, run.agent_id, run.owner_id):
+                    if (
+                        user is None or user.status != 1 or user.is_deleted != 0
+                        or not await can_access_run_agent(db, run.agent_id, run.owner_id)
+                        or not await can_read_workspace_sources(db, run)
+                    ):
                         await request_cancel(db, run_id, run.owner_id)
                         should_cancel = True
                     else:
@@ -1002,6 +1009,10 @@ async def execute_text_run(
             return await fail_run(db, run_id, lease_token, "runtime_error")
         if not await can_access_run_agent(db, run.agent_id, run.owner_id):
             return await fail_run(db, run_id, lease_token, "agent_access_revoked")
+        if run.workspace_step is not None:
+            agent = await db.get(AgentConfig, run.agent_id)
+            if agent is None or agent.is_deleted or not agent.enabled:
+                return await fail_run(db, run_id, lease_token, "agent_access_revoked")
         try:
             skill_files = await load_run_skill_files(db, run_id, run.owner_id)
         except Exception:
@@ -1012,10 +1023,23 @@ async def execute_text_run(
         from app.services.skill_reports import required_report_delivered, required_report_skill_ids
 
         required_report_ids = await required_report_skill_ids(db, run_id)
-        required_artifact_suffixes = requested_artifact_suffixes(input_text) if run.session_id is not None else None
+        workspace_thread_id = None
+        if run.agent_id is None and run.session_id is None:
+            workspace_thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
+        enforce_artifact = run.session_id is not None or (workspace_thread_id is not None and run.enable_text_artifact_tool)
+        required_artifact_suffixes = requested_artifact_suffixes(input_text) if enforce_artifact else None
         if required_report_ids:
             required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
         image_blocks: list[dict] = []
+        try:
+            if resume:
+                await workspace_predecessors(db, run)
+                if not await can_read_workspace_sources(db, run):
+                    raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
+            else:
+                input_text += await workspace_handoff_text(db, run)
+        except WorkspaceHandoffUnavailable:
+            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.WORKSPACE_HANDOFF_UNAVAILABLE)
         if not resume:
             try:
                 attachment_context = await asyncio.wait_for(load_model_attachment_context(db, run_id, run.owner_id), timeout=min(10, lease_seconds / 2))
@@ -1310,8 +1334,8 @@ async def execute_text_run(
             history_seed = []
             if not resume:
                 async with sessions() as db:
-                    if expected_run is None and run.session_id is not None:
-                        history_seed = await handoff_messages(db, run)
+                    if expected_run is None and (run.session_id is not None or workspace_thread_id is not None):
+                        history_seed = await handoff_messages(db, run, workspace_thread_id=workspace_thread_id)
                     else:
                         history_seed = await cancelled_messages_since(db, run, expected_run)
             if resume and approval.decisions:

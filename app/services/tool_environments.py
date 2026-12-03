@@ -33,7 +33,7 @@ from app.services.tool_resources import (
     mark_resource_directory,
     resource_labels,
 )
-from app.services.tool_execution import acquire_tool_slot, release_tool_slot, ToolCapacityError
+from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, preparation_owner_has_capacity, release_tool_slot
 from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationError, _read_bounded, _remove_container
 
 MAX_ENVIRONMENT_BYTES = 512 * 1024 * 1024
@@ -535,6 +535,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
                 UserTool.is_deleted == 0,
                 UserTool.current_version == UserToolVersion.version,
                 UserToolVersion.environment_state == ToolEnvironmentState.PENDING,
+                preparation_owner_has_capacity(UserTool.owner_id, now),
             )
             .order_by(UserToolVersion.id)
             .limit(1),

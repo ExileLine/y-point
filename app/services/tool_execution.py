@@ -8,16 +8,17 @@
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import perf_counter
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import delete, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute
 
 from app.core.config import get_config
 from app.core.enums import ToolLeaseKind
@@ -30,6 +31,16 @@ CURRENT_TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", defaul
 
 class ToolCapacityError(ValueError):
     """并发名额已满；调用立即拒绝，准备任务保留排队状态。"""
+
+
+def preparation_owner_has_capacity(owner_id: InstrumentedAttribute[int], now: datetime) -> ColumnElement[bool]:
+    """候选查询跳过准备名额已满的用户，实际占用时再加锁核对。"""
+    occupied = select(func.count()).where(
+        ToolExecutionLease.kind == ToolLeaseKind.PREPARATION,
+        ToolExecutionLease.owner_id == owner_id,
+        ToolExecutionLease.expires_at > now,
+    ).scalar_subquery()
+    return occupied < get_config().TOOL_PREPARATION_USER_LIMIT
 
 
 async def lock_tool_capacity(db: AsyncSession) -> None:

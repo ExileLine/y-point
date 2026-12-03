@@ -4,6 +4,7 @@
 # @File    : __init__.py
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
+from app.models.workspace_thread import WorkspaceThread
 from app.models.admin import Admin
 from app.models.aps_task import ApsTask
 from app.models.auth_session import AuthSession
@@ -37,6 +38,7 @@ from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnection
 from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
 
 __all__ = [
+    "WorkspaceThread",
     "PromptEvaluation",
     "PromptVersion",
     "McpConnection",

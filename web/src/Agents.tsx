@@ -161,6 +161,7 @@ function AgentEditor({
     form.setFieldsValue(agent ? {
       name: agent.name,
       description: agent.description,
+      workspace_aliases: agent.workspace_aliases || [],
       system_prompt: agent.system_prompt,
       welcome_message: agent.welcome_message,
       default_model_id: agent.default_model_id,
@@ -182,6 +183,7 @@ function AgentEditor({
     } : {
       name: "",
       description: null,
+      workspace_aliases: [],
       system_prompt: "",
       welcome_message: null,
       default_model_id: undefined,
@@ -212,6 +214,8 @@ function AgentEditor({
         const changes: Partial<AgentDraft> = {};
         if (values.name !== agent.name) changes.name = values.name;
         if ((values.description || null) !== agent.description) changes.description = values.description || null;
+        const aliases = [...new Set((values.workspace_aliases ?? []).map(alias => alias.trim()).filter(Boolean))];
+        if (JSON.stringify(aliases) !== JSON.stringify(agent.workspace_aliases || [])) changes.workspace_aliases = aliases;
         if (values.system_prompt !== agent.system_prompt) changes.system_prompt = values.system_prompt;
         if ((values.welcome_message || null) !== agent.welcome_message) changes.welcome_message = values.welcome_message || null;
         if (values.enabled !== agent.enabled) changes.enabled = values.enabled;
@@ -264,6 +268,11 @@ function AgentEditor({
           <Input maxLength={128} showCount />
         </Form.Item>
         <Form.Item name="description" label="描述"><Input.TextArea rows={3} maxLength={1024} showCount /></Form.Item>
+        <Form.Item name="workspace_aliases" label="工作区别名" rules={[{ validator: async (_, aliases?: string[]) => {
+          if (aliases?.some(alias => !alias.trim() || alias.trim().length > 64)) throw new Error("每个别名须为 1 至 64 个字符");
+        } }]}>
+          <Select mode="tags" maxCount={8} placeholder="输入别名后按回车" />
+        </Form.Item>
         {canSelectModel ? (
           <Form.Item name="default_model_id" label="默认模型" extra="用于新建会话；已有会话继续使用其选定模型，可在对话页切换。" rules={[{ required: true, message: "请选择模型" }]}>
             <Select

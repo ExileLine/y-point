@@ -13,11 +13,13 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.worker_logging import WorkerLogCapture
@@ -47,7 +49,10 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
-from app.services.run_dispatcher import dispatch_next_run
+from app.models.agent_run import AgentRun
+from app.services.run_dispatcher import dispatch_next_run, dispatch_run, find_next_run
+from app.services.run_executor import ToolResolver
+from app.services.workspace_coordination import coordinate_workspace_turn
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
@@ -74,18 +79,19 @@ async def _heartbeat_loop(worker_id: str, heartbeat_seconds: float) -> None:
             logger.error("执行器心跳写入失败：{}", type(exc).__name__)
 
 
-async def _tool_environment_loop(idle_seconds: float) -> None:
-    """独立准备依赖，避免下载和安装阻塞对话调度。"""
+async def _background_job_loop(
+    process_job: Callable[[async_sessionmaker[AsyncSession]], Awaitable[bool]],
+    job_name: str,
+    idle_seconds: float,
+) -> None:
+    """在一个执行槽内逐个领取后台任务，无可用任务时按间隔轮询。"""
     while True:
         try:
-            prepared = await prepare_next_tool_environment(AsyncSessionLocal)
-        except asyncio.CancelledError:
-            raise
+            if await process_job(AsyncSessionLocal):
+                continue
         except Exception as exc:
-            logger.error("依赖环境调度失败：{}", type(exc).__name__)
-            prepared = False
-        if not prepared:
-            await asyncio.sleep(idle_seconds)
+            logger.error("{}调度失败：{}", job_name, type(exc).__name__)
+        await asyncio.sleep(idle_seconds)
 
 
 async def _tool_resource_loop() -> None:
@@ -102,46 +108,97 @@ async def _tool_resource_loop() -> None:
         await asyncio.sleep(get_config().TOOL_RESOURCE_RECONCILE_SECONDS)
 
 
-async def _knowledge_loop(idle_seconds: float) -> None:
-    """独立处理知识索引与已删除原文，不阻塞对话调度和进程心跳。"""
+async def _knowledge_cleanup_loop(idle_seconds: float) -> None:
+    """定期清理已删除的知识库原文。"""
     while True:
         try:
             await prune_deleted_knowledge_blobs(AsyncSessionLocal)
-            processed = await process_next_knowledge_job(AsyncSessionLocal)
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
-            logger.error("知识索引调度失败：{}", type(exc).__name__)
-            processed = False
-        if not processed:
-            await asyncio.sleep(idle_seconds)
-
-
-async def _memory_loop(idle_seconds: float) -> None:
-    """在独立协程处理提炼和失效来源清理。"""
-    next_cleanup = 0.0
-    while True:
-        try:
-            if time.monotonic() >= next_cleanup:
-                async with AsyncSessionLocal.begin() as db:
-                    await prune_inactive_memories(db)
-                await prune_memory_job_metadata(AsyncSessionLocal)
-                next_cleanup = time.monotonic() + 60
-            if await process_next_memory_job(AsyncSessionLocal):
-                continue
-        except Exception as exc:
-            logger.error("记忆提炼调度失败：{}", type(exc).__name__)
+            logger.error("知识库原文清理失败：{}", type(exc).__name__)
         await asyncio.sleep(idle_seconds)
 
 
-async def _memory_embedding_loop(idle_seconds: float) -> None:
-    """独立补建记忆向量，供应商等待期间继续调度对话和提炼。"""
+async def _memory_cleanup_loop(idle_seconds: float) -> None:
+    """定期清理失效记忆及历史提炼任务元数据。"""
     while True:
         try:
-            if await process_next_memory_embedding(AsyncSessionLocal):
-                continue
+            async with AsyncSessionLocal.begin() as db:
+                await prune_inactive_memories(db)
+            await prune_memory_job_metadata(AsyncSessionLocal)
         except Exception as exc:
-            logger.error("个人记忆向量调度失败：{}", type(exc).__name__)
+            logger.error("个人记忆清理失败：{}", type(exc).__name__)
+            await asyncio.sleep(idle_seconds)
+        else:
+            await asyncio.sleep(60)
+
+
+async def _dispatch_runs(
+    checkpoint_path: Path,
+    *,
+    resolve_tools: ToolResolver,
+    mcp_worker_id: str,
+    concurrency: int,
+    idle_seconds: float,
+) -> None:
+    """填充本进程的执行槽，任务释放槽位时立即检查持久化队列。"""
+    running: dict[asyncio.Task[AgentRun | None], str] = {}
+    deferred_ids: set[str] = set()
+    retry_at = 0.0
+    try:
+        while True:
+            if time.monotonic() >= retry_at:
+                deferred_ids.clear()
+                retry_at = time.monotonic() + idle_seconds
+            exclude_ids = deferred_ids.union(running.values())
+            try:
+                for _ in range(concurrency - len(running)):
+                    candidate = await find_next_run(AsyncSessionLocal, include_approved=True, mcp_worker_id=mcp_worker_id, exclude_ids=exclude_ids)
+                    if candidate is None:
+                        break
+                    run_id, state = candidate
+                    task = asyncio.create_task(
+                        dispatch_run(AsyncSessionLocal, checkpoint_path, run_id, state, resolve_tools=resolve_tools, mcp_worker_id=mcp_worker_id),
+                    )
+                    running[task] = run_id
+                    exclude_ids.add(run_id)
+            except Exception as exc:
+                logger.error("运行队列扫描失败：{}", type(exc).__name__)
+
+            if not running:
+                await asyncio.sleep(idle_seconds)
+                continue
+            done, _ = await asyncio.wait(running, timeout=idle_seconds, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                run_id = running.pop(task)
+                try:
+                    run = task.result()
+                except (Exception, asyncio.CancelledError) as exc:
+                    logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
+                    run = None
+                if run is None:
+                    deferred_ids.add(run_id)
+                else:
+                    logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+    finally:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+async def _publish_answers(root: Path) -> None:
+    """发布待交付的最终回答产物。"""
+    published = await publish_pending_answers(AsyncSessionLocal, root)
+    if published:
+        logger.info("已发布 {} 个最终回答产物", published)
+
+
+async def _answer_publication_loop(root: Path, idle_seconds: float) -> None:
+    """在独立协程补发产物，同一进程只启动一个发布循环。"""
+    while True:
+        try:
+            await _publish_answers(root)
+        except Exception as exc:
+            logger.error("最终回答产物补发失败：{}", type(exc).__name__)
         await asyncio.sleep(idle_seconds)
 
 
@@ -153,7 +210,7 @@ async def run_worker(
     heartbeat_seconds: float = 5,
     artifact_path: Path | None = None,
 ) -> None:
-    """循环回收遗留租约并执行最早的排队任务。"""
+    """回收遗留租约并按进程配置并发执行排队任务。"""
     if idle_seconds <= 0 or not 0 < heartbeat_seconds < WORKER_STALE_SECONDS / 2:
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
     async with open_async_checkpointer(checkpoint_path) as checkpointer:
@@ -162,13 +219,12 @@ async def run_worker(
     from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
 
     mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()))
-    health_file = Path(get_config().WORKER_HEALTH_FILE) if get_config().WORKER_HEALTH_FILE and not once else None
+    config = get_config()
+    health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
+    root = artifact_path or artifact_root()
+    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_sessions=mcp_pool)
     heartbeat_task = None
-    environment_task = None
     resource_task = None
-    knowledge_task = None
-    memory_task = None
-    memory_embedding_task = None
     if worker_id is not None:
         async with AsyncSessionLocal.begin() as db:
             await register_worker(db, worker_id)
@@ -176,12 +232,10 @@ async def run_worker(
             health_file.write_text(worker_id, encoding="utf-8")
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
         resource_task = asyncio.create_task(_tool_resource_loop())
-        knowledge_task = asyncio.create_task(_knowledge_loop(idle_seconds))
-        memory_task = asyncio.create_task(_memory_loop(idle_seconds))
-        if get_config().MEMORY_EMBEDDING_MODEL_ID is not None:
-            memory_embedding_task = asyncio.create_task(_memory_embedding_loop(idle_seconds))
     mcp_task = None
     mcp_cleanup_task = None
+    dispatch_task = None
+    background_tasks: list[asyncio.Task[None]] = []
     try:
         last_prune_at = None
         while True:
@@ -196,8 +250,6 @@ async def run_worker(
                     await process_next_knowledge_job(AsyncSessionLocal)
                     await process_next_memory_job(AsyncSessionLocal)
                     await process_next_memory_embedding(AsyncSessionLocal)
-                elif environment_task is None:
-                    environment_task = asyncio.create_task(_tool_environment_loop(idle_seconds))
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
                     await expire_mcp_owners(db)
@@ -219,38 +271,62 @@ async def run_worker(
                     logger.info("已清理 {} 条过期执行器心跳", pruned)
                 if prune_due and not once:
                     try:
-                        root = artifact_path or artifact_root()
                         root.mkdir(mode=0o700, parents=True, exist_ok=True)
                         expired_files, orphan_files = await prune_artifacts(AsyncSessionLocal, root)
                         if expired_files or orphan_files:
                             logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
-                run = await dispatch_next_run(
-                    AsyncSessionLocal,
-                    checkpoint_path,
-                    resolve_tools=make_worker_tool_resolver(AsyncSessionLocal, mcp_sessions=mcp_pool),
-                    mcp_worker_id=mcp_pool.worker_id,
-                )
-                await mcp_pool.sweep()
-                if run is not None:
-                    logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-                root = artifact_path or artifact_root()
-                published = await publish_pending_answers(AsyncSessionLocal, root)
-                if published:
-                    logger.info("已发布 {} 个最终回答产物", published)
+                if once:
+                    run = await dispatch_next_run(AsyncSessionLocal, checkpoint_path, resolve_tools=resolve_tools, mcp_worker_id=mcp_pool.worker_id)
+                    await mcp_pool.sweep()
+                    if run is not None:
+                        logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+                    await _publish_answers(root)
+                    await coordinate_workspace_turn(AsyncSessionLocal)
+                    return
+                if dispatch_task is None:
+                    dispatch_task = asyncio.create_task(
+                        _dispatch_runs(
+                            checkpoint_path,
+                            resolve_tools=resolve_tools,
+                            mcp_worker_id=mcp_pool.worker_id,
+                            concurrency=config.WORKER_RUN_CONCURRENCY,
+                            idle_seconds=idle_seconds,
+                        ),
+                    )
+                    background_tasks.extend((
+                        asyncio.create_task(_answer_publication_loop(root, idle_seconds)),
+                        asyncio.create_task(_knowledge_cleanup_loop(idle_seconds)),
+                        asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
+                    ))
+                    queues = [
+                        (coordinate_workspace_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
+                        (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
+                        (process_next_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
+                        (prepare_next_tool_environment, "依赖环境", config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY),
+                    ]
+                    if config.MEMORY_EMBEDDING_MODEL_ID is not None:
+                        queues.append((process_next_memory_embedding, "记忆向量补建", config.WORKER_MEMORY_EMBEDDING_CONCURRENCY))
+                    for process_job, job_name, concurrency in queues:
+                        for _ in range(concurrency):
+                            background_tasks.append(asyncio.create_task(_background_job_loop(process_job, job_name, idle_seconds)))
+                        logger.info("{}并发上限 {}", job_name, concurrency)
+                    logger.info("执行器已启动，运行并发上限 {}", config.WORKER_RUN_CONCURRENCY)
             except Exception as exc:
                 # 独立执行器只记录异常类别，避免将凭据或消息正文写入日志。
                 logger.error("运行调度失败：{}", type(exc).__name__)
                 if once:
                     raise
-                await asyncio.sleep(idle_seconds)
-                continue
-            if once:
-                return
-            if run is None:
-                await asyncio.sleep(idle_seconds)
+            await asyncio.sleep(idle_seconds)
     finally:
+        if dispatch_task is not None:
+            dispatch_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await dispatch_task
+        for task in background_tasks:
+            task.cancel()
+        await asyncio.gather(*background_tasks, return_exceptions=True)
         if mcp_task is not None:
             mcp_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -266,26 +342,10 @@ async def run_worker(
                 logger.error("MCP 退出回收失败：{}", type(exc).__name__)
         if health_file is not None:
             health_file.unlink(missing_ok=True)
-        if knowledge_task is not None:
-            knowledge_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await knowledge_task
-        if memory_task is not None:
-            memory_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await memory_task
-        if memory_embedding_task is not None:
-            memory_embedding_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await memory_embedding_task
         if resource_task is not None:
             resource_task.cancel()
             with suppress(asyncio.CancelledError):
                 await resource_task
-        if environment_task is not None:
-            environment_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await environment_task
         if heartbeat_task is not None:
             heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -301,6 +361,19 @@ async def run_worker(
 async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, heartbeat_seconds: float) -> None:
     """按需初始化 Redis，并在同一事件循环内释放连接池。"""
     config = get_config()
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    assert main_task is not None
+    terminating = False
+
+    def request_shutdown() -> None:
+        """收到终止信号时，让运行循环先清理执行中的任务。"""
+        nonlocal terminating
+        if not terminating:
+            terminating = True
+            main_task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, request_shutdown)
     try:
         if config.REDIS_ENABLED and config.TOOL_RESULT_CACHE_TARGET:
             try:
@@ -308,11 +381,18 @@ async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, hear
             except (ValueError, RuntimeError) as exc:
                 logger.warning("脚本结果缓存连接初始化失败：{}", type(exc).__name__)
         await run_worker(checkpoint_path, once=once, idle_seconds=idle_seconds, heartbeat_seconds=heartbeat_seconds)
+    except asyncio.CancelledError:
+        if terminating:
+            raise SystemExit(128 + signal.SIGTERM) from None
+        raise
     finally:
         try:
-            await close_redis_connection_pool()
+            try:
+                await close_redis_connection_pool()
+            finally:
+                await close_db()
         finally:
-            await close_db()
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def main() -> None:

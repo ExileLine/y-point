@@ -113,8 +113,10 @@ async def exercise_busy_worker_heartbeat(database_path: Path, checkpoint_path: P
     try:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as db:
+            await create_run(db, 1, input_text="等待模型响应")
         monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
-        monkeypatch.setattr(run_worker_module, "dispatch_next_run", blocked_dispatch)
+        monkeypatch.setattr(run_worker_module, "dispatch_run", blocked_dispatch)
         task = asyncio.create_task(
             run_worker_module.run_worker(checkpoint_path, idle_seconds=0.01, heartbeat_seconds=0.05, artifact_path=checkpoint_path.parent / "artifacts"),
         )

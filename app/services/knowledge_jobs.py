@@ -52,7 +52,7 @@ from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowle
 from app.services.private_blob_store import delete_blob, read_blob
 from app.services.provider_retry_cooldown import UpstreamCoolingDown, claim_recovery_probe, finish_recovery_probe, open_cooldown
 from app.services.retry_policy import retry_delay_seconds
-from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot
+from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, preparation_owner_has_capacity, release_tool_slot
 
 KNOWLEDGE_JOB_TIMEOUT = 180
 KNOWLEDGE_MAX_ATTEMPTS = 3
@@ -438,15 +438,22 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
             .where(KnowledgeIndex.id == KnowledgeJob.index_id, KnowledgeIndex.revision != KnowledgeBase.revision)
             .exists()
         )
+        discard = or_(
+            superseded,
+            KnowledgeJob.state == KnowledgeJobState.CANCEL_REQUESTED,
+            KnowledgeJob.attempts >= KNOWLEDGE_MAX_ATTEMPTS,
+            KnowledgeJob.retry_deadline_at <= now,
+        )
         selected = (
             await db.execute(
-                select(KnowledgeJob, superseded.label("superseded"))
+                select(KnowledgeJob, superseded.label("superseded"), discard.label("discard"))
                 .where(
                     KnowledgeJob.lease_token.is_(None),
                     or_(
                         (KnowledgeJob.state == KnowledgeJobState.UPLOADED) & (eligible | superseded),
                         KnowledgeJob.state == KnowledgeJobState.CANCEL_REQUESTED,
                     ),
+                    or_(discard, preparation_owner_has_capacity(KnowledgeJob.owner_id, now)),
                 )
                 .order_by(KnowledgeJob.id)
                 .limit(1),
@@ -454,13 +461,8 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
         ).first()
         if selected is None:
             return False
-        job, stale = selected
-        if (
-            stale
-            or job.state == KnowledgeJobState.CANCEL_REQUESTED
-            or job.attempts >= KNOWLEDGE_MAX_ATTEMPTS
-            or (job.retry_deadline_at is not None and job.retry_deadline_at <= now)
-        ):
+        job, stale, discard_job = selected
+        if discard_job:
             locked = await db.execute(
                 update(KnowledgeJob)
                 .where(KnowledgeJob.id == job.id, KnowledgeJob.lease_token.is_(None), KnowledgeJob.state == job.state, KnowledgeJob.attempts == job.attempts)

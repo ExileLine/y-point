@@ -61,6 +61,7 @@ from app.services.run_manager import (
 from app.services.worker_monitor import inspect_worker_status
 from app.services.run_calls import load_run_calls
 from app.services.run_diagnostics import read_run_diagnostics
+from app.services.workspace_handoff import can_read_workspace_sources
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -114,7 +115,7 @@ async def _owned_run(db: AsyncSession, run_id: str, owner_id: int):
         run = await get_owned_run(db, run_id, owner_id)
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在") from None
-    if not await can_access_run_agent(db, run.agent_id, owner_id):
+    if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_read_workspace_sources(db, run):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     return run
 
@@ -312,7 +313,9 @@ async def build_run_stream(
         ):
             return None
         current = await get_owned_run(db, run_id, owner_id)
-        return current if await can_access_run_agent(db, current.agent_id, owner_id) else None
+        if await can_access_run_agent(db, current.agent_id, owner_id) and await can_read_workspace_sources(db, current):
+            return current
+        return None
 
     async def event_stream():
         """回放与实时事件逐帧核对授权；断开观察连接不会取消后台任务。"""

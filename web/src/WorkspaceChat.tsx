@@ -1,0 +1,486 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, Button, Checkbox, Dropdown, Empty, Input, Modal, Select, Space, Spin, Tabs, Tag, Tooltip, message } from "antd";
+import { Archive, ArrowLeft, ChevronDown, ChevronRight, MessageSquareText, MoreHorizontal, Pencil, Plus, RotateCcw, SendHorizontal, Trash2 } from "lucide-react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import type { RunAgentInput } from "@ag-ui/core";
+import { ApiError, openWorkspaceRun, request, type AgUiStream } from "./api";
+import { createClientId } from "./browser-compat";
+import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
+import { MessageContent } from "./components/MessageContent";
+import { pollVisible, terminalRunStates } from "./run-diagnostics";
+import Sessions from "./Sessions";
+import WorkspaceModelReply from "./components/WorkspaceModelReply";
+import "./styles/sessions.css";
+
+type Thread = { id: string; title: string; version: number; archived: boolean; model_id: number | null };
+type Mode = "auto" | "collaborate" | "manual";
+const modeLabels = { auto: "自动匹配", collaborate: "多方协作", manual: "指定 Agent" };
+type Turn = {
+  mode?: Mode; message?: string; title: string; turn: number; agent_id: number | null; session_id: string | null;
+  name: string; run_id: string; state: string; step?: number | null; waiting_for_predecessor?: boolean; failure_code?: string | null;
+};
+type SummarySource = { run_id: string; turn: number; name: string; task: string; state: string };
+type Coordination = {
+  state: "pending" | "completed" | "cancelled"; message: string; mode: Mode;
+  catalog?: (Member & { enabled: boolean })[];
+  followup?: { question: string; state: string; requester_run_id: string; requester_agent_id: number; target_agent_id: number; reason?: string };
+  summary?: { answer: string; sources: SummarySource[]; missing: SummarySource[]; followup_reason?: string };
+};
+type Snapshot = Thread & {
+  turns: Turn[]; coordination: Record<string, Coordination>;
+  active_turn: number | null; continuable_turns: number[];
+  resumed_from: Record<number, number>; uncovered: Record<number, string[]>;
+};
+type DispatchResult = { question?: string; turn?: number; focus_turn?: number; notice?: string };
+type Member = { id: number; name: string; description?: string };
+type WorkspaceModel = { id: number; display_name: string; provider_name: string; verified_capabilities: string[] };
+const failureText = (error: unknown) => error instanceof Error ? error.message : "请求失败";
+const isContinue = (text: string) => /^\s*(?:请\s*)?继续(?:执行)?[。.!！\s]*$/.test(text);
+const catalogRequests = [
+  /^(?:我|我们|你|这里|平台|系统|工作区)?(?:里|上)?(?:都|还)?有(?:什么|哪些|多少)(?:可用的|我有权限的)?(?:agents?|智能体)(?:可用|呢|吗)?$/,
+  /^(?:请)?(?:列出|显示|查看|看看|给我)?(?:一下)?(?:所有|全部|当前|我有权限的|我能用的|可用的)?(?:agents?|智能体)(?:目录|列表|都?有哪些)$/,
+  /^(?:请)?(?:列出|显示|查看|看看|给我)(?:一下)?(?:所有|全部|当前|我有权限的|我能用的|可用的)?(?:agents?|智能体)$/,
+  /^(?:(?:please)?(?:list|show(?:me)?)(?:all|my|the|available)*agents?|whatagents?(?:areavailable|do(?:i|we|you)have))$/,
+];
+
+function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: boolean, deleted?: boolean) => void }) {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [members, setMembers] = useState<Member[]>([]);
+  const [models, setModels] = useState<WorkspaceModel[]>([]);
+  const [modelError, setModelError] = useState("");
+  const [mode, setMode] = useState<Mode>("auto");
+  const [question, setQuestion] = useState("");
+  const [member, setMember] = useState<number>();
+  const [scope, setScope] = useState<number[]>([]);
+  const [consultAll, setConsultAll] = useState(false);
+  const [stopping, setStopping] = useState<number>();
+  const [sourceTarget, setSourceTarget] = useState<string>();
+  const [focusTurn, setFocusTurn] = useState<number>();
+  const [content, setContent] = useState("");
+  const [files, setFiles] = useState<ChatFile[]>([]);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [membersError, setMembersError] = useState("");
+  const [revision, refresh] = useState(0);
+  const [retry, setRetry] = useState<RunAgentInput>();
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [title, setTitle] = useState("");
+  const [mutating, setMutating] = useState(false);
+  const connection = useRef<AgUiStream>();
+  const [expanded, setExpanded] = useState<number[]>([]);
+  const scroll = useRef<HTMLDivElement>(null);
+  const messages = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    if (!messages.current) return;
+    const observer = new ResizeObserver(() => {
+      if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    });
+    observer.observe(messages.current);
+    return () => observer.disconnect();
+  }, []);
+  const reportState = useCallback((runId: string, state: string) => {
+    setSnapshot(previous => {
+      const turn = previous?.turns.find(item => item.run_id === runId);
+      if (!previous || !turn || turn.state === state || terminalRunStates.has(turn.state)) return previous;
+      return { ...previous, turns: previous.turns.map(item => item === turn ? { ...item, state } : item) };
+    });
+  }, []);
+  const active = useRef(false);
+  const submitting = useRef(false);
+  const changing = useRef(false);
+  const path = `/workspace/threads/${encodeURIComponent(id)}`;
+
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      const body = connection.current?.response.body;
+      if (body && !body.locked) void body.cancel().catch(() => undefined);
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (mode === "auto") return;
+    request<Member[]>("/workspace/agents", { signal: controller.signal }).then(items => {
+      if (!controller.signal.aborted) { setMembers(items); setMembersError(""); }
+    }).catch(e => { if (!controller.signal.aborted) setMembersError(failureText(e)); });
+    return () => controller.abort();
+  }, [revision, mode]);
+
+  useEffect(() => {
+    if (mode !== "auto") return;
+    const controller = new AbortController();
+    request<WorkspaceModel[]>("/workspace/models", { signal: controller.signal }).then(items => {
+      if (!controller.signal.aborted) { setModels(items); setModelError(""); }
+    }).catch(e => { if (!controller.signal.aborted) setModelError(failureText(e)); });
+    return () => controller.abort();
+  }, [revision, mode]);
+
+  useEffect(() => {
+    const poll = pollVisible(async signal => {
+      try {
+        const next = await request<Snapshot>(path, { signal });
+        if (!signal.aborted && !submitting.current && !changing.current) {
+          setSnapshot(old => old && old.version > next.version ? old : next);
+          setLoadError("");
+        }
+      } catch (e) {
+        if (!signal.aborted) {
+          setLoadError(failureText(e));
+          if (e instanceof ApiError && [401, 403, 404].includes(e.status)) setSnapshot(undefined);
+        }
+      }
+    }, 5000);
+    return poll.stop;
+  }, [path, revision]);
+
+  const running = snapshot && (snapshot.active_turn != null || snapshot.turns.some(turn => !terminalRunStates.has(turn.state))
+    || Object.values(snapshot.coordination).some(item => item.state === "pending"));
+  const chosen = members.find(item => item.id === member);
+  const continuing = !files.length && isContinue(content);
+  const queryingCatalog = !files.length && catalogRequests.some(pattern => pattern.test(content.normalize("NFKC").toLowerCase().replace(/\s/g, "").replace(/[?!.。！]+$/, "")));
+  const ready = snapshot && !snapshot.archived && content.trim() && (continuing || queryingCatalog || (!running && (mode !== "manual" || chosen)
+    && (mode !== "collaborate" || !consultAll || scope.length >= 2) && files.every(file => file.state === "ready")));
+  const composerDisabled = sending || mutating || Boolean(retry);
+  const grouped = new Map<number, Turn[]>();
+  for (const turn of snapshot?.turns ?? []) {
+    const group = grouped.get(turn.turn) ?? [];
+    group.push(turn);
+    grouped.set(turn.turn, group);
+  }
+  for (const number of Object.keys(snapshot?.coordination ?? {})) {
+    if (!grouped.has(Number(number))) grouped.set(Number(number), []);
+  }
+  const groups = [...grouped].sort(([left], [right]) => left - right);
+  const latestTurn = groups.at(-1)?.[0];
+
+  useEffect(() => {
+    if (!sourceTarget) return;
+    document.getElementById(`workspace-run-${sourceTarget}`)?.scrollIntoView({ block: "start" });
+    setSourceTarget(undefined);
+  }, [sourceTarget]);
+
+  useEffect(() => {
+    if (focusTurn === undefined) return;
+    document.getElementById(`workspace-round-${id}-${focusTurn}`)?.scrollIntoView({ block: "start" });
+    setFocusTurn(undefined);
+  }, [focusTurn, id]);
+
+  function showSource(source: SummarySource) {
+    follow.current = false;
+    setExpanded(items => items.includes(source.turn) ? items : [...items, source.turn]);
+    setSourceTarget(source.run_id);
+  }
+
+  async function stopTurn(turn: number) {
+    setStopping(turn);
+    try {
+      await request(`${path}/turns/${turn}/cancel`, { method: "POST" });
+      refresh(value => value + 1);
+    } catch (e) {
+      message.error(failureText(e));
+    } finally {
+      setStopping(undefined);
+    }
+  }
+
+  async function changeThread(changes?: { title?: string; archived?: boolean; model_id?: number }) {
+    if (!snapshot || submitting.current || changing.current) return;
+    changing.current = true;
+    setMutating(true);
+    try {
+      if (changes) {
+        const next = await request<Thread>(path, {
+          method: "PUT", body: JSON.stringify({ ...changes, expected_version: snapshot.version }),
+        });
+        if (!active.current) return;
+        setSnapshot(current => current ? { ...current, ...next } : current);
+        setRetry(undefined);
+        setEditing(false);
+        onChanged(changes.archived);
+      } else {
+        await request(`${path}?expected_version=${snapshot.version}`, { method: "DELETE" });
+        if (active.current) onChanged(undefined, true);
+      }
+    } catch (e) {
+      if (active.current) {
+        message.error(failureText(e));
+        refresh(value => value + 1);
+      }
+    } finally {
+      changing.current = false;
+      if (active.current) setMutating(false);
+    }
+  }
+
+  async function send(resumeTurn?: number) {
+    if (!snapshot || snapshot.archived || submitting.current || changing.current
+        || (resumeTurn === undefined && !ready && !retry)) return;
+    const command = resumeTurn !== undefined || continuing || queryingCatalog;
+    const input: RunAgentInput = retry ?? {
+      threadId: id, runId: createClientId(), protocolVersion: "1.0", tools: [], context: [],
+      messages: [{ id: createClientId(), role: "user", content: resumeTurn === undefined ? content.trim() : "继续执行" }],
+      forwardedProps: {
+        ...(command ? { mode: "auto", resume_turn: resumeTurn } : mode === "manual" ? { agent_id: member } : { mode }),
+        expected_thread_version: snapshot.version,
+        ...(!command && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {}),
+        artifact_ids: command ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
+        context_artifact_ids: command ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
+      },
+    };
+    submitting.current = true;
+    setSending(true);
+    follow.current = true;
+    setError("");
+    setQuestion("");
+    try {
+      const props = input.forwardedProps;
+      if (props.agent_id !== undefined) {
+        const stream = await openWorkspaceRun(input);
+        if (!active.current) { await stream.response.body?.cancel(); return; }
+        connection.current = stream;
+      } else {
+        const result = await request<DispatchResult>(`${path}/dispatch`, {
+          method: "POST", body: JSON.stringify({
+            mode: props.mode, request_id: input.runId, message: input.messages[0].content, expected_version: props.expected_thread_version,
+            artifact_ids: props.artifact_ids, context_artifact_ids: props.context_artifact_ids,
+            member_ids: props.member_ids, consult_all: props.consult_all, resume_turn: props.resume_turn,
+          }),
+        });
+        if (!active.current) return;
+        setQuestion(result.question || result.notice || "");
+        if (result.question) { setRetry(undefined); return; }
+        if (result.focus_turn !== undefined) {
+          const turn = result.focus_turn;
+          follow.current = false;
+          setExpanded(items => items.includes(turn) ? items : [...items, turn]);
+          setFocusTurn(turn);
+        }
+      }
+      setRetry(undefined);
+      if (props.resume_turn === undefined) {
+        setContent("");
+        setFiles([]);
+      }
+      onChanged();
+      refresh(value => value + 1);
+    } catch (e) {
+      if (active.current) {
+        setError(failureText(e));
+        setRetry(e instanceof ApiError && e.status >= 400 && e.status < 500 ? undefined : input);
+        refresh(value => value + 1);
+      }
+    } finally {
+      submitting.current = false;
+      if (active.current) setSending(false);
+    }
+  }
+
+  return <section className="sessions-main workspace-thread" aria-label="主对话">
+    <header className="sessions-current-header">
+      <Link to="/chat" aria-label="返回主对话列表"><ArrowLeft size={18} /></Link>
+      <strong>{snapshot?.title || "主对话"}</strong>
+      {snapshot?.archived && <Tag>已归档</Tag>}
+      {snapshot && <Dropdown trigger={["click"]} menu={{ items: [
+        { key: "rename", label: "重命名", icon: <Pencil size={15} />, onClick: () => { setTitle(snapshot.title); setEditing(true); } },
+        { key: "archive", label: snapshot.archived ? "恢复" : "归档", icon: snapshot.archived ? <RotateCcw size={15} /> : <Archive size={15} />,
+          disabled: Boolean(running), onClick: () => void changeThread({ archived: !snapshot.archived }) },
+        { key: "delete", label: "删除", icon: <Trash2 size={15} />, danger: true, disabled: Boolean(running), onClick: () => setConfirmDelete(true) },
+      ] }}><Button type="text" className="workspace-thread-menu" aria-label="管理主对话" icon={<MoreHorizontal size={18} />} disabled={mutating || sending} /></Dropdown>}
+    </header>
+    {loadError && <Alert showIcon type="error" message={loadError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
+    <div className="workspace-turns" ref={scroll} onScroll={event => {
+      const el = event.currentTarget;
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    }}><div ref={messages}>
+      {!snapshot && !loadError && <Spin />}
+      {snapshot && !groups.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="描述你想完成的任务" />}
+      {groups.map(([number, turns], index) => {
+        const first = turns[0];
+        const coordination = snapshot?.coordination[number];
+        const summary = coordination?.summary;
+        const catalog = coordination?.catalog;
+        const followup = coordination?.followup;
+        const turnMode = coordination?.mode ?? first?.mode;
+        const turnMessage = coordination?.message ?? first?.message;
+        const resumed = snapshot?.resumed_from?.[number];
+        const canContinue = snapshot?.continuable_turns?.includes(number) && !snapshot.archived && !running;
+        const uncovered = snapshot?.uncovered?.[number];
+        const busy = coordination?.state === "pending" || turns.some(turn => !terminalRunStates.has(turn.state));
+        const pendingApprovals = turns.filter(turn => turn.state === "waiting_for_approval").length;
+        const allWaiting = busy && turns.every(turn => terminalRunStates.has(turn.state)
+          || turn.state === "waiting_for_approval" || turn.waiting_for_predecessor) && pendingApprovals > 0;
+        const latest = number === latestTurn;
+        const open = latest || expanded.includes(number);
+        const panelId = `workspace-turn-${id}-${number}`;
+        return <article key={number} id={`workspace-round-${id}-${number}`} aria-label={`第 ${index + 1} 轮`}>
+          {turnMode && <div className="workspace-request">
+            <small>{modeLabels[turnMode]}{first?.step != null && " · 依次执行"}
+              {resumed !== undefined && ` · 接续第 ${groups.findIndex(([turn]) => turn === resumed) + 1 || resumed} 轮`}</small><p>{turnMessage}</p>
+          </div>}
+          {!latest && <button type="button" aria-expanded={open} aria-controls={panelId} className="workspace-turn-toggle"
+            onClick={() => setExpanded(items => open ? items.filter(value => value !== number) : [...items, number])}>
+            <span className="workspace-turn-toggle-label">{open ? <ChevronDown size={18} /> : <ChevronRight size={18} />}{open ? "收起本轮" : "展开本轮"}</span>
+            <span className="workspace-turn-summary">{catalog ? `Agent 目录 · ${catalog.length} 个`
+              : turnMode ? [...new Set(turns.map(turn => turn.name))].join("、") : first?.title}</span>
+          </button>}
+          <div id={panelId} hidden={!open}>
+            {open && <>
+              {!catalog && (busy || coordination || turns.length > 1 || canContinue) && <div className="workspace-round-controls">
+                <span role="status">{allWaiting ? "等待你处理" : busy ? (turns.every(turn => terminalRunStates.has(turn.state)) ? "正在整理本轮结果" : "处理中")
+                  : coordination?.state === "cancelled" ? "本轮已停止" : summary?.missing.length && summary.sources.length ? "部分完成"
+                    : turns.some(turn => turn.state === "completed") ? "已完成" : "未完成"}
+                  {pendingApprovals > 0 && ` · ${pendingApprovals} 项待审批`}
+                </span>
+                {busy && <Button size="small" danger disabled={stopping !== undefined} loading={stopping === number} onClick={() => void stopTurn(number)}>停止本轮</Button>}
+                {canContinue && <Button size="small" disabled={composerDisabled} onClick={() => void send(number)}>继续执行</Button>}
+              </div>}
+              {catalog && <section className="workspace-round-result" aria-label="Agent 目录">
+                <strong>你有权限的 Agent（{catalog.length} 个）</strong>
+                {catalog.length ? <ul>{catalog.map(agent => <li key={agent.id}>
+                  <strong>{agent.name}</strong> <small>#{agent.id}</small> {!agent.enabled && <Tag>已停用</Tag>}
+                  {agent.description && <span> · {agent.description}</span>}
+                </li>)}</ul> : <p>当前没有可查看的 Agent。</p>}
+              </section>}
+              {!!uncovered?.length && <Alert type="warning" showIcon message={`缺少可处理的阶段：${uncovered.join("、")}`} />}
+              {followup && <div className="workspace-round-result">
+                <strong>成员补证</strong>
+                <p>{turns.find(turn => turn.agent_id === followup.requester_agent_id)?.name} → {turns.find(turn => turn.agent_id === followup.target_agent_id)?.name}</p>
+                <p>{followup.question}</p>
+                {followup.reason && <p>{followup.reason}</p>}
+              </div>}
+              {turns.map(turn => <div key={turn.run_id} id={`workspace-run-${turn.run_id}`} className="workspace-run">
+                {turn.agent_id !== null && turn.session_id ? <>
+                  <h3>{turn.step != null && !turn.title.startsWith("补证：") && !turn.title.startsWith("复核：") && `${turn.step}. `}
+                    {turn.name}{turn.mode && <small> · {turn.title}</small>}</h3>
+                  {turn.state === "queued" && turn.waiting_for_predecessor ? <p className="workspace-step-status">等待前序步骤完成</p>
+                    : turn.failure_code === "workspace_dependency_failed" ? <p className="workspace-step-status">前序步骤未成功，本步骤已跳过</p>
+                    : <Sessions task={{ agentId: turn.agent_id, sessionId: turn.session_id, onState: reportState,
+                      initial: connection.current?.runId === turn.run_id ? connection.current : undefined }} />}
+                </> : <WorkspaceModelReply runId={turn.run_id} path={path} modelName={turn.name} state={turn.state} onState={reportState} />}
+              </div>)}
+              {summary && <section className="workspace-round-result" aria-label="本轮汇总">
+                <strong>本轮汇总</strong>
+                {summary.answer ? <MessageContent text={summary.answer} /> : summary.sources.length > 0 && <p>可查看各成员已交付的结果。</p>}
+                {summary.sources.length > 0 && <ul>{summary.sources.map((source, sourceIndex) => <li key={source.run_id}>
+                  <Button type="link" onClick={() => showSource(source)}>
+                    [{sourceIndex + 1}] {source.name}{source.turn !== number && ` · 历史交付`}{source.task && ` · ${source.task}`}
+                  </Button>
+                </li>)}</ul>}
+                {summary.missing.length > 0 && <div><strong>未取得的结果</strong><ul>{summary.missing.map(source =>
+                  <li key={source.run_id}>{source.name} · {source.task}</li>)}</ul></div>}
+              </section>}
+            </>}
+          </div>
+        </article>;
+      })}
+    </div></div>
+    {snapshot?.archived ? <footer className="sessions-composer workspace-archived-footer"><span>此对话已归档</span>
+      <Button icon={<RotateCcw size={15} />} loading={mutating} onClick={() => void changeThread({ archived: false })}>恢复对话</Button>
+    </footer> : <div className="sessions-composer">
+      {mode !== "auto" && membersError && <Alert type="error" message={membersError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
+      {error && <Alert type="error" message={error} />}
+      {question && <Alert type="info" showIcon message={question} />}
+      {mode === "auto" && modelError && <Alert type="warning" message={modelError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
+      <div className="workspace-composer-tools">
+        <Select aria-label="Agent 协同模式" value={mode} disabled={composerDisabled}
+          onChange={value => { setMode(value); setQuestion(""); setError(""); }} options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))} />
+        {mode === "manual" && <Select aria-label="指定 Agent" placeholder="指定 Agent" value={chosen?.id} showSearch optionFilterProp="label"
+        disabled={composerDisabled} onChange={setMember} notFoundContent="没有可用 Agent"
+        options={members.map(item => ({ value: item.id, label: `${item.name} · #${item.id}`, title: item.description || item.name }))} />}
+        {mode === "collaborate" && <>
+          <Select aria-label="协作范围" placeholder="全部可用 Agent" placement="topLeft" mode="multiple" value={scope}
+            disabled={composerDisabled} optionFilterProp="label" onChange={values => { setScope(values); if (values.length < 2) setConsultAll(false); }}
+            options={members.map(item => ({ value: item.id, label: `${item.name} · #${item.id}` }))} />
+          {scope.length >= 2 && <Checkbox checked={consultAll} disabled={composerDisabled} onChange={event => setConsultAll(event.target.checked)}>同题征询</Checkbox>}
+        </>}
+        {mode === "auto" && <Tooltip title="自动匹配未找到 Agent 时使用此模型">
+          <Select aria-label="普通对话模型" showSearch optionFilterProp="label" popupMatchSelectWidth={false}
+            placeholder="普通对话模型" loading={mutating} disabled={!snapshot || composerDisabled || Boolean(running) || !models.length}
+            value={snapshot?.model_id ?? models[0]?.id} onChange={value => void changeThread({ model_id: value })}
+            options={[
+              ...(snapshot?.model_id && !models.some(model => model.id === snapshot.model_id) ? [
+                { value: snapshot.model_id, label: `模型 #${snapshot.model_id}（暂不可用）`, disabled: true },
+              ] : []),
+              ...models.map(model => ({ value: model.id,
+                label: `${model.display_name} · ${model.provider_name}${model.verified_capabilities.includes("tools") ? "" : " · 仅文本"}` })),
+            ]} />
+        </Tooltip>}
+        <ChatAttachments items={files} onChange={setFiles} disabled={composerDisabled} /></div>
+      <Input.TextArea aria-label="任务内容" value={content} onChange={e => setContent(e.target.value)} maxLength={32768} autoSize={{ minRows: 2, maxRows: 5 }}
+        disabled={composerDisabled} placeholder="描述任务、提供数据，或直接提问" onPressEnter={event => {
+          if (!event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (ready) void send(); }
+        }} />
+      <div className="sessions-composer-footer"><span>{running ? "当前任务进行中" : sending && mode !== "manual" ? "正在按任务匹配成员…" : mode === "manual" ? "由指定成员处理" : "按任务内容匹配成员"}</span><Space>
+        {retry && <Button onClick={() => setRetry(undefined)} disabled={sending}>编辑任务</Button>}
+        <Button type="primary" loading={sending} disabled={mutating || (!ready && !retry)} icon={<SendHorizontal size={16} />} onClick={() => void send()}>{retry ? "重试提交" : "发送"}</Button>
+      </Space></div>
+    </div>}
+    <Modal title="重命名主对话" open={editing} cancelText="取消" okText="保存" onCancel={() => { if (!mutating) setEditing(false); }}
+      onOk={() => void changeThread({ title: title.trim() })} okButtonProps={{ loading: mutating, disabled: !title.trim() }}>
+      <Input aria-label="主对话名称" maxLength={128} value={title} onChange={event => setTitle(event.target.value)}
+        onPressEnter={() => { if (title.trim()) void changeThread({ title: title.trim() }); }} />
+    </Modal>
+    <Modal title={`删除「${snapshot?.title ?? "主对话"}」？`} open={confirmDelete} cancelText="取消" okText="删除"
+      onCancel={() => { if (!mutating) setConfirmDelete(false); }} onOk={() => void changeThread()}
+      okButtonProps={{ danger: true, loading: mutating }}>删除后无法从工作区恢复此对话。</Modal>
+  </section>;
+}
+
+export default function WorkspaceChat() {
+  const { threadId } = useParams();
+  const navigate = useNavigate();
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [archived, setArchived] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const [revision, refresh] = useState(0);
+  const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const creatingId = useRef<string>();
+  const busy = useRef(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    request<Thread[]>(`/workspace/threads?offset=${offset}&archived=${archived}`, { signal: controller.signal }).then(items => {
+      if (!controller.signal.aborted) { setThreads(items); setError(""); }
+    }).catch(e => { if (!controller.signal.aborted) setError(failureText(e)); });
+    return () => controller.abort();
+  }, [offset, revision, threadId, archived]);
+
+  async function create() {
+    if (busy.current) return;
+    busy.current = true;
+    setCreating(true);
+    creatingId.current ??= createClientId();
+    try {
+      const result = await request<Thread>("/workspace/threads", { method: "POST", body: JSON.stringify({ id: creatingId.current }) });
+      creatingId.current = undefined;
+      setOffset(0);
+      setArchived(false);
+      navigate(`/chat/${result.id}`);
+    } catch (e) { setError(failureText(e)); }
+    finally { busy.current = false; setCreating(false); }
+  }
+
+  return <div className="workspace sessions-page"><div className={`sessions-surface ${threadId ? "sessions-has-selection" : ""}`}>
+    <aside className="sessions-rail" aria-label="主对话列表">
+      <div className="sessions-rail-top"><strong>工作区对话</strong><Button icon={<Plus size={16} />} onClick={() => void create()} loading={creating}>新建对话</Button></div>
+      <Tabs activeKey={archived ? "archived" : "active"} items={[{ key: "active", label: "进行中" }, { key: "archived", label: "已归档" }]}
+        onChange={key => { setThreads([]); setArchived(key === "archived"); setOffset(0); }} />
+      {error && <Alert type="error" message={error} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
+      <div className="sessions-list">{threads.map(item => <Link key={item.id} className={`sessions-list-open ${item.id === threadId ? "sessions-list-row-active" : ""}`}
+        to={`/chat/${item.id}`}><MessageSquareText size={16} /><span><strong>{item.title}</strong></span></Link>)}
+        {archived && !threads.length && !error && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无已归档的对话" />}
+      </div>
+      <Space>{offset > 0 && <Button onClick={() => setOffset(n => n - 30)}>上一页</Button>}{threads.length === 30 && <Button onClick={() => setOffset(n => n + 30)}>下一页</Button>}</Space>
+    </aside>
+    {threadId ? <Conversation key={threadId} id={threadId} onChanged={(nextArchived, deleted) => {
+      if (nextArchived !== undefined) { setArchived(nextArchived); setOffset(0); }
+      if (deleted) { setOffset(0); navigate("/chat"); }
+      refresh(n => n + 1);
+    }} /> : <div className="sessions-placeholder"><Empty description="选择或新建主对话" /></div>}
+  </div></div>;
+}

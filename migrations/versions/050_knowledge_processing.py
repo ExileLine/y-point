@@ -22,6 +22,9 @@ depends_on = None
 
 def _columns() -> dict:
     """集中声明新增列，升级和回退使用同一完整清单。"""
+    mysql = op.get_context().dialect.name in {"mysql", "mariadb"}
+    empty_object = sa.text("('{}')") if mysql else sa.text("'{}'")
+    empty_list = sa.text("('[]')") if mysql else sa.text("'[]'")
     return {
         "yp_knowledge_base": [
             sa.Column("processing_mode", sa.String(16), nullable=False, server_default="auto", comment="原文或增强加工策略"),
@@ -30,7 +33,7 @@ def _columns() -> dict:
             sa.Column("processing_cost_budget", sa.Numeric(18, 6), nullable=True, comment="单次构建加工估算费用上限，按模型币种"),
         ],
         "yp_knowledge_document": [
-            sa.Column("processing_options", sa.JSON(), nullable=False, server_default=sa.text("'{}'"), comment="文档处理覆盖配置，索引任务固定快照"),
+            sa.Column("processing_options", sa.JSON(), nullable=False, server_default=empty_object, comment="文档处理覆盖配置，索引任务固定快照"),
         ],
         "yp_knowledge_document_version": [
             sa.Column("parser_fingerprint", sa.String(64), nullable=True, comment="解析器及文档选择配置的缓存摘要"),
@@ -45,7 +48,7 @@ def _columns() -> dict:
             sa.Column("processing_tokens", sa.Integer(), nullable=True, comment="加工模型累计已报告 Token，未报告为空"),
             sa.Column("processing_call_count", sa.Integer(), nullable=False, server_default="0", comment="已发起文档加工模型调用数，含失败请求"),
             sa.Column("processing_estimated_cost", sa.Numeric(18, 6), nullable=True, comment="加工模型累计已报告用量的估算费用"),
-            sa.Column("processing_usage", sa.JSON(), nullable=False, server_default=sa.text("'[]'"), comment="加工模型逐次用量、币种和耗时，不保存提示与响应"),
+            sa.Column("processing_usage", sa.JSON(), nullable=False, server_default=empty_list, comment="加工模型逐次用量、币种和耗时，不保存提示与响应"),
         ],
     }
 

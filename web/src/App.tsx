@@ -23,6 +23,7 @@ import { clearSession, getMe, hasSession, logout, type User } from "./api";
 
 const Agents = lazy(() => import("./Agents"));
 const ModelCatalog = lazy(() => import("./ModelCatalog"));
+const WorkspaceChat = lazy(() => import("./WorkspaceChat"));
 const Sessions = lazy(() => import("./Sessions"));
 const Skills = lazy(() => import("./Skills"));
 const SkillWorkspace = lazy(() => import("./SkillWorkspace"));
@@ -39,7 +40,7 @@ const menuItems: MenuProps["items"] = [
     type: "group",
     label: "工作区",
     children: [
-      { key: "chat", icon: <MessageSquareText size={18} />, label: "对话", disabled: true },
+      { key: "chat", icon: <MessageSquareText size={18} />, label: "对话" },
       { key: "agents", icon: <Bot size={18} />, label: "Agent" },
       { key: "skills", icon: <BookOpen size={18} />, label: "Skill" },
       { key: "tools", icon: <Wrench size={18} />, label: "Tool" },
@@ -71,7 +72,7 @@ function readToken(name: string): string {
 
 function pageKey(pathname: string) {
   const [, section] = pathname.split("/");
-  return ["models", "run-monitor", "skills", "tools", "knowledge-bases", "memories"].includes(section) ? section : "agents";
+  return ["chat", "models", "run-monitor", "skills", "tools", "knowledge-bases", "memories"].includes(section) ? section : "agents";
 }
 
 function Navigation({ collapsed, isAdmin, onSelect }: { collapsed: boolean; isAdmin: boolean; onSelect: () => void }) {
@@ -96,10 +97,10 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const location = useLocation();
   const section = pageKey(location.pathname);
   const pageTitles: Record<string, string> = {
-    models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库", memories: "个人记忆",
+    chat: "对话", models: "模型与供应商", "run-monitor": "运行监控", skills: "Skill", tools: "Tool", "knowledge-bases": "知识库", memories: "个人记忆",
   };
   const currentPage = pageTitles[section] || "Agent";
-  const isSessionPage = /^\/agents\/[^/]+\/sessions(?:\/[^/]+)?\/?$/.test(location.pathname);
+  const isSessionPage = section === "chat" || /^\/agents\/[^/]+\/sessions(?:\/[^/]+)?\/?$/.test(location.pathname);
   const isMobile = !screens.md;
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -135,6 +136,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
         <Content className={`app-content${isSessionPage ? " app-content-sessions" : ""}`} id="main-content" tabIndex={-1}>
           <Suspense fallback={<div className="page-loading"><Spin /></div>}>
             <Routes>
+              <Route path="/chat/:threadId?" element={<WorkspaceChat key={user.id} />} />
               <Route path="/agents" element={<Agents />} />
               <Route path="/agents/:agentId/sessions" element={<Sessions />} />
               <Route path="/agents/:agentId/sessions/:sessionId" element={<Sessions />} />

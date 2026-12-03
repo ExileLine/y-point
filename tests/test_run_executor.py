@@ -8,7 +8,7 @@
 import asyncio
 import io
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -51,7 +51,7 @@ from app.services import run_executor as run_executor_module
 from app.services import worker_tools as worker_tools_module
 from app.services.artifact_store import prune_artifacts, save_upload
 from app.services.message_attachments import load_message_artifacts
-from app.services.run_dispatcher import dispatch_next_run
+from app.services.run_dispatcher import dispatch_next_run, dispatch_run
 from app.services.run_executor import _approval_actions, execute_text_run
 from app.services.run_manager import (
     RunConflictError,
@@ -2900,6 +2900,86 @@ def test_dispatcher_rejects_missing_user(tmp_path: Path) -> None:
             failed = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", lease_seconds=2, poll_seconds=0.1)
             assert failed.id == run.id and failed.state == "failed" and failed.failure_code == "runtime_error"
             assert await dispatch_next_run(sessions, tmp_path / "checkpoints.db", lease_seconds=2, poll_seconds=0.1) is None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_worker_runs_independent_conversations_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """一个 Worker 同时等待多个模型响应，并在空出执行槽后领取下一条。"""
+
+    async def exercise() -> None:
+        """用可控模型响应验证运行重叠、并发上限及持久化结果。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'parallel-worker.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        entered: asyncio.Queue[str] = asyncio.Queue()
+        release: dict[str, asyncio.Event] = {}
+
+        class BlockingModel(ScriptedModel):
+            """报告当前模型调用并等待测试单独释放它。"""
+
+            run_id: str
+
+            async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+                """在模型响应前挂起当前对话，其他对话仍可进入模型。"""
+                entered.put_nowait(self.run_id)
+                await release[self.run_id].wait()
+                return await super()._agenerate(messages, stop, run_manager, **kwargs)
+
+        async def resolve_model(_db, run):
+            """为每条对话创建独立的可控模型。"""
+            return BlockingModel(run_id=run.id, responses=[AIMessage(content=f"回答 {run.id}")])
+
+        async def dispatch(*args, **kwargs):
+            """使用正式的运行领取和执行流程，替换模型供应商。"""
+            return await dispatch_run(*args, resolve_model=resolve_model, **kwargs)
+
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="parallel-worker", password="not-used", role="user", status=1, is_deleted=0))
+                runs = [await create_run(db, 1, input_text=f"独立对话 {index}") for index in range(3)]
+                now = shanghai_now(naive=True)
+                for index, run in enumerate(runs):
+                    run.create_time = now + timedelta(seconds=index)
+                    release[run.id] = asyncio.Event()
+                first, second, third = [run.id for run in runs]
+            monkeypatch.setattr(get_config(), "WORKER_RUN_CONCURRENCY", 2)
+            monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
+            monkeypatch.setattr(run_worker_module, "dispatch_run", dispatch)
+            worker = asyncio.create_task(
+                run_worker_module.run_worker(tmp_path / "checkpoints.db", idle_seconds=0.05, artifact_path=tmp_path / "artifacts"),
+            )
+            try:
+                async with asyncio.timeout(10):
+                    assert {await entered.get(), await entered.get()} == {first, second}
+                    async with sessions() as db:
+                        assert (await db.get(AgentRun, first)).state == RunState.RUNNING
+                        assert (await db.get(AgentRun, second)).state == RunState.RUNNING
+                        assert (await db.get(AgentRun, third)).state == RunState.QUEUED
+                    release[second].set()
+                    assert await entered.get() == third
+                    async with sessions() as db:
+                        assert (await db.get(AgentRun, first)).state == RunState.RUNNING
+                        assert (await db.get(AgentRun, second)).state == RunState.COMPLETED
+                    release[first].set()
+                    release[third].set()
+                    while True:
+                        async with sessions() as db:
+                            states = (await db.scalars(select(AgentRun.state).where(AgentRun.id.in_(release)))).all()
+                            if states == [RunState.COMPLETED] * 3:
+                                for run_id in release:
+                                    messages = await get_owned_messages(db, run_id, 1)
+                                    assert messages[-1].content == f"回答 {run_id}"
+                                break
+                        await asyncio.sleep(0.05)
+                    assert entered.empty()
+            finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
         finally:
             await engine.dispose()
 

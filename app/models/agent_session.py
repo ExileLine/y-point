@@ -25,6 +25,8 @@ class AgentSession(CustomBaseModel):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="会话 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属用户 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属智能体 ID")
+    workspace_thread_id: Mapped[str | None] = mapped_column(String(36), index=True, comment="所属工作区主对话 ID")
+    workspace_turn: Mapped[int | None] = mapped_column(Integer, comment="所属主对话中的轮次序号")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="会话当前模型 ID；旧记录为空时从历史回填")
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="专属检查点线程 ID")
     title: Mapped[str] = mapped_column(String(128), nullable=False, comment="会话标题")

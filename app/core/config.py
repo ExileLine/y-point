@@ -166,6 +166,12 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0, description="worker 日志文件容量上限，单位字节", examples=[52428800])
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
+    WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
+    WORKER_WORKSPACE_COORDINATION_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时推进的工作区汇总轮次上限", examples=[2, 1])
+    WORKER_MEMORY_EXTRACTION_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时执行的记忆提炼任务上限", examples=[2, 1])
+    WORKER_MEMORY_EMBEDDING_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时执行的记忆向量补建任务上限", examples=[1, 2])
+    WORKER_KNOWLEDGE_INDEX_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时执行的知识索引任务上限", examples=[1, 2])
+    WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
     # AGENT配置参数
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
@@ -304,6 +310,10 @@ class BaseConfig(BaseSettings):
 
     # 个人记忆配置参数
     MEMORY_EMBEDDING_MODEL_ID: int | None = Field(default=None, gt=0, description="显式指定个人记忆使用的已验证嵌入模型 ID", examples=[None, 12])
+
+    # 工作区对话配置参数
+    WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
+    WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
 
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod

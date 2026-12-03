@@ -18,6 +18,7 @@ from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
 
 
 AgentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+WorkspaceAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
 class AgentMcpToolIn(BaseModel):
@@ -39,6 +40,7 @@ class AgentCreateIn(BaseModel):
 
     name: AgentName = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
+    workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
     system_prompt: str = Field(default="", max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
@@ -95,6 +97,7 @@ class AgentUpdateIn(BaseModel):
     expected_version: int = Field(ge=1, description="提交修改时读取到的配置版本号", examples=[1])
     name: AgentName | None = Field(default=None, description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
+    workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="工作区别名，空列表清除", examples=[["产品负责人"]])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
     system_prompt: str | None = Field(default=None, max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
@@ -143,6 +146,7 @@ class AgentOut(BaseModel):
     id: int = Field(description="智能体 ID", examples=[1])
     name: str = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
+    workspace_aliases: list[str] | None = Field(default=None, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     icon: str | None = Field(description="图标标识", examples=["bot"])
     system_prompt: str = Field(description="系统指令", examples=["请使用简洁语言回答"])
     prompt_version: int = Field(default=1, description="当前系统指令版本", examples=[1])
