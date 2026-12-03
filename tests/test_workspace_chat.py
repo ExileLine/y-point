@@ -22,12 +22,16 @@ from tests.test_ag_ui_version_history import complete_on_stream, request_body
 
 
 def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_path, monkeypatch):
-    """路由和成员共用额度，重新打开数据库后仍能交付已完成部分。"""
+    """路由和成员共用额度，两个独立 Worker 进程接手后仍能交付已完成部分。"""
+    import os
+    import subprocess
+    import sys
+
     from langchain_core.messages import AIMessage
 
     from app.core.config import get_config
     from app.models.workspace_thread import WorkspaceTurnBudget
-    from app.services import workspace_coordination, workspace_routing
+    from app.services import workspace_routing
     from app.services.run_executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
@@ -38,18 +42,8 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
             """消耗一个正式路由预算名额。"""
             return AIMessage(content='{"assignments":[{"agent_id":1,"task":"查账"},{"agent_id":2,"task":"复核"}],"question":""}')
 
-    class Summary:
-        """预算耗尽时禁止调用汇总模型。"""
-
-        async def ainvoke(self, _messages):
-            """记录有缺陷的额外调用。"""
-            summary_calls.append(True)
-            raise AssertionError("汇总不应调用模型")
-
-    summary_calls = []
     monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_MODEL_CALLS", 2)
     monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: Router())
-    monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
         """并发执行两个成员，再以新 Worker 会话尝试汇总。"""
@@ -74,10 +68,31 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
             async with sessions() as db:
                 budget = await db.get(WorkspaceTurnBudget, (identity, 1))
                 assert budget.calls == budget.max_calls == 2
-            assert await workspace_coordination.coordinate_workspace_turn(sessions)
-            summary = (await client.get(url, headers=headers)).json()["data"]["coordination"]["1"]["summary"]
-            assert len(summary["sources"]) == len(summary["missing"]) == 1
-            assert "额度已用完" in summary["answer"] and not summary_calls
+            worker_env = dict(
+                os.environ,
+                FAST_API_ENV="test",
+                DB_BACKEND="sqlite",
+                SQLITE_DATABASE=str(tmp_path / "ag-ui.db"),
+                CHECKPOINT_BACKEND="sqlite",
+                ARTIFACT_STORAGE_DIR=str(tmp_path / "artifacts"),
+                WORKER_LOG_FILE=str(tmp_path / "worker.log"),
+                REDIS_ENABLED="False",
+            )
+            command = [sys.executable, "-m", "app.cli.run_worker", "--once", "--checkpoint-db", str(tmp_path / "checkpoint.db")]
+            delivered = None
+            for _ in range(2):
+                worker = await asyncio.to_thread(subprocess.run, command, env=worker_env, capture_output=True, text=True, timeout=45)
+                assert worker.returncode == 0, worker.stderr
+                snapshot = (await client.get(url, headers=headers)).json()["data"]
+                summary = snapshot["coordination"]["1"]["summary"]
+                assert len(summary["sources"]) == len(summary["missing"]) == 1
+                assert "额度已用完" in summary["answer"]
+                if delivered is None:
+                    delivered = summary
+                assert delivered == summary
+                async with sessions() as db:
+                    budget = await db.get(WorkspaceTurnBudget, (identity, 1))
+                    assert budget.calls == budget.max_calls == 2
 
     asyncio.run(exercise())
 
@@ -129,12 +144,29 @@ def test_workspace_summary_rejects_invented_amount_and_recalculates_matching_rec
             return AIMessage(content='[{"source":1,"quote":"合计 500 元。"}]')
 
     sources = [
-        {"answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 10"},
-        {"answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 20"},
+        {"name": "验收｜销售台账", "answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 12480"},
+        {"answer": "2026-11 已收收入（财务台账原值） | 已收收入 | 2026-11 | CNY | 已入账 | 12300"},
         {"answer": "对账项 | 已收收入 | 2026-10 | CNY | 已入账 | 50"},
     ]
     answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
-    assert "差额 10" in answer and "待核实" in answer and "500" not in answer
+    assert "差额 180" in answer and "待核实" in answer and "500" not in answer
+    sources[1] = {
+        "name": "验收｜财务台账",
+        "answer": "\n".join([
+            '{"metric":"已收收入","period":"2026-11","unit":"CNY","scope":"已入账","value":12480,"source":"销售台账"}',
+            '{"metric":"已收收入","period":"2026-11","unit":"CNY","scope":"已入账","value":12300,"source":"财务台账"}',
+        ]),
+    }
+    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
+    assert "差额 180" in answer and "待核实" in answer
+    sources[1]["name"] = "验收｜未明确负责的台账"
+    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
+    assert "差额 180" not in answer and "待核实" in answer
+    sources[1]["name"] = "验收｜财务台账"
+    sources[2]["agent_id"] = 2
+    sources.append({"agent_id": 1, "kind": "evidence", "answer": "对账项 | 已收收入 | 2026-10 | CNY | 已入账 | 50"})
+    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
+    assert "差额 180" in answer and "差额 0" not in answer
 
 
 def task(thread_id: str, version: int = 1) -> dict:
@@ -192,6 +224,13 @@ def test_workspace_submit_and_recover(tmp_path, monkeypatch):
             second = task(identity, 2)
             assert (await client.post(url + "/ag-ui", headers=headers, json=second)).status_code == 200
             assert [t["turn"] for t in (await client.get(url, headers=headers)).json()["data"]["turns"]] == [1, 2]
+            latest = (await client.get(url, headers=headers, params={"limit": 1})).json()["data"]
+            assert [t["turn"] for t in latest["turns"]] == [2]
+            assert latest["next_before"] == 2
+            unchanged = (await client.get(url, headers=headers, params={"limit": 1, "cursor": latest["cursor"]})).json()["data"]
+            assert unchanged == {"cursor": latest["cursor"], "unchanged": True}
+            earlier = (await client.get(url, headers=headers, params={"limit": 1, "before_turn": 2})).json()["data"]
+            assert [t["turn"] for t in earlier["turns"]] == [1] and earlier["next_before"] is None
             async with sessions() as db:
                 assert await db.scalar(select(func.count()).select_from(AgentRun)) == 2
 
@@ -427,7 +466,7 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
 
         async def ainvoke(self, messages):
             """记录每个批次，只保留职责合适的成员。"""
-            candidates = json.loads(messages[-1].content)["candidates"]
+            candidates = json.loads(messages[1].content)["candidates"]
             assert len(candidates) <= workspace_routing.BATCH_SIZE
             selected = [item["id"] for item in candidates if item["description"] == "负责核账"]
             if self.invalid:
@@ -921,11 +960,16 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             assert await workspace_coordination.coordinate_workspace_turn(sessions)
             details = (await client.get(url, headers=headers)).json()["data"]["coordination"]["2"]["summary"]
             assert {item["run_id"] for item in details["sources"]} == {initial["run_id"], current["run_id"]}
+            page = (await client.get(url, headers=headers, params={"limit": 1})).json()["data"]
+            assert page["coordination"]["2"]["summary"] == details
             async with sessions.begin() as db:
                 await db.delete(await db.scalar(select(AgentShare).where(AgentShare.agent_id == 1)))
             updated = (await client.get(url, headers=headers)).json()["data"]
             assert updated["turns"] == []
             assert updated["coordination"]["2"]["summary"]["sources"] == []
+            redacted = (await client.get(url, headers=headers, params={"limit": 1, "cursor": page["cursor"]})).json()["data"]
+            assert redacted["version"] == page["version"] and redacted["cursor"] != page["cursor"]
+            assert redacted["coordination"]["2"]["summary"]["sources"] == []
             assert (await client.get(f"/api/v1/runs/{current['run_id']}", headers=headers)).status_code == 404
             assert (await client.get(f"/api/v1/agents/2/ag-ui/threads/{current['session_id']}", headers=headers)).status_code == 404
 

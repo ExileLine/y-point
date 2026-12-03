@@ -185,6 +185,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 选择成员 | `GET /api/v1/workspace/agents` 返回已启用的本人或获共享 Agent 的 ID、名称和描述。 |
 | 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径支持 `offset` 和 `archived`，默认返回未归档对话，每页 30 条。 |
 | 读取快照 | `GET /api/v1/workspace/threads/{id}` 返回标题、版本、`archived`、普通对话的 `model_id` 和可访问的轮次。每项给出 `turn`、`agent_id`、`session_id`、`run_id`、本次运行的 `model_id` 和状态。 |
+| 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次。固定查询参数并带回 `cursor`，服务端重新投影并核验当前授权后，如页面数据相同则返回 `unchanged: true` 和游标。各页保留主对话的当前活跃轮次。 |
 | 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除，保留正式 Run 和文件。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
 | 发送 | `POST /api/v1/workspace/threads/{id}/ag-ui` 接收主对话 `threadId`、幂等 `runId` 和一条用户消息。`forwardedProps` 必填 `agent_id`、`expected_thread_version`，附件沿用原有字段。成功返回所选 Agent 的 AG-UI SSE。 |
@@ -201,6 +202,8 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 在工作区发送「有什么 Agent」会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
 普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取回复、附件和产物，沿用 Run AG-UI 快照与流读取过程。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具。需要确认的读取通过 `POST /api/v1/workspace/threads/{id}/runs/{run_id}/approval` 提交 `approval_id`、`decision` 和可选的逐项 `decisions`。
+
+已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，两次请求都计入整轮额度。成员仍使用各自 Agent 的模型快照。对账汇总的 `summary.reconciliation` 按原值保留指标、期间、单位、口径、数值、可选台账名和来源 Run。复核 Run 作为解释与来源保存，补证 Run 提供明确归属的新增原值时可参与复算。
 
 路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。候选每 24 个一组做语义初筛，最多同时处理三组，再对入围成员作最终决策。用户消息和候选的职责摘要会发给该模型。
 

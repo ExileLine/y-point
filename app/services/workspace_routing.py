@@ -12,6 +12,8 @@ import unicodedata
 from typing import Annotated
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from loguru import logger
+from openai import APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -22,6 +24,7 @@ from app.core.enums import ModelCapability, WorkspaceExecution, WorkspaceMode
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
+from app.services.model_stream import model_json_text
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
 
@@ -44,6 +47,8 @@ ROUTING_PROMPT = """你是工作区的任务路由器，只根据业务语义和
 认为某阶段缺少合适成员时，只安排有胜任者的阶段，将具体未覆盖项填入 missing 数组。验证阶段必须根据实际可用的代码、应用或运行记录，
 交付实际验证的结论，并注明仅做静态检查的项目或因资料、执行工具不足尚未核实的项目。
 相互独立的任务或分别发表意见用 parallel。用户要求先给方案再由用户确认时，只派发确认前的工作。
+用户要求两位成员分别交付、随后补证或交叉复核时，每个候选 ID 只提交一次，初次交付按独立性安排，
+并设 allow_followup:true。补证和复核由编排器另行执行，不要作为重复的 assignment。
 只有用户要求追查原因、成员补证或交叉复核，且本轮安排两位成员，才返回 allow_followup:true。
 名称和别名均可用于匹配。识别“不要找”等排除语义。两个或以上成员同名且职责不足以区分时，返回澄清并列出各自的名称、职责和 ID。
 对追问或比较，从 recent 中选择实际要复用的交付，在 source_run_ids 返回最多三个 run_id；话题切换或要求重新取数时不要引用旧内容。
@@ -92,6 +97,10 @@ class RoutingPhases(BaseModel):
 
     execution: WorkspaceExecution = Field(description="全局阶段执行关系", examples=["sequential"])
     phases: list[RoutingPhase] = Field(min_length=1, description="按依赖排序的全局阶段", examples=[[dict(task="整理需求", multiple=False)]])
+
+
+class RoutingOutputError(ValueError):
+    """供应商返回的计划违背本轮候选、阶段或引用约束。"""
 
 
 def is_workspace_catalog_request(message: str) -> bool:
@@ -150,6 +159,7 @@ async def plan_workspace_tasks(
     recent: list[dict],
     *,
     budget_identity: tuple[str, int] | None = None,
+    preferred_model_id: int | None = None,
 ) -> Decision:
     """分批语义召回后选择成员，目录超过单次窗口时也覆盖全部候选。"""
     direct = exact_workspace_mention(message, members) if mode == WorkspaceMode.AUTO else None
@@ -157,22 +167,12 @@ async def plan_workspace_tasks(
         return direct
     if not members:
         return Decision(assignments=[], question="")
-    rows = await db.execute(
-        select(ModelCatalog, ProviderConnection)
-        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(
-            ModelCatalog.status == 1,
-            ModelCatalog.is_deleted == 0,
-            ModelCatalog.availability_failure.is_(None),
-            ProviderConnection.status == 1,
-            ProviderConnection.is_deleted == 0,
-        )
-        .order_by(ModelCatalog.is_default.desc(), ModelCatalog.id),
-    )
-    pair = next(((model, provider) for model, provider in rows if ModelCapability.TEXT in (model.verified_capabilities or [])), None)
-    if pair is None:
+    models = await workspace_text_models(db, preferred_model_id) if preferred_model_id is not None else []
+    if not models:
+        models = await workspace_text_models(db)
+    if not models:
         raise CustomException(status_code=503, custom_code=10005, detail="缺少可用的已验证文本模型，请检查模型目录")
-    model = build_chat_model(*pair, max_output_tokens=4096)
+    pair = models[0]
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
 
     async def invoke(messages):
@@ -181,6 +181,21 @@ async def plan_workspace_tasks(
             async with sessions.begin() as budget_db:
                 await reserve_workspace_model(budget_db, budget_identity, pair[0], routing=True)
         return await model.ainvoke(messages)
+
+    async def structured_reply(schema: type[Decision] | type[RoutingPhases], messages, validate=None):
+        """格式错误时重试一次，每次请求都使用同一轮次预算。"""
+        for attempt in range(2):
+            reply = await invoke(messages)
+            try:
+                result = schema.model_validate_json(model_json_text(reply.text))
+                return validate(result) if validate is not None else result
+            except (ValidationError, RoutingOutputError) as exc:
+                if attempt:
+                    raise
+                reason = str(exc) if isinstance(exc, RoutingOutputError) else "输出与指定 JSON 字段不符"
+                logger.warning("workspace_routing outcome=invalid_output action=retry model_id={} schema={} reason={}", pair[0].id, schema.__name__, reason)
+                correction = f"{reason}。请修正并重发完整 JSON 对象。候选 ID 直接复制自 candidates，每个最多一次。"
+                messages = [*messages, HumanMessage(content=correction)]
 
     async def choose(
         candidates: list[dict],
@@ -211,28 +226,35 @@ async def plan_workspace_tasks(
         if only_phase is not None:
             instruction += " 以下候选都是同一执行阶段的入围者，只为 phase_task 选最合适的一位，返回恰好一项 assignment。"
             data["phase_task"] = only_phase.task
-        reply = await invoke([SystemMessage(content=instruction), HumanMessage(content=json.dumps(data, ensure_ascii=False))])
-        decision = Decision.model_validate_json(reply.text.strip().removeprefix("```json").removesuffix("```").strip())
-        ids = [item.agent_id for item in decision.assignments]
         allowed = {candidate["id"] for candidate in candidates}
-        if len(set(ids)) != len(ids) or not set(ids) <= allowed:
-            raise ValueError("路由返回了候选范围外或重复的成员")
-        if phases is not None:
-            for item in decision.assignments:
-                if item.phase is None and len(phases.phases) == 1:
-                    item.phase = 1
-                if item.phase is None or item.phase > len(phases.phases):
-                    raise ValueError("路由分工引用了无效的全局阶段")
-        if only_phase is not None and len(ids) != 1:
-            raise ValueError("单人阶段需要选择一位候选成员")
-        if decision.clarify_agent_id is not None and decision.clarify_agent_id not in allowed:
-            raise ValueError("路由返回了候选范围外的澄清对象")
-        if not set(decision.source_run_ids) <= {item.get("run_id") for item in recent}:
-            raise ValueError("路由引用了当前对话范围外的资料")
-        decision.source_run_ids = list(dict.fromkeys(decision.source_run_ids))
-        if decision.assignments or decision.clarify_agent_id is None:
-            decision.question = ""
-        return decision
+
+        def validate(decision: Decision) -> Decision:
+            ids = [item.agent_id for item in decision.assignments]
+            if not set(ids) <= allowed:
+                raise RoutingOutputError("路由返回了候选范围外的成员")
+            if len(set(ids)) != len(ids):
+                raise RoutingOutputError("路由为同一成员重复分派了任务")
+            if phases is not None:
+                for item in decision.assignments:
+                    if item.phase is None and len(phases.phases) == 1:
+                        item.phase = 1
+                    if item.phase is None or item.phase > len(phases.phases):
+                        raise RoutingOutputError("路由分工引用了无效的全局阶段")
+            if only_phase is not None and len(ids) != 1:
+                raise RoutingOutputError("单人阶段需要选择一位候选成员")
+            if decision.clarify_agent_id is not None and decision.clarify_agent_id not in allowed:
+                raise RoutingOutputError("路由返回了候选范围外的澄清对象")
+            if not set(decision.source_run_ids) <= {item.get("run_id") for item in recent}:
+                raise RoutingOutputError("路由引用了当前对话范围外的资料")
+            decision.source_run_ids = list(dict.fromkeys(decision.source_run_ids))
+            if decision.assignments or decision.clarify_agent_id is None:
+                decision.question = ""
+            return decision
+
+        return await structured_reply(
+            Decision, [SystemMessage(content=instruction), HumanMessage(content=json.dumps(data, ensure_ascii=False))],
+            validate,
+        )
 
     async def choose_pages(candidates: list[dict], **options) -> list[Decision]:
         """分批验证全部候选，以固定并发控制模型供应商压力。"""
@@ -249,7 +271,7 @@ async def plan_workspace_tasks(
 
     async def choose_wide(candidates: list[dict]) -> Decision:
         """对超出单批的入围者按同一组阶段匹配，并合并各批分工。"""
-        reply = await invoke([
+        phases = await structured_reply(RoutingPhases, [
             SystemMessage(content=(
                 '按用户希望交付的结果拆分阶段，输出 JSON {"execution":"parallel","phases":[{"task":"阶段目标","multiple":false}]}。'
                 "相互依赖时按执行顺序列出并设为 sequential。每阶段默认需要一位合适成员。"
@@ -258,7 +280,6 @@ async def plan_workspace_tasks(
             )),
             HumanMessage(content=message),
         ])
-        phases = RoutingPhases.model_validate_json(reply.text.strip().removeprefix("```json").removesuffix("```").strip())
         pages = await choose_pages(candidates, phases=phases)
         by_id = {member["id"]: member for member in candidates}
         by_phase: dict[int, list[Assignment]] = {}
@@ -293,6 +314,7 @@ async def plan_workspace_tasks(
     # 模型推理只用已经授权的目录摘要，释放只读事务后再等待供应商。
     await db.commit()
     try:
+        model = build_chat_model(*pair, max_output_tokens=4096)
         async with asyncio.timeout(90):
             if len(members) > BATCH_SIZE:
                 pages = await choose_pages(members, shortlist=True)
@@ -308,7 +330,13 @@ async def plan_workspace_tasks(
             return Decision(assignments=[], question="")
     except WorkspaceBudgetExceeded as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
-    except (TimeoutError, ValidationError, ValueError, RuntimeError, OSError) as exc:
-        raise CustomException(status_code=503, custom_code=10005, detail="语义匹配暂未完成，请重试") from exc
     except Exception as exc:
-        raise CustomException(status_code=503, custom_code=10005, detail="路由模型调用失败，请检查模型连接后重试") from exc
+        errors = exc.exceptions if isinstance(exc, ExceptionGroup) else (exc,)
+        if any(isinstance(error, (TimeoutError, APITimeoutError)) for error in errors):
+            outcome, detail = "timeout", "路由模型响应超时，请重试或切换工作区模型"
+        elif any(isinstance(error, (ValidationError, ValueError)) for error in errors):
+            outcome, detail = "invalid_output", "路由模型返回的分工未通过校验，请重试或切换工作区模型"
+        else:
+            outcome, detail = "provider_error", "路由模型调用失败，请检查模型连接后重试"
+        logger.warning("workspace_routing outcome={} model_id={} error_type={}", outcome, pair[0].id, type(errors[0]).__name__)
+        raise CustomException(status_code=503, custom_code=10005, detail=detail) from exc

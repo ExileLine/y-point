@@ -30,7 +30,9 @@ type Snapshot = Thread & {
   turns: Turn[]; coordination: Record<string, Coordination>;
   active_turn: number | null; continuable_turns: number[];
   resumed_from: Record<number, number>; uncovered: Record<number, string[]>;
+  cursor: string; before_turn: number | null; next_before: number | null; page_turns: number[];
 };
+type SnapshotReply = Snapshot | { cursor: string; unchanged: true };
 type DispatchResult = { question?: string; turn?: number; focus_turn?: number; notice?: string };
 type Member = { id: number; name: string; description?: string };
 type WorkspaceModel = { id: number; display_name: string; provider_name: string; verified_capabilities: string[] };
@@ -45,6 +47,10 @@ const catalogRequests = [
 
 function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: boolean, deleted?: boolean) => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [pageHistory, setPageHistory] = useState<number[]>([]);
+  const beforeTurn = pageHistory.at(-1) ?? null;
+  const visiblePage = snapshot?.before_turn === beforeTurn ? snapshot : undefined;
+  const pageCursor = useRef<{ before: number | null; cursor: string }>();
   const [members, setMembers] = useState<Member[]>([]);
   const [models, setModels] = useState<WorkspaceModel[]>([]);
   const [modelError, setModelError] = useState("");
@@ -112,7 +118,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   }, [revision, mode]);
 
   useEffect(() => {
-    if (mode !== "auto") return;
+    if (mode === "manual") return;
     const controller = new AbortController();
     request<WorkspaceModel[]>("/workspace/models", { signal: controller.signal }).then(items => {
       if (!controller.signal.aborted) { setModels(items); setModelError(""); }
@@ -123,20 +129,30 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   useEffect(() => {
     const poll = pollVisible(async signal => {
       try {
-        const next = await request<Snapshot>(path, { signal });
+        const query = new URLSearchParams({ limit: "20" });
+        if (beforeTurn !== null) query.set("before_turn", String(beforeTurn));
+        const saved = pageCursor.current;
+        if (saved?.before === beforeTurn) query.set("cursor", saved.cursor);
+        const next = await request<SnapshotReply>(`${path}?${query}`, { signal });
         if (!signal.aborted && !submitting.current && !changing.current) {
-          setSnapshot(old => old && old.version > next.version ? old : next);
+          if (!("unchanged" in next)) {
+            pageCursor.current = { before: beforeTurn, cursor: next.cursor };
+            setSnapshot(old => old && old.version > next.version ? old : next);
+          }
           setLoadError("");
         }
       } catch (e) {
         if (!signal.aborted) {
           setLoadError(failureText(e));
-          if (e instanceof ApiError && [401, 403, 404].includes(e.status)) setSnapshot(undefined);
+          if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+            pageCursor.current = undefined;
+            setSnapshot(undefined);
+          }
         }
       }
     }, 5000);
     return poll.stop;
-  }, [path, revision]);
+  }, [path, revision, beforeTurn]);
 
   const running = snapshot && (snapshot.active_turn != null || snapshot.turns.some(turn => !terminalRunStates.has(turn.state))
     || Object.values(snapshot.coordination).some(item => item.state === "pending"));
@@ -147,12 +163,12 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     && (mode !== "collaborate" || !consultAll || scope.length >= 2) && files.every(file => file.state === "ready")));
   const composerDisabled = sending || mutating || Boolean(retry);
   const grouped = new Map<number, Turn[]>();
-  for (const turn of snapshot?.turns ?? []) {
+  for (const turn of visiblePage?.turns ?? []) {
     const group = grouped.get(turn.turn) ?? [];
     group.push(turn);
     grouped.set(turn.turn, group);
   }
-  for (const number of Object.keys(snapshot?.coordination ?? {})) {
+  for (const number of Object.keys(visiblePage?.coordination ?? {})) {
     if (!grouped.has(Number(number))) grouped.set(Number(number), []);
   }
   const groups = [...grouped].sort(([left], [right]) => left - right);
@@ -160,18 +176,23 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
 
   useEffect(() => {
     if (!sourceTarget) return;
-    document.getElementById(`workspace-run-${sourceTarget}`)?.scrollIntoView({ block: "start" });
+    const element = document.getElementById(`workspace-run-${sourceTarget}`);
+    if (!element) return;
+    element.scrollIntoView({ block: "start" });
     setSourceTarget(undefined);
-  }, [sourceTarget]);
+  }, [sourceTarget, visiblePage]);
 
   useEffect(() => {
     if (focusTurn === undefined) return;
-    document.getElementById(`workspace-round-${id}-${focusTurn}`)?.scrollIntoView({ block: "start" });
+    const element = document.getElementById(`workspace-round-${id}-${focusTurn}`);
+    if (!element) return;
+    element.scrollIntoView({ block: "start" });
     setFocusTurn(undefined);
-  }, [focusTurn, id]);
+  }, [focusTurn, id, visiblePage]);
 
   function showSource(source: SummarySource) {
     follow.current = false;
+    if (!visiblePage?.page_turns.includes(source.turn)) setPageHistory([source.turn + 1]);
     setExpanded(items => items.includes(source.turn) ? items : [...items, source.turn]);
     setSourceTarget(source.run_id);
   }
@@ -262,6 +283,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         }
       }
       setRetry(undefined);
+      setPageHistory([]);
       if (props.resume_turn === undefined) {
         setContent("");
         setFiles([]);
@@ -297,8 +319,16 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       const el = event.currentTarget;
       follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     }}><div ref={messages}>
-      {!snapshot && !loadError && <Spin />}
-      {snapshot && !groups.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="描述你想完成的任务" />}
+      {(beforeTurn !== null || visiblePage?.next_before != null) && <Space>
+        {beforeTurn !== null && <Button onClick={() => { follow.current = false; setPageHistory(items => items.slice(0, -1)); }}>较新轮次</Button>}
+        {visiblePage?.next_before != null && <Button onClick={() => {
+          follow.current = false;
+          const next = visiblePage.next_before;
+          if (next !== null) setPageHistory(items => [...items, next]);
+        }}>较早轮次</Button>}
+      </Space>}
+      {!visiblePage && !loadError && <Spin />}
+      {visiblePage && !groups.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={beforeTurn === null ? "描述你想完成的任务" : "此页没有可查看的轮次"} />}
       {groups.map(([number, turns], index) => {
         const first = turns[0];
         const coordination = snapshot?.coordination[number];
@@ -385,7 +415,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       {mode !== "auto" && membersError && <Alert type="error" message={membersError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
       {error && <Alert type="error" message={error} />}
       {question && <Alert type="info" showIcon message={question} />}
-      {mode === "auto" && modelError && <Alert type="warning" message={modelError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
+      {mode !== "manual" && modelError && <Alert type="warning" message={modelError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
       <div className="workspace-composer-tools">
         <Select aria-label="Agent 协同模式" value={mode} disabled={composerDisabled}
           onChange={value => { setMode(value); setQuestion(""); setError(""); }} options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))} />
@@ -398,9 +428,9 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             options={members.map(item => ({ value: item.id, label: `${item.name} · #${item.id}` }))} />
           {scope.length >= 2 && <Checkbox checked={consultAll} disabled={composerDisabled} onChange={event => setConsultAll(event.target.checked)}>同题征询</Checkbox>}
         </>}
-        {mode === "auto" && <Tooltip title="自动匹配未找到 Agent 时使用此模型">
-          <Select aria-label="普通对话模型" showSearch optionFilterProp="label" popupMatchSelectWidth={false}
-            placeholder="普通对话模型" loading={mutating} disabled={!snapshot || composerDisabled || Boolean(running) || !models.length}
+        {mode !== "manual" && <Tooltip title="用于语义分派、普通对话和协作汇总">
+          <Select aria-label={mode === "auto" ? "普通对话模型" : "协作模型"} showSearch optionFilterProp="label" popupMatchSelectWidth={false}
+            placeholder={mode === "auto" ? "普通对话模型" : "协作模型"} loading={mutating} disabled={!snapshot || composerDisabled || Boolean(running) || !models.length}
             value={snapshot?.model_id ?? models[0]?.id} onChange={value => void changeThread({ model_id: value })}
             options={[
               ...(snapshot?.model_id && !models.some(model => model.id === snapshot.model_id) ? [

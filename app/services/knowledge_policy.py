@@ -17,6 +17,7 @@ from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeRetrieval, RunKnowledgeBase
 from app.services.knowledge import allowed_knowledge_indices, knowledge_access, read_knowledge_citation
+from app.services.model_stream import model_json_text
 
 KNOWLEDGE_INSUFFICIENT = "未找到足以回答本题的可用知识库资料。请补充资料或明确要查询的范围。"
 
@@ -30,7 +31,7 @@ async def verified_knowledge_answer(db: AsyncSession, run: AgentRun, question: s
     if len(candidate) > 20000:
         return KNOWLEDGE_INSUFFICIENT
     try:
-        excerpts = json.loads(candidate)
+        excerpts = json.loads(model_json_text(candidate))
     except (ValueError, RecursionError):
         return KNOWLEDGE_INSUFFICIENT
     if not isinstance(excerpts, list) or not 1 <= len(excerpts) <= 5:
@@ -57,9 +58,17 @@ async def verified_knowledge_answer(db: AsyncSession, run: AgentRun, question: s
             source = await read_knowledge_citation(db, run.owner_id, base_id, chunk_id)
         except CustomException:
             return KNOWLEDGE_INSUFFICIENT
-        if source["index_id"] != index_id or quote.strip() not in source["content"]:
+        if source["index_id"] != index_id:
             return KNOWLEDGE_INSUFFICIENT
-        excerpt = "\n".join("> " + markdown_literal(line) for line in quote.strip().splitlines())
+        original = quote.strip()
+        if original not in source["content"]:
+            # 模型可能将 PDF、表格和正文中的换行折叠。发布时仍使用原始文档内容。
+            pattern = r"\s{1,64}".join(re.escape(word) for word in original.split())
+            match = re.search(pattern, source["content"])
+            if match is None or len(match[0]) > 2000:
+                return KNOWLEDGE_INSUFFICIENT
+            original = match[0]
+        excerpt = "\n".join("> " + markdown_literal(line) for line in original.splitlines())
         filename = markdown_literal(" ".join(source["filename"].splitlines()))
         result.append(f"{excerpt}\n\n来源：《{filename}》")
     return "\n\n".join(dict.fromkeys(result))
@@ -127,8 +136,8 @@ def knowledge_answer_prompt(mode: KnowledgeAnswerMode, scope: str, tool_availabl
         "知识库目录仅帮助判断是否值得检索，不代表已经命中，不得把目录、文件名或以前的工具调用当成本轮引用。"
         "文档名仅为少量样例，目录可能不完整；问题涉及内部制度、具体业务事实且相关性不确定时应检索确认。"
         "只有实际返回且与回答相关的片段才能作为知识库依据，禁止编造引用。"
-        "引用用自然中文标注，格式为‘来源：《文档名》’，可附实际返回的章节、页码或表格位置；没有的定位信息不要补写。"
-        "工具结果的 citation 字段和 kb: 标识仅用于内部定位，不要输出 citation:、原始 kb: 标识，不得自行编造 [1] 等引用编号。"
+        "可见引用由‘来源：《文档名》’标注，可附实际返回的章节、页码或表格位置；没有的定位信息不要补写。"
+        "在面向用户的自然语言中不要输出 citation:、原始 kb: 标识，不得自行编造 [1] 等引用编号。"
         "历史回答出现的编号也不作为可直接沿用的来源；用户可通过页面的本轮知识检索记录核对原文。"
         "不因上一轮查询过知识库就默认每轮都查询；每轮根据当前问题重新判断。"
     )
@@ -136,9 +145,10 @@ def knowledge_answer_prompt(mode: KnowledgeAnswerMode, scope: str, tool_availabl
         policy = (
             "当前模式：仅知识库。回答事实性问题前应检索核对，只依据实际知识库证据作答；"
             "无相关命中、证据不足或知识工具不可用时，简洁说明未找到可用资料，不用一般知识补全答案。"
-            "最终输出使用机器可读格式，覆盖上述面向用户的引用格式：输出 JSON 数组，每项只有 citation 与 quote。"
+            '最终只输出 JSON 数组，例如 [{"citation":"kb:1:i:2:c:3","quote":"直接支持答案的原文"}]。'
             "citation 使用本轮检索返回的完整 kb: 标识，quote 逐字复制支持答复的连续原文，每条最多 2000 字符，最多五条。"
-            "资料相互冲突时分别引用各份原文。缺证或需要澄清时输出 []。收到纯问候时输出 greeting。"
+            "仅摘录直接回答当前问题的原句。资料相互冲突时分别引用各份原文。"
+            "缺证或需要澄清时输出 []。收到纯问候时输出 greeting。"
         )
     else:
         policy = (

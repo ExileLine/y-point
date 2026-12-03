@@ -5,12 +5,14 @@
 
 """工作区主对话、指定成员和单任务 AG-UI 提交。"""
 
+import json
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import aliased
@@ -25,8 +27,8 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.workspace_routing import Assignment, Decision, is_workspace_catalog_request, plan_workspace_tasks, workspace_text_models
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
-from app.services.workspace_coordination import create_workspace_run, workspace_runs
-from app.services.workspace_handoff import workspace_history, workspace_run_visible
+from app.services.workspace_coordination import RECONCILIATION_INSTRUCTION, create_workspace_run, workspace_runs
+from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
 from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -271,13 +273,47 @@ async def delete_thread(
 
 
 @router.get("/threads/{thread_id}", summary="恢复工作区主对话及署名轮次")
-async def thread_snapshot(thread_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def thread_snapshot(
+    thread_id: str,
+    limit: int | None = Query(default=None, ge=1, le=50),
+    before_turn: int | None = Query(default=None, ge=1),
+    cursor: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
     """用版本上界固定可见轮次；文件、正文及过程继续由授权的 Run 与会话接口投影。"""
     thread = await owned_thread(db, thread_id, actor.id)
-    return api_response(data=await workspace_snapshot(db, thread, actor.id))
+    if limit is None and before_turn is None and cursor is None:
+        return api_response(data=await workspace_snapshot(db, thread, actor.id))
+    upper = min(before_turn or thread.version, thread.version)
+    limit = limit or 20
+    # 指定成员通过 AgentSession 保存轮次，语义派发和目录查询另有 WorkspaceDispatch。
+    all_turns = select(WorkspaceDispatch.turn.label("turn")).where(
+        WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < upper,
+    ).union(
+        select(AgentSession.workspace_turn).where(
+            AgentSession.workspace_thread_id == thread.id,
+            AgentSession.workspace_turn < upper,
+            AgentSession.owner_id == actor.id,
+            AgentSession.is_deleted == 0,
+        ),
+    ).subquery()
+    page = list(await db.scalars(
+        select(all_turns.c.turn).order_by(all_turns.c.turn.desc()).limit(limit + 1),
+    ))
+    data = await workspace_snapshot(db, thread, actor.id, page_turns=page[:limit])
+    data["next_before"] = page[limit - 1] if len(page) > limit else None
+    data["before_turn"] = before_turn
+    data["page_turns"] = page[:limit]
+    # 先复核当前授权并投影，再比较游标。只看主对话版本会漏掉状态推进和撤权。
+    encoded = json.dumps(jsonable_encoder(data), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    current = sha256(encoded.encode()).hexdigest()
+    if current == cursor:
+        return api_response(data=dict(cursor=current, unchanged=True))
+    return api_response(data=dict(data, cursor=current))
 
 
-async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id: int) -> dict:
+async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id: int, *, page_turns: list[int] | None = None) -> dict:
     """读取可访问的阶段、汇总结果及可继续的轮次。"""
     predecessor = aliased(AgentRun)
     query = (
@@ -312,17 +348,22 @@ async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id
         .order_by(AgentSession.workspace_turn, func.coalesce(AgentRun.workspace_step, 0), AgentSession.agent_id)
     )
     data = thread_header(thread)
+    if page_turns is not None:
+        query = query.where(AgentSession.workspace_turn.in_(page_turns))
     turns = []
     for row in (await db.execute(query)).mappings():
         run = await db.get(AgentRun, row.run_id)
         if await workspace_run_visible(db, run):
             turns.append(dict(row))
-    fallback_rows = await db.execute(
+    fallback_query = (
         select(WorkspaceDispatch, AgentRun, ModelCatalog.display_name)
         .join(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id)
         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-        .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, AgentRun.owner_id == owner_id),
+        .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, AgentRun.owner_id == owner_id)
     )
+    if page_turns is not None:
+        fallback_query = fallback_query.where(WorkspaceDispatch.turn.in_(page_turns))
+    fallback_rows = await db.execute(fallback_query.order_by(WorkspaceDispatch.turn))
     for dispatch, run, model_name in fallback_rows:
         if not await workspace_run_visible(db, run):
             continue
@@ -344,14 +385,18 @@ async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id
     data["coordination"] = {}
     data["uncovered"] = {}
     data["resumed_from"] = {}
-    dispatches = await db.scalars(select(WorkspaceDispatch).where(
+    dispatch_query = select(WorkspaceDispatch).where(
         WorkspaceDispatch.thread_id == thread.id,
         WorkspaceDispatch.turn < thread.version,
-    ))
+    ).order_by(WorkspaceDispatch.turn)
+    if page_turns is not None:
+        dispatch_query = dispatch_query.where(WorkspaceDispatch.turn.in_(page_turns))
+    dispatches = await db.scalars(dispatch_query)
     visible = {row["run_id"] for row in turns}
     visible_turns = {row["turn"] for row in turns}
     active_turns = {row["turn"] for row in turns if row["state"] not in TERMINAL_STATES}
     unfinished = {row["turn"] for row in turns if row["state"] in TERMINAL_STATES and row["state"] != RunState.COMPLETED}
+    external_visibility = {}
     catalog = None
     for dispatch in dispatches:
         routing = dispatch.routing or {}
@@ -375,12 +420,27 @@ async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id
             followup = None
         summary = dispatch.summary
         if summary:
-            sources = [item for item in summary["sources"] if item["run_id"] in visible]
-            missing = [item for item in summary["missing"] if item["run_id"] in visible]
+            if page_turns is not None:
+                for item in [*summary["sources"], *summary["missing"]]:
+                    run_id = item["run_id"]
+                    if run_id in visible or item["turn"] in page_turns or run_id in external_visibility:
+                        continue
+                    run = await db.get(AgentRun, run_id)
+                    session = await db.get(AgentSession, run.session_id) if run is not None and run.session_id else None
+                    external_visibility[run_id] = (
+                        run is not None and run.owner_id == owner_id
+                        and await workspace_origin(db, run) == (thread.id, item["turn"])
+                        and (run.session_id is None or (session is not None and not session.is_deleted))
+                        and await workspace_run_visible(db, run)
+                    )
+            allowed = visible | {run_id for run_id, is_visible in external_visibility.items() if is_visible}
+            sources = [item for item in summary["sources"] if item["run_id"] in allowed]
+            missing = [item for item in summary["missing"] if item["run_id"] in allowed]
             summary = dict(
                 answer=summary["answer"] if len(sources) == len(summary["sources"]) and len(missing) == len(summary["missing"]) else "",
                 sources=sources,
                 missing=missing,
+                reconciliation=[item for item in summary.get("reconciliation", []) if item["run_id"] in allowed],
                 followup_reason=summary.get("followup_reason") if followup else None,
             )
         data["coordination"][dispatch.turn] = dict(
@@ -395,6 +455,28 @@ async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id
                 catalog = await workspace_agent_catalog(db, owner_id)
             data["coordination"][dispatch.turn]["catalog"] = catalog
     resumed_parents = set(data["resumed_from"].values())
+    if page_turns is not None:
+        if unfinished:
+            parent = WorkspaceDispatch.routing["resumed_from"].as_integer()
+            resumed_parents.update(await db.scalars(select(parent).where(
+                WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, parent.in_(unfinished),
+            )))
+        # 分页浏览旧轮次时仍需知道是否有活跃工作，避免误启新轮次。
+        active_child = select(AgentSession.workspace_turn).join(AgentRun, AgentRun.session_id == AgentSession.id).where(
+            AgentSession.workspace_thread_id == thread.id,
+            AgentSession.workspace_turn < thread.version,
+            AgentSession.owner_id == owner_id,
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+        active_dispatch = select(WorkspaceDispatch.turn).outerjoin(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id).where(
+            WorkspaceDispatch.thread_id == thread.id,
+            WorkspaceDispatch.turn < thread.version,
+            or_(WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING, AgentRun.state.not_in(TERMINAL_STATES)),
+        )
+        active = active_child.union_all(active_dispatch).subquery()
+        active_turn = await db.scalar(select(func.max(active.c[0])))
+        if active_turn is not None:
+            active_turns.add(active_turn)
     data["resumed_from"] = {turn: parent for turn, parent in data["resumed_from"].items() if turn in visible_turns or turn in data["coordination"]}
     data["active_turn"] = max(active_turns, default=None)
     data["continuable_turns"] = sorted(unfinished - active_turns - resumed_parents, reverse=True)
@@ -745,7 +827,10 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
                 return existing
             raise protocol_conflict("匹配期间主对话已更新，请刷新后发送")
         await db.commit()
-        decision = await plan_workspace_tasks(db, body.mode, body.message, candidates, recent, budget_identity=(thread.id, body.expected_version))
+        decision = await plan_workspace_tasks(
+            db, body.mode, body.message, candidates, recent,
+            budget_identity=(thread.id, body.expected_version), preferred_model_id=thread.model_id,
+        )
     if decision.agent_catalog and not decision.assignments and not body.artifact_ids and not body.context_artifact_ids:
         return await record_workspace_catalog(db, thread, body, fingerprint)
     if decision.question or (not continuing and not decision.assignments and (body.mode == WorkspaceMode.COLLABORATE or decision.missing)):
@@ -813,14 +898,14 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     for position, assignment in enumerate(decision.assignments, start=1):
         agent = agents[assignment.agent_id]
         text = body.message
-        if (multiple or assignment.deliverable) and not body.consult_all:
+        if multiple or assignment.deliverable:
             instruction = "请完成本阶段交付，后续成员会接收本轮产出。" if sequential else "请仅完成上述分工。"
             if assignment.deliverable:
                 instruction += f"本阶段预期交付：{assignment.deliverable}。请注明未取得的产物和未实际执行的验证。"
             if dispatch.allow_followup:
                 instruction += "确需另一成员的具体证据时，若补证工具可用，请用它提出问题，并继续交付已核实结果。"
             if multiple:
-                instruction += "若交付可复核的数值，每个已明确期间、单位和口径的数值另起一行：对账项 | 指标 | 期间 | 单位或币种 | 口径 | 数值。"
+                instruction += RECONCILIATION_INSTRUCTION
             text = f"本轮你负责：{assignment.task}\n{instruction}\n用户原始需求：\n{body.message}"
             if len(text) > 32768:
                 raise protocol_conflict("分工与消息合计超过输入上限，请拆分长文本或作为附件发送")

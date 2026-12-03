@@ -6,10 +6,18 @@
 """保留兼容供应商公开返回的思考片段，并按白名单提取展示文本。"""
 
 import json
+import re
 
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
+
+
+def model_json_text(text: str) -> str:
+    """接受裸 JSON 或包住完整输出的单个 JSON 代码块。"""
+    text = text.strip()
+    match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.IGNORECASE | re.DOTALL)
+    return match[1].strip() if match else text
 
 
 def completion_response_json(body: str) -> dict:

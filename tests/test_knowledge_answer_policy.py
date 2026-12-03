@@ -264,9 +264,9 @@ def test_knowledge_only_publishes_conflicting_excerpts_if_still_authorized(tmp_p
                             assert audit.hit_count == 2
                         result = json.loads(messages[-1].content)
                         assert {hit["filename"] for hit in result["hits"]} == set(excerpts)
-                        self.responses[1] = AIMessage(content=json.dumps([
+                        self.responses[1] = AIMessage(content="```JSON\n" + json.dumps([
                             {"citation": hit["citation"], "quote": excerpts[hit["filename"]]} for hit in result["hits"]
-                        ], ensure_ascii=False))
+                        ], ensure_ascii=False) + "\n```")
                         if revoke:
                             assert (await client.delete(kb_path + "/shares/2", headers=owner)).status_code == 200
                     return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)

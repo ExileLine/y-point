@@ -28,6 +28,7 @@ from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.knowledge_policy import markdown_literal
 from app.services.model_adapter import build_chat_model
+from app.services.model_stream import model_json_text
 from app.services.run_manager import TERMINAL_STATES, RunConflictError
 from app.services.tool_registry import ToolContext
 from app.services.workspace_handoff import workspace_answer, workspace_origin, workspace_run_visible
@@ -37,6 +38,13 @@ from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_works
 FOLLOWUP_TOOL = "request_workspace_evidence"
 MAX_MEMBER_MODEL_CALLS = 12
 MAX_MEMBER_TOOL_CALLS = 16
+RECONCILIATION_INSTRUCTION = (
+    '如需对账，每个由你负责且有证据的原值单独一行 JSON，字段为 '
+    'metric（指标）、period（期间）、unit（币种或单位）、scope（口径）、value（原值）。'
+    'value 只填不含千分位的数字，source 填该原值的台账名或凭证。'
+    '结构化记录只交付本成员负责的原值。其他成员的原值、差额、估值和缺项只可在说明里描述。'
+)
+RECONCILIATION_FIELDS = ("metric", "period", "unit", "scope", "value")
 
 
 async def workspace_runs(db: AsyncSession, thread_id: str, owner_id: int, turn: int, *, lock: bool = False) -> list[AgentRun]:
@@ -249,14 +257,22 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
 async def summary_sources(db: AsyncSession, dispatch: WorkspaceDispatch, owner_id: int, runs: list[AgentRun]) -> tuple[list[dict], list[dict]]:
     """采集当前可见的交付答复和失败状态，保留原始 Run 引用。"""
     sources, missing = [], []
+    rounds = {(dispatch.thread_id, dispatch.turn): dispatch}
     for run in runs:
         if not await workspace_run_visible(db, run):
             continue
         session = await db.get(AgentSession, run.session_id) if run.session_id else None
         agent = await db.get(AgentConfig, run.agent_id) if run.agent_id else None
         origin = await workspace_origin(db, run)
+        if origin is not None and origin not in rounds:
+            rounds[origin] = await db.get(WorkspaceDispatch, origin)
+        source_round = rounds.get(origin)
+        followup = source_round.followup or {} if source_round is not None else {}
+        kind = next((kind for kind in ("evidence", "review") if followup.get(f"{kind}_run_id") == run.id), "initial")
         item = {
             "run_id": run.id,
+            "agent_id": run.agent_id,
+            "kind": kind,
             "turn": origin[1] if origin else dispatch.turn,
             "name": agent.name if agent else "普通对话",
             "task": session.title if session else "",
@@ -270,29 +286,78 @@ async def summary_sources(db: AsyncSession, dispatch: WorkspaceDispatch, owner_i
     return sources, missing
 
 
-def reconcile_workspace_sources(sources: list[dict]) -> list[str]:
-    """从成员交付的结构化记录复算相同口径的两份数据。"""
-    metrics = {}
+def workspace_reconciliation_records(sources: list[dict]) -> list[dict]:
+    """提取成员提交的原值记录并关联原交付，兼容历史六列表达。"""
+    records = []
     for index, source in enumerate(sources, 1):
+        if source.get("kind") == "review":
+            continue
+        member_records = {}
         for line in source["answer"].splitlines():
-            fields = [field.strip() for field in line.split("|")]
-            if len(fields) != 6 or fields[0] != "对账项":
+            text = line.strip()
+            source_label = ""
+            if not text or len(text) > 2048:
                 continue
-            metric, period, unit, scope, value = fields[1:]
-            if any(not item or len(item) > 128 for item in (metric, period, unit, scope)):
+            if text.startswith("{"):
+                try:
+                    item = json.loads(text, parse_int=str, parse_float=str)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(item, dict) or set(item) - {"source"} != set(RECONCILIATION_FIELDS):
+                    continue
+                if not all(isinstance(value, str) for value in item.values()):
+                    continue
+                fields = tuple(item[key].strip() for key in RECONCILIATION_FIELDS)
+                source_label = item.get("source", "").strip()[:128]
+            else:
+                parts = [part.strip() for part in text.strip("|").split("|")]
+                if len(parts) != 6:
+                    continue
+                label, *fields = parts
+                metric, period = fields[:2]
+                legacy_label = rf"{re.escape(period)}\s+{re.escape(metric)}\s*[（(][^）()]{{1,60}}原值[）)]"
+                if label not in ("对账项", metric) and not re.fullmatch(legacy_label, label):
+                    continue
+                fields = tuple(fields)
+            if any(not item or len(item) > 128 for item in fields[:4]):
                 continue
-            if not re.fullmatch(r"-?\d{1,20}(?:\.\d{1,8})?", value):
+            if not re.fullmatch(r"-?[0-9]{1,20}(?:\.[0-9]{1,8})?", fields[4]):
                 continue
-            metrics.setdefault((metric, period, unit, scope), set()).add((index, Decimal(value)))
+            member_records[fields, source_label] = dict(
+                zip(RECONCILIATION_FIELDS, fields, strict=True),
+                source=index, run_id=source.get("run_id"), source_label=source_label,
+            )
+        # 成员可能同时复述双方原值。只在角色名能明确匹配一个台账名时分离自己的交付。
+        member_name = source.get("name", "").strip()
+        labels = {label for _, label in member_records if label}
+        own_labels = {label for label in labels if len(label) >= 2 and member_name.endswith(label)}
+        if source.get("kind") == "evidence" and len(own_labels) != 1:
+            continue
+        if (source.get("kind") == "evidence" or len(labels) > 1) and len(own_labels) == 1:
+            member_records = {key: record for key, record in member_records.items() if key[1] in own_labels}
+        records.extend(member_records.values())
+    return records
+
+
+def reconcile_workspace_sources(sources: list[dict]) -> list[str]:
+    """对两位成员提交的同口径原值复算，重复或冲突的原值不冒充独立来源。"""
+    metrics = {}
+    for record in workspace_reconciliation_records(sources):
+        key = tuple(record[field] for field in RECONCILIATION_FIELDS[:4])
+        index = record["source"]
+        source = sources[index - 1]
+        member = ("agent", source["agent_id"]) if source.get("agent_id") is not None else ("source", index)
+        by_value = metrics.setdefault(key, {}).setdefault(member, {})
+        by_value.setdefault(Decimal(record["value"]), index)
     if not metrics:
         return []
     results = ["### 对账复算"]
-    for (metric, period, unit, scope), records in list(metrics.items())[:20]:
+    for (metric, period, unit, scope), members in list(metrics.items())[:20]:
         label = markdown_literal(f"{metric}（{period}，{unit}，{scope}）")
-        values = sorted(records)
-        if len(values) != 2 or values[0][0] == values[1][0]:
+        if len(members) != 2 or any(len(values) != 1 for values in members.values()):
             results.append(f"- {label}｜待核实，需两份口径一致且各有一个数值的交付。")
             continue
+        values = sorted((index, value) for member in members.values() for value, index in member.items())
         (left, first), (right, second) = values
         with localcontext() as arithmetic:
             arithmetic.prec = 32
@@ -317,7 +382,7 @@ async def summarize_workspace(model, request: str, sources: list[dict], missing:
                 )),
                 HumanMessage(content=json.dumps(dict(request=request[:4000], sources=numbered, missing=missing), ensure_ascii=False)),
             ])
-        selections = json.loads(reply.text.strip())
+        selections = json.loads(model_json_text(reply.text))
         if isinstance(selections, list) and len(selections) <= 8:
             excerpts = []
             for item in selections:
@@ -423,6 +488,7 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
                     answer=answer,
                     sources=[{key: value for key, value in item.items() if key != "answer"} for item in sources],
                     missing=missing,
+                    reconciliation=workspace_reconciliation_records(sources),
                     followup_reason=followup_reason,
                 ),
             ),
