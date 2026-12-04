@@ -24,9 +24,11 @@ from app.api.v1.tools import router as tools_router
 from app.api.v1.mcp_connections import router as mcp_connections_router
 from app.api.v1.memories import router as memories_router
 from app.api.v1.knowledge import router as knowledge_router, embedding_router, retrieval_router
+from app.api.v1.workflows import router as workflows_router
 
 api_router = APIRouter(prefix="/v1")
 api_router.include_router(workspace_chat_router)
+api_router.include_router(workflows_router)
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
 api_router.include_router(users_router)

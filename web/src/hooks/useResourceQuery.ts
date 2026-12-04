@@ -4,6 +4,7 @@
 // @File    : useResourceQuery.ts
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "../api";
 
 /** 保留上次成功结果，隔离关闭页面及重叠请求的迟到响应。 */
 export function useResourceQuery<T>(load: () => Promise<T>, initial: T, active = true) {
@@ -11,6 +12,7 @@ export function useResourceQuery<T>(load: () => Promise<T>, initial: T, active =
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(active);
   const [loadedAt, setLoadedAt] = useState<string>();
+  const empty = useRef(initial);
   const sequence = useRef(0);
   const live = useRef(false);
   const refresh = useCallback(async () => {
@@ -23,7 +25,13 @@ export function useResourceQuery<T>(load: () => Promise<T>, initial: T, active =
         setData(result); setLoadedAt(new Date().toISOString());
       }
     } catch (failure) {
-      if (live.current && request === sequence.current) setError(failure instanceof Error ? failure.message : "查询失败");
+      if (live.current && request === sequence.current) {
+        if (failure instanceof ApiError && (failure.status === 401 || failure.status === 403)) {
+          setData(empty.current);
+          setLoadedAt(undefined);
+        }
+        setError(failure instanceof Error ? failure.message : "查询失败");
+      }
     } finally {
       if (live.current && request === sequence.current) setLoading(false);
     }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Collapse, Drawer, Form, Input, InputNumber, Select, Space, message } from "antd";
+import { App as AntApp, Alert, Button, Collapse, Drawer, Form, Input, InputNumber, Select, Space } from "antd";
 import { ApiError, listModels, type Model, type User } from "../api";
 import { createKnowledgeBase, testEmbeddingModel, updateKnowledgeBase, type KnowledgeBase, type KnowledgeDraft } from "../knowledge-api";
 
@@ -12,6 +12,7 @@ const defaults: KnowledgeDraft = {
 export default function KnowledgeEditor({ item, user, onClose, onSaved }: {
   item: KnowledgeBase | null; user: User; onClose: () => void; onSaved: (id: number) => void;
 }) {
+  const { message } = AntApp.useApp();
   const [original] = useState(item);
   const [form] = Form.useForm<KnowledgeDraft>();
   const [busy, setBusy] = useState(false);

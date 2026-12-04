@@ -22,6 +22,7 @@ class AgentRun(CustomBaseModel):
         UniqueConstraint("owner_id", "request_key", name="uq_yp_agent_run_owner_request_key"),
         UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
         Index("uq_yp_agent_run_workspace_predecessor", "workspace_predecessor_id", unique=True),
+        Index("ix_yp_agent_run_created_id", "create_time", "id"),
         {
             "comment": "智能体运行任务表",
         },

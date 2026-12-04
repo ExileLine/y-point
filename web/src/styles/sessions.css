@@ -182,8 +182,8 @@
 .chat-file-list:empty { display: none; }
 .chat-attachments .ant-upload-drag .ant-upload-btn { padding: 8px 10px; }
 .chat-upload-label { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
-.chat-upload-label small, .chat-file-notice, .chat-file-info small { color: var(--yp-text-secondary, #6b7280); font-size: 12px; }
-.chat-file { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin-top: 6px; border: 1px solid var(--yp-border, #dbe4ee); border-radius: 9px; background: var(--yp-surface, #fff); }
+.chat-upload-label small, .chat-file-notice, .chat-file-info small { color: var(--yp-color-text-secondary); font-size: var(--yp-font-size-xs); }
+.chat-file { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin-top: 6px; border: var(--yp-border-width) solid var(--yp-color-border); border-radius: var(--yp-radius-lg); background: var(--yp-color-surface); }
 .chat-file-info { flex: 1; min-width: 0; }
 .chat-file-info strong { display: block; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-file-info small { display: block; overflow-wrap: anywhere; }
@@ -260,3 +260,19 @@
 .workspace-round-result .ant-btn-link { height: auto; padding-inline: 0; white-space: normal; text-align: left; }
 .workspace-round-result .ant-btn-link span { overflow-wrap: anywhere; }
 .workspace-run { scroll-margin-top: var(--yp-space-3); }
+.workspace-turn-state { margin-inline-start: auto; flex: none; color: var(--yp-color-text-secondary); font-size: var(--yp-font-size-xs); }
+
+.sessions-history-link {
+  display: inline-grid; place-items: center; width: 36px; height: 36px; flex: none;
+  color: var(--yp-color-text-secondary); border-radius: var(--yp-radius-md);
+}
+.sessions-history-link:hover { color: var(--yp-color-brand); background: var(--yp-color-brand-soft); }
+.session-trace-link {
+  display: inline-flex; width: fit-content; align-items: center; min-height: 28px;
+  color: var(--yp-color-brand); font-size: var(--yp-font-size-sm);
+}
+.session-message-main .session-trace-link { margin-inline-start: var(--yp-space-2); }
+.workspace-run > .session-trace-link { float: right; margin-inline-start: var(--yp-space-3); }
+@media (width < 768px) {
+  .sessions-history-link { width: 36px; min-height: var(--yp-touch-target); }
+}

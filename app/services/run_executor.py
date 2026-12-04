@@ -393,6 +393,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     self.lease_token,
                     deadline=model_deadline.when(),
                     provider_id=self.provider_id,
+                    reported_usage=_reported_model_usage,
                 )
         except TimeoutError as exc:
             if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
@@ -1185,6 +1186,7 @@ async def execute_text_run(
                     deadline=model_deadline.when(),
                     provider_id=catalog_model.provider_id if catalog_model is not None else None,
                     operation=UpstreamRetryOperation.SUMMARY,
+                    reported_usage=_reported_model_usage,
                 )
         except TimeoutError as exc:
             if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):

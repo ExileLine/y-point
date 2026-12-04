@@ -314,6 +314,7 @@ try {
     await provider.click();
     await page.locator(".ant-select-dropdown:visible").getByText("本地 Ollama", { exact: true }).click();
     await oldStarted;
+    await drawer.getByRole("status").filter({ hasText: "正在从该连接发现模型" }).waitFor();
     assert.equal(await drawer.getByRole("combobox", { name: "供应商模型 ID" }).isDisabled(), true);
     await provider.click();
     await page.locator(".ant-select-dropdown:visible").getByText("远程连接", { exact: true }).click();

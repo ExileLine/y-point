@@ -77,6 +77,7 @@ try {
       const actual = await page.getByRole('textbox', { name: '新文件路径', exact: true }).inputValue();
       if (actual !== expected) pathFailures.push({ directory, expected, actual });
       await page.getByRole('button', { name: /^(取消|Cancel)$/ }).click(); checks++;
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
     }
     const treeLayout = await page.locator('.skill-file-tree .ant-tree-node-content-wrapper').evaluateAll(nodes => nodes.flatMap(node => {
       const icon = node.querySelector('.ant-tree-iconEle'), title = node.querySelector('.ant-tree-title');
@@ -89,8 +90,11 @@ try {
     await page.locator('.ant-select').filter({ has: initialTarget }).click();
     await page.locator('.ant-select-dropdown:visible').getByText('references/', { exact: true }).click();
     await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).fill('保留未保存正文');
+    await page.getByText('有未保存修改', { exact: true }).waitFor();
     await page.getByRole('button', { name: '保存草稿', exact: true }).click();
     await page.getByText('草稿已变化，请刷新后比较修改', { exact: true }).waitFor();
+    assert.equal(saves[0]?.expected_revision, 1);
+    assert.deepEqual(saves[0]?.files, { 'SKILL.md': '保留未保存正文' });
     assert.equal(await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).inputValue(), '保留未保存正文'); checks++;
     conflict = false;
     await page.getByRole('button', { name: '保存草稿', exact: true }).click();

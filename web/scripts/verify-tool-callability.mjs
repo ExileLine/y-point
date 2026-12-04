@@ -3,6 +3,7 @@
 // @Author  : Codex
 // @File    : verify-tool-callability.mjs
 
+import { openStudioSection } from "./studio-navigation.mjs";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { screenshotPath } from "./screenshot-paths.mjs";
@@ -138,32 +139,40 @@ try {
     failTools = true; failConnections = true;
     await page.goto(`${base}/agents`);
     await page.getByRole("button", { name: "编辑", exact: true }).click();
-    const agentEditor = page.getByRole("dialog", { name: "编辑 Agent", exact: true });
+    const agentEditor = page.locator(".agent-studio");
+    await openStudioSection(page, "Tools");
     await agentEditor.getByText("工具目录加载失败：工具目录暂时不可用", { exact: true }).waitFor();
+    await openStudioSection(page, "MCP Servers");
     await agentEditor.getByText("连接目录加载失败：连接目录暂时不可用", { exact: true }).waitFor();
     assert.equal(await agentEditor.getByText("连接授权不可用；请所有者授权或移除此连接。", { exact: true }).count(), 0);
+    await openStudioSection(page, "基本信息");
     await agentEditor.getByLabel("名称", { exact: true }).fill("Agent 未保存草稿");
     failTools = false; failConnections = false;
+    await openStudioSection(page, "Tools");
     await agentEditor.getByRole("button", { name: "刷新工具状态", exact: true }).click();
+    await openStudioSection(page, "MCP Servers");
     await agentEditor.getByRole("button", { name: "重试目录", exact: true }).click();
     await agentEditor.getByText("工单连接", { exact: true }).waitFor();
     await agentEditor.getByText(/已固定旧版；当前发布 v2/).waitFor();
     await agentEditor.getByText(/连接配置 v3 · 所有者/).waitFor();
     failTools = true; failConnections = true;
+    await openStudioSection(page, "Tools");
     await agentEditor.getByRole("button", { name: "刷新工具状态", exact: true }).click();
-    await agentEditor.getByRole("button", { name: "刷新连接状态", exact: true }).click();
     await agentEditor.getByText("工具目录加载失败：工具目录暂时不可用", { exact: true }).waitFor();
+    await openStudioSection(page, "MCP Servers");
+    await agentEditor.getByRole("button", { name: "刷新连接状态", exact: true }).click();
     await agentEditor.getByText("连接目录加载失败：连接目录暂时不可用", { exact: true }).waitFor();
     await agentEditor.getByText("工单连接", { exact: true }).waitFor();
+    await openStudioSection(page, "基本信息");
     assert.equal(await agentEditor.getByLabel("名称", { exact: true }).inputValue(), "Agent 未保存草稿");
     await agentEditor.getByRole("button", { name: /^保\s*存$/ }).click();
     await agentEditor.getByText(/配置版本已变化，请刷新后重试/).waitFor();
     assert.equal("tool_ids" in agentSaves[0], false, "目录失败不得误提交空工具列表");
     assert.equal("mcp_connections" in agentSaves[0], false, "保留原固定版本，不静默提交升级");
+    await openStudioSection(page, "MCP Servers");
     await agentEditor.getByText("1 个已选工具", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await agentEditor.locator(".ant-drawer-body").evaluate(node => { node.scrollTop = 0; });
-    await agentEditor.getByRole("button", { name: "刷新工具状态", exact: true }).scrollIntoViewIfNeeded();
+    await agentEditor.getByRole("button", { name: "刷新连接状态", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: screenshotPath(`agent-callability-${width}.png`), animations: "disabled" });
     await agentEditor.getByText("查看已选工具状态", { exact: true }).click();
     await agentEditor.getByText(/已固定旧版，以上是当前发布版本的预检/).waitFor();
@@ -172,10 +181,11 @@ try {
     await agentEditor.getByRole("button", { name: "重试目录", exact: true }).click();
     await agentEditor.getByText("连接授权不可用；请所有者授权或移除此连接。", { exact: true }).waitFor();
     await agentEditor.getByRole("button", { name: "移除此连接", exact: true }).click();
+    await openStudioSection(page, "Tools");
     const directSelect = agentEditor.locator(".ant-form-item").filter({ has: page.locator("#tool_ids") });
     await directSelect.locator(".ant-select-selection-item-remove").click();
     await agentEditor.getByRole("button", { name: /^保\s*存$/ }).click();
-    await agentEditor.waitFor({ state: "hidden" });
+    await agentEditor.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
     assert.deepEqual(agentSaves[1].tool_ids, []); assert.deepEqual(agentSaves[1].mcp_connections, []);
     assert.equal(agentSaves[1].name, "Agent 未保存草稿");
     assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);

@@ -203,6 +203,24 @@ class RunState(StrEnum):
     TIMED_OUT = "timed_out"
 
 
+class PlatformRunWindow(StrEnum):
+    """平台运行历史支持的统计窗口。"""
+
+    DAY = "24h"
+    WEEK = "7d"
+
+
+class RunModelAttemptStatus(StrEnum):
+    """单次模型请求尝试的状态，兼容未记录结果的历史事件。"""
+
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
+
+
 class ApprovalState(StrEnum):
     """人工审批请求的状态。"""
 

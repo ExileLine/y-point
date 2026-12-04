@@ -65,7 +65,9 @@ export function McpConnectionSync({ connectionId, toolId, onChanged }: { connect
       <Results result={result} />{result && <Typography.Paragraph>未完成项修复后请重新预览；成功项已保存。Agent 版本升级需在 Agent 详情中单独确认。</Typography.Paragraph>}
     </Space></Drawer></>;
 }
-export function AgentToolUpgrades({ agentId, onChanged }: { agentId: number; onChanged: () => void }) {
+export function AgentToolUpgrades({ agentId, onChanged, disabled = false, showPinnedVersions = false }: {
+  agentId: number; onChanged: () => void; disabled?: boolean; showPinnedVersions?: boolean;
+}) {
   const [plan, setPlan] = useState<AgentToolUpgradePreview | null>(null), [selected, setSelected] = useState<number[]>([]);
   const [error, setError] = useState(""), [loading, setLoading] = useState(false), [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<AgentToolUpgradeRequest | null>(null), [result, setResult] = useState<McpBatchResult | null>(null);
@@ -84,14 +86,20 @@ export function AgentToolUpgrades({ agentId, onChanged }: { agentId: number; onC
     catch (failure) { setError(`${text(failure)}。可重试本次提交，或重新预览。`); }
     finally { setSaving(false); }
   }
-  return <Space direction="vertical" size={12} style={{ width: "100%", marginTop: 20 }}><Button loading={loading} disabled={saving} onClick={() => void preview()}>检查工具版本更新</Button>
+  return <Space direction="vertical" size={12} style={{ width: "100%", marginTop: 20 }}><Button loading={loading} disabled={disabled || saving} onClick={() => void preview()}>{showPinnedVersions ? "检查已绑定工具版本" : "检查工具版本更新"}</Button>
     {error && <Alert type="error" showIcon message={error} />}{plan && !result && plan.items.filter(row => row.changed).map(row => <div className="resource-surface" key={row.tool_id}>
       <Checkbox disabled={saving || Boolean(pending) || row.callability.status === "blocked"} checked={selected.includes(row.tool_id)} onChange={event =>
         setSelected(current => event.target.checked ? [...current, row.tool_id] : current.filter(id => id !== row.tool_id))}>{row.display_name} · v{row.current_version} → v{row.target_version}</Checkbox>
       <Typography.Paragraph>{row.callability.message}</Typography.Paragraph><Space wrap>{row.changes.map(value => <Tag key={value}>{changeNames[value] || value}</Tag>)}</Space>
       <SchemaDiff previous={row.previous_schema} current={row.schema} /></div>)}
+    {showPinnedVersions && plan && !result && plan.items.some(row => !row.changed) && <ul className="studio-pinned-tools">
+      {plan.items.filter(row => !row.changed).map(row => <li key={row.tool_id}>
+        <Typography.Text strong>{row.display_name}</Typography.Text>
+        <Typography.Text type="secondary"> · 已绑定 v{row.current_version} · {row.callability.message}</Typography.Text>
+      </li>)}
+    </ul>}
     {plan && !plan.items.some(row => row.changed) && <Typography.Paragraph>已关联工具暂无版本更新。</Typography.Paragraph>}
-    {plan && !result && <Button type="primary" disabled={!pending && !selected.length} loading={saving} onClick={() => void confirm()}>{pending ? "重试工具升级" : "确认升级所选工具"}</Button>}
+    {plan && !result && <Button type="primary" disabled={disabled || (!pending && !selected.length)} loading={saving} onClick={() => void confirm()}>{pending ? "重试工具升级" : "确认升级所选工具"}</Button>}
     <Results result={result} />
   </Space>;
 }

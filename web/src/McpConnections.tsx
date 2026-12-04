@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { Alert, Button, Drawer, Empty, Input, Popconfirm, Select, Space, Switch, Tag, Typography, message } from "antd";
-import { Plus } from "lucide-react";
+import { App as AntApp, Alert, Button, Drawer, Empty, Input, Popconfirm, Select, Space, Switch, Tag, Typography } from "antd";
+import { Plug, Plus, RefreshCw } from "lucide-react";
 import { createMcpConnection, deleteMcpConnection, discoverMcpConnection, listMcpConnections, listMcpStdioProfiles, toolDisplayName, updateMcpConnection,
   type DiscoveredTool, type McpConnection, type McpConnectionDraft, type UserTool } from "./api";
 
 import { useResourceQuery } from "./hooks/useResourceQuery";
 import { McpConnectionSync } from "./McpToolSync";
 import { McpConnectionShares } from "./McpConnectionAccess";
+import { EnabledStatus } from "./components/ResourcePage";
+import "./styles/mcp-connections.css";
 
 type Draft = { item: McpConnection | null; name: string; transport: "streamable_http" | "stdio"; url: string; profile: string;
   args: string; env: string; token: string; shared: boolean; enabled: boolean; clear: boolean; authType: "none" | "bearer" | "api_key"; keyHeader: string; headers: string; secrets: string; approvalMode: "writes" | "always" | "never" };
@@ -24,6 +26,7 @@ type Props = {
 };
 
 export default function McpConnections({ userId, tools, catalogLoading, catalogError, onRefreshTools, onPublishTool, onOpenTool }: Props) {
+  const { message } = AntApp.useApp();
   const { data: items, loading, error: listError, refresh: reload } = useResourceQuery(listMcpConnections, []);
   const { data: profiles, error: profileError } = useResourceQuery(listMcpStdioProfiles, []);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -68,19 +71,29 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
     setSaveError(""); setDraft({ item, name: item.name, transport: item.transport, url: item.url || "", profile: item.stdio_profile || "",
       args: JSON.stringify(item.args, null, 2), env: "{}", token: "", shared: item.share_credentials, enabled: item.enabled, clear: false, authType: item.auth_type || (item.has_credentials ? "bearer" : "none"), keyHeader: item.api_key_header || "X-API-Key", headers: "", secrets: "{}", approvalMode: item.approval_mode || "writes" });
   }
-  return <section className="resource-surface" aria-label="MCP 连接管理">
+  return <section className="resource-surface mcp-directory" aria-label="MCP 连接管理" aria-busy={loading}>
       <Space direction="vertical" size={16} style={{ width: "100%" }}>
-        <Typography.Text type="secondary">一条连接可发布多个远端函数。连接配置修改后，可用「同步差异」发布工具新版。</Typography.Text>
-        <Space wrap><Button type="primary" icon={<Plus size={16} />} onClick={() => { setSaveError(""); setDraft(blank()); }}>新建 MCP 连接</Button>
-          <Button loading={loading} onClick={() => { setError(""); void reload(); onRefreshTools(); }}>刷新连接</Button></Space>
-        {listError && <Alert type="error" showIcon message={listError} />}
+        <div className="mcp-directory-toolbar">
+          <span className="resource-count">{!listError && (!loading || items.length > 0) ? `${items.length} 条连接` : "连接目录"}</span>
+          <Space wrap>
+            <Button icon={<RefreshCw size={16} />} loading={loading} onClick={() => { setError(""); void reload(); onRefreshTools(); }}>刷新连接</Button>
+            <Button type="primary" icon={<Plus size={16} />} onClick={() => { setSaveError(""); setDraft(blank()); }}>新建 MCP 连接</Button>
+          </Space>
+        </div>
+        {listError && <Alert type="error" showIcon message={listError} action={<Button size="small" onClick={reload}>重试</Button>} />}
         {error && <Alert type="error" showIcon message={error} />}
         {loading && !items.length && <Typography.Text role="status">正在加载 MCP 连接…</Typography.Text>}
         {!loading && !listError && !items.length && <Empty description="尚未配置 MCP 连接" />}
-        {items.map(item => <article className="resource-surface" aria-label={item.name} key={item.id}>
-          <Space wrap><strong>{item.name}</strong><Tag>{item.transport === "stdio" ? "stdio" : "Streamable HTTP"}</Tag><Tag>v{item.version}</Tag><Tag>{item.enabled ? "已启用" : "已停用"}</Tag></Space>
-          <p style={{ overflowWrap: "anywhere" }}>{item.url || item.stdio_profile}</p>
-          <Space wrap><Button onClick={() => edit(item)}>编辑连接</Button><McpConnectionShares connection={item} />
+        {items.map(item => <article className="mcp-connection-row" aria-label={item.name} key={item.id}>
+          <header className="mcp-connection-heading">
+            <div className="mcp-connection-identity">
+              <span className="resource-icon"><Plug size={17} aria-hidden /></span>
+              <div><h2>{item.name}</h2><p>{item.url || item.stdio_profile}</p></div>
+            </div>
+            <Space wrap size="small"><Tag>{item.transport === "stdio" ? "stdio" : "Streamable HTTP"}</Tag>
+              <Tag>v{item.version}</Tag><EnabledStatus enabled={item.enabled} /></Space>
+          </header>
+          <Space wrap className="mcp-row-actions"><Button onClick={() => edit(item)}>编辑连接</Button><McpConnectionShares connection={item} />
             <McpConnectionSync connectionId={item.id} onChanged={onRefreshTools} />
             <Button disabled={!item.enabled || discovering !== null} loading={discovering === item.id} onClick={async () => {
               setDiscovering(item.id); setDiscovery(null); setError("");
@@ -91,7 +104,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
               try { await deleteMcpConnection(item.id); setDiscovery(null); await reload(); onRefreshTools(); } catch (failure) { setError(errorText(failure)); }
             }}><Button danger>删除连接</Button></Popconfirm>
           </Space>
-          {discovery?.connection.id === item.id && discovery.connection.version === item.version && <Space direction="vertical" size={12} style={{ width: "100%", marginTop: 16 }}>
+          {discovery?.connection.id === item.id && discovery.connection.version === item.version && <Space direction="vertical" size={12} className="mcp-discovered">
             <Alert type="success" showIcon message={discovery.tools.length ? `已发现 ${discovery.tools.length} 个远端函数` : "连接成功，未发现远端函数"} />
             {catalogError && <Alert type="warning" showIcon message={`无法核对工具发布状态：${catalogError}`}
               action={<Button onClick={onRefreshTools}>重试目录</Button>} />}
@@ -99,7 +112,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
               const published = ownedMcpTools.filter(candidate => candidate.mcp_connection_id === item.id && candidate.mcp_tool_name === tool.name);
               const legacy = ownedMcpTools.filter(candidate => candidate.mcp_connection_id == null && item.url
                 && candidate.mcp_url === item.url && candidate.mcp_tool_name === tool.name);
-              return <div className="resource-surface" key={tool.name}>
+              return <div className="mcp-discovered-tool" key={tool.name}>
                 <Space wrap><Typography.Text strong style={{ overflowWrap: "anywhere" }}>{tool.name}</Typography.Text>
                   {published.length > 0 && <Tag color="success">已发布</Tag>}</Space>
                 {tool.description && <Typography.Paragraph style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{tool.description}</Typography.Paragraph>}
@@ -119,7 +132,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
           </Space>}
         </article>)}
       </Space>
-    <Drawer rootClassName="resource-editor" title={draft?.item ? "编辑 MCP 连接" : "新建 MCP 连接"} open={draft !== null} width={560} onClose={() => { if (!saving) setDraft(null); }}
+    <Drawer rootClassName="resource-editor" title={draft?.item ? "编辑 MCP 连接" : "新建 MCP 连接"} open={draft !== null} width="min(100vw, 560px)" onClose={() => { if (!saving) setDraft(null); }}
       extra={<Button type="primary" loading={saving} onClick={() => void save()}>保存连接</Button>}>
       {draft && <Space direction="vertical" size={16} style={{ width: "100%" }}>
         {saveError && <Alert type="error" showIcon message={saveError} />}

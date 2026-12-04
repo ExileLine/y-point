@@ -13,8 +13,12 @@ function fixture(page, shared = false, options = {}) {
   const agent = { id: 11, name: "需求分析助手", description: "需求分析", welcome_message: "请描述需求", enabled: true, default_model_id: 1, system_prompt: "仅所有者可见" };
   let sessions = [{ id: "session-a", agent_id: 11, thread_id: "thread-a", title: "需求讨论", archived: false, version: 1, create_time: now, update_time: now }];
   if (options.secondSession) sessions.push({ id: "session-b", agent_id: 11, thread_id: "thread-b", title: "第二个会话", archived: false, version: 1, create_time: now, update_time: now });
-  if (options.many) sessions = [...sessions, ...Array.from({ length: 21 }, (_, index) => ({ id: `session-extra-${index}`, agent_id: 11, thread_id: `thread-extra-${index}`, title: `历史会话 ${index + 1}`, archived: false, version: 1, create_time: now, update_time: now }))];
+  if (options.many) sessions = [...sessions, ...Array.from({ length: 21 }, (_, index) => ({ id: `session-extra-${index}`, agent_id: 11, thread_id: `thread-extra-${index}`, title: `历史会话 ${index + 1}`, archived: Boolean(options.archiveMany), version: 1, create_time: now, update_time: now }))];
   let messages = [{ id: 1, run_id: "run-old", role: "user", content: "已有问题", create_time: now, attachments: [], artifacts: [] }, { id: 2, run_id: "run-old", role: "assistant", content: "已有回答", create_time: now, attachments: [], artifacts: [] }];
+  if (options.longHistory) messages.push(...Array.from({ length: 36 }, (_, index) => ({
+    id: index + 3, run_id: `run-history-${Math.floor(index / 2)}`, role: index % 2 ? "assistant" : "user",
+    content: `历史消息 ${index + 1}\n\n${"需求评审记录。".repeat(12)}`, create_time: now, attachments: [], artifacts: [],
+  })));
   let run = null;
   let runReads = 0;
   let submitAttempts = 0;
@@ -32,10 +36,14 @@ function fixture(page, shared = false, options = {}) {
     let data = null;
     let status = 200;
     if (/\/sessions\/[^/]+\/approval-policy$/.test(path)) return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ code: 200, data: emptySessionApprovalPolicy }) });
-    if (/\/sessions\/[^/]+\/metrics$/.test(path)) data = { run_count: 0, active_run_count: 0, elapsed_ms: 0, total_tokens: 0, missing_duration_runs: 0, calculated_at: new Date().toISOString() };
+    if (path === "/api/v1/agents/runtime-limits") data = { upload_max_bytes: 10485760, context_max_bytes: 20971520, max_files: 5 };
+    else if (/\/sessions\/[^/]+\/metrics$/.test(path)) data = { run_count: 0, active_run_count: 0, elapsed_ms: 0, total_tokens: 0, missing_duration_runs: 0, calculated_at: new Date().toISOString() };
     else if (/\/sessions\/[^/]+\/models$/.test(path)) data = [];
     else if (path.startsWith("/api/v1/runs/") && path.endsWith("/calls")) data = [];
     else if (path === "/api/v1/auth/me") data = { id: 1, username: "tester", nickname: "测试用户", role: "user" };
+    else if (path === "/api/v1/agents") data = { items: [agent], total: 1, page: 1, page_size: 20 };
+    else if (path === "/api/v1/agents/shared") data = [{ id: 21, name: "共享的项目助手", owner_id: 4, enabled: false }];
+    else if (path === "/api/v1/artifacts") data = [];
     else if (path === "/api/v1/agents/11" && method === "GET") {
       if (shared) status = 404;
       else data = agent;
@@ -63,16 +71,21 @@ function fixture(page, shared = false, options = {}) {
         data = {};
       }
     } else if (path.includes("/ag-ui/threads/")) {
-      data = messages.filter((item) => item.id > Number(url.searchParams.get("after") || 0)).slice(0, Number(url.searchParams.get("limit") || 100));
-    } else if (path.endsWith("/runs") && method === "GET") data = { items: run ? [run] : [], total: run ? 1 : 0, page: 1, page_size: 20 };
+      const threadMessages = path.endsWith("/session-b") ? [] : messages;
+      data = threadMessages.filter((item) => item.id > Number(url.searchParams.get("after") || 0)).slice(0, Number(url.searchParams.get("limit") || 100));
+    } else if (path.endsWith("/runs") && method === "GET") {
+      const items = run && path.endsWith(`/${run.session_id}/runs`) ? [run] : [];
+      data = { items, total: items.length, page: 1, page_size: 20 };
+    }
     else if (path.endsWith("/ag-ui") && method === "POST") {
       submitAttempts += 1;
       if (options.failFirstSubmit && submitAttempts === 1) return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: 503, message: "暂时不可用" }) });
       if (options.modelSwitchConflict) return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ code: 10005, message: "会话模型已变化，请刷新后重试", data: { reason: "session_model_changed" } }) });
-      run = { id: "run-new", agent_id: 11, session_id: body.threadId, state: "queued", failure_code: null, create_time: now, update_time: now };
+      const submitted = new Date().toISOString();
+      run = { id: "run-new", agent_id: 11, session_id: body.threadId, state: "queued", failure_code: null, create_time: submitted, update_time: submitted };
       const item = sessions.find((entry) => entry.id === run.session_id);
       if (item) item.version += 1;
-      messages = [...messages, { id: 3, run_id: run.id, role: "user", content: body.messages.at(-1).content, create_time: now, attachments: [], artifacts: [] }];
+      messages = [...messages, { id: messages.at(-1).id + 1, run_id: run.id, role: "user", content: body.messages.at(-1).content, create_time: now, attachments: [], artifacts: [] }];
       return agUiPost(route, run, agUiFrames(run, [
         { event_type: 'state', state: 'queued' },
         { event_type: 'text_delta', content: '正在生成的内容' },
@@ -98,7 +111,9 @@ function fixture(page, shared = false, options = {}) {
       runReads += 1;
       if ((runReads >= 2 || options.pollCompletesBeforeStream) && !options.holdCompletion) {
         run = { ...run, state: "completed" };
-        if (!options.pollCompletesBeforeStream && !messages.some((item) => item.id === 4)) messages = [...messages, { id: 4, run_id: run.id, role: "assistant", content: "这是最终回答", create_time: now, attachments: [], artifacts: [] }];
+        if (!options.pollCompletesBeforeStream && !messages.some(item => item.run_id === run.id && item.role === "assistant")) {
+          messages = [...messages, { id: messages.at(-1).id + 1, run_id: run.id, role: "assistant", content: "这是最终回答", create_time: now, attachments: [], artifacts: [] }];
+        }
       }
       data = run;
     } else if (path.endsWith('/ag-ui/snapshot')) {
@@ -147,6 +162,162 @@ try {
     console.log(`${width}: Enter sends once, Shift+Enter newline, IME/empty/repeat guards passed`);
     await page.close();
   }
+  for (const [width, height, theme] of [[1440, 900, "light"], [768, 1024, "light"], [390, 664, "dark"]]) {
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce" });
+    const errors = [], consoleErrors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => {
+      if (message.type() === "error" && !message.text().startsWith("Failed to load resource:")) consoleErrors.push(message.text());
+    });
+    await page.addInitScript(mode => localStorage.setItem("yp.theme", mode), theme);
+    const { calls } = fixture(page, false, { holdCompletion: true, secondSession: true });
+    await page.goto(`${baseURL}/playground`);
+    await page.getByRole("heading", { name: "Playground" }).waitFor();
+    await page.getByRole("tab", { name: "共享给我" }).click();
+    await page.getByRole("link", { name: /共享的项目助手/ }).getByText("已停用").waitFor();
+    await page.getByRole("tab", { name: "我的 Agent" }).click();
+    const filter = page.getByRole("textbox", { name: "筛选 Agent" });
+    await filter.fill("需求");
+    await page.getByRole("link", { name: /需求分析助手/ }).waitFor();
+    await page.locator(".playground-directory .ant-tabs-ink-bar").evaluate(bar =>
+      Promise.allSettled(bar.getAnimations().map(animation => animation.finished)));
+    await page.screenshot({ path: screenshotPath(`playground-picker-${width}.png`), animations: "disabled" });
+    await page.getByRole("link", { name: /需求分析助手/ }).click();
+    await page.locator(".sessions-list-open").getByText("需求讨论", { exact: true }).click();
+    await page.waitForURL("**/agents/11/sessions/session-a");
+    const playgroundCrumb = page.getByRole("navigation", { name: "当前位置" }).getByRole("link", { name: "Playground" });
+    await playgroundCrumb.click();
+    assert.equal(await filter.inputValue(), "需求");
+    await page.getByRole("link", { name: /需求分析助手/ }).click();
+    await page.locator(".sessions-list-open").getByText("需求讨论", { exact: true }).click();
+    const input = page.getByRole("textbox", { name: "消息内容" });
+    const toggle = page.getByRole("button", { name: "本轮执行" });
+    const panel = page.getByRole(width >= 1180 ? "complementary" : "dialog", { name: "本轮执行" });
+    await input.fill("暂存的调试问题");
+    await toggle.click();
+    await panel.getByText("发送消息后，这里会显示本轮执行。").waitFor();
+    await panel.getByRole("button", { name: width >= 1180 ? "关闭本轮执行" : "Close" }).click();
+    assert.equal(await input.inputValue(), "暂存的调试问题");
+    assert.equal(calls.some(call => call.path.includes("/runs/run-old/ag-ui/snapshot")), false);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await page.getByText("正在生成的内容").waitFor();
+    await toggle.click();
+    await panel.getByText("run-new", { exact: true }).waitFor();
+    if (width >= 1180) {
+      const rail = await page.locator(".sessions-rail").boundingBox();
+      const conversation = await page.getByRole("region", { name: "当前会话" }).boundingBox();
+      const inspector = await panel.boundingBox();
+      assert.ok(rail.x < conversation.x && conversation.x < inspector.x, "宽屏按会话、消息、执行面板的顺序并排显示");
+      assert.equal(inspector.y, conversation.y);
+      assert.equal(inspector.height, conversation.height);
+      assert.equal(inspector.width, 316);
+    }
+    assert.equal(calls.filter(call => call.path.endsWith("/agents/11/ag-ui") && call.method === "POST").length, 1);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(consoleErrors, []);
+    await page.screenshot({ path: screenshotPath(`playground-inspector-${width}.png`), animations: "disabled" });
+    await panel.getByRole("button", { name: width >= 1180 ? "关闭本轮执行" : "Close" }).click();
+    if (width < 768) await page.getByRole("button", { name: "返回会话列表" }).click();
+    await page.locator(".sessions-list-open").getByText("第二个会话", { exact: true }).click();
+    await page.waitForURL("**/agents/11/sessions/session-b");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), "");
+    await toggle.click();
+    await panel.getByText("发送消息后，这里会显示本轮执行。").waitFor();
+    await page.close();
+  }
+  console.log("Playground: Agent picking, draft preservation and run inspector passed on desktop, tablet and mobile");
+
+  for (const width of [1280, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 664 }, reducedMotion: "reduce" });
+    fixture(page, false, { secondSession: true, longHistory: true });
+    let denied = false;
+    let failHistory = false;
+    await page.route("**/api/v1/agents/11/sessions/session-a", route => denied
+      ? route.fulfill({ status: 403, json: { code: 403, message: "会话授权已撤销" } })
+      : route.fallback());
+    await page.route("**/api/v1/agents/11/ag-ui/threads/session-a**", route => failHistory
+      ? route.fulfill({ status: 503, json: { code: 503, message: "暂时无法读取历史" } })
+      : route.fallback());
+    await page.goto(`${baseURL}/playground`);
+    await page.getByRole("link", { name: /需求分析助手/ }).click();
+    await page.locator(".sessions-list-open", { hasText: "需求讨论" }).click();
+    const input = page.getByRole("textbox", { name: "消息内容" });
+    const history = page.locator(".sessions-history");
+    const sessionRow = title => page.locator(".sessions-list-open", { hasText: title });
+    async function switchTo(title, waitForDetail = true) {
+      if (width < 768 && await input.isVisible()) await page.getByRole("button", { name: "返回会话列表" }).click();
+      await sessionRow(title).click();
+      await page.waitForURL(`**/agents/11/sessions/${title === "需求讨论" ? "session-a" : "session-b"}`);
+      if (waitForDetail) await page.locator(".sessions-current-title").getByText(title, { exact: true }).waitFor();
+    }
+    async function checkRestored(draft, position) {
+      await page.getByText(/历史消息 36/).waitFor();
+      assert.equal(await input.inputValue(), draft);
+      await page.waitForFunction(expected => Math.abs(document.querySelector(".sessions-history").scrollTop - expected) < 2, position);
+    }
+    await page.getByText(/历史消息 36/).waitFor();
+    await input.fill("会话 A 的未发送内容");
+    const position = await history.evaluate(element => {
+      element.scrollTop = Math.floor((element.scrollHeight - element.clientHeight) / 2);
+      return element.scrollTop;
+    });
+    await page.getByRole("button", { name: "回到最新消息" }).waitFor();
+    await switchTo("第二个会话");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), "");
+    await input.fill("会话 B 的草稿");
+    await switchTo("需求讨论");
+    await checkRestored("会话 A 的未发送内容", position);
+    await page.getByRole("navigation", { name: "当前位置" }).getByRole("link", { name: "Playground" }).click();
+    await page.getByRole("link", { name: /需求分析助手/ }).click();
+    await page.setViewportSize({ width, height: 620 });
+    failHistory = true;
+    await sessionRow("需求讨论").click();
+    const historyError = page.getByRole("alert").filter({ hasText: "暂时无法读取历史" });
+    await historyError.waitFor();
+    assert.equal(await input.inputValue(), "会话 A 的未发送内容");
+    failHistory = false;
+    await history.locator(".sessions-alert", { hasText: "暂时无法读取历史" }).getByRole("button", { name: /重\s*试/ }).click();
+    await checkRestored("会话 A 的未发送内容", position);
+    await page.screenshot({ path: screenshotPath(`session-reading-position-${width}.png`), animations: "disabled" });
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await page.getByText("这是最终回答").waitFor();
+    await switchTo("第二个会话");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), "会话 B 的草稿");
+    await switchTo("需求讨论");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), "");
+    await input.fill("撤权后应清除");
+    await switchTo("第二个会话");
+    denied = true;
+    await switchTo("需求讨论", false);
+    await page.getByText("会话授权已撤销", { exact: true }).waitFor();
+    assert.equal(await input.count(), 0);
+    denied = false;
+    await page.getByRole("button", { name: "返回列表", exact: true }).click();
+    await switchTo("第二个会话");
+    await input.waitFor();
+    await switchTo("需求讨论");
+    await input.waitFor();
+    assert.equal(await input.inputValue(), "");
+    if (width >= 768) {
+      await page.route("**/api/v1/auth/browser/logout", route => route.fulfill({ json: envelope(null) }));
+      await page.route("**/api/v1/auth/login", route => route.fulfill({ json: envelope({ access_token: "fixture-signed-in" }) }));
+      await input.fill("刚退出的账号的草稿");
+      await page.getByRole("button", { name: "账户：测试用户" }).click();
+      await page.getByRole("menuitem", { name: "退出登录", exact: true }).click();
+      await page.getByRole("textbox", { name: "用户名或邮箱" }).fill("tester");
+      await page.getByLabel("密码", { exact: true }).fill("fixture-password");
+      await page.getByRole("button", { name: /^登\s*录$/ }).click();
+      await input.waitFor();
+      assert.equal(await input.inputValue(), "");
+    }
+    await page.close();
+  }
+  console.log("session view: restores drafts and reading position after navigation and a history retry, clears after send, denial and logout");
   const racePage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const raceFixture = fixture(racePage, false, { pollCompletesBeforeStream: true });
   await racePage.goto(`${baseURL}/agents/11/sessions/session-a`, { waitUntil: "networkidle" });
@@ -294,14 +465,20 @@ try {
   releaseRefresh();
   await delayedResponse;
   await switchPage.waitForTimeout(50);
-  assert.equal((await switchPage.locator(".sessions-current-title").innerText()).trim(), "第二个会话");
+  assert.equal(await switchPage.locator(".sessions-current-name strong").innerText(), "第二个会话");
   console.log("switch: stale session refresh ignored");
   await switchPage.close();
 
   const pagingPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const pagingFixture = fixture(pagingPage, false, { many: true });
   await pagingPage.goto(`${baseURL}/agents/11/sessions`, { waitUntil: "networkidle" });
+  const secondPage = pagingPage.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/v1/agents/11/sessions" && url.searchParams.get("page") === "2";
+  });
   await pagingPage.locator(".ant-pagination-item-2").click();
+  await pagingPage.waitForURL(`${baseURL}/agents/11/sessions?page=2`);
+  await secondPage;
   await pagingPage.locator(".sessions-list-open", { hasText: "历史会话 21" }).waitFor();
   assert.ok(pagingFixture.calls.some((call) => call.path === "/api/v1/agents/11/sessions" && call.search.includes("page=2")));
   const searchResponse = pagingPage.waitForResponse((response) => {
@@ -310,10 +487,50 @@ try {
   });
   await pagingPage.getByPlaceholder("搜索标题").fill("需求");
   await searchResponse;
+  assert.equal(new URL(pagingPage.url()).searchParams.has("page"), false);
   await pagingPage.locator(".sessions-list-open", { hasText: "需求讨论" }).waitFor();
   assert.ok(pagingFixture.calls.some((call) => call.path === "/api/v1/agents/11/sessions" && call.search.includes("search=%E9%9C%80%E6%B1%82")));
   console.log("directory: server pagination and search passed");
   await pagingPage.close();
+
+  const mobile = await browser.newPage({ viewport: { width: 375, height: 812 }, reducedMotion: "reduce" });
+  const mobileFixture = fixture(mobile, false, { many: true, archiveMany: true });
+  const directory = `${baseURL}/agents/11/sessions`;
+  const row = mobile.locator(".sessions-list-open", { hasText: "历史会话 21" });
+  const archivedPage = url => url.pathname === "/agents/11/sessions" && url.searchParams.get("archive") === "1"
+    && url.searchParams.get("q") === "历史会话" && url.searchParams.get("page") === "2";
+  await mobile.goto(directory);
+  await mobile.getByRole("tab", { name: "已归档" }).click();
+  await mobile.locator(".sessions-list-open", { hasText: "历史会话 1" }).first().waitFor();
+  await mobile.getByRole("textbox", { name: "搜索会话" }).fill("历史会话");
+  await mobile.waitForResponse(response => new URL(response.url()).searchParams.get("search") === "历史会话");
+  await mobile.locator(".ant-pagination-item-2").click();
+  await mobile.waitForURL(archivedPage);
+  await row.waitFor();
+  await mobile.goBack();
+  await mobile.waitForURL(url => url.searchParams.get("q") === "历史会话" && !url.searchParams.has("page"));
+  await mobile.locator(".sessions-list-open", { hasText: "历史会话 1" }).first().waitFor();
+  await mobile.goForward(); await mobile.waitForURL(archivedPage); await row.waitFor();
+  await row.click();
+  await mobile.locator(".sessions-current-title .ant-tag").getByText("已归档").waitFor();
+  await mobile.reload();
+  await mobile.getByRole("button", { name: "返回会话列表", exact: true }).click();
+  await mobile.waitForURL(archivedPage); await row.waitFor();
+  assert.equal(await mobile.getByRole("textbox", { name: "搜索会话" }).inputValue(), "历史会话");
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), 375);
+  await mobile.screenshot({ path: screenshotPath("web-sessions-archived-page-mobile.png"), animations: "disabled" });
+  assert.ok(mobileFixture.calls.some(call => {
+    const query = new URLSearchParams(call.search);
+    return call.path === "/api/v1/agents/11/sessions" && query.get("archived") === "true" && query.get("page") === "2" && query.get("search") === "历史会话";
+  }));
+  await mobile.goto(`${directory}/session-extra-20`);
+  await mobile.waitForURL(url => url.searchParams.get("archive") === "1");
+  await mobile.getByRole("button", { name: "返回会话列表", exact: true }).click();
+  await mobile.waitForURL(`${directory}?archive=1`);
+  await mobile.goto(`${directory}?archive=1&q=${encodeURIComponent("历史会话")}&page=99`);
+  await mobile.waitForURL(archivedPage); await row.waitFor();
+  console.log("directory: archived deep links, reload, history and mobile return passed");
+  await mobile.close();
 } finally {
   await browser.close();
 }

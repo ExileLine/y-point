@@ -1,5 +1,5 @@
 import { lazy, Suspense, useRef, useState } from "react";
-import { Button, Tooltip, message } from "antd";
+import { App as AntApp, Button, Tooltip } from "antd";
 import { Download, Eye, FileText } from "lucide-react";
 import { downloadArtifact, type MessageArtifact } from "../api";
 
@@ -8,6 +8,7 @@ import { fileSizeLabel } from "./chat-format";
 const ArtifactPreview = lazy(() => import("./ArtifactPreview"));
 
 function FileItem({ file, generated }: { file: MessageArtifact; generated: boolean }) {
+  const { message } = AntApp.useApp();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const inFlight = useRef(false);

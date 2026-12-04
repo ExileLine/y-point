@@ -4,7 +4,14 @@ import { ApiError } from "../api";
 import { getKnowledgeProcessingPreview, type KnowledgeDocument, type KnowledgeProcessingPreview } from "../knowledge-api";
 import KnowledgeEvidence from "./KnowledgeEvidence";
 
-export default function KnowledgeDocumentPreview({ baseId, document, onClose }: { baseId: number; document: KnowledgeDocument; onClose: () => void }) {
+export type DocumentIndexVersion = Pick<KnowledgeProcessingPreview, "index_id" | "indexed_version" | "current_version">;
+
+export default function KnowledgeDocumentPreview({ baseId, document, onClose, onVersion }: {
+  baseId: number;
+  document: KnowledgeDocument;
+  onClose: () => void;
+  onVersion: (version: DocumentIndexVersion | null) => void;
+}) {
   const [preview, setPreview] = useState<KnowledgeProcessingPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -26,11 +33,15 @@ export default function KnowledgeDocumentPreview({ baseId, document, onClose }: 
         if (current !== generation.current) return;
         append = false;
       }
+      onVersion({ index_id: next.index_id, indexed_version: next.indexed_version, current_version: next.current_version });
       setPreview(previous => append && previous && previous.index_id === next.index_id
         ? { ...next, items: [...previous.items, ...next.items.filter(item => !previous.items.some(existing => existing.chunk_id === item.chunk_id))] } : next);
     } catch (failure) {
       if (current !== generation.current) return;
-      if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) setPreview(null);
+      if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
+        setPreview(null);
+        onVersion(null);
+      }
       setError(failure instanceof Error ? failure.message : "加工结果读取失败");
     } finally { if (current === generation.current) setBusy(false); }
   }

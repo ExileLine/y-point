@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, message } from "antd";
+import { App as AntApp, Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Tabs, Tag } from "antd";
 import {
   createUser, listAuditEvents, listUsers, resetUserPassword, setUserStatus,
   type AuditEvent, type ManagedUser,
 } from "./api";
-import "./styles/memories.css";
+import { UserRound, ListChecks } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { PageHeader, ResourceCard, ResourceCollection, ResourceEmpty } from "./components/ResourcePage";
+import { newPasswordRules } from "./components/password-rules";
 
 type UserFields = Parameters<typeof createUser>[0];
 
@@ -13,16 +16,20 @@ function displayTime(value: string | null) {
 }
 
 export default function Users({ currentUserId }: { currentUserId: number }) {
-  const [page, setPage] = useState(1);
+  const { message } = AntApp.useApp();
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") === "audit" ? "audit" : "users";
+  const requestedPage = Number(params.get("page"));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [total, setTotal] = useState(0);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
-  const [tab, setTab] = useState("users");
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [editor, setEditor] = useState<"new" | ManagedUser | null>(null);
   const [saving, setSaving] = useState(false);
+  const [updating, setUpdating] = useState<number>();
   const [saveError, setSaveError] = useState("");
   const [form] = Form.useForm<UserFields>();
 
@@ -63,63 +70,85 @@ export default function Users({ currentUserId }: { currentUserId: number }) {
   }
 
   async function toggle(user: ManagedUser) {
+    setUpdating(user.id);
     try {
       await setUserStatus(user.id, user.status === 1 ? 0 : 1);
       refresh((value) => value + 1);
+      message.success(user.status === 1 ? "用户已停用" : "用户已启用");
     } catch (failure) {
       message.error(failure instanceof Error ? failure.message : "更新失败");
+    } finally {
+      setUpdating(undefined);
     }
   }
 
+  const username = (user: ManagedUser) => user.username || user.mail || `#${user.id}`;
+  const role = (user: ManagedUser) => user.role === "admin" ? "管理员" : "成员";
+  const status = (user: ManagedUser) => <Tag color={user.status === 1 ? "success" : "default"}>{user.status === 1 ? "启用" : "停用"}</Tag>;
+  const retry = () => refresh(value => value + 1);
+  function actions(user: ManagedUser) {
+    if (user.id === currentUserId) return <span>当前账户</span>;
+    return <Space wrap>
+      <Button onClick={() => openEditor(user)}>重置密码</Button>
+      <Popconfirm title={user.status === 1 ? "停用此用户并撤销会话？" : "启用此用户？"} onConfirm={() => toggle(user)}>
+        <Button danger={user.status === 1} disabled={updating !== undefined} loading={updating === user.id}>
+          {user.status === 1 ? "停用" : "启用"}
+        </Button>
+      </Popconfirm>
+    </Space>;
+  }
+
   return (
-    <div className="memory-page">
-      {error && <Alert type="error" showIcon message={error} action={<Button onClick={() => refresh((value) => value + 1)}>重试</Button>} />}
-      <Tabs activeKey={tab} onChange={setTab} tabBarExtraContent={tab === "users"
+    <div className="resource-page">
+      <PageHeader title="用户与审计" actions={tab === "users"
         ? <Button type="primary" onClick={() => openEditor("new")}>创建用户</Button>
-        : <Button onClick={() => refresh((value) => value + 1)}>刷新</Button>}
-        items={[
-          {
-            key: "users", label: "用户", children: <Table<ManagedUser> rowKey="id" dataSource={users} loading={loading} scroll={{ x: "max-content" }}
-              pagination={{ current: page, total, pageSize: 20, showSizeChanger: false, onChange: setPage }}
-              columns={[
-                { title: "用户名", dataIndex: "username", render: (_, user) => user.username || user.mail || `#${user.id}` },
-                { title: "昵称", dataIndex: "nickname", render: (value) => value || "—" },
-                { title: "角色", dataIndex: "role", render: (value) => value === "admin" ? "管理员" : "成员" },
-                { title: "状态", dataIndex: "status", render: (value) => <Tag color={value === 1 ? "success" : "default"}>{value === 1 ? "启用" : "停用"}</Tag> },
-                { title: "最近登录", dataIndex: "last_login_at", render: displayTime },
-                { title: "操作", render: (_, user) => <Space>
-                  {user.id === currentUserId ? "当前账户" : <>
-                    <Button onClick={() => openEditor(user)}>重置密码</Button>
-                    <Popconfirm title={user.status === 1 ? "停用此用户并撤销会话？" : "启用此用户？"} onConfirm={() => toggle(user)}>
-                      <Button danger={user.status === 1}>{user.status === 1 ? "停用" : "启用"}</Button>
-                    </Popconfirm>
-                  </>}
-                </Space> },
-              ]}
-            />,
-          },
-          {
-            key: "audit", label: "操作审计", children: <Table<AuditEvent> rowKey="id" dataSource={audit} loading={loading} scroll={{ x: "max-content" }}
-              columns={[
-                { title: "时间", dataIndex: "create_time", render: displayTime },
-                { title: "操作", dataIndex: "action" },
-                { title: "操作人 ID", dataIndex: "actor_id", render: (value) => value ?? "—" },
-                { title: "对象 ID", dataIndex: "target_id", render: (value) => value ?? "—" },
-              ]}
-            />,
-          },
-        ]} />
+        : <Button loading={loading} onClick={retry}>刷新</Button>} />
+      <section className="resource-surface" aria-label="用户与审计">
+        <Tabs activeKey={tab} onChange={key => {
+          const next = new URLSearchParams(params);
+          if (key === "audit") next.set("tab", "audit");
+          else next.delete("tab");
+          setParams(next);
+        }} items={[{ key: "users", label: "用户" }, { key: "audit", label: "操作审计" }]} />
+        {tab === "users" ? <ResourceCollection items={error ? [] : users} rowKey="id" loading={loading} error={error} onRetry={retry}
+          empty={<ResourceEmpty description="暂无用户记录" />}
+          serverPagination={total ? { current: page, total, pageSize: 20, onChange: value => setParams(value > 1 ? { page: String(value) } : {}) } : undefined}
+          columns={[
+            { title: "用户名", render: (_, user) => username(user) },
+            { title: "昵称", dataIndex: "nickname", render: value => value || "—" },
+            { title: "角色", render: (_, user) => role(user) },
+            { title: "状态", render: (_, user) => status(user) },
+            { title: "最近登录", dataIndex: "last_login_at", render: displayTime },
+            { title: "操作", render: (_, user) => actions(user) },
+          ]}
+          renderCard={user => <ResourceCard icon={<UserRound size={18} />} title={username(user)}
+            meta={<>{user.nickname && <div>昵称 {user.nickname}</div>}<div>最近登录 {displayTime(user.last_login_at)}</div></>}
+            tags={<><Tag>{role(user)}</Tag>{status(user)}</>}
+            actions={actions(user)} />}
+        /> : <ResourceCollection items={error ? [] : audit} rowKey="id" loading={loading} error={error} onRetry={retry}
+          empty={<ResourceEmpty description="暂无操作审计记录" />}
+          columns={[
+            { title: "时间", dataIndex: "create_time", render: displayTime },
+            { title: "操作", dataIndex: "action" },
+            { title: "操作人 ID", dataIndex: "actor_id", render: value => value ?? "—" },
+            { title: "对象 ID", dataIndex: "target_id", render: value => value ?? "—" },
+          ]}
+          renderCard={item => <ResourceCard icon={<ListChecks size={18} />} title={item.action} meta={displayTime(item.create_time)}
+            tags={<><Tag>操作人 #{item.actor_id ?? "—"}</Tag><Tag>对象 #{item.target_id ?? "—"}</Tag></>} />}
+        />}
+      </section>
       <Modal title={editor === "new" ? "创建用户" : `重置密码 · ${editor?.username || editor?.mail || ""}`}
-        open={editor !== null} onCancel={() => setEditor(null)} onOk={() => form.submit()} confirmLoading={saving} cancelButtonProps={{ disabled: saving }}>
+        open={editor !== null} onCancel={() => { if (!saving) setEditor(null); }} onOk={() => form.submit()} confirmLoading={saving}
+        closable={!saving} maskClosable={!saving} keyboard={!saving} cancelButtonProps={{ disabled: saving }}>
         <Form<UserFields> form={form} layout="vertical" onFinish={save} preserve={false} initialValues={{ role: "user" }}
-          disabled={saving} className="memory-stack">
+          disabled={saving}>
           {saveError && <Alert type="error" showIcon message={saveError} />}
           {editor === "new" && <>
             <Form.Item name="username" label="用户名" rules={[{ required: true }, { pattern: /^[a-zA-Z][a-zA-Z0-9_]{2,63}$/, message: "以字母开头，3–64 位字母、数字或下划线" }]}><Input autoComplete="off" /></Form.Item>
             <Form.Item name="nickname" label="昵称"><Input maxLength={128} /></Form.Item>
             <Form.Item name="role" label="角色"><Select options={[{ value: "user", label: "成员" }, { value: "admin", label: "管理员" }]} /></Form.Item>
           </>}
-          <Form.Item name="password" label={editor === "new" ? "初始密码" : "新密码"} rules={[{ required: true }, { min: 12 }]}
+          <Form.Item name="password" label={editor === "new" ? "初始密码" : "新密码"} rules={newPasswordRules}
             extra={editor === "new" ? "至少 12 位，包含大写字母、小写字母和数字。" : "重置后该用户的所有会话将退出。"}>
             <Input.Password autoComplete="new-password" />
           </Form.Item>

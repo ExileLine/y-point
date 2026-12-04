@@ -16,6 +16,7 @@
     "verify:tool-approvals": "node scripts/verify-tool-approvals.mjs",
     "verify:knowledge": "node scripts/verify-knowledge.mjs",
     "verify:resources": "node scripts/verify-resources.mjs",
+    "verify:appearance": "node scripts/verify-appearance.mjs",
     "verify:sandbox-images": "node scripts/verify-sandbox-images.mjs",
     "verify:chat": "node scripts/verify-chat.mjs",
     "verify:citations": "node scripts/verify-citation.mjs",
@@ -42,7 +43,11 @@
     "verify:mcp-results": "node scripts/verify-mcp-results.mjs",
     "verify:memories": "node scripts/verify-memories.mjs",
     "verify:memory-retrieval": "node scripts/verify-memory-retrieval.mjs",
-    "verify:callability": "node scripts/verify-tool-callability.mjs"
+    "verify:callability": "node scripts/verify-tool-callability.mjs",
+    "verify:navigation": "node scripts/verify-navigation.mjs",
+    "verify:accounts": "node scripts/verify-accounts.mjs",
+    "verify:run-trace": "node scripts/verify-run-trace.mjs",
+    "verify:overview": "node scripts/verify-overview.mjs"
   },
   "dependencies": {
     "@ag-ui/core": "1.0.4",

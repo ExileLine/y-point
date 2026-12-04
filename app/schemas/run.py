@@ -22,7 +22,9 @@ from app.core.enums import (
     RunCallStatus,
     RunDiagnosticPhase,
     RunDiagnosticReason,
+    RunModelAttemptStatus,
     RunState,
+    UpstreamRetryOperation,
 )
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 
@@ -191,3 +193,103 @@ class WorkerStatusResponse(BaseModel):
     code: int = Field(description="业务状态码", examples=[200])
     message: str = Field(description="业务状态说明", examples=["操作成功"])
     data: WorkerStatusOut = Field(description="队列、心跳及窗口汇总")
+
+
+class RunModelCallOut(BaseModel):
+    """脱敏后的单次平台模型尝试，旧记录允许缺少结果。"""
+
+    sequence: int = Field(description="模型尝试起始事件序号", examples=[3])
+    model_id: int | None = Field(description="模型目录 ID，历史记录可能为空", examples=[1, None])
+    operation: UpstreamRetryOperation | None = Field(description="模型请求类型，历史尝试可能为空", examples=["chat", "summary", None])
+    started_at: datetime = Field(description="平台记录的尝试开始时间", examples=["2026-12-04T15:20:30"])
+    finished_at: datetime | None = Field(description="平台记录的尝试结束时间", examples=["2026-12-04T15:20:31", None])
+    status: RunModelAttemptStatus = Field(description="尝试状态，缺少结果的旧尝试显示为未知", examples=["succeeded", "unknown"])
+    elapsed_ms: int | None = Field(description="尝试耗时毫秒数，未记录时为空", examples=[640, None])
+    total_tokens: int | None = Field(description="该次请求已报告的 Token 总量", examples=[245, None])
+    input_tokens: int | None = Field(description="该次请求已报告的输入 Token 数", examples=[200, None])
+    output_tokens: int | None = Field(description="该次请求已报告的输出 Token 数", examples=[45, None])
+    failure_code: str | None = Field(description="脱敏的失败原因码", examples=["model_error", None])
+    upstream_status_code: int | None = Field(description="上游响应的 HTTP 状态码，未记录时为空", examples=[503, None])
+
+
+class RunModelCallPage(BaseModel):
+    items: list[RunModelCallOut] = Field(description="本页模型请求尝试", examples=[[]])
+    model_call_count: int = Field(description="本轮已计入预算的模型请求次数", examples=[1])
+    next_after: int | None = Field(description="下一页起始游标，无后续记录时为空", examples=[3, None])
+
+
+class RunModelCallResponse(BaseModel):
+    code: int = Field(description="业务状态码", examples=[200])
+    message: str = Field(description="业务状态说明", examples=["操作成功"])
+    data: RunModelCallPage = Field(
+        description="授权范围内的模型请求尝试及分页信息",
+        examples=[
+            {
+                "items": [],
+                "model_call_count": 0,
+                "next_after": None,
+            },
+        ],
+    )
+
+
+class PlatformRunOut(BaseModel):
+    """平台列表中无需读取运行内容即可查看的最少字段。"""
+
+    id: str = Field(description="运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    state: RunState = Field(description="运行当前状态", examples=["completed"])
+    create_time: datetime = Field(description="运行提交时间", examples=["2026-12-04T15:20:30"])
+    owned: bool = Field(description="该运行是否属于当前管理员", examples=[True])
+
+
+class PlatformRunTotals(BaseModel):
+    runs: int = Field(description="窗口内全部未删除的运行次数", examples=[1250])
+    successes: int = Field(description="窗口内成功完成的运行次数", examples=[1000])
+    eligible: int = Field(description="计入成功率分母的成功、失败和超时运行次数", examples=[1250])
+    reported_tokens: int | None = Field(description="已报告的 Token 总量，无已报告用量时为空", examples=[125000, None])
+
+
+class PlatformRunPage(BaseModel):
+    window_started_at: datetime = Field(description="统计窗口开始时间", examples=["2026-12-03T15:20:30+08:00"])
+    window_ended_at: datetime = Field(description="统计窗口结束时间", examples=["2026-12-04T15:20:30+08:00"])
+    through: int = Field(description="固定窗口上界，Unix 毫秒时间戳", examples=[1796368830000])
+    page: int = Field(description="当前页码，从 1 开始", examples=[1])
+    size: int = Field(description="每页请求的记录数量", examples=[20])
+    total: int = Field(description="符合当前状态筛选的运行次数", examples=[1250])
+    totals: PlatformRunTotals = Field(
+        description="按整个时间窗口汇总的运行和用量",
+        examples=[
+            {
+                "runs": 1250,
+                "successes": 1000,
+                "eligible": 1250,
+                "reported_tokens": 125000,
+            },
+        ],
+    )
+    items: list[PlatformRunOut] = Field(description="本页平台执行记录", examples=[[]])
+
+
+class PlatformRunResponse(BaseModel):
+    code: int = Field(description="业务状态码", examples=[200])
+    message: str = Field(description="业务状态说明", examples=["操作成功"])
+    data: PlatformRunPage = Field(
+        description="平台执行分页结果及其窗口内的汇总指标",
+        examples=[
+            {
+                "window_started_at": "2026-12-03T15:20:30+08:00",
+                "window_ended_at": "2026-12-04T15:20:30+08:00",
+                "through": 1796368830000,
+                "page": 1,
+                "size": 20,
+                "total": 0,
+                "totals": {
+                    "runs": 0,
+                    "successes": 0,
+                    "eligible": 0,
+                    "reported_tokens": None,
+                },
+                "items": [],
+            },
+        ],
+    )

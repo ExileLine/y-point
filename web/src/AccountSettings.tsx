@@ -1,11 +1,15 @@
 import { useState } from "react";
-import { Alert, Button, Card, Form, Input } from "antd";
+import { Alert, Button, Form, Input, Radio } from "antd";
 import { changePassword } from "./api";
-import "./styles/memories.css";
+import { useThemePreference } from "./ThemeProvider";
+import { PageHeader } from "./components/ResourcePage";
+import { newPasswordRules } from "./components/password-rules";
+import "./styles/account-settings.css";
 
 type PasswordFields = { current: string; password: string; confirmation: string };
 
 export default function AccountSettings() {
+  const { preference, setPreference } = useThemePreference();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -22,15 +26,23 @@ export default function AccountSettings() {
   }
 
   return (
-    <div className="memory-page">
-      <Card title="修改密码">
-        <Form<PasswordFields> className="memory-stack" layout="vertical" onFinish={submit} disabled={busy}>
+    <div className="account-settings resource-page">
+      <PageHeader title="个人设置" />
+      <section className="resource-surface account-section" aria-labelledby="appearance-heading">
+        <h2 id="appearance-heading">外观</h2>
+        <Radio.Group name="theme" aria-label="外观" value={preference}
+          options={[{ label: "跟随系统", value: "system" }, { label: "浅色", value: "light" }, { label: "深色", value: "dark" }]}
+          onChange={(event) => setPreference(event.target.value)} />
+      </section>
+      <section className="resource-surface account-section" aria-labelledby="security-heading">
+        <h2 id="security-heading">修改密码</h2>
+        <Form<PasswordFields> className="account-password-form" layout="vertical" onFinish={submit} disabled={busy}>
           {error && <Alert type="error" showIcon message={error} />}
           <Form.Item name="current" label="当前密码" rules={[{ required: true }]}>
             <Input.Password autoComplete="current-password" />
           </Form.Item>
-          <Form.Item name="password" label="新密码" rules={[{ required: true }, { min: 12 }]}
-            extra="至少 12 位，包含大写字母、小写字母和数字。修改后所有会话将退出。">
+          <Form.Item name="password" label="新密码" rules={newPasswordRules}
+            extra="至少 12 个字符，包含大小写字母和数字。修改后所有会话将退出。">
             <Input.Password autoComplete="new-password" />
           </Form.Item>
           <Form.Item name="confirmation" label="确认新密码" dependencies={["password"]}
@@ -41,7 +53,7 @@ export default function AccountSettings() {
           </Form.Item>
           <div><Button type="primary" htmlType="submit" loading={busy}>修改并重新登录</Button></div>
         </Form>
-      </Card>
+      </section>
     </div>
   );
 }

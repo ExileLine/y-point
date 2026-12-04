@@ -1,7 +1,7 @@
 import { useResourceQuery } from "./hooks/useResourceQuery";
 import { callabilityNotice, callabilityText, checkedTime } from "./components/ToolCallability";
 import { useEffect, useState } from "react";
-import { Alert, Button, Divider, Drawer, Empty, List, Popconfirm, Select, Space, Switch, Tag, Typography, message } from "antd";
+import { App as AntApp, Alert, Button, Divider, Drawer, Empty, List, Popconfirm, Select, Space, Switch, Tag, Typography } from "antd";
 import {
   listMcpConnectionCatalog, listMcpConnectionShares, revokeMcpConnectionShare, saveMcpConnectionShare, searchShareTargets,
   type AgentMcpConnection, type AgentShare, type McpConnection, type McpConnectionShare, type McpConnectionSummary,
@@ -64,6 +64,7 @@ export function McpConnectionPicker({ value = [], onChange, active }: {
 }
 
 export function McpConnectionShares({ connection }: { connection: McpConnection }) {
+  const { message } = AntApp.useApp();
   const [open, setOpen] = useState(false);
   const [shares, setShares] = useState<McpConnectionShare[]>([]);
   const [catalog, setCatalog] = useState<McpConnectionSummary | null>(null);

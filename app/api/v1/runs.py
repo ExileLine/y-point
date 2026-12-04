@@ -14,11 +14,11 @@ from ag_ui.encoder import EventEncoder
 from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactState, RunState, SessionApprovalScope
+from app.core.enums import ArtifactState, PlatformRunWindow, RunState, SessionApprovalScope
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.config import get_config
@@ -39,8 +39,10 @@ from app.models.base import shanghai_now
 from app.services.agent_access import can_access_run_agent
 from app.schemas.run import (
     ApprovalOut,
+    PlatformRunResponse,
     RunDetailResponse,
     RunMessageOut,
+    RunModelCallResponse,
     RunOut,
     WorkerStatusOut,
     WorkerStatusResponse,
@@ -60,6 +62,8 @@ from app.services.run_manager import (
 )
 from app.services.worker_monitor import inspect_worker_status
 from app.services.run_calls import load_run_calls
+from app.services.run_model_calls import list_run_model_calls
+from app.services.platform_runs import list_platform_runs
 from app.services.run_diagnostics import read_run_diagnostics
 from app.services.workspace_handoff import can_read_workspace_sources
 
@@ -106,6 +110,23 @@ async def read_worker_status(_: Admin = Depends(require_admin), db: AsyncSession
     status = await inspect_worker_status(db)
     response = api_response(data=WorkerStatusOut.model_validate(status).model_dump(mode="json"), datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/platform", summary="读取平台执行历史和窗口统计", response_model=PlatformRunResponse)
+async def read_platform_runs(
+    window: PlatformRunWindow = PlatformRunWindow.DAY,
+    state: RunState | None = None,
+    page: int = Query(1, ge=1, le=1000000),
+    size: int = Query(20, ge=1, le=100),
+    through: int | None = Query(None, ge=0, le=253402214400000),
+    actor: Admin = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """向管理员返回固定时间窗口内的平台执行记录与聚合指标。"""
+    data = await list_platform_runs(db, actor.id, window, state, page, size, through)
+    response = api_response(data=data.model_dump(mode="json"), datetime_format=False, is_pop=False)
+    response.headers["Cache-Control"] = "private, no-store"
     return response
 
 
@@ -193,6 +214,22 @@ async def read_run_calls(run_id: str, actor: Admin = Depends(get_current_admin),
     calls = await load_run_calls(db, actor.id, [run_id])
     response = api_response(data=[call.model_dump(mode="json") for call in calls.get(run_id, [])], is_pop=False)
     response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/{run_id}/model-calls", summary="分页读取本轮模型请求尝试", response_model=RunModelCallResponse)
+async def read_run_model_calls(
+    run_id: str,
+    after: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> JSONResponse:
+    """仅向仍有权访问 Run 的所有者返回逐次模型调用元数据。"""
+    run = await _owned_run(db, run_id, actor.id)
+    data = await list_run_model_calls(db, run, after, limit)
+    response = api_response(data=data.model_dump(mode="json"), datetime_format=False, is_pop=False)
+    response.headers["Cache-Control"] = "private, no-store"
     return response
 
 

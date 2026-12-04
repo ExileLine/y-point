@@ -1,0 +1,14 @@
+$kind: http-request
+name: Member denied platform history
+order: 5000
+method: GET
+url: '{{baseUrl}}/runs/platform'
+auth:
+  type: bearer
+  credentials:
+    token: '{{memberToken}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("Platform history requires the administrator role", () => pm.response.to.have.status(403));

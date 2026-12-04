@@ -1,7 +1,8 @@
 import { modelAccessFailures } from "./model-failures";
 import { useRuntimeLimits } from "./runtime-limits";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, AutoComplete, Button, Checkbox, Drawer, Dropdown, Empty, Form, Input, InputNumber, Modal, Select, Skeleton, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
+import { App as AntApp, Alert, AutoComplete, Button, Checkbox, Drawer, Dropdown, Empty, Form, Input, InputNumber, Modal, Select, Skeleton, Space, Switch, Table, Tabs, Tag, Tooltip, Typography } from "antd";
+import { useSearchParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
 import { Check, CheckCircle2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Star, Trash2, Unplug } from "lucide-react";
 import {
@@ -66,6 +67,7 @@ type ProviderValues = ProviderDraft & { custom_headers_text?: string; enabled: b
 function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
   open: boolean; provider: Provider | null; kinds: ProviderKind[]; onClose: () => void; onSaved: () => void;
 }) {
+  const { message } = AntApp.useApp();
   const [form] = Form.useForm<ProviderValues>();
   const { limits, error: limitsError, retry: retryLimits } = useRuntimeLimits(open);
   const [saving, setSaving] = useState(false);
@@ -153,6 +155,7 @@ type ModelValues = Omit<ModelDraft, "provider_id" | "status"> & { enabled: boole
 function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved }: {
   open: boolean; model: Model | null; providers: Provider[]; initialProvider: number | undefined; onClose: () => void; onSaved: () => void;
 }) {
+  const { message } = AntApp.useApp();
   const [form] = Form.useForm<ModelValues & { provider_id: number }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -280,7 +283,12 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
 }
 
 export default function ModelCatalog() {
-  const [tab, setTab] = useState("providers");
+  const { message, modal } = AntApp.useApp();
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") === "models" ? "models" : "providers";
+  const providerId = Number(params.get("provider"));
+  const providerFilter = Number.isSafeInteger(providerId) && providerId > 0 ? providerId : undefined;
+  const query = params.get("q") ?? "";
   const [providers, setProviders] = useState<Provider[]>([]);
   const [kinds, setKinds] = useState<ProviderKind[]>([]);
   const [models, setModels] = useState<Model[]>([]);
@@ -289,8 +297,6 @@ export default function ModelCatalog() {
   const [busy, setBusy] = useState("");
   const [providerEditor, setProviderEditor] = useState<Provider | "new" | null>(null);
   const [modelEditor, setModelEditor] = useState<Model | "new" | null>(null);
-  const [providerFilter, setProviderFilter] = useState<number | undefined>();
-  const [query, setQuery] = useState("");
   const [discovery, setDiscovery] = useState<{ provider: Provider; result: DiscoveryResult } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [testResult, setTestResult] = useState("");
@@ -362,12 +368,30 @@ export default function ModelCatalog() {
   const providerName = (id: number) => providers.find((item) => item.id === id)?.name || `连接 #${id}`;
   const providerEnabled = (id: number) => providers.find((item) => item.id === id)?.status === 1;
 
+  function showModels(provider?: number) {
+    setParams(provider ? { tab: "models", provider: String(provider) } : { tab: "models" });
+  }
+
+  function updateFilter(key: "provider" | "q", value: string | number | undefined) {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, String(value));
+    else next.delete(key);
+    setParams(next, { replace: true });
+  }
+
+  function providerModels(provider: Provider) {
+    const count = models.filter(model => model.provider_id === provider.id).length;
+    return <Button type="link" size="small" aria-label={`查看 ${provider.name} 的模型`} onClick={() => showModels(provider.id)}>
+      {count} 个模型
+    </Button>;
+  }
+
   function providerActions(row: Provider) {
     return <Space size="small">
       <Tooltip title="发现模型"><Button aria-label={`发现模型 ${row.name}`} icon={<Search size={16} />} loading={busy === `discover-${row.id}`} onClick={() => void discover(row)} /></Tooltip>
       <Tooltip title="测试连接"><Button aria-label={`测试连接 ${row.name}`} icon={<Unplug size={16} />} loading={busy === `provider-${row.id}`} onClick={() => void probe(`provider-${row.id}`, () => testProvider(row.id), row.name)} /></Tooltip>
       <Tooltip title="编辑连接"><Button aria-label={`编辑连接 ${row.name}`} icon={<Pencil size={16} />} onClick={() => setProviderEditor(row)} /></Tooltip>
-      <Tooltip title="删除连接"><Button aria-label={`删除连接 ${row.name}`} danger icon={<Trash2 size={16} />} onClick={() => Modal.confirm({ title: `删除 ${row.name}？`, content: "关联模型须先删除。", okText: "删除", okButtonProps: { danger: true }, cancelText: "取消", onOk: () => perform(`delete-provider-${row.id}`, () => deleteProvider(row.id), "连接已删除") })} /></Tooltip>
+      <Tooltip title="删除连接"><Button aria-label={`删除连接 ${row.name}`} danger icon={<Trash2 size={16} />} onClick={() => modal.confirm({ title: `删除 ${row.name}？`, content: "关联模型须先删除。", okText: "删除", okButtonProps: { danger: true }, cancelText: "取消", onOk: () => perform(`delete-provider-${row.id}`, () => deleteProvider(row.id), "连接已删除") })} /></Tooltip>
     </Space>;
   }
 
@@ -390,7 +414,7 @@ export default function ModelCatalog() {
       <Dropdown menu={{ items: [
         { key: "test", label: "测试文本调用（可能产生费用）", disabled: row.status !== 1 || !providerEnabled(row.provider_id), onClick: () => void probe(`test-${row.id}`, () => testModel(row.id), row.display_name) },
         { key: "edit", label: "编辑模型", onClick: () => setModelEditor(row) },
-        { key: "delete", label: "删除模型", danger: true, onClick: () => Modal.confirm({ title: `删除 ${row.display_name}？`, content: "被 Agent 使用的模型不能删除。", okText: "删除", okButtonProps: { danger: true }, cancelText: "取消", onOk: () => perform(`delete-model-${row.id}`, () => deleteModel(row.id), "模型已删除") }) },
+        { key: "delete", label: "删除模型", danger: true, onClick: () => modal.confirm({ title: `删除 ${row.display_name}？`, content: "被 Agent 使用的模型不能删除。", okText: "删除", okButtonProps: { danger: true }, cancelText: "取消", onOk: () => perform(`delete-model-${row.id}`, () => deleteModel(row.id), "模型已删除") }) },
       ] }} trigger={["click"]}><Tooltip title="更多操作"><Button aria-label={`更多操作 ${row.display_name}`} icon={<MoreHorizontal size={16} />} /></Tooltip></Dropdown>
     </Space>;
   }
@@ -400,13 +424,13 @@ export default function ModelCatalog() {
     { title: "类型", key: "kind", width: 160, render: (_, row) => kinds.find((kind) => kind.kind === row.kind)?.display_name || row.kind },
     { title: "状态", key: "status", width: 100, render: (_, row) => <Tag color={row.status === 1 ? "success" : "default"}>{row.status === 1 ? "已启用" : "已停用"}</Tag> },
     { title: "凭据", key: "credentials", width: 110, render: (_, row) => row.has_api_key || row.has_custom_headers ? "已配置" : "未配置" },
-    { title: "模型", key: "models", width: 80, render: (_, row) => models.filter((model) => model.provider_id === row.id).length },
+    { title: "模型", key: "models", width: 110, render: (_, row) => providerModels(row) },
     { title: "操作", key: "actions", width: 220, render: (_, row) => providerActions(row) },
   ];
 
   const modelColumns: ColumnsType<Model> = [
     { title: "模型", key: "name", render: (_, row) => <div className="catalog-primary"><strong>{row.display_name}{row.is_default && <Tag color="blue">默认</Tag>}</strong><span>{row.external_id}</span></div> },
-    { title: "连接", key: "provider", width: 150, render: (_, row) => providerName(row.provider_id) },
+    { title: "连接", key: "provider", width: 150, render: (_, row) => <div className="catalog-primary"><strong>{providerName(row.provider_id)}</strong><span>#{row.provider_id}</span></div> },
     { title: "能力", key: "capabilities", width: 190, render: (_, row) => <CapabilityTags model={row} /> },
     { title: "窗口 / 价格", key: "pricing", width: 175, render: (_, row) => <div className="catalog-primary"><span>{row.context_window?.toLocaleString() || "未设置"} Token</span><span>{row.input_price && row.output_price ? `${row.price_currency} ${row.input_price} / ${row.output_price}` : "未设置价格"}</span></div> },
     { title: "状态", key: "status", width: 90, render: (_, row) => <Tooltip title={row.availability_failure ? modelAccessFailures[row.availability_failure] : undefined}><Tag color={row.availability_failure ? "error" : row.status !== 1 || !providerEnabled(row.provider_id) ? "default" : modelAvailability(row) !== "待验证" ? "success" : "warning"}>{row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}</Tag></Tooltip> },
@@ -416,16 +440,16 @@ export default function ModelCatalog() {
   return <div className="workspace catalog-page">
     <PageHeader title="模型与供应商" description="统一管理模型连接，验证能力后供 Agent 与知识库使用。" actions={<Tooltip title="刷新"><Button aria-label="刷新目录" loading={loading} icon={<RefreshCw size={17} />} onClick={() => void reload()} /></Tooltip>} />
     <div className="catalog-surface">
-      <Tabs activeKey={tab} onChange={setTab} items={[{ key: "providers", label: `供应商 (${providers.length})` }, { key: "models", label: `模型 (${models.length})` }]} />
+      <Tabs activeKey={tab} onChange={key => key === "models" ? showModels(providerFilter) : setParams({})} items={[{ key: "providers", label: `供应商 (${providers.length})` }, { key: "models", label: `模型 (${models.length})` }]} />
       {error && <Alert className="catalog-alert" type="error" showIcon message={error} action={<Button size="small" onClick={() => void reload()}>重试</Button>} />}
       {testResult && <Alert className="catalog-alert" type="info" showIcon message={testResult} closable onClose={() => setTestResult("")} />}
       {tab === "providers" ? <>
         <div className="catalog-toolbar"><Typography.Text type="secondary">共 {providers.length} 个连接</Typography.Text><Button type="primary" icon={<Plus size={17} />} onClick={() => setProviderEditor("new")}>新建连接</Button></div>
-        {loading ? <Skeleton active /> : providers.length ? <><div className="catalog-desktop-table"><Table rowKey="id" columns={providerColumns} dataSource={providers} pagination={false} scroll={{ x: "max-content" }} /></div><div className="catalog-mobile-items">{providers.map((row) => <div className="catalog-mobile-item" key={row.id}><div className="catalog-mobile-head"><strong>{row.name}</strong><Tag color={row.status === 1 ? "success" : "default"}>{row.status === 1 ? "已启用" : "已停用"}</Tag></div><div className="catalog-mobile-meta">{kinds.find((item) => item.kind === row.kind)?.display_name || row.kind} · {models.filter((item) => item.provider_id === row.id).length} 个模型</div><div className="catalog-mobile-url">{row.base_url}</div><div className="catalog-mobile-actions">{providerActions(row)}</div></div>)}</div></> : <Empty description="还没有供应商连接" />}
+        {loading ? <Skeleton active /> : providers.length ? <><div className="catalog-desktop-table"><Table rowKey="id" columns={providerColumns} dataSource={providers} pagination={false} scroll={{ x: "max-content" }} /></div><div className="catalog-mobile-items">{providers.map((row) => <div className="catalog-mobile-item" key={row.id}><div className="catalog-mobile-head"><strong>{row.name}</strong><Tag color={row.status === 1 ? "success" : "default"}>{row.status === 1 ? "已启用" : "已停用"}</Tag></div><div className="catalog-mobile-meta">{kinds.find((item) => item.kind === row.kind)?.display_name || row.kind} · {providerModels(row)}</div><div className="catalog-mobile-url">{row.base_url}</div><div className="catalog-mobile-actions">{providerActions(row)}</div></div>)}</div></> : <Empty description="还没有供应商连接" />}
       </> : <>
-        <div className="catalog-toolbar"><div className="catalog-filters"><Select aria-label="筛选供应商连接" allowClear placeholder="全部连接" value={providerFilter} onChange={setProviderFilter} options={providers.map((item) => ({ value: item.id, label: item.name }))} /><Input aria-label="搜索模型" prefix={<Search size={16} />} placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} allowClear /></div><Button type="primary" icon={<Plus size={17} />} disabled={!providers.some((item) => item.status === 1)} onClick={() => setModelEditor("new")}>录入模型</Button></div>
+        <div className="catalog-toolbar"><div className="catalog-filters"><Select aria-label="筛选供应商连接" allowClear placeholder="全部连接" value={providerFilter} onChange={value => updateFilter("provider", value)} options={providers.map((item) => ({ value: item.id, label: item.name }))} /><Input aria-label="搜索模型" prefix={<Search size={16} />} placeholder="搜索模型" value={query} onChange={event => updateFilter("q", event.target.value)} allowClear /></div><Button type="primary" icon={<Plus size={17} />} disabled={!providers.some((item) => item.status === 1)} onClick={() => setModelEditor("new")}>录入模型</Button></div>
         <p className="catalog-capability-note">能力标签表示模型配置；带 ✓ 的能力已通过验证，虚线边框表示待验证。</p>
-        {loading ? <Skeleton active /> : filteredModels.length ? <><div className="catalog-desktop-table"><Table rowKey="id" columns={modelColumns} dataSource={filteredModels} pagination={{ pageSize: 20, showSizeChanger: false }} scroll={{ x: "max-content" }} /></div><div className="catalog-mobile-items">{filteredModels.map((row) => <div className="catalog-mobile-item" key={row.id}><div className="catalog-mobile-head"><strong>{row.display_name}</strong><Tag color={row.availability_failure ? "error" : row.status === 1 && providerEnabled(row.provider_id) && modelAvailability(row) !== "待验证" ? "success" : "default"}>{row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}</Tag></div><div className="catalog-mobile-meta">{row.external_id} · {providerName(row.provider_id)}</div>{row.availability_failure && <Alert type="error" showIcon message={modelAccessFailures[row.availability_failure]} />}<div className="catalog-mobile-meta">{row.context_window?.toLocaleString() || "未设置"} Token · <CapabilityTags model={row} /></div><div className="catalog-mobile-actions">{modelActions(row)}</div></div>)}</div></> : <Empty description={query || providerFilter ? "没有符合条件的模型" : "还没有模型"} />}
+        {loading ? <Skeleton active /> : filteredModels.length ? <><div className="catalog-desktop-table"><Table rowKey="id" columns={modelColumns} dataSource={filteredModels} pagination={{ pageSize: 20, showSizeChanger: false }} scroll={{ x: "max-content" }} /></div><div className="catalog-mobile-items">{filteredModels.map((row) => <div className="catalog-mobile-item" key={row.id}><div className="catalog-mobile-head"><strong>{row.display_name}</strong><Tag color={row.availability_failure ? "error" : row.status === 1 && providerEnabled(row.provider_id) && modelAvailability(row) !== "待验证" ? "success" : "default"}>{row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}</Tag></div><div className="catalog-mobile-meta">{row.external_id} · {providerName(row.provider_id)} #{row.provider_id}</div>{row.availability_failure && <Alert type="error" showIcon message={modelAccessFailures[row.availability_failure]} />}<div className="catalog-mobile-meta">{row.context_window?.toLocaleString() || "未设置"} Token · <CapabilityTags model={row} /></div><div className="catalog-mobile-actions">{modelActions(row)}</div></div>)}</div></> : <Empty description={query || providerFilter ? "没有符合条件的模型" : "还没有模型"}>{(query || providerFilter) && <Button onClick={() => showModels()}>清除筛选</Button>}</Empty>}
       </>}
     </div>
     {verificationModel && <ModelCapabilityVerification key={verificationModel.id} model={verificationModel} capabilities={capabilities} supportsReasoningSummary={providers.find(item => item.id === verificationModel.provider_id)?.kind === "openai"}

@@ -1,3 +1,4 @@
+import { openStudioSection } from "./studio-navigation.mjs";
 import { emptySessionApprovalPolicy, agUiData, agUiPost, agUiFrames } from './ag-ui-fixtures.mjs';
 import { screenshotDirectory } from "./screenshot-paths.mjs";
 import assert from "node:assert/strict";
@@ -53,8 +54,17 @@ async function fixture(page, opts = {}) {
     if (path === "/agents/share-targets") return send([{ user_id: 8, username: "colleague" }]);
     if (path === "/knowledge-bases" && method === "GET") {
       if (listError) return send(null, 503, "知识库服务暂不可用");
-      const items = revoked || opts.empty ? [] : [base, ...(opts.shared ? [] : [{ ...base, id: 9, owner_id: 7, name: "产品文档", search_mode: "keyword", active_index_id: null, embedding_model_id: null }])];
-      return send({ items, total: items.length, page: 1, page_size: 20 });
+      const shared = { ...base, id: 9, owner_id: 7, name: "产品文档", search_mode: "keyword", active_index_id: null, embedding_model_id: null };
+      let items = [base, ...(opts.shared ? [] : [shared])];
+      if (opts.paginated) items = [
+        ...Array.from({ length: 20 }, (_, index) => ({ ...shared, id: 30 - index, name: `员工资料 ${index + 1}`, owner_id: index === 0 ? 1 : 7 })),
+        base,
+      ];
+      if (revoked || opts.empty) items = [];
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const pageSize = Number(url.searchParams.get("page_size") ?? 20);
+      const offset = (page - 1) * pageSize;
+      return send({ items: items.slice(offset, offset + pageSize), total: items.length, page, page_size: pageSize });
     }
     if (path === "/knowledge-bases" && method === "POST") { base = { ...base, ...body, revision: 1, active_index_id: null }; return send(base, 201); }
     if (path.startsWith("/knowledge-bases/1")) {
@@ -138,6 +148,32 @@ let scenarios = 0;
 try {
   for (const width of [1280, 375]) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const state = await fixture(page, { paginated: true });
+    const directory = `${baseURL}/knowledge-bases?q=${encodeURIComponent("员工")}&scope=owned`;
+    const detailEntry = page.getByRole("button", { name: `打开知识库 ${seed.name}` });
+    await page.goto(directory);
+    await page.getByText("员工资料 1", { exact: true }).waitFor();
+    assert.equal(await page.getByText("员工资料 2", { exact: true }).count(), 0);
+    await page.locator(".resource-pagination .ant-pagination-next").click();
+    await page.waitForURL(`${directory}&page=2`);
+    await detailEntry.waitFor();
+    await page.reload(); await detailEntry.waitFor();
+    await detailEntry.click();
+    await page.getByRole("button", { name: "全部知识库" }).click();
+    await page.waitForURL(`${directory}&page=2`); await detailEntry.waitFor();
+    await page.goto(`${directory}&page=99`);
+    await page.waitForURL(`${directory}&page=2`); await detailEntry.waitFor();
+    assert.equal(await page.getByLabel("搜索本页知识库").inputValue(), "员工");
+    const requests = state.calls.filter(call => call.path === "/knowledge-bases" && call.method === "GET");
+    assert.deepEqual(requests.slice(-2).map(call => call.search), ["?page=99&page_size=20", "?page=2&page_size=20"]);
+    assert.deepEqual(errors, []);
+    await noOverflow(page, width); await shot(page, `pagination-${width}`);
+    scenarios++; await page.close();
+  }
+  for (const width of [1280, 375]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } });
     const state = await fixture(page, {
       base: { search_mode: "hybrid", embedding_model_id: null },
       models: [
@@ -172,11 +208,16 @@ try {
     page.on("pageerror", (error) => errors.push(error.message));
     const state = await fixture(page);
     await page.goto(`${baseURL}/knowledge-bases`);
-    await page.getByRole("heading", { name: "员工制度知识库", exact: true }).waitFor();
+    await page.getByRole("region", { name: "知识库目录" }).getByText("员工制度知识库", { exact: true }).waitFor();
     await noOverflow(page, width); await shot(page, `${size}`); scenarios++;
     await page.getByLabel("搜索本页知识库").fill("不存在");
     await page.getByText("本页没有匹配结果，可清除筛选或切换分页").waitFor();
     await page.getByRole("button", { name: "清除筛选" }).click();
+    await page.getByLabel("搜索本页知识库").fill("员工");
+    await page.getByRole("button", { name: "打开知识库 员工制度知识库" }).click();
+    await page.getByRole("button", { name: "全部知识库" }).click();
+    await page.waitForURL(url => url.pathname === "/knowledge-bases" && url.searchParams.get("q") === "员工");
+    assert.equal(await page.getByLabel("搜索本页知识库").inputValue(), "员工");
     await page.getByRole("button", { name: "打开知识库 员工制度知识库" }).click();
     await page.getByText(citation.filename, { exact: true }).first().waitFor();
     await noOverflow(page, width); await shot(page, `detail-${size}`); scenarios++;
@@ -335,14 +376,14 @@ try {
     await page.goto(`${baseURL}/agents`); await page.getByRole("button", { name: "编辑", exact: true }).click();
     await page.getByRole("textbox", { name: "名称", exact: true }).fill("员工助手新版");
     await page.getByRole("button", { name: /保\s*存/ }).click();
-    await page.waitForFunction(() => !document.querySelector(".ant-drawer-open"));
+    await page.getByText("Agent 已保存", { exact: true }).waitFor();
     assert.equal(state.agentPayload().knowledge_base_ids, undefined);
-    await page.getByRole("button", { name: "编辑", exact: true }).click();
+    await openStudioSection(page, "知识库");
     await page.getByRole("combobox", { name: "知识库", exact: true }).click();
-    await page.getByText("产品文档 · 未发布索引", { exact: true }).click();
-    await page.getByRole("textbox", { name: "名称", exact: true }).click();
+    await page.locator(".ant-select-dropdown:visible").getByText("产品文档 · 未发布索引", { exact: true }).click();
+    await page.getByRole("heading", { name: "知识库", exact: true }).click();
     await page.getByRole("button", { name: /保\s*存/ }).click();
-    await page.waitForFunction(() => !document.querySelector(".ant-drawer-open"));
+    await page.waitForFunction(() => document.querySelector(".studio-meta [role=status]")?.textContent === "已保存");
     assert.deepEqual(state.agentPayload().knowledge_base_ids, [1, 9]); scenarios++; await page.close();
   }
   // Document updates send PUT and current revision; successful delete is reflected only after response.
@@ -372,9 +413,11 @@ try {
     const page = await browser.newPage(); const state = await fixture(page); state.setSearch("slow");
     await page.goto(`${baseURL}/knowledge-bases/1`); await tab(page, "检索测试").click();
     await page.getByRole("textbox", { name: "检索问题" }).fill("报销期限");
-    const response = page.waitForResponse((response) => response.url().endsWith("/search"));
+    const search = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/search"));
     await page.getByRole("button", { name: "检索测试", exact: true }).click();
-    await tab(page, "文档 · 1").click(); await response;
+    const request = await search;
+    await tab(page, "文档 · 1").click();
+    await request.response();
     await tab(page, "检索测试").click(); assert.equal(await page.locator(".kb-hit").count(), 0); scenarios++; await page.close();
   }
   // Retrieved HTML and scripts remain literal text.

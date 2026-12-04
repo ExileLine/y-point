@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Descriptions, Drawer, Empty, Form, Grid, InputNumber, List, Modal, Select, Popconfirm, Skeleton, Space, Table, Tabs, Tag, Timeline, Upload, message } from "antd";
+import { App as AntApp, Alert, Button, Descriptions, Drawer, Empty, Form, Grid, InputNumber, List, Modal, Select, Popconfirm, Skeleton, Space, Table, Tabs, Tag, Timeline, Upload } from "antd";
 import { ArrowLeft, FileText, FolderOpen, RefreshCw, Settings2, UploadCloud } from "lucide-react";
 import { ApiError, type User } from "../api";
+import { usePageLocation } from "../layout/page-location";
 import {
   cancelKnowledgeJob, deleteKnowledgeBase, deleteKnowledgeDocument, getKnowledgeBase, listKnowledgeDocuments, listKnowledgeJobs,
   rebuildKnowledgeIndex, retryKnowledgeJob, uploadKnowledgeDocument,
@@ -10,7 +11,7 @@ import {
 import KnowledgeEditor from "./KnowledgeEditor";
 import KnowledgeSearch from "./KnowledgeSearch";
 import KnowledgeShares from "./KnowledgeShares";
-import KnowledgeDocumentPreview from "./KnowledgeDocumentPreview";
+import KnowledgeDocumentPreview, { type DocumentIndexVersion } from "./KnowledgeDocumentPreview";
 
 const states: Record<KnowledgeJobState, { label: string; color: string }> = {
   uploaded: { label: "等待处理", color: "default" }, parsing: { label: "解析文档", color: "processing" },
@@ -38,11 +39,13 @@ const jobLabel = (state: string) => states[state as KnowledgeJobState]?.label ||
 export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, onChanged }: {
   id: number; user: User; onBack: () => void; onUnavailable: () => void; onChanged: () => void;
 }) {
+  const { message } = AntApp.useApp();
   const [base, setBase] = useState<KnowledgeBase | null>(null);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [jobs, setJobs] = useState<KnowledgeJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  usePageLocation({ title: base?.id === id && !error ? base.name : undefined });
   const [operationError, setOperationError] = useState("");
   const [rebuildNotice, setRebuildNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -50,6 +53,7 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
   const [editing, setEditing] = useState(false);
   const [uploading, setUploading] = useState<KnowledgeDocument | "new" | null>(null);
   const [previewDocument, setPreviewDocument] = useState<KnowledgeDocument | null>(null);
+  const [indexedVersions, setIndexedVersions] = useState<Record<number, DocumentIndexVersion | null>>({});
   const [uploadOptions, setUploadOptions] = useState<KnowledgeDocumentOptions>({});
   const [file, setFile] = useState<File | null>(null);
   const [jobDetail, setJobDetail] = useState<number | null>(null);
@@ -71,8 +75,9 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
       setBase(next); setDocuments(docs); setJobs(tasks); setError("");
     } catch (failure) {
       if (!mounted.current || seq !== generation.current) return;
-      if (failure instanceof ApiError && failure.status === 404) {
-        setBase(null); setDocuments([]); setJobs([]); setEditing(false); setUploading(null); setJobDetail(null); onUnavailable();
+      if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
+        setBase(null); setDocuments([]); setJobs([]); setEditing(false); setUploading(null); setJobDetail(null);
+        setPreviewDocument(null); setIndexedVersions({}); onUnavailable();
       } else setError(failure instanceof Error ? failure.message : "知识库加载失败");
     } finally {
       if (seq === generation.current) { refreshRunning.current = false; if (mounted.current) setLoading(false); }
@@ -135,6 +140,16 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
   const pending = latest && isActiveKnowledgeJob(latest);
   const openUpload = (item: KnowledgeDocument | "new") => { setUploadOptions(item === "new" ? {} : item.processing_options || {}); setFile(null); setUploadError(""); setUploading(item); };
 
+  const indexedVersion = (item: KnowledgeDocument) => {
+    if (base.active_index_id == null) return <Tag>尚未发布</Tag>;
+    const version = indexedVersions[item.id];
+    if (version?.index_id !== base.active_index_id || version.current_version !== item.current_version) {
+      return <Button type="link" size="small" aria-label={`查看已索引版本 ${item.filename}`} onClick={() => setPreviewDocument(item)}>查看版本</Button>;
+    }
+    if (version.indexed_version == null) return <Tag>未纳入索引</Tag>;
+    return <Tag color={version.indexed_version === item.current_version ? "success" : "warning"}>v{version.indexed_version}</Tag>;
+  };
+
   const documentActions = (item: KnowledgeDocument) => <Space size="small" wrap>
     <Button type="link" size="small" onClick={() => setPreviewDocument(item)}>加工结果</Button>
     {owned ? <>
@@ -168,9 +183,12 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
         {screens.md ? <Table rowKey="id" dataSource={documents} pagination={false} locale={{ emptyText: <Empty description={owned ? "还没有文档，上传第一份资料开始构建" : "此知识库暂时没有文档"} /> }} columns={[
           { title: "文件名", dataIndex: "filename", render: (name: string) => <span className="kb-document-name"><FileText size={17} /><span>{name}</span></span> },
           { title: "上传版本", dataIndex: "current_version", render: (version: number) => <Tag>v{version}</Tag> },
+          { title: "已索引版本", render: (_: unknown, item: KnowledgeDocument) => indexedVersion(item) },
           { title: "更新时间", dataIndex: "update_time", render: (value: string) => <span className="kb-muted">{value}</span> },
           { title: "操作", render: (_: unknown, item: KnowledgeDocument) => documentActions(item) },
-        ]} /> : <List dataSource={documents} locale={{ emptyText: <Empty description="暂无文档" /> }} renderItem={(item) => <List.Item className="kb-mobile-document"><div className="kb-document-name"><FileText size={17} /><strong>{item.filename}</strong></div><div className="kb-muted">v{item.current_version} · {item.update_time}</div>{documentActions(item)}</List.Item>} />}
+        ]} /> : <List dataSource={documents} locale={{ emptyText: <Empty description="暂无文档" /> }} renderItem={(item) => <List.Item className="kb-mobile-document"><div className="kb-document-name"><FileText size={17} /><strong>{item.filename}</strong></div>
+          <Space wrap><span className="kb-muted">上传版本</span><Tag>v{item.current_version}</Tag><span className="kb-muted">已索引版本</span>{indexedVersion(item)}</Space>
+          <div className="kb-muted">{item.update_time}</div>{documentActions(item)}</List.Item>} />}
         <Alert type="info" showIcon message="支持 TXT、Markdown、PDF、DOCX、XLSX、CSV、HTML、JSON、YAML、PPTX，单文件不超过 10 MiB" description="表格保留完整记录；PDF 支持文字层与本地 OCR；HTML 提取主文，JSON/YAML 保留配置路径，PPTX 区分正文、表格与备注。每次上传一个文件；相同文件及有效处理选项会去重，修改内容或提取方式请使用「更新版本」。" />
       </div> },
       ...(owned ? [{ key: "jobs", label: "索引任务", children: <div className="kb-stack">
@@ -189,7 +207,8 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
         finally { if (mounted.current) setBusy(false); }
       }}><Button danger disabled={busy}>删除知识库</Button></Popconfirm></div> }] : []),
     ]} /></div>
-    {previewDocument && <KnowledgeDocumentPreview key={`${id}:${base.active_index_id}:${previewDocument.id}`} baseId={id} document={previewDocument} onClose={() => setPreviewDocument(null)} />}
+    {previewDocument && <KnowledgeDocumentPreview key={`${id}:${base.active_index_id}:${previewDocument.id}`} baseId={id} document={previewDocument}
+      onClose={() => setPreviewDocument(null)} onVersion={version => setIndexedVersions(current => ({ ...current, [previewDocument.id]: version }))} />}
     {editing && <KnowledgeEditor item={base} user={user} onClose={() => setEditing(false)} onSaved={() => { setRebuildNotice(""); setEditing(false); onChanged(); void refresh(true); }} />}
     <Modal open={uploading !== null} title={uploading === "new" ? "上传文档" : `更新文档版本 · ${uploading?.filename || ""}`} okText="上传并建立索引" cancelText="取消" confirmLoading={busy} onOk={() => void upload()} okButtonProps={{ disabled: !file }} onCancel={busy ? undefined : () => setUploading(null)} closable={!busy} maskClosable={!busy} keyboard={!busy}>
       <div className="kb-stack">{uploadError && <Alert type="error" showIcon message={uploadError} />}

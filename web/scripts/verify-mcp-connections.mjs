@@ -7,7 +7,7 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 let checks = 0;
 try {
   for (const [layout, width] of [['desktop', 1280], ['mobile', 375]]) {
-    const context = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport: { width, height: 1000 }, colorScheme: layout === 'mobile' ? 'dark' : 'light', reducedMotion: 'reduce' });
     await context.addInitScript(() => sessionStorage.setItem('yp.access_token', 'fixture-token'));
     const page = await context.newPage();
     const connections = [], tools = [], saved = [], errors = [], unexpected = [];
@@ -73,6 +73,8 @@ try {
     assert.equal(await scriptDraft.getByRole('combobox', { name: 'Tool MCP 连接' }).count(), 0); checks++;
     await scriptDraft.getByRole('button', { name: 'Close', exact: true }).click();
     await page.getByRole('tab', { name: 'MCP 连接', exact: true }).click();
+    await page.waitForURL('**/mcp-connections');
+    await page.getByRole('heading', { name: 'MCP 连接', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: '新建脚本工具', exact: true }).count(), 0); checks++;
     const manager = page.getByRole('region', { name: 'MCP 连接管理', exact: true });
     await manager.getByText('尚未配置 MCP 连接', { exact: true }).waitFor(); checks++;
@@ -131,6 +133,11 @@ try {
     await page.screenshot({ path: screenshotPath(`y-point-mcp-stdio-${layout}.png`), animations: 'disabled' });
     await editor().getByRole('button', { name: 'Close', exact: true }).click();
     const local = manager.getByRole('article', { name: '本地资料服务', exact: true });
+    await page.reload();
+    await local.getByText('stdio', { exact: true }).waitFor();
+    assert.equal(await manager.getByRole('article').count(), 2); checks++;
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); checks++;
+    await page.screenshot({ path: screenshotPath(`mcp-connections-${layout}.png`), animations: 'disabled' });
     await local.getByRole('button', { name: '测试连接并发现工具', exact: true }).click();
     await local.getByRole('button', { name: '发布为工具', exact: true }).click();
     const toolEditor = page.getByRole('dialog', { name: '发布 MCP 工具', exact: true });

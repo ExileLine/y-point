@@ -11,7 +11,7 @@ type Report = {
 };
 const errorText = (e: unknown) => e instanceof Error ? e.message : "请求失败";
 
-function HistoryPanel({ agentId, latest }: { agentId: number; latest: number }) {
+export function HistoryPanel({ agentId, latest }: { agentId: number; latest: number }) {
   const root = `/agents/${agentId}/prompts`;
   const [base, setBase] = useState(Math.max(1, latest - 1));
   const [candidate, setCandidate] = useState(latest);

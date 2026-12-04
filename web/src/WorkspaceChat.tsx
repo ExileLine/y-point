@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Checkbox, Dropdown, Empty, Input, Modal, Select, Space, Spin, Tabs, Tag, Tooltip, message } from "antd";
-import { Archive, ArrowLeft, ChevronDown, ChevronRight, MessageSquareText, MoreHorizontal, Pencil, Plus, RotateCcw, SendHorizontal, Trash2 } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { App as AntApp, Alert, Button, Checkbox, Dropdown, Empty, Input, Modal, Select, Space, Spin, Tabs, Tag, Tooltip } from "antd";
+import { Archive, ArrowLeft, ChevronDown, ChevronRight, History, MessageSquareText, MoreHorizontal, Pencil, Plus, RotateCcw, SendHorizontal, Trash2 } from "lucide-react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { RunAgentInput } from "@ag-ui/core";
 import { ApiError, openWorkspaceRun, request, type AgUiStream } from "./api";
 import { createClientId } from "./browser-compat";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
+import ConversationInput from "./components/ConversationInput";
+import ModelSelector from "./components/ModelSelector";
+import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
 import { MessageContent } from "./components/MessageContent";
 import { pollVisible, terminalRunStates } from "./run-diagnostics";
 import Sessions from "./Sessions";
 import WorkspaceModelReply from "./components/WorkspaceModelReply";
+import { usePageLocation } from "./layout/page-location";
+import { positiveInteger, workspaceHistoryHref, workspaceRunHref } from "./runs/run-view";
 import "./styles/sessions.css";
 
 type Thread = { id: string; title: string; version: number; archived: boolean; model_id: number | null };
@@ -28,6 +33,7 @@ type Coordination = {
 };
 type Snapshot = Thread & {
   turns: Turn[]; coordination: Record<string, Coordination>;
+  workflows?: Record<number, { id: number; name: string; version: number; steps: number }>;
   active_turn: number | null; continuable_turns: number[];
   resumed_from: Record<number, number>; uncovered: Record<number, string[]>;
   cursor: string; before_turn: number | null; next_before: number | null; page_turns: number[];
@@ -46,8 +52,14 @@ const catalogRequests = [
 ];
 
 function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: boolean, deleted?: boolean) => void }) {
+  const { message } = AntApp.useApp();
+  const [params] = useSearchParams();
+  const requestedTurn = positiveInteger(params.get("turn"));
+  const linkedTurn = requestedTurn && requestedTurn < Number.MAX_SAFE_INTEGER ? requestedTurn : undefined;
+  const linkedRun = linkedTurn ? params.get("run") ?? undefined : undefined;
   const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [pageHistory, setPageHistory] = useState<number[]>([]);
+  usePageLocation({ title: snapshot?.title });
+  const [pageHistory, setPageHistory] = useState<number[]>(() => linkedTurn ? [linkedTurn + 1] : []);
   const beforeTurn = pageHistory.at(-1) ?? null;
   const visiblePage = snapshot?.before_turn === beforeTurn ? snapshot : undefined;
   const pageCursor = useRef<{ before: number | null; cursor: string }>();
@@ -60,7 +72,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [scope, setScope] = useState<number[]>([]);
   const [consultAll, setConsultAll] = useState(false);
   const [stopping, setStopping] = useState<number>();
-  const [sourceTarget, setSourceTarget] = useState<string>();
+  const [sourceTarget, setSourceTarget] = useState<string | undefined>(linkedRun);
   const [focusTurn, setFocusTurn] = useState<number>();
   const [content, setContent] = useState("");
   const [files, setFiles] = useState<ChatFile[]>([]);
@@ -75,14 +87,14 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [title, setTitle] = useState("");
   const [mutating, setMutating] = useState(false);
   const connection = useRef<AgUiStream>();
-  const [expanded, setExpanded] = useState<number[]>([]);
+  const [expanded, setExpanded] = useState<number[]>(() => linkedTurn ? [linkedTurn] : []);
   const scroll = useRef<HTMLDivElement>(null);
   const messages = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(!linkedTurn);
   useEffect(() => {
     if (!messages.current) return;
     const observer = new ResizeObserver(() => {
-      if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+      if (follow.current) scrollToConversationEnd(scroll.current);
     });
     observer.observe(messages.current);
     return () => observer.disconnect();
@@ -307,6 +319,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       <Link to="/chat" aria-label="返回主对话列表"><ArrowLeft size={18} /></Link>
       <strong>{snapshot?.title || "主对话"}</strong>
       {snapshot?.archived && <Tag>已归档</Tag>}
+      {snapshot && <Link className="sessions-history-link" aria-label="执行历史" title="执行历史" to={workspaceHistoryHref(id, snapshot.archived)}><History size={17} aria-hidden /></Link>}
       {snapshot && <Dropdown trigger={["click"]} menu={{ items: [
         { key: "rename", label: "重命名", icon: <Pencil size={15} />, onClick: () => { setTitle(snapshot.title); setEditing(true); } },
         { key: "archive", label: snapshot.archived ? "恢复" : "归档", icon: snapshot.archived ? <RotateCcw size={15} /> : <Archive size={15} />,
@@ -316,8 +329,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     </header>
     {loadError && <Alert showIcon type="error" message={loadError} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
     <div className="workspace-turns" ref={scroll} onScroll={event => {
-      const el = event.currentTarget;
-      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      follow.current = isNearConversationEnd(event.currentTarget);
     }}><div ref={messages}>
       {(beforeTurn !== null || visiblePage?.next_before != null) && <Space>
         {beforeTurn !== null && <Button onClick={() => { follow.current = false; setPageHistory(items => items.slice(0, -1)); }}>较新轮次</Button>}
@@ -332,6 +344,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       {groups.map(([number, turns], index) => {
         const first = turns[0];
         const coordination = snapshot?.coordination[number];
+        const workflow = snapshot?.workflows?.[number];
         const summary = coordination?.summary;
         const catalog = coordination?.catalog;
         const followup = coordination?.followup;
@@ -344,12 +357,20 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         const pendingApprovals = turns.filter(turn => turn.state === "waiting_for_approval").length;
         const allWaiting = busy && turns.every(turn => terminalRunStates.has(turn.state)
           || turn.state === "waiting_for_approval" || turn.waiting_for_predecessor) && pendingApprovals > 0;
+        const orderedTurns = turns.some(turn => turn.step != null)
+          ? [...turns].sort((a, b) => (a.step ?? Infinity) - (b.step ?? Infinity)) : turns;
+        const completedSteps = workflow ? turns.filter(turn => turn.state === "completed").length : 0;
+        const workflowOutcome = workflow && (completedSteps === workflow.steps ? "已完成" : completedSteps ? "部分完成" : "未完成");
+        const roundStatus = allWaiting ? "等待你处理" : busy ? (turns.every(turn => terminalRunStates.has(turn.state)) ? "正在整理本轮结果" : "处理中")
+          : workflowOutcome || (coordination?.state === "cancelled" ? "本轮已停止" : summary?.missing.length && summary.sources.length ? "部分完成"
+            : turns.some(turn => turn.state === "completed") ? "已完成" : "未完成");
         const latest = number === latestTurn;
         const open = latest || expanded.includes(number);
         const panelId = `workspace-turn-${id}-${number}`;
         return <article key={number} id={`workspace-round-${id}-${number}`} aria-label={`第 ${index + 1} 轮`}>
           {turnMode && <div className="workspace-request">
-            <small>{modeLabels[turnMode]}{first?.step != null && " · 依次执行"}
+            <small>{workflow ? <Link to={"/workflows/" + workflow.id}>{workflow.name} · v{workflow.version}</Link> : modeLabels[turnMode]}
+              {first?.step != null && " · 依次执行"}
               {resumed !== undefined && ` · 接续第 ${groups.findIndex(([turn]) => turn === resumed) + 1 || resumed} 轮`}</small><p>{turnMessage}</p>
           </div>}
           {!latest && <button type="button" aria-expanded={open} aria-controls={panelId} className="workspace-turn-toggle"
@@ -357,13 +378,12 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             <span className="workspace-turn-toggle-label">{open ? <ChevronDown size={18} /> : <ChevronRight size={18} />}{open ? "收起本轮" : "展开本轮"}</span>
             <span className="workspace-turn-summary">{catalog ? `Agent 目录 · ${catalog.length} 个`
               : turnMode ? [...new Set(turns.map(turn => turn.name))].join("、") : first?.title}</span>
+            {!open && !catalog && <span className="workspace-turn-state">{roundStatus}</span>}
           </button>}
           <div id={panelId} hidden={!open}>
             {open && <>
-              {!catalog && (busy || coordination || turns.length > 1 || canContinue) && <div className="workspace-round-controls">
-                <span role="status">{allWaiting ? "等待你处理" : busy ? (turns.every(turn => terminalRunStates.has(turn.state)) ? "正在整理本轮结果" : "处理中")
-                  : coordination?.state === "cancelled" ? "本轮已停止" : summary?.missing.length && summary.sources.length ? "部分完成"
-                    : turns.some(turn => turn.state === "completed") ? "已完成" : "未完成"}
+              {!catalog && (busy || coordination || workflow || turns.length > 1 || canContinue) && <div className="workspace-round-controls">
+                <span role="status">{roundStatus}{workflow && ` · ${completedSteps} / ${workflow.steps} 步`}
                   {pendingApprovals > 0 && ` · ${pendingApprovals} 项待审批`}
                 </span>
                 {busy && <Button size="small" danger disabled={stopping !== undefined} loading={stopping === number} onClick={() => void stopTurn(number)}>停止本轮</Button>}
@@ -383,7 +403,8 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
                 <p>{followup.question}</p>
                 {followup.reason && <p>{followup.reason}</p>}
               </div>}
-              {turns.map(turn => <div key={turn.run_id} id={`workspace-run-${turn.run_id}`} className="workspace-run">
+              {orderedTurns.map(turn => <div key={turn.run_id} id={`workspace-run-${turn.run_id}`} className="workspace-run">
+                <Link className="session-trace-link" to={workspaceRunHref(turn.run_id, id, turn.turn)}>查看执行追踪</Link>
                 {turn.agent_id !== null && turn.session_id ? <>
                   <h3>{turn.step != null && !turn.title.startsWith("补证：") && !turn.title.startsWith("复核：") && `${turn.step}. `}
                     {turn.name}{turn.mode && <small> · {turn.title}</small>}</h3>
@@ -429,22 +450,15 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
           {scope.length >= 2 && <Checkbox checked={consultAll} disabled={composerDisabled} onChange={event => setConsultAll(event.target.checked)}>同题征询</Checkbox>}
         </>}
         {mode !== "manual" && <Tooltip title="用于语义分派、普通对话和协作汇总">
-          <Select aria-label={mode === "auto" ? "普通对话模型" : "协作模型"} showSearch optionFilterProp="label" popupMatchSelectWidth={false}
+          <ModelSelector aria-label={mode === "auto" ? "普通对话模型" : "协作模型"} popupMatchSelectWidth={false} missingLabel="暂不可用"
             placeholder={mode === "auto" ? "普通对话模型" : "协作模型"} loading={mutating} disabled={!snapshot || composerDisabled || Boolean(running) || !models.length}
             value={snapshot?.model_id ?? models[0]?.id} onChange={value => void changeThread({ model_id: value })}
-            options={[
-              ...(snapshot?.model_id && !models.some(model => model.id === snapshot.model_id) ? [
-                { value: snapshot.model_id, label: `模型 #${snapshot.model_id}（暂不可用）`, disabled: true },
-              ] : []),
-              ...models.map(model => ({ value: model.id,
-                label: `${model.display_name} · ${model.provider_name}${model.verified_capabilities.includes("tools") ? "" : " · 仅文本"}` })),
-            ]} />
+            options={models.map(model => ({ value: model.id,
+              label: `${model.display_name} · ${model.provider_name}${model.verified_capabilities.includes("tools") ? "" : " · 仅文本"}` }))} />
         </Tooltip>}
         <ChatAttachments items={files} onChange={setFiles} disabled={composerDisabled} /></div>
-      <Input.TextArea aria-label="任务内容" value={content} onChange={e => setContent(e.target.value)} maxLength={32768} autoSize={{ minRows: 2, maxRows: 5 }}
-        disabled={composerDisabled} placeholder="描述任务、提供数据，或直接提问" onPressEnter={event => {
-          if (!event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (ready) void send(); }
-        }} />
+      <ConversationInput aria-label="任务内容" value={content} onChange={e => setContent(e.target.value)} autoSize={{ minRows: 2, maxRows: 5 }}
+        disabled={composerDisabled} placeholder="描述任务、提供数据，或直接提问" canSubmit={Boolean(ready)} onSubmit={() => void send()} />
       <div className="sessions-composer-footer"><span>{running ? "当前任务进行中" : sending && mode !== "manual" ? "正在按任务匹配成员…" : mode === "manual" ? "由指定成员处理" : "按任务内容匹配成员"}</span><Space>
         {retry && <Button onClick={() => setRetry(undefined)} disabled={sending}>编辑任务</Button>}
         <Button type="primary" loading={sending} disabled={mutating || (!ready && !retry)} icon={<SendHorizontal size={16} />} onClick={() => void send()}>{retry ? "重试提交" : "发送"}</Button>

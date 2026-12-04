@@ -1,3 +1,4 @@
+import { openStudioSection } from "./studio-navigation.mjs";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
@@ -47,7 +48,8 @@ try {
     });
     await page.goto(`${base}/agents`);
     await page.getByRole("button", { name: "编辑", exact: true }).click();
-    const editor = page.getByRole("dialog", { name: "编辑 Agent", exact: true });
+    const editor = page.locator(".agent-studio");
+    await openStudioSection(page, "MCP Servers");
     await editor.getByText("1 个已选工具", { exact: true }).waitFor();
     assert.match(await editor.locator(".resource-surface").innerText(), /v1/);
     await editor.getByRole("button", { name: "选择全部可用工具", exact: true }).click();
@@ -59,20 +61,20 @@ try {
     }
     await editor.getByText("10 个已选工具", { exact: true }).waitFor();
     await editor.getByRole("button", { name: /^保\s*存$/ }).click();
-    await editor.waitFor({ state: "hidden" });
+    await editor.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
     assert.equal(updates[0].mcp_connections[0].tools.length, 10);
     assert.equal(updates[0].mcp_connections[0].tools[0].tool_version, 1, "批量选择不应静默升级旧绑定");
     assert.equal(updates[0].mcp_connections[0].tools.some(tool => tool.tool_id === 17), false);
     // 目录失败保留选择，移除失效连接仍能保存修复。
     failCatalog = true;
-    await page.getByRole("button", { name: "编辑", exact: true }).click();
+    await editor.getByRole("button", { name: "刷新连接状态" }).click();
     await editor.getByText(/连接目录加载失败/).waitFor();
     await editor.getByText("10 个已选工具", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: `/tmp/yp-mcp-sharing-picker-${width}.png`, animations: "disabled" });
     await editor.getByRole("button", { name: "移除此连接", exact: true }).click();
     await editor.getByRole("button", { name: /^保\s*存$/ }).click();
-    await editor.waitFor({ state: "hidden" });
+    await editor.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
     assert.deepEqual(updates[1].mcp_connections, []);
     failCatalog = false;
     await page.goto(`${base}/tools`);

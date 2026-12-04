@@ -14,7 +14,7 @@ try {
     await page.addInitScript(() => { sessionStorage.setItem('yp.access_token', 'fixture'); sessionStorage.setItem('yp.refresh_token', 'fixture-refresh'); });
     const errors = [], unexpected = [], requests = [];
     page.on('pageerror', error => errors.push(error.message));
-    let denied = false, previewIndex = 2;
+    let denied = false, previewIndex = 2, indexedVersion = 1;
     let knowledge = { id: 1, owner_id: 1, name: '采购资料', revision: 3, active_index_id: 2, search_mode: 'keyword', embedding_model_id: null,
       processing_mode: 'enhanced', processing_model_id: 1, processing_token_budget: 100000, processing_cost_budget: null,
       description: null, chunk_size: 800, chunk_overlap: 100, embedding_token_budget: 200000, embedding_cost_budget: null, create_time: now, update_time: now };
@@ -35,7 +35,7 @@ try {
       if (path.endsWith('/documents/1/processing-preview')) {
         if (denied) return send(null, 404);
         const after = Number(url.searchParams.get('after') || -1);
-        return send({ index_id: previewIndex, current_version: 2, indexed_version: 1, processing_options: { header_rows: 2, sheet_names: ['报价'] },
+        return send({ index_id: previewIndex, current_version: 2, indexed_version: indexedVersion, processing_options: { header_rows: 2, sheet_names: ['报价'] },
           items: after < 0 ? [evidence] : [{ ...evidence, citation: 'kb:1:i:2:c:17', chunk_id: 17, content: '供应商[A]="乙公司"；单价（元）[B]="3900"' }], has_more: after < 0, next_after: after < 0 ? 0 : 1 });
       }
       if (path === '/api/v1/knowledge-bases/1/documents' && method === 'POST') return send({ revision: ++knowledge.revision, job_id: 2, deduplicated: false, document: documents[0] }, 202);
@@ -52,8 +52,19 @@ try {
       return route.abort();
     });
     await page.goto(`${baseURL}/knowledge-bases/1`);
-    await page.getByRole('button', { name: '加工结果', exact: true }).click();
+    const versions = width >= 768 ? page.getByRole('row', { name: /报价.xlsx/ }) : page.locator('.kb-mobile-document', { hasText: '报价.xlsx' });
+    const lookup = versions.getByRole('button', { name: '查看已索引版本 报价.xlsx' });
+    await lookup.waitFor();
+    check(requests.every(row => !row.path.endsWith('/processing-preview')), `${width} 文档目录首屏不请求逐行预览`);
+    await lookup.click();
     const preview = page.getByRole('dialog', { name: '加工结果 · 报价.xlsx' });
+    await preview.getByText('当前展示旧版本，新版本尚未完整发布').waitFor();
+    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.waitFor({ state: 'hidden' });
+    check(await versions.getByText('v2', { exact: true }).isVisible() && await versions.getByText('v1', { exact: true }).isVisible(), `${width} 并列展示上传版与索引版`);
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width} 版本列无页面横向溢出`);
+    await page.screenshot({ path: screenshotPath(`y-point-knowledge-versions-${width}.png`), animations: 'disabled' });
+    await versions.getByRole('button', { name: '加工结果', exact: true }).click();
     await preview.getByText('当前展示旧版本，新版本尚未完整发布').waitFor();
     check((await preview.innerText()).includes('A3:C3'), `${width} 显示单元格来源`);
     check((await preview.innerText()).includes('隐藏行列'), `${width} 说明隐藏区域排除`);
@@ -69,11 +80,25 @@ try {
     await preview.getByRole('button', { name: '加载更多证据' }).click();
     await preview.getByText('索引 #3 · 已索引文档 v1 · 当前上传 v2', { exact: true }).waitFor();
     check(await preview.locator('.kb-quoted-content').count() === 1 && (await preview.locator('.kb-quoted-content').innerText()).includes('甲公司'), `${width} 切代后丢弃旧游标并从首页预览`);
+    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.waitFor({ state: 'hidden' });
+    previewIndex = 4;
+    knowledge = { ...knowledge, active_index_id: previewIndex };
+    indexedVersion = 2;
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.locator('.kb-summary').getByText('#4', { exact: true }).waitFor();
+    await lookup.waitFor();
+    check(await versions.getByText('v1', { exact: true }).count() === 0, `${width} 新索引发布后移除旧版本标签`);
+    await lookup.click();
+    await preview.getByText('索引 #4 · 已索引文档 v2 · 当前上传 v2', { exact: true }).waitFor();
     denied = true;
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await preview.getByRole('alert').filter({ hasText: '知识文档不存在' }).waitFor();
     check(await preview.locator('.kb-quoted-content').count() === 0, `${width} 权限失效清除证据`);
     await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.waitFor({ state: 'hidden' });
+    await lookup.waitFor();
+    check(await versions.getByText('v2', { exact: true }).count() === 1, `${width} 权限失效清除已索引版本缓存`);
     await page.getByRole('button', { name: '设置', exact: true }).click();
     const settings = page.getByRole('dialog', { name: '知识库设置' });
     await settings.locator('.ant-form-item').filter({ hasText: '文档处理方式' }).locator('.ant-select-selector').click();

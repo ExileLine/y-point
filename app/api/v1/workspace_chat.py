@@ -404,6 +404,14 @@ async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id
             data["resumed_from"][dispatch.turn] = routing["resumed_from"]
         if routing.get("missing") and dispatch.turn in visible_turns:
             data["uncovered"][dispatch.turn] = routing["missing"]
+        if routing.get("workflow") and not routing.get("resumed_from") and dispatch.turn in visible_turns:
+            release = routing["workflow"]
+            data.setdefault("workflows", {})[dispatch.turn] = {
+                "id": routing["workflow_id"],
+                "name": release["name"],
+                "version": release["version"],
+                "steps": len(release["steps"]),
+            }
         if dispatch.coordination is None:
             continue
         if dispatch.coordination == WorkspaceCoordination.PENDING:

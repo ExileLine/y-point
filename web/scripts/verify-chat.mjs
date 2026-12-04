@@ -80,15 +80,9 @@ try {
     assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'def greet(name):\n    return f"Hello {name}"\n'); assertions++;
     await body.getByRole('button',{name:'复制消息',exact:true}).click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),content); assertions++;
     const actions=body.getByRole('group',{name:'消息操作',exact:true});
-    assert.deepEqual(await actions.getByRole('button').evaluateAll(buttons=>buttons.map(button=>button.getAttribute('aria-label'))),['复制消息','重新生成','喜欢','不喜欢','分享']); assertions++;
-    assert.equal((await actions.innerText()).trim(),''); assertions++;
-    for (const label of ['重新生成','喜欢','不喜欢','分享']) {
-      const button=actions.getByRole('button',{name:label,exact:true});
-      await button.hover();await page.getByRole('tooltip',{name:label,exact:true}).waitFor(); assertions++;
-      await button.click();await page.locator('.ant-message-notice').filter({hasText:`${label}功能待接入`}).first().waitFor(); assertions++;
-    }
-    await actions.getByRole('button',{name:'喜欢',exact:true}).focus();
-    await page.getByRole('tooltip',{name:'喜欢',exact:true}).waitFor(); assertions++;
+    assert.deepEqual(await actions.getByRole('button').evaluateAll(buttons=>buttons.map(button=>button.getAttribute('aria-label'))),['复制消息']); assertions++;
+    await actions.getByRole('button',{name:'复制消息',exact:true}).focus();
+    assert.equal(await actions.getByRole('button',{name:'复制消息',exact:true}).evaluate(button=>button===document.activeElement),true); assertions++;
     const positions=await page.evaluate(()=>{
       const u=document.querySelector('.session-message-user'),a=document.querySelector('.session-message-assistant');
       const content=document.querySelector('.sessions-history-content').getBoundingClientRect();
@@ -113,7 +107,7 @@ try {
     const historyLeft=await page.locator('.sessions-history-content').evaluate(el=>el.getBoundingClientRect().left);
     assert.ok(Math.abs(streamLeft-historyLeft)<2,'生成中的回复与历史回复保持靠左对齐'); assertions++;
     const previewActions=page.locator('[data-stream-run="run-chat"]').getByRole('group',{name:'消息操作',exact:true});
-    assert.deepEqual(await previewActions.getByRole('button').evaluateAll(buttons=>buttons.map(button=>button.getAttribute('aria-label'))),['复制当前回复','重新生成','喜欢','不喜欢','分享']); assertions++;
+    assert.deepEqual(await previewActions.getByRole('button').evaluateAll(buttons=>buttons.map(button=>button.getAttribute('aria-label'))),['复制当前回复']); assertions++;
     assert.equal((await previewActions.innerText()).trim(),''); assertions++;
     await history.evaluate(el=>el.scrollTop=300);
     await page.getByRole('button',{name:'回到最新消息',exact:true}).waitFor();

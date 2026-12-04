@@ -45,6 +45,7 @@ export type Agent = {
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
   knowledge_base_ids: number[];
+  create_time?: string;
   update_time: string;
 };
 
@@ -562,10 +563,13 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string; agent_id: number; state: string; failure_code: string | null; create_time: string; update_time: string;
+export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
-  prompt_version?: number | null;
+  prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
+  tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;
+  max_estimated_cost?: string | null;
 };
+export type RunMessage = Pick<SessionMessage, "role" | "content" | "create_time" | "attachments" | "artifacts">;
 export type WorkerStatus = {
   worker_available: boolean;
   active_workers: number;
@@ -612,7 +616,8 @@ export const revokeSessionApprovalPolicy = (agentId: number, sessionId: string, 
 export const deleteAgentSession = (agentId: number, sessionId: string): Promise<void> => request(sessionPath(agentId, sessionId), { method: "DELETE" });
 export const getSessionMetrics = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionMetrics> =>
   request(`${sessionPath(agentId, sessionId)}/metrics`, { signal });
-export const listSessionRuns = (agentId: number, sessionId: string): Promise<SessionRunPage> => request(`${sessionPath(agentId, sessionId)}/runs?page=1&page_size=20`);
+export const listSessionRuns = (agentId: number, sessionId: string, page = 1, signal?: AbortSignal): Promise<SessionRunPage> =>
+  request(`${sessionPath(agentId, sessionId)}/runs?page=${page}&page_size=20`, { signal });
 export type AgUiThread = {
   inheritedMessageCount?: number;
   threadId: string; version: number; messages: Message[]; approvalPolicy?: SessionApprovalPolicy;
@@ -643,6 +648,7 @@ async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiS
 }
 
 export const getRunCalls = (runId: string, signal?: AbortSignal): Promise<RunCall[]> => request(`/runs/${encodeURIComponent(runId)}/calls`, { signal });
+export const getRunMessages = (runId: string, signal?: AbortSignal): Promise<RunMessage[]> => request(`/runs/${encodeURIComponent(runId)}/messages`, { signal });
 export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
 export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
 export const getRunApproval = (runId: string, signal?: AbortSignal): Promise<RunApproval> => request(`/runs/${encodeURIComponent(runId)}/approval`, { signal });

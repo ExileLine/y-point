@@ -670,12 +670,29 @@ async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str,
     )
 
 
-async def append_model_attempt(db: AsyncSession, run_id: str, lease_token: str, event_type: RunEventType, attempt_sequence: int | None = None) -> int:
+async def append_model_attempt(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    event_type: RunEventType,
+    attempt_sequence: int | None = None,
+    *,
+    trace: dict[str, int | str | None] | None = None,
+) -> int:
     """记录模型尝试进度，响应和结束引用同一尝试的起始序号。"""
     details = {
         "attempt_sequence": attempt_sequence,
     }
-    event = await _append_running_event(db, run_id, lease_token, event_type, details=details)
+    if trace is not None:
+        details["trace"] = trace
+    event = await _append_running_event(
+        db,
+        run_id,
+        lease_token,
+        event_type,
+        details=details,
+        allow_cancel_requested=event_type == RunEventType.MODEL_ATTEMPT_FINISHED,
+    )
     return event.sequence
 
 
@@ -690,12 +707,14 @@ async def _append_running_event(
     tool_name: str | None = None,
     failure_code: str | None = None,
     details: dict | None = None,
+    allow_cancel_requested: bool = False,
 ) -> AgentRunEvent:
     """原子推进有效运行的事件序号并在同一事务写入公开事件。"""
     now = shanghai_now(naive=True)
+    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
     statement = (
         update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
+        .where(AgentRun.id == run_id, AgentRun.state.in_(states), AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
         .values(version=AgentRun.version + 1, event_seq=AgentRun.event_seq + 1)
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))

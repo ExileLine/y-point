@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Alert, Button, Spin } from "antd";
 import { Bot, Square } from "lucide-react";
 import { emptyProcess, observeProcess, processAnswer, reduceProcess } from "../ag-ui";
-import { cancelRun, getRun, request, type SessionMessage, type SessionRun } from "../api";
+import { cancelRun, getRun, getRunMessages, request, type RunMessage, type SessionRun } from "../api";
 import { mergeRunSnapshot, pollVisible, terminalRunStates } from "../run-diagnostics";
 import MessageActions from "./MessageActions";
 import { MessageContent } from "./MessageContent";
@@ -12,8 +12,6 @@ import RunApproval from "./RunApproval";
 import RunDiagnosticStatus from "./RunDiagnosticStatus";
 import RunMetrics from "./RunMetrics";
 import StreamingMessage from "./StreamingMessage";
-
-type RunMessage = Pick<SessionMessage, "role" | "content" | "attachments" | "artifacts">;
 
 export default function WorkspaceModelReply({ runId, path, modelName, state, onState }: {
   runId: string; path: string; modelName: string; state: string;
@@ -67,13 +65,13 @@ export default function WorkspaceModelReply({ runId, path, modelName, state, onS
 
   useEffect(() => {
     const controller = new AbortController();
-    request<RunMessage[]>(runPath + "/messages", { signal: controller.signal }).then(items => {
+    getRunMessages(runId, controller.signal).then(items => {
       if (!controller.signal.aborted) { setMessages(items); setMessagesError(""); }
     }).catch(failure => {
       if (!controller.signal.aborted) setMessagesError(failure instanceof Error ? failure.message : "本轮消息加载失败");
     });
     return () => controller.abort();
-  }, [runPath, live, revision]);
+  }, [runId, live, revision]);
 
   async function stop() {
     setCancelling(true);
@@ -105,7 +103,7 @@ export default function WorkspaceModelReply({ runId, path, modelName, state, onS
         } />}
         {text && <>
           <div className="session-message-content">{live ? <StreamingMessage runId={runId} text={text} /> : <MessageContent text={text} runId={runId} />}</div>
-          <MessageActions text={text} assistant />
+          <MessageActions text={text} />
         </>}
         <MessageFiles files={reply?.artifacts ?? []} generated />
         {current === "waiting_for_approval" && <RunApproval runId={runId} onRefreshRun={() => refresh(value => value + 1)}

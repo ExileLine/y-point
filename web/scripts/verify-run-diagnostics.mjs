@@ -136,6 +136,8 @@ try {
     workerResponse = 403;
     await page.getByRole("button", { name: "重试", exact: true }).click();
     await page.getByText("需要管理员权限才能查看运行监控").waitFor();
+    assert.equal(await page.locator(".run-monitor .ant-skeleton").count(), 0, "撤权后结束加载");
+    assert.equal(await page.getByRole("button", { name: "导出 JSON" }).isDisabled(), true);
     assert.equal(await page.getByText("窗口内暂无样本", { exact: false }).count(), 0);
     const beforeForbidden = workerReads;
     role = "user";

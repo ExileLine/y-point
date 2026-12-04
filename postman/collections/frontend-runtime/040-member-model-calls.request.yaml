@@ -1,0 +1,14 @@
+$kind: http-request
+name: Other account denied Run access
+order: 4000
+method: GET
+url: '{{baseUrl}}/runs/{{runId}}/model-calls'
+auth:
+  type: bearer
+  credentials:
+    token: '{{memberToken}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("A different account gets no Run metadata", () => pm.response.to.have.status(404));

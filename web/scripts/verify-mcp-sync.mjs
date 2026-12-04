@@ -1,3 +1,4 @@
+import { openStudioSection } from "./studio-navigation.mjs";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
@@ -10,7 +11,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     let connection = { id: 1, name: "工单服务", transport: "streamable_http", url: "https://mcp.example/mcp", version: 1, enabled: true, args: [],
       has_credentials: true, has_auth_key: true, auth_type: "api_key", api_key_header: "x-key", header_names: ["x-tenant"], sensitive_header_names: ["x-secret"], share_credentials: false, approval_mode: "writes" };
-    const agent = { id: 11, name: "工单助手", default_model_id: 1, enabled: true, version: 1, system_prompt: "处理工单", temperature: "1.00",
+    let agent = { id: 11, name: "工单助手", default_model_id: 1, enabled: true, version: 1, system_prompt: "处理工单", temperature: "1.00",
       max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120, thinking_mode: "auto", knowledge_mode: "auto", tool_ids: [1] };
     const schema = { type: "object", properties: { title: { type: "string" } }, required: ["title"] };
     const items = [
@@ -38,10 +39,17 @@ try {
         return send({ request_id: requests[0].request_id, items: [{ tool_id: 1, remote_name: "search", version: 2, status: "published" },
           { tool_id: 2, remote_name: "create_ticket", status: "failed", message: "请修复配置后重新预览" }, { tool_id: 3, remote_name: "removed", status: "disabled" }] });
       }
-      if (path === "/api/v1/agents/11/tool-upgrades" && method === "GET") return send({ agent_id: 11, agent_version: 1, preview_hash: "b".repeat(64), items: [
-        { tool_id: 1, display_name: "工单查询", current_version: 1, target_version: 2, changed: true, changes: ["input_schema"], previous_schema: {}, schema, callability: { status: "approval_required", message: "审批后可调用" } },
+      if (path === "/api/v1/agents/11/tool-upgrades" && method === "GET") return send({ agent_id: 11, agent_version: agent.version, preview_hash: "b".repeat(64), items: [
+        { tool_id: 1, display_name: "工单查询", current_version: agent.version, target_version: 2, changed: agent.version === 1, changes: ["input_schema"], previous_schema: {}, schema, callability: { status: "approval_required", message: "审批后可调用" } },
         { tool_id: 3, display_name: "失效工具", current_version: 1, target_version: 2, changed: true, changes: ["access"], previous_schema: null, schema: null, callability: { status: "blocked", message: "工具授权已撤销" } }] });
-      if (path === "/api/v1/agents/11/tool-upgrades" && method === "POST") { const body = req.postDataJSON(); assert.deepEqual(body.selections, [{ tool_id: 1, expected_version: 1, target_version: 2 }]); return send({ request_id: body.request_id, items: [{ tool_id: 1, version: 2, status: "upgraded" }] }); }
+      if (path === "/api/v1/agents/11/tool-upgrades" && method === "POST") { const body = req.postDataJSON(); assert.deepEqual(body.selections, [{ tool_id: 1, expected_version: 1, target_version: 2 }]); agent = { ...agent, version: 2 }; return send({ request_id: body.request_id, agent_version: 2, items: [{ tool_id: 1, version: 2, status: "upgraded" }] }); }
+      if (path === "/api/v1/agents/runtime-limits") return send({
+        default_model_timeout_seconds: null, default_tool_timeout_seconds: 120, max_model_timeout_seconds: 3600,
+        max_tool_timeout_seconds: 3600, max_output_tokens: 100000, recursion_limit: 100,
+        mcp_call_timeout_seconds: 120, knowledge_search_timeout_seconds: 120, script_execution_timeout_seconds: 120,
+      });
+      if (path === "/api/v1/skills" || path === "/api/v1/mcp-connections/catalog") return send([]);
+      if (path === "/api/v1/knowledge-bases") return send({ items: [], total: 0, page: 1, page_size: 100 });
       if (path === "/api/v1/agents") return send({ items: [agent], total: 1, page: 1, page_size: 12 });
       if (path === "/api/v1/agents/11") return send(agent);
       if (path === "/api/v1/agents/11/shares" || path === "/api/v1/agents/shared") return send([]);
@@ -95,6 +103,10 @@ try {
     assert.equal(await detail.getByRole("checkbox", { name: /失效工具/ }).isDisabled(), true);
     await detail.getByRole("button", { name: "确认升级所选工具", exact: true }).click();
     await detail.getByText("Tool #1 · 已完成", { exact: true }).waitFor();
+    await detail.getByRole("button", { name: "编辑", exact: true }).click();
+    await openStudioSection(page, "Tools");
+    await page.getByRole("button", { name: "检查已绑定工具版本" }).click();
+    await page.getByText(/已绑定 v2 · 审批后可调用/).waitFor();
     assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
     await context.close(); console.log(`${width}px: API Key、Headers、差异确认、部分失败稳定重试、移除停用和 Agent 显式升级通过`);
   }

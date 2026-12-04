@@ -1,9 +1,9 @@
 import { modelAccessFailures } from "./model-failures";
 import type { RunAgentInput } from "@ag-ui/core";
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Alert, Button, Dropdown, Empty, Grid, Input, Modal, Pagination, Select, Skeleton, Spin, Tabs, Tag, Tooltip, Typography, message } from "antd";
-import { Archive, ArrowDown, ArrowLeft, Bot, MessageSquareText, MoreHorizontal, Pencil, Plus, RefreshCw, RotateCcw, Search, SendHorizontal, Square, Trash2 } from "lucide-react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { App as AntApp, Alert, Button, Drawer, Dropdown, Empty, Grid, Input, Modal, Pagination, Skeleton, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Activity, Archive, ArrowDown, ArrowLeft, Bot, History, MessageSquareText, MoreHorizontal, PanelsTopLeft, Pencil, Plus, RefreshCw, RotateCcw, Search, SendHorizontal, Square, Trash2 } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   checkSessionAttachments, ApiError, cancelRun, createAgentSession, createSessionBranch, deleteAgentSession, getAgent, getAgentSession, getRun, getSharedAgent,
   listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, updateAgentSession,
@@ -18,6 +18,12 @@ import RunActivity, { HistoricalRunActivity } from "./components/RunActivity";
 import { emptyProcess, observeProcess, processAnswer, reduceProcess, type ProcessState } from "./ag-ui";
 import StreamingMessage from "./components/StreamingMessage";
 import RunToolResults from "./components/RunToolResults";
+import RunInspector from "./components/RunInspector";
+import ConversationInput from "./components/ConversationInput";
+import ModelSelector from "./components/ModelSelector";
+import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
+import { useDirectoryParams } from "./hooks/useDirectoryParams";
+import { useMediaMatch } from "./hooks/useMediaMatch";
 import RunMetrics from "./components/RunMetrics";
 import RunDiagnosticStatus from "./components/RunDiagnosticStatus";
 import { mergeRunSnapshot, pollVisible, terminalRunStates as terminalStates } from "./run-diagnostics";
@@ -26,13 +32,21 @@ import SessionApprovalOptions from "./components/SessionApprovalOptions";
 import SessionMetrics from "./components/SessionMetrics";
 import RunKnowledgeEvidence from "./knowledge/RunKnowledgeEvidence";
 import { createClientId } from "./browser-compat";
+import { agentDirectoryHref, playgroundEntryHref, sessionDirectoryParams, usePageLocation } from "./layout/page-location";
+import { useSessionViews } from "./layout/session-view-state";
+import { runHref, sessionHistoryHref } from "./runs/run-view";
 import "./styles/sessions.css";
 import "./styles/chat-activity.css";
+import "./styles/playground.css";
 
 const stateLabels: Record<string, string> = {
   queued: "等待回复", running: "运行中", waiting_for_approval: "等待审批", cancel_requested: "取消中",
   completed: "已完成", failed: "运行失败", cancelled: "已取消", timed_out: "已超时",
 };
+
+function isSessionAccessError(failure: unknown) {
+  return failure instanceof ApiError && [401, 403, 404].includes(failure.status);
+}
 const failureLabels: Record<string, string> = {
   approval_rejected: "你已拒绝本次工具调用，本轮运行已取消",
   mcp_session_lost: "MCP 会话已丢失或过期，浏览器等业务状态无法恢复。请核实此前操作结果，再发起新任务。",
@@ -77,33 +91,38 @@ function PartialRunNotice({ state, failureCode }: { state?: string | null; failu
     description={<><span>以下为中断前生成的内容，尚未完成。</span>{failureCode && <details className="partial-failure-details"><summary>查看失败原因</summary><p>{failureLabels[failureCode] || "本轮未完成，请检查后重新发送。"}</p></details>}</>} />;
 }
 
-const MessageHistory = memo(function MessageHistory({ items, pendingRunId, streamCache, ownedAgent, onBranch }: {
+const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspectedRunId, streamCache, ownedAgent, onBranch, traceOrigin }: {
   onBranch?: (runId: string) => void;
   ownedAgent?: number;
+  inspectedRunId?: string;
+  traceOrigin?: { sessionOrigin: unknown; sessionSearch: string };
   items: SessionMessage[]; pendingRunId: string | null; streamCache: React.MutableRefObject<{ runId: string; text: string } | null>;
 }) {
   const answered = new Set(items.filter(item => item.role === "assistant").map(item => item.run_id));
   return <div className="sessions-messages">
-    {items.map((item) => <Fragment key={item.id}><div className={`session-message session-message-${item.role}`} data-message-id={item.id}>
+    {items.map((item) => <Fragment key={item.id}><div className={`session-message session-message-${item.role}`} data-message-id={item.id}
+      data-trace-run={item.role === "assistant" && !item.inherited ? item.run_id : undefined}>
       <div className="session-message-avatar">{item.role === "assistant" ? <Bot size={18} /> : "我"}</div>
       <div className="session-message-main">
         <div className="session-message-meta"><strong>{item.role === "assistant" ? "Agent" : "我"}</strong>{item.role === "assistant" && item.model_id && <Tooltip title={[item.provider_name, item.model_name || `模型 #${item.model_id}`].filter(Boolean).join(" · ")}><span className="session-message-model">{item.model_name || `模型 #${item.model_id}`}</span></Tooltip>}{item.inherited ? <small>继承自分支起点</small> : <time dateTime={item.create_time}>{displayTime(item.create_time)}</time>}</div>
-        {item.role === "assistant" && !item.inherited && <><HistoricalRunActivity runId={item.run_id} /></>}
+        {item.role === "assistant" && !item.inherited && item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
         <div className="session-message-content">{item.role === "assistant" ? streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} /> : <MessageContent text={item.content} runId={item.run_id} /> : item.content}</div>
-        <MessageActions text={item.content} assistant={item.role === "assistant"}
+        <MessageActions text={item.content}
           onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch ? () => onBranch(item.run_id) : undefined} />
+        {traceOrigin && item.role === "assistant" && !item.inherited && item.run_id && <Link className="session-trace-link" to={runHref(item.run_id)} state={traceOrigin}>查看执行追踪</Link>}
         {item.role === "assistant" && item.run_id && <RunKnowledgeEvidence runId={item.run_id} />}
         <MessageFiles files={item.attachments} />
         <MessageFiles files={item.artifacts} generated />
         {item.role === "assistant" && !item.inherited && <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />}
       </div>
     </div>
-    {item.role === "user" && (item.partial_content || item.calls?.length || item.reasoning_content || item.metrics?.elapsed_ms !== null && item.metrics?.elapsed_ms !== undefined) && !answered.has(item.run_id) && item.run_id !== pendingRunId ? <div className="session-message session-message-assistant" data-call-run={item.run_id}>
+    {item.role === "user" && (item.partial_content || item.calls?.length || item.reasoning_content || item.metrics?.elapsed_ms !== null && item.metrics?.elapsed_ms !== undefined) && !answered.has(item.run_id) && item.run_id !== pendingRunId ? <div className="session-message session-message-assistant" data-call-run={item.run_id} data-trace-run={item.run_id}>
       <div className="session-message-avatar"><Bot size={18} /></div>
       <div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong></div>
         <PartialRunNotice state={item.run_state} failureCode={item.failure_code} />
-        <HistoricalRunActivity runId={item.run_id} />
-        {item.partial_content && <><div className="session-message-content"><MessageContent text={item.partial_content} runId={item.run_id} /></div><MessageActions text={item.partial_content} assistant copyLabel="复制未完成内容" /></>}
+        {item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
+        {item.partial_content && <><div className="session-message-content"><MessageContent text={item.partial_content} runId={item.run_id} /></div><MessageActions text={item.partial_content} copyLabel="复制未完成内容" /></>}
+        {traceOrigin && item.run_id && <Link className="session-trace-link" to={runHref(item.run_id)} state={traceOrigin}>查看执行追踪</Link>}
         <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />
       </div>
     </div> : null}
@@ -114,20 +133,33 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, strea
 type WorkspaceTask = { agentId: number; sessionId: string; initial?: AgUiStream; onState: (runId: string, state: string) => void };
 
 export default function Sessions({ task }: { task?: WorkspaceTask }) {
+  const { message } = AntApp.useApp();
   const { agentId: agentIdParam, sessionId: routeSessionId } = useParams();
   const sessionId = task?.sessionId ?? routeSessionId;
   const agentId = task?.agentId ?? Number(agentIdParam);
+  const sessionViews = useSessionViews();
+  const viewKey = !task && sessionId ? `${agentId}/${sessionId}` : undefined;
   const navigate = useNavigate();
+  const location = useLocation();
+  const { params, page, update: updateDirectory, changePage } = useDirectoryParams();
+  const directorySearch = sessionDirectoryParams(location.search).toString();
+  const traceOrigin = useMemo(() => ({ sessionOrigin: location.state, sessionSearch: directorySearch }), [directorySearch, location.state]);
+  const targetRun = task ? null : params.get("run");
+  const anchoredLocation = useRef<string>();
   const screens = Grid.useBreakpoint();
   const isMobile = !screens.md;
+  const inlineInspector = useMediaMatch("(min-width: 1180px)");
+  const [inspectedSession, setInspectedSession] = useState<string>();
+  const inspectorToggle = useRef<HTMLButtonElement>(null);
+  const inspectorOpen = !task && Boolean(sessionId && inspectedSession === sessionId);
   const basePath = `/agents/${agentId}/sessions`;
   const [agent, setAgent] = useState<Agent | SharedAgent | null>(null);
   const [agentError, setAgentError] = useState("");
   const [agentLoading, setAgentLoading] = useState(true);
-  const [archived, setArchived] = useState(false);
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
+  const archived = params.get("archive") === "1";
+  const searchInput = (params.get("q") ?? "").slice(0, 128);
+  const query = searchInput.trim();
+  const [search, setSearch] = useState(query);
   const [revision, setRevision] = useState(0);
   const [directory, setDirectory] = useState<AgentSessionPage>({ items: [], total: 0, page: 1, page_size: 20 });
   const [directoryLoading, setDirectoryLoading] = useState(true);
@@ -135,6 +167,19 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const [selected, setSelected] = useState<AgentSession | null>(null);
   const [selectedLoading, setSelectedLoading] = useState(false);
   const [selectedError, setSelectedError] = useState("");
+  const agentName = agent?.id === agentId && !agentError ? agent.name : undefined;
+  const sessionTitle = sessionId && selected?.id === sessionId && !selectedError ? selected.title : undefined;
+  usePageLocation({
+    title: task ? undefined : sessionId ? sessionTitle : agentName,
+    parentTitle: !task && sessionId ? agentName : undefined,
+  });
+  const directoryHref = agentDirectoryHref(location.state);
+  const playgroundEntry = playgroundEntryHref(location.state);
+  const playgroundHref = playgroundEntry ?? "/playground";
+  const returnHref = playgroundEntry ?? directoryHref;
+  const openSessionPath = useCallback((path: string, resetDirectory = false) => {
+    navigate({ pathname: path, search: resetDirectory ? "" : directorySearch }, { state: location.state });
+  }, [directorySearch, location.state, navigate]);
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const branchRequests = useRef(new Map<string, string>());
   const creatingBranch = useRef(false);
@@ -162,12 +207,15 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const [pendingDraft, setPendingDraft] = useState<RunAgentInput | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const pendingStream = useRef<AgUiStream | null>(null);
+  const terminalStream = useRef<() => void>();
   const consumedWorkspaceStream = useRef<AgUiStream>();
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const pendingResume = useRef<RunAgentInput | null>(null);
   const [streamRevision, setStreamRevision] = useState(0);
   useEffect(() => () => {
+    terminalStream.current?.();
+    terminalStream.current = undefined;
     const connection = pendingStream.current;
     pendingStream.current = null;
     pendingResume.current = null;
@@ -190,23 +238,25 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const historyRef = useRef<HTMLDivElement>(null);
   const historyContentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
+  const restoreScroll = useRef<number>();
   const [following, setFollowing] = useState(true);
   const followLatest = useCallback(() => {
     followingRef.current = true;
     setFollowing(true);
-    const history = historyRef.current;
-    if (history) history.scrollTop = history.scrollHeight;
+    scrollToConversationEnd(historyRef.current);
   }, []);
   const followContent = useCallback(() => {
-    const history = historyRef.current;
-    if (history && followingRef.current) history.scrollTop = history.scrollHeight;
+    if (followingRef.current) scrollToConversationEnd(historyRef.current);
   }, []);
   function trackScroll() {
     const history = historyRef.current;
-    if (!history) return;
-    const nearBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 80;
+    if (!history || restoreScroll.current !== undefined) return;
+    const nearBottom = isNearConversationEnd(history);
     followingRef.current = nearBottom;
     setFollowing(nearBottom);
+    if (viewKey && sessionViews && selected?.id === sessionId && messages.length) {
+      sessionViews.set(viewKey, { ...sessionViews.get(viewKey), scrollTop: nearBottom ? undefined : history.scrollTop });
+    }
   }
   const currentSessionId = useRef(sessionId);
   currentSessionId.current = sessionId;
@@ -220,7 +270,11 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   }, []);
 
   const denyRunAccess = useCallback(() => {
+    if (viewKey) sessionViews?.delete(viewKey);
+    restoreScroll.current = undefined;
     diagnosticPoll.current?.stop();
+    terminalStream.current?.();
+    terminalStream.current = undefined;
     replaceRuns(null, null);
     setDiagnosticError("");
     setProcess(null);
@@ -228,7 +282,14 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     setMessages([]);
     setSelected(null);
     setSelectedError("会话不可访问，请返回列表刷新");
-  }, [replaceRuns]);
+  }, [replaceRuns, sessionViews, viewKey]);
+
+  const clearAgentViews = useCallback(() => {
+    if (!sessionViews) return;
+    for (const key of sessionViews.keys()) {
+      if (key.startsWith(`${agentId}/`)) sessionViews.delete(key);
+    }
+  }, [agentId, sessionViews]);
 
   const publishRun = useCallback((incoming: SessionRun, fromFrame = false) => {
     const current = runSnapshot.current;
@@ -256,6 +317,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   }, []);
 
   function invalidateAccess() {
+    clearAgentViews();
     setAgent(null);
     setAgentError("Agent 不可访问或共享授权已撤销");
     setSelected(null);
@@ -277,27 +339,43 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     getAgent(agentId).catch((failure) => {
       if (failure instanceof ApiError && failure.status === 404) return getSharedAgent(agentId);
       throw failure;
-    }).then((item) => { if (active) setAgent(item); }).catch((failure) => { if (active) setAgentError(errorText(failure)); }).finally(() => { if (active) setAgentLoading(false); });
+    }).then((item) => { if (active) setAgent(item); }).catch((failure) => {
+      if (!active) return;
+      if (isSessionAccessError(failure)) clearAgentViews();
+      setAgentError(errorText(failure));
+    }).finally(() => { if (active) setAgentLoading(false); });
     return () => { active = false; };
-  }, [agentId]);
+  }, [agentId, clearAgentViews]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { setSearch(searchInput.trim()); setPage(1); }, 300);
+    if (task || search === query) return;
+    const timer = window.setTimeout(() => setSearch(query), 300);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [query, search, task]);
 
   useEffect(() => {
-    if (task || !Number.isInteger(agentId) || agentId <= 0 || !agent) return;
+    if (task || !Number.isInteger(agentId) || agentId <= 0 || !agent || search !== query) return;
     let active = true;
     setDirectoryLoading(true);
     setDirectoryError("");
     listAgentSessions(agentId, page, archived, search).then((result) => { if (active) setDirectory(result); }).catch((failure) => {
       if (!active) return;
-      if (failure instanceof ApiError && failure.status === 404) invalidateAccess();
+      if (isSessionAccessError(failure)) invalidateAccess();
       else setDirectoryError(errorText(failure));
     }).finally(() => { if (active) setDirectoryLoading(false); });
     return () => { active = false; };
-  }, [agentId, agent, page, archived, search, revision]);
+  }, [agentId, agent, page, archived, query, search, revision, task]);
+
+  useEffect(() => {
+    if (task || !sessionId || params.has("archive") || selected?.id !== sessionId || !selected.archived) return;
+    updateDirectory({ archive: 1 });
+  }, [params, selected, sessionId, task, updateDirectory]);
+
+  useEffect(() => {
+    if (task || directoryLoading || directoryError || search !== query || directory.page !== page || directory.items.length) return;
+    const lastPage = Math.max(1, Math.ceil(directory.total / directory.page_size));
+    if (page > lastPage) changePage(lastPage, true);
+  }, [changePage, directory, directoryError, directoryLoading, page, query, search, task]);
 
   useEffect(() => {
     if (!sessionId || !agent) { setSelected(null); setSelectedError(""); return; }
@@ -314,14 +392,21 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     setPendingDraft(null);
     setRunError("");
     setComposer("");
+    setRequireMcpApproval(false);
     setSubmitting(false);
     getAgentSession(agentId, sessionId).then((item) => {
       if (!active) return;
+      if (viewKey) setComposer(sessionViews?.get(viewKey)?.draft ?? "");
       setSelected(item);
-      setArchived(item.archived);
-    }).catch((failure) => { if (active) { setSelectedError(errorText(failure)); setMessages([]); replaceRuns(null, null); } }).finally(() => { if (active) setSelectedLoading(false); });
+    }).catch((failure) => { if (active) {
+      if (isSessionAccessError(failure)) {
+        if (viewKey) sessionViews?.delete(viewKey);
+        restoreScroll.current = undefined;
+      }
+      setSelectedError(errorText(failure)); setMessages([]); replaceRuns(null, null);
+    } }).finally(() => { if (active) setSelectedLoading(false); });
     return () => { active = false; attachRead.current?.abort(); };
-  }, [agent, agentId, sessionId, replaceRuns]);
+  }, [agent, agentId, sessionId, replaceRuns, sessionViews, viewKey]);
 
   useEffect(() => {
     if (!selected || !sessionId) return;
@@ -339,14 +424,21 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
         if (typeof item.content !== "string") throw new Error("会话消息正文格式无效");
         return [{ ...details, content: item.content, role: item.role }];
       });
-      if (active) setMessages(all);
+      if (!active) return;
+      if (!all.length && restoreScroll.current !== undefined) {
+        restoreScroll.current = undefined;
+        if (viewKey && sessionViews) sessionViews.set(viewKey, { ...sessionViews.get(viewKey), scrollTop: undefined });
+        followingRef.current = true;
+        setFollowing(true);
+      }
+      setMessages(all);
     }
     void loadHistory().catch((failure) => { if (active) {
       setMessagesError(errorText(failure));
-      if (failure instanceof ApiError && failure.status === 404) denyRunAccess();
+      if (isSessionAccessError(failure)) denyRunAccess();
     } }).finally(() => { if (active) setMessagesLoading(false); });
     return () => { active = false; };
-  }, [agentId, selected?.id, sessionId, messageRevision, denyRunAccess]);
+  }, [agentId, selected?.id, sessionId, messageRevision, denyRunAccess, sessionViews, viewKey]);
 
   useEffect(() => {
     setModelTarget(null);
@@ -362,11 +454,34 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   }, [agentId, selected?.id, modelsRevision, lastRun?.failure_code]);
 
   useLayoutEffect(() => {
-    followingRef.current = true;
-    setFollowing(true);
-  }, [sessionId]);
+    restoreScroll.current = viewKey ? sessionViews?.get(viewKey)?.scrollTop : undefined;
+    followingRef.current = restoreScroll.current === undefined;
+    setFollowing(followingRef.current);
+  }, [sessionId, sessionViews, viewKey]);
+
+  useLayoutEffect(() => {
+    const history = historyRef.current;
+    const position = restoreScroll.current;
+    if (!history || position === undefined || messagesLoading || !messages.length || selected?.id !== sessionId) return;
+    restoreScroll.current = undefined;
+    history.scrollTop = position;
+  }, [messages, messagesLoading, selected?.id, sessionId]);
 
   useLayoutEffect(() => { followContent(); }, [messages, streamText, messagesLoading, activeRun?.state, followContent]);
+
+  useLayoutEffect(() => {
+    if (!targetRun || anchoredLocation.current === location.key) return;
+    const history = historyRef.current;
+    if (!history) return;
+    const target = Array.from(history.querySelectorAll<HTMLElement>("[data-trace-run], [data-stream-run]"))
+      .find(row => (row.dataset.traceRun ?? row.dataset.streamRun) === targetRun);
+    if (!target) return;
+    anchoredLocation.current = location.key;
+    restoreScroll.current = undefined;
+    followingRef.current = false;
+    setFollowing(false);
+    target.scrollIntoView({ block: "nearest" });
+  }, [targetRun, location.key, messages, activeRun?.id, streamText?.runId]);
 
   useEffect(() => {
     const content = historyContentRef.current;
@@ -386,10 +501,10 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       replaceRuns(running || null, result.items[0] || null);
     }).catch((failure) => { if (active) {
       setRunError(errorText(failure));
-      if (failure instanceof ApiError && failure.status === 404) { setMessages([]); setSelected(null); setSelectedError("会话不可访问，请返回列表刷新"); }
+      if (isSessionAccessError(failure)) denyRunAccess();
     } }).finally(() => { if (active) setRunsLoading(false); });
     return () => { active = false; };
-  }, [agentId, selected?.id, sessionId, replaceRuns]);
+  }, [agentId, selected?.id, sessionId, replaceRuns, denyRunAccess]);
 
   useEffect(() => {
     if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
@@ -475,11 +590,12 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       onFrame: () => undefined,
       onRun: () => setMessageRevision(value => value + 1),
       onResource: () => setMessageRevision(value => value + 1),
-      onDenied: () => { setMessages([]); setProcess(null); setSelected(null); setSelectedError("会话不可访问，请返回列表刷新"); },
+      onDenied: denyRunAccess,
     }, true, true);
-  }, [lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact]);
+  }, [lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact, denyRunAccess]);
 
   const currentRun = activeRun || lastRun;
+  const currentProcess = process?.runId === currentRun?.id ? process?.state : undefined;
   useEffect(() => {
     const initial = task?.initial;
     if (initial && currentRun?.id === initial.runId && terminalStates.has(currentRun.state) && consumedWorkspaceStream.current !== initial) {
@@ -492,7 +608,10 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     if (currentRun) reportState?.(currentRun.id, currentRun.state);
   }, [currentRun?.id, currentRun?.state, reportState]);
 
-  const preview = streamText && (activeRun?.id === streamText.runId || (lastRun?.id === streamText.runId && terminalStates.has(lastRun.state))) && !messages.some((item) => item.role === "assistant" && item.run_id === streamText.runId) ? streamText : null;
+  const persistedAnswer = (runId: string) => messages.some(item => item.run_id === runId
+    && (item.role === "assistant" || Boolean(item.partial_content)));
+  const preview = streamText && (activeRun?.id === streamText.runId || (lastRun?.id === streamText.runId && terminalStates.has(lastRun.state))) && !(terminalStates.has(lastRun?.state ?? "") && persistedAnswer(streamText.runId))
+    && !messages.some(item => item.role === "assistant" && item.run_id === streamText.runId) ? streamText : null;
   const pendingRunId = preview?.runId || (activeRun && !messages.some(item => item.role === "assistant" && item.run_id === activeRun.id) ? activeRun.id : null);
   const selectedModelIssue = models.find(item => item.id === selected?.model_id && !item.selectable);
   const canSend = Boolean(!selectedModelIssue && selected && !selected.archived && agent?.enabled && !activeRun && !submitting && !pendingDraft && !switchingModel && modelTarget === null && !runsLoading);
@@ -507,10 +626,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       const created = await createAgentSession(agentId, title);
       setNewOpen(false);
       setNewTitle("");
-      setArchived(false);
-      setPage(1);
       refresh();
-      navigate(`${basePath}/${created.id}`);
+      openSessionPath(`${basePath}/${created.id}`, true);
     } catch (failure) { setDirectoryError(errorText(failure)); }
     finally { setBusy(false); }
   }
@@ -524,16 +641,14 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       const created = await createSessionBranch(agentId, sessionId, runId, branchId);
       branchRequests.current.delete(runId);
       if (currentSessionId.current !== sessionId) return;
-      setArchived(false);
-      setPage(1);
       setRevision(value => value + 1);
-      navigate(`${basePath}/${created.id}`);
+      openSessionPath(`${basePath}/${created.id}`, true);
     } catch (failure) {
       if (currentSessionId.current === sessionId) message.error(errorText(failure));
     } finally {
       creatingBranch.current = false;
     }
-  }, [agentId, basePath, navigate, sessionId]);
+  }, [agentId, basePath, message, openSessionPath, sessionId]);
 
   async function renameSession() {
     if (!renameTarget || !renameTitle.trim()) return;
@@ -566,7 +681,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     setDirectoryError("");
     try {
       await deleteAgentSession(agentId, deleteTarget.id);
-      if (deleteTarget.id === sessionId) navigate(basePath);
+      sessionViews?.delete(`${agentId}/${deleteTarget.id}`);
+      if (deleteTarget.id === sessionId) openSessionPath(basePath);
       setDeleteTarget(null);
       refresh();
       message.success("会话已删除");
@@ -610,13 +726,29 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       const sameRun = previous?.id === connection.runId && previous.session_id === targetSessionId;
       const started = performance.now();
       const run = sameRun ? previous : await getRun(connection.runId, controller.signal);
-      if (!mounted.current || currentSessionId.current !== targetSessionId) {
+      if (controller.signal.aborted || !mounted.current || currentSessionId.current !== targetSessionId) {
         await connection.response.body?.cancel();
         return;
       }
+      terminalStream.current?.();
+      terminalStream.current = undefined;
       if (terminalStates.has(run.state)) {
         replaceRuns(null, run);
-        await connection.response.body?.cancel();
+        // The run record can reach its terminal state while the POST stream is still delivering text.
+        let state = emptyProcess();
+        terminalStream.current = observeProcess(run.id, {
+          onFrame: frame => {
+            if (currentSessionId.current !== targetSessionId || runSnapshot.current?.id !== run.id) return;
+            state = reduceProcess(state, frame);
+            setProcess({ runId: run.id, state });
+            setStreamText({ runId: run.id, text: processAnswer(state) });
+            if (frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR") {
+              setMessageRevision(value => value + 1);
+            }
+          },
+          onRun: () => setMessageRevision(value => value + 1),
+          onDenied: denyRunAccess,
+        }, false, false, connection);
         setMessageRevision(value => value + 1);
         return;
       }
@@ -668,6 +800,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       if (currentSessionId.current !== targetSessionId) return;
       setPendingDraft(next);
       const connection = await openAgUiRun(agentId, next);
+      const view = viewKey ? sessionViews?.get(viewKey) : undefined;
+      if (view?.draft === composer && viewKey) sessionViews?.set(viewKey, { ...view, draft: undefined });
       await attachStream(connection, targetSessionId);
       if (currentSessionId.current !== targetSessionId) return;
       setPendingDraft(null);
@@ -677,7 +811,11 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       refresh();
       void getAgentSession(agentId, targetSessionId).then(current => {
         if (currentSessionId.current === targetSessionId) setSelected(current);
-      }).catch(failure => { if (currentSessionId.current === targetSessionId) setRunError(`会话状态刷新失败：${errorText(failure)}`); });
+      }).catch(failure => {
+        if (currentSessionId.current !== targetSessionId) return;
+        if (isSessionAccessError(failure)) denyRunAccess();
+        else setRunError(`会话状态刷新失败：${errorText(failure)}`);
+      });
     } catch (failure) {
       if (currentSessionId.current !== targetSessionId) return;
       setRunError(errorText(failure));
@@ -756,12 +894,12 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
             <div className="sessions-history-content" ref={historyContentRef}>
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
-            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
-            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} /><RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} assistant copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
+            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
+            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
                 onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
-              {currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
+              {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
               {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
                 <RunDiagnosticStatus run={currentRun} />
                 {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
@@ -782,41 +920,64 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     return failure ? <Alert type="error" showIcon message={failure} /> : history || <Spin aria-label="加载任务" />;
   }
 
+  const closeInspector = () => {
+    setInspectedSession(undefined);
+    if (inlineInspector) inspectorToggle.current?.focus();
+  };
+  const inspector = inspectorOpen && selected?.id === sessionId && <RunInspector key={currentRun?.id ?? "empty"} run={currentRun} loading={runsLoading}
+    process={currentProcess} active={Boolean(activeRun)} status={currentRun && (stateLabels[currentRun.state] || currentRun.state) || undefined}
+    onClose={inlineInspector ? closeInspector : undefined} traceOrigin={traceOrigin} />;
+
   const agentHeading = <div className="sessions-page-heading">
-    <Tooltip title="返回 Agent 列表"><Button type="text" icon={<ArrowLeft size={18} />} aria-label="返回 Agent 列表" onClick={() => navigate("/agents")} /></Tooltip>
+    <Tooltip title={playgroundEntry ? "返回 Playground" : "返回 Agent 列表"}><Button type="text" icon={<ArrowLeft size={18} />} aria-label={playgroundEntry ? "返回 Playground" : "返回 Agent 列表"} onClick={() => navigate(returnHref)} /></Tooltip>
     <div><h1 title={agent?.name}>{agent?.name || "会话"}</h1></div>
   </div>;
 
   return <div className="workspace sessions-page">
     {(agentLoading || agentError) && agentHeading}
-    {agentLoading ? <div className="page-loading"><Spin /></div> : agentError ? <Alert type="error" showIcon message={agentError} action={<Button size="small" onClick={() => navigate("/agents")}>返回 Agent</Button>} /> : <div className={`sessions-surface ${isMobile && sessionId ? "sessions-has-selection" : ""}`}>
+    {agentLoading ? <div className="page-loading"><Spin /></div> : agentError ? <Alert type="error" showIcon message={agentError} action={<Button size="small" onClick={() => navigate(returnHref)}>返回 Agent</Button>} /> : <div className={`sessions-surface ${isMobile && sessionId ? "sessions-has-selection" : ""}${inspector && inlineInspector ? " sessions-surface-inspecting" : ""}`}>
       <aside className="sessions-rail" aria-label="会话列表">
         {agentHeading}
+        <Button className="sessions-agent-picker" size="small" icon={<PanelsTopLeft size={15} />} onClick={() => navigate(playgroundHref)}>切换 Agent</Button>
         <div className="sessions-rail-top"><strong>会话</strong>{directoryLoading && directory.items.length > 0 && <Spin size="small" aria-label="正在更新会话列表" />}<Tooltip title="新建会话"><Button type="primary" icon={<Plus size={17} />} aria-label="新建会话" disabled={!agent?.enabled} onClick={() => setNewOpen(true)} /></Tooltip></div>
-        <Input className="sessions-search" aria-label="搜索会话" prefix={<Search size={16} />} placeholder="搜索标题" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} maxLength={128} allowClear />
-        <Tabs activeKey={archived ? "archived" : "active"} onChange={(key) => { setArchived(key === "archived"); setPage(1); }} items={[{ key: "active", label: "进行中" }, { key: "archived", label: "已归档" }]} />
+        <Input className="sessions-search" aria-label="搜索会话" prefix={<Search size={16} />} placeholder="搜索标题" value={searchInput} onChange={event => updateDirectory({ q: event.target.value, page: undefined })} maxLength={128} allowClear />
+        <Tabs activeKey={archived ? "archived" : "active"}
+          onChange={key => updateDirectory({ archive: key === "archived" ? 1 : sessionId ? 0 : undefined, page: undefined }, false)}
+          items={[{ key: "active", label: "进行中" }, { key: "archived", label: "已归档" }]} />
         {directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
         {directoryLoading && !directory.items.length ? <Skeleton active paragraph={{ rows: 5 }} /> : directory.items.length === 0 ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={search ? "没有符合条件的会话" : archived ? "没有已归档的会话" : "还没有会话"} /> : <div className="sessions-list">
           {directory.items.map((item) => <div className={`sessions-list-row ${sessionId === item.id ? "sessions-list-row-active" : ""}`} key={item.id}>
-            <button type="button" className="sessions-list-open" onClick={() => navigate(`${basePath}/${item.id}`)}><MessageSquareText size={17} aria-hidden /><span><strong>{item.title}</strong><small>{displayTime(item.update_time)}</small></span></button>
+            <button type="button" className="sessions-list-open" onClick={() => openSessionPath(`${basePath}/${item.id}`)}><MessageSquareText size={17} aria-hidden /><span><strong>{item.title}</strong><small>{displayTime(item.update_time)}</small></span></button>
             <Dropdown menu={{ items: sessionMenu(item) }} trigger={["click"]}><Tooltip title="会话操作"><Button type="text" icon={<MoreHorizontal size={16} />} aria-label={`${item.title} 操作`} disabled={busy} /></Tooltip></Dropdown>
           </div>)}
         </div>}
-        {directory.total > directory.page_size && <Pagination className="sessions-pagination" size="small" current={page} pageSize={directory.page_size} total={directory.total} onChange={setPage} showSizeChanger={false} />}
+        {directory.total > directory.page_size && <Pagination className="sessions-pagination" size="small" current={page} pageSize={directory.page_size} total={directory.total}
+          onChange={value => changePage(value)} showSizeChanger={false} />}
       </aside>
       <section className="sessions-main" aria-label="当前会话">
-        {!sessionId ? <div className="sessions-placeholder"><Empty description="选择或新建会话" /></div> : selectedLoading ? <div className="page-loading"><Spin /></div> : selectedError ? <Alert type="error" showIcon message={selectedError} action={<Button size="small" onClick={() => navigate(basePath)}>返回列表</Button>} /> : selected && <>
+        {!sessionId ? <div className="sessions-placeholder"><Empty description="选择或新建会话" /></div> : selectedError && !selectedLoading ? <Alert type="error" showIcon message={selectedError} action={<Button size="small" onClick={() => openSessionPath(basePath)}>返回列表</Button>} /> : !selected || selected.id !== sessionId || selectedLoading ? <div className="page-loading"><Spin /></div> : <>
           <div className="sessions-current-header">
-            {isMobile && <Tooltip title="返回会话列表"><Button type="text" icon={<ArrowLeft size={18} />} aria-label="返回会话列表" onClick={() => navigate(basePath)} /></Tooltip>}
-            <div className="sessions-current-title"><div className="sessions-current-name">{isMobile && <small>{agent?.name}</small>}<strong>{selected.title}</strong></div>{selected.source_session_id && <Button size="small" type="link" onClick={() => navigate(`${basePath}/${selected.source_session_id}`)}>来源会话</Button>}{selected.archived && <Tag>已归档</Tag>}</div>
+            {isMobile && <Tooltip title="返回会话列表"><Button type="text" icon={<ArrowLeft size={18} />} aria-label="返回会话列表" onClick={() => openSessionPath(basePath)} /></Tooltip>}
+            <div className="sessions-current-title"><div className="sessions-current-name"><strong>{selected.title}</strong>
+              <small>{isMobile && agent?.name ? `${agent.name} · ` : ""}{agent && "owner_id" in agent ? "共享 Agent" : "我的 Agent"}
+                {selected.model_id != null && ` · ${models.find(model => model.id === selected.model_id)?.display_name || `模型 #${selected.model_id}`}`}
+              </small></div>{selected.source_session_id && <Button size="small" type="link" onClick={() => openSessionPath(`${basePath}/${selected.source_session_id}`)}>来源会话</Button>}{selected.archived && <Tag>已归档</Tag>}</div>
             <div className="sessions-current-actions">
+              <Tooltip title="执行历史"><Link className="sessions-history-link" aria-label="执行历史"
+                to={sessionHistoryHref(agentId, selected.id, selected.archived, Boolean(agent && "owner_id" in agent))}>
+                <History size={17} aria-hidden />
+              </Link></Tooltip>
+              <Tooltip title="本轮执行"><Button ref={inspectorToggle} className="sessions-inspector-toggle" type="text" icon={<Activity size={17} />}
+                aria-label="本轮执行" aria-expanded={inspectorOpen} onClick={() => inspectorOpen ? closeInspector() : setInspectedSession(selected.id)}>{!isMobile && "本轮执行"}</Button></Tooltip>
               <Tooltip title="刷新会话"><Button type="text" icon={<RefreshCw size={17} />} aria-label="刷新会话" onClick={() => {
                 const targetSessionId = selected.id;
                 setMessageRevision((value) => value + 1);
                 void getAgentSession(agentId, targetSessionId).then((current) => {
                   if (currentSessionId.current === targetSessionId) setSelected(current);
                 }).catch((failure) => {
-                  if (currentSessionId.current === targetSessionId) setRunError(errorText(failure));
+                  if (currentSessionId.current !== targetSessionId) return;
+                  if (isSessionAccessError(failure)) denyRunAccess();
+                  else setRunError(errorText(failure));
                 });
               }} /></Tooltip>
               <Dropdown menu={{ items: sessionMenu(selected) }} trigger={["click"]}><Tooltip title="会话操作"><Button type="text" icon={<MoreHorizontal size={17} />} aria-label="当前会话操作" disabled={busy} /></Tooltip></Dropdown>
@@ -829,12 +990,11 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               <div className="sessions-composer-tools">
                 <div className="sessions-model-bar">
                   <Tooltip title={activeRun ? "本轮结束后可切换模型" : "切换模型从下一条消息生效"}><label htmlFor="session-model">当前模型</label></Tooltip>
-                  <Select id="session-model" aria-label="当前对话模型" className="sessions-model-select" showSearch optionFilterProp="searchText"
+                  <ModelSelector id="session-model" aria-label="当前对话模型" className="sessions-model-select" missingLabel="目录不可用"
                     loading={modelsLoading} value={selected.model_id ?? undefined} placeholder="选择模型" popupMatchSelectWidth={false}
                     disabled={selected.archived || !agent?.enabled || Boolean(activeRun) || submitting || busy || switchingModel || Boolean(pendingDraft) || runsLoading}
                     onChange={(value: number) => { if (value !== selected.model_id) setModelTarget(value); }}
                     options={[
-                      ...(selected.model_id && !models.some(item => item.id === selected.model_id) ? [{ value: selected.model_id, label: `模型 #${selected.model_id}（目录不可用）`, disabled: true, searchText: "" }] : []),
                       ...models.map(item => ({ value: item.id, disabled: !item.selectable, searchText: `${item.provider_name} ${item.display_name}`,
                         label: <Tooltip title={[item.display_name, item.provider_name, item.notice || item.verified_capabilities.join(" / ")].filter(Boolean).join(" · ")}><span className="sessions-model-option"><span>{item.display_name}</span><small>{item.provider_name}{item.notice ? ` · ${item.notice}` : ""}</small></span></Tooltip> })),
                     ]} />
@@ -850,16 +1010,20 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               }} />
               {pendingDraft && <div className="sessions-retry"><Button size="small" loading={submitting} onClick={() => void send(pendingDraft)}>重试提交</Button><Button size="small" onClick={() => { setPendingDraft(null); setRunError(""); }}>放弃重试</Button></div>}
             </div>
-            <Input.TextArea aria-label="消息内容" value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={selected.archived ? "会话已归档" : "输入消息，Enter 发送，Shift + Enter 换行"} autoSize={{ minRows: 3, maxRows: 6 }} maxLength={32768} disabled={!canSend} onKeyDown={event => {
-              if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-              event.preventDefault();
-              if (!event.repeat && canSend && composer.trim() && !attachmentPending) void send();
-            }} />
+            <ConversationInput aria-label="消息内容" value={composer} onChange={event => {
+              const draft = event.target.value;
+              setComposer(draft);
+              if (viewKey && sessionViews) sessionViews.set(viewKey, { ...sessionViews.get(viewKey), draft: draft || undefined });
+            }} placeholder={selected.archived ? "会话已归档" : "输入消息，Enter 发送，Shift + Enter 换行"} autoSize={{ minRows: 3, maxRows: 6 }}
+              disabled={!canSend} canSubmit={canSend && Boolean(composer.trim()) && !attachmentPending} onSubmit={() => void send()} />
             <div className="sessions-composer-footer"><span>{selected.archived ? "已归档" : activeRun ? <RunStateLabel state={activeRun.state} /> : "Enter 发送 · Shift + Enter 换行"}</span><Button type="primary" icon={<SendHorizontal size={17} />} loading={submitting} disabled={!canSend || !composer.trim() || attachmentPending} onClick={() => void send()}>发送</Button></div>
           </div>
         </>}
       </section>
+      {inspector && inlineInspector && <aside className="sessions-inspector" aria-label="本轮执行">{inspector}</aside>}
     </div>}
+    {!inlineInspector && <Drawer className="sessions-inspector-drawer" title="本轮执行" open={Boolean(inspector)}
+      width="min(100vw, 380px)" onClose={closeInspector}>{inspector}</Drawer>}
     <Modal title="切换当前对话模型" open={modelTarget !== null} onCancel={() => { if (!switchingModel) setModelTarget(null); }}
       onOk={() => void switchModel()} okText="切换模型" cancelText="取消" confirmLoading={switchingModel}
       okButtonProps={{ disabled: Boolean(activeRun) || runsLoading || switchingModel }} cancelButtonProps={{ disabled: switchingModel }} closable={!switchingModel} maskClosable={!switchingModel}>

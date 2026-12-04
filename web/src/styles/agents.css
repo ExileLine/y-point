@@ -13,7 +13,8 @@
 .agent-toolbar-actions { display: flex; align-items: center; gap: var(--yp-space-2); min-width: 0; }
 .agent-search { width: var(--yp-agent-search-width); }
 .view-option { display: inline-flex; align-items: center; gap: var(--yp-space-1); }
-.agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--yp-agent-card-min-width)), 1fr)); gap: var(--yp-space-4); }
+.agent-collection-cards .ant-list-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--yp-agent-card-min-width)), 1fr)); gap: var(--yp-space-4); }
+.agent-collection-cards .ant-list-item { display: block; min-width: 0; padding: 0; border: 0; }
 .agent-card { min-width: 0; border-radius: var(--yp-radius-lg); box-shadow: var(--yp-shadow-card); }
 .agent-card .ant-card-body { padding: var(--yp-space-4); }
 .agent-card-head { display: flex; align-items: center; gap: var(--yp-space-3); min-width: 0; }
@@ -25,6 +26,8 @@
 .agent-card-actions { display: flex; justify-content: space-between; align-items: center; gap: var(--yp-space-2); margin-top: var(--yp-space-2); }
 .agent-card-actions .ant-btn:first-child { padding-left: 0; }
 .agent-table-name { display: flex; align-items: center; gap: var(--yp-space-2); min-width: 0; font-weight: 600; }
+.agent-table-name svg { flex: none; }
+.agent-table-actions { display: flex; align-items: flex-start; flex-wrap: wrap; }
 .agent-table-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-pagination { display: flex; justify-content: flex-end; margin-top: var(--yp-space-6); }
 .agent-empty { display: grid; place-items: center; min-height: var(--yp-agent-empty-height); }
@@ -45,6 +48,10 @@
   .agent-search { width: 100%; }
   .agent-toolbar-actions .ant-segmented { flex: 1; }
   .agent-card-description { min-height: auto; }
+  .agent-table .ant-table-cell { padding-inline: var(--yp-space-2); }
+  .agent-table-actions .ant-btn { min-height: 32px; }
+  .agent-table-name svg { display: none; }
+  .agent-table-name span { white-space: normal; overflow-wrap: anywhere; }
   .agent-form-pair { grid-template-columns: 1fr; gap: 0; }
 }
 

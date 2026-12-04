@@ -38,7 +38,6 @@ export default function Login({ onSuccess }: { onSuccess: (user: User) => void }
           </Form.Item>
           <Button type="primary" htmlType="submit" block loading={busy}>登录</Button>
         </Form>
-        <p className="login-caption">Y-Point · 让知识与行动连接起来</p>
       </div>
     </main>
   );

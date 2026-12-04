@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Empty, List, Popconfirm, Select, Tag, message } from "antd";
+import { App as AntApp, Alert, Button, Empty, List, Popconfirm, Select, Tag } from "antd";
 import { UserPlus, UserRoundX } from "lucide-react";
 import { ApiError, searchShareTargets, type AgentShare } from "../api";
 import { grantKnowledgeShare, listKnowledgeShares, revokeKnowledgeShare } from "../knowledge-api";
 
 export default function KnowledgeShares({ baseId, onAccessCheck }: { baseId: number; onAccessCheck: () => Promise<void> }) {
+  const { message } = AntApp.useApp();
   const [users, setUsers] = useState<number[]>([]);
   const [options, setOptions] = useState<AgentShare[]>([]);
   const [selected, setSelected] = useState<number>();

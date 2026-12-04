@@ -1,0 +1,23 @@
+$kind: http-request
+name: Admin platform history
+order: 1000
+method: GET
+url: '{{baseUrl}}/runs/platform?window=24h&size=5'
+queryParams:
+  - key: window
+    value: '24h'
+  - key: size
+    value: '5'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("Platform history uses a bounded, private response", () => {
+        pm.response.to.have.status(200);
+        pm.expect(pm.response.headers.get("Cache-Control")).to.include("no-store");
+        const page = pm.response.json().data;
+        pm.expect(page.items.length).to.be.at.most(5);
+        pm.expect(page.totals.successes).to.be.at.most(page.totals.eligible);
+        pm.expect(page.totals.eligible).to.be.at.most(page.totals.runs);
+        for (const row of page.items) pm.expect(row).to.have.all.keys("id", "state", "create_time", "owned");
+      });

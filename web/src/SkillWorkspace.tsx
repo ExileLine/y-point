@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Empty, Grid, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Tabs, Tag, Tree, Typography, message } from "antd";
+import { App as AntApp, Alert, Button, Empty, Grid, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Tabs, Tag, Tree, Typography } from "antd";
 import type { DataNode } from "antd/es/tree";
 import { ArrowLeft, CheckCircle2, Download, File, FilePlus2, Folder, Play, RefreshCw, Save, Upload as UploadIcon } from "lucide-react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { downloadSkillFile, exportSkillVersion, getSkillWorkspace, importSkillPackage, previewSkillFile, publishSkillDraft, readSkillFile, saveSkillDraft, startSkillDraft, testSkillScript, uploadSkillFiles, validateSkillDraft, type ArtifactPreview, type SkillDraft, type SkillFile, type SkillValidation, type SkillWorkspaceData } from "./api";
 import { PageHeader } from "./components/ResourcePage";
 import { CopyButton, MessageContent } from "./components/MessageContent";
 import { PreviewContent } from "./components/ArtifactPreview";
+import { resourceDirectoryHref, usePageLocation } from "./layout/page-location";
 import "./styles/skill-workspace.css";
 
 const textPath = (path: string) => /\.(md|txt|py|sh|json|ya?ml|csv)$/i.test(path);
@@ -27,8 +28,16 @@ function treeOf(files: SkillFile[]): DataNode[] {
   return root;
 }
 export default function SkillWorkspace() {
+  const { skillId } = useParams();
+  return <SkillEditor key={skillId} id={Number(skillId)} />;
+}
+
+function SkillEditor({ id }: { id: number }) {
+  const { message, modal } = AntApp.useApp();
   const screens = Grid.useBreakpoint();
-  const { skillId } = useParams(); const id = Number(skillId); const navigate = useNavigate();
+  const navigate = useNavigate();
+  const { state } = useLocation();
+  const directoryHref = resourceDirectoryHref("/skills", state);
   const [workspace, setWorkspace] = useState<SkillWorkspaceData | null>(null);
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState("");
   const [tab, setTab] = useState("files"); const [version, setVersion] = useState<number | undefined>();
@@ -103,10 +112,11 @@ export default function SkillWorkspace() {
     setScriptPath((current) => current && result.config.scripts?.[current] ? current : Object.keys(result.config.scripts || {})[0]);
     return result;
   }
-  function guardDiscard(action: () => void) {
+  const guardDiscard = useCallback((action: () => void) => {
     if (!dirty) { action(); return; }
-    Modal.confirm({ title: "有未保存的修改", content: "离开当前草稿视图会丢弃未保存的修改。", okText: "放弃修改", cancelText: "继续编辑", onOk: () => { setEdits({}); setSettings(draft?.settings || null); action(); } });
-  }
+    modal.confirm({ title: "有未保存的修改", content: "离开当前草稿视图会丢弃未保存的修改。", okText: "放弃修改", cancelText: "继续编辑", onOk: () => { setEdits({}); setSettings(draft?.settings || null); action(); } });
+  }, [dirty, draft?.settings, modal]);
+  usePageLocation({ title: workspace?.skill.id === id && !error ? workspace.skill.name : undefined, confirmLeave: dirty ? guardDiscard : undefined });
   async function upload(incoming: FileList | null, folder = false) {
     if (!incoming?.length) return;
     const all = [...incoming];
@@ -128,13 +138,13 @@ export default function SkillWorkspace() {
   }
   return <div className="skill-workspace resource-page">
     <PageHeader title={workspace.skill.name} description={workspace.skill.description} actions={<>
-      <Button icon={<ArrowLeft size={16} />} onClick={() => guardDiscard(() => navigate("/skills"))}>Skill 列表</Button>
+      <Button icon={<ArrowLeft size={16} />} onClick={() => guardDiscard(() => navigate(directoryHref))}>Skill 列表</Button>
       <Button disabled={busy} icon={<RefreshCw size={16} />} onClick={() => guardDiscard(() => void reload())}>刷新</Button>
       {editable && <><Button icon={<Save size={16} />} loading={busy} onClick={() => void perform(async () => { await save(); message.success("草稿已保存"); })}>保存草稿</Button>
         <Button icon={<CheckCircle2 size={16} />} disabled={busy} onClick={() => void perform(async () => { await validate(); })}>校验</Button>
         <Button type="primary" aria-label="发布 Skill" disabled={busy} onClick={() => void perform(async () => {
           const result = await validate(); if (!result.valid) { setTab("execution"); return; }
-          Modal.confirm({ title: "发布当前 Skill 文件包？", content: `发布为 v${workspace.skill.current_version + 1}，Agent 已关联的版本继续固定。需要使用新版时，在 Agent 配置中重新关联此 Skill。`, okText: "发布版本", onOk: async () => {
+          modal.confirm({ title: "发布当前 Skill 文件包？", content: `发布为 v${workspace.skill.current_version + 1}，Agent 已关联的版本继续固定。需要使用新版时，在 Agent 配置中重新关联此 Skill。`, okText: "发布版本", onOk: async () => {
             await perform(async () => { await publishSkillDraft(id, result.revision); await reload(); message.success("完整文件包已发布"); });
           } });
         })}>发布</Button></>}
@@ -154,13 +164,16 @@ export default function SkillWorkspace() {
           <Select aria-label="上传目标目录" value={uploadDir} onChange={setUploadDir} options={[{ value: "", label: "根目录" }, { value: "references", label: "references/" }, { value: "scripts", label: "scripts/" }, { value: "assets/templates", label: "assets/templates/" }, { value: "assets/schemas", label: "assets/schemas/" }, { value: "assets/examples", label: "assets/examples/" }]} />
           <Button icon={<UploadIcon size={16} />} disabled={busy} onClick={() => fileInput.current?.click()}>上传文件</Button>
           <Button disabled={busy} onClick={() => directoryInput.current?.click()}>上传目录</Button>
-          <Button disabled={busy} onClick={() => Modal.confirm({ title: "用 ZIP 替换整个草稿？", content: "发布版本保持固定，ZIP 将替换当前全部草稿文件。", okText: "选择 ZIP", onOk: () => zipInput.current?.click() })}>导入 ZIP</Button>
+          <Button disabled={busy} onClick={() => modal.confirm({ title: "用 ZIP 替换整个草稿？", content: "发布版本保持固定，ZIP 将替换当前全部草稿文件。", okText: "选择 ZIP", onOk: () => zipInput.current?.click() })}>导入 ZIP</Button>
         </Space></div>}
         <input hidden ref={fileInput} type="file" multiple onChange={(event) => { void upload(event.target.files); event.target.value = ""; }} />
         <input hidden ref={directoryInput} type="file" multiple onChange={(event) => { void upload(event.target.files, true); event.target.value = ""; }} />
         <input hidden ref={zipInput} type="file" accept=".zip" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void perform(async () => { const next = await save(); const result = await importSkillPackage(file, id, next.revision) as SkillDraft; applyDraft(result); setPath("SKILL.md"); }); }} />
         <div className="skill-file-workbench">
-          <aside className="skill-file-tree" aria-label="Skill 文件树"><Tree showIcon blockNode defaultExpandAll key={`${version || "draft"}-${files.length}`} selectedKeys={[path]} treeData={treeOf(files)} onSelect={(keys) => { if (keys.length) setPath(String(keys[0])); }} /></aside>
+          <aside className="skill-file-tree" aria-label="Skill 文件树">
+            <h2>文件 <small>{files.length}</small></h2>
+            <div className="skill-tree-scroll"><Tree showIcon blockNode defaultExpandAll key={`${version || "draft"}-${files.length}`} selectedKeys={[path]} treeData={treeOf(files)} onSelect={(keys) => { if (keys.length) setPath(String(keys[0])); }} /></div>
+          </aside>
           <section className="skill-file-editor" aria-label="文件编辑与预览">
             <div className="skill-editor-header"><Typography.Text code ellipsis title={path}>{path}</Typography.Text><Space wrap>
               {isText && <CopyButton text={content} label="复制文件内容" />}
@@ -177,8 +190,7 @@ export default function SkillWorkspace() {
         </div>
       </> },
       { key: "overview", label: "概览与设置", children: <section className="skill-workspace-panel">
-        <h3>一个文件包，一组可复用能力</h3><p>SKILL.md 描述适用场景和步骤；references 保存参考资料；scripts 声明后在沙箱调用；assets 保存模板、字段契约和示例。</p>
-        <Alert type="info" showIcon message="Agent 关联发布版本，Run 再固定本轮使用的版本" description="编辑草稿不会影响对话。用户在对话中直接提出任务，模型根据 Skill 正文读取资料、调用工具并生成产物。" />
+        <h2>发布设置</h2>
         <label className="resource-field"><span>分组</span><Input aria-label="Skill 分组" disabled={!editable || busy} value={settings?.category || ""} maxLength={64} onChange={(event) => setSettings((current) => current ? { ...current, category: event.target.value || null } : current)} /></label>
         <label className="resource-field"><span>发布后的可见性</span><Select aria-label="Skill 可见性" disabled={!editable || busy} value={settings?.visibility || workspace.skill.visibility} options={[{ value: "private", label: "私有" }, { value: "public", label: "公开" }]} onChange={(value) => setSettings((current) => current ? { ...current, visibility: value } : current)} /></label>
         <label className="resource-field"><span>发布后启用</span><Switch aria-label="发布后启用" disabled={!editable || busy} checked={settings?.enabled ?? workspace.skill.enabled} onChange={(value) => setSettings((current) => current ? { ...current, enabled: value } : current)} /></label>

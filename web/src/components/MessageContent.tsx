@@ -1,5 +1,5 @@
 import { memo, useMemo, useRef, useState, type ComponentPropsWithoutRef } from "react";
-import { Button, Tooltip, message } from "antd";
+import { App as AntApp, Button, Tooltip } from "antd";
 import { Check, Copy } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -10,6 +10,7 @@ import remarkLegacyCitation from "./remarkLegacyCitation";
 import { copyText } from "../browser-compat";
 
 export function CopyButton({ text, label = "复制消息" }: { text: string; label?: string }) {
+  const { message } = AntApp.useApp();
   const [copied, setCopied] = useState(false);
   const copyRevision = useRef(0);
   async function copy() {
@@ -24,6 +25,7 @@ export function CopyButton({ text, label = "复制消息" }: { text: string; lab
 }
 
 function CodeBlock({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
+  const { message } = AntApp.useApp();
   const ref = useRef<HTMLPreElement>(null);
   const language = (typeof children === "object" && children && "props" in children)
     ? String((children.props as { className?: string }).className || "").match(/language-([\w+-]+)/)?.[1] : undefined;

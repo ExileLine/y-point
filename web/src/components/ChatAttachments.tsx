@@ -1,4 +1,4 @@
-import { Alert, Button, Checkbox, Spin, Tag, Tooltip, Upload, message } from "antd";
+import { App as AntApp, Alert, Button, Checkbox, Spin, Tag, Tooltip, Upload } from "antd";
 import { FilePlus2, Paperclip, RotateCcw, X } from "lucide-react";
 import { uploadChatFile, type UploadedArtifact } from "../api";
 
@@ -11,6 +11,7 @@ const contextTypes = new Set(["text/plain", "text/markdown", "application/pdf", 
 export default function ChatAttachments({ items, onChange, disabled }: {
   items: ChatFile[]; onChange: (update: (items: ChatFile[]) => ChatFile[]) => void; disabled: boolean;
 }) {
+  const { message } = AntApp.useApp();
   const { limits, error: limitsError, retry } = useRuntimeLimits();
   async function upload(item: ChatFile) {
     onChange(current => current.map(entry => entry.key === item.key ? { ...entry, state: "uploading", started: true, error: undefined } : entry));

@@ -13,6 +13,7 @@ from typing import Any, TypeVar
 from anthropic import APIConnectionError as AnthropicConnectionError
 from anthropic import APIStatusError as AnthropicStatusError
 from anthropic import APITimeoutError as AnthropicTimeoutError
+from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.runnables.config import ensure_config, get_async_callback_manager_for_config, patch_config, set_config_context
 from loguru import logger
@@ -23,7 +24,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunEventType, UpstreamRetryOperation
+from app.core.enums import RunEventType, RunModelAttemptStatus, UpstreamRetryOperation
+from app.services.model_adapter import classify_model_failure
 from app.services.provider_retry_cooldown import claim_recovery_probe, finish_recovery_probe, open_cooldown
 from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds
 from app.services.run_manager import RunConflictError, append_model_attempt, reserve_model_call
@@ -115,6 +117,7 @@ async def invoke_model_with_connection_retry(
     deadline: float | None = None,
     provider_id: int | None = None,
     operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
+    reported_usage: Callable[[ResultT], tuple[int | None, int | None, int | None]] | None = None,
 ) -> ResultT:
     """在原时限与重试窗口内恢复短暂故障，每次尝试重新核对租约和预算。"""
     config = get_config()
@@ -122,11 +125,11 @@ async def invoke_model_with_connection_retry(
     loop = asyncio.get_running_loop()
     retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
 
-    async def record(event_type: RunEventType, attempt_sequence: int) -> None:
+    async def record(event_type: RunEventType, attempt_sequence: int, trace: dict[str, int | str | None] | None = None) -> None:
         """用原租约追加证据，取消或租约失效时由运行状态结束活动阶段。"""
         try:
             async with sessions.begin() as db:
-                await append_model_attempt(db, run_id, lease_token, event_type, attempt_sequence)
+                await append_model_attempt(db, run_id, lease_token, event_type, attempt_sequence, trace=trace)
         except RunConflictError:
             return
         except SQLAlchemyError as exc:
@@ -137,7 +140,10 @@ async def invoke_model_with_connection_retry(
             async with sessions.begin() as db:
                 probe = await claim_recovery_probe(db, provider_id, operation) if provider_id is not None else None
                 await reserve_model_call(db, run_id, lease_token)
-                attempt_sequence = await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED)
+                trace = {
+                    "operation": operation,
+                }
+                attempt_sequence = await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED, trace=trace)
 
             async def record_response(sequence: int = attempt_sequence) -> None:
                 """将首包关联到启动该回调的尝试。"""
@@ -148,10 +154,41 @@ async def invoke_model_with_connection_retry(
             callbacks = get_async_callback_manager_for_config(inherited).copy()
             callbacks.add_handler(observer, inherit=True)
             cooldown = None
+            outcome: dict[str, int | str | None] = {
+                "status": RunModelAttemptStatus.UNKNOWN,
+            }
+            started = loop.time()
             try:
                 with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
-                    return await asyncio.create_task(invoke(), context=context)
+                    result = await asyncio.create_task(invoke(), context=context)
+                total, input_tokens, output_tokens = reported_usage(result) if reported_usage else (None, None, None)
+                outcome = {
+                    "status": RunModelAttemptStatus.SUCCEEDED,
+                    "total_tokens": total,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                }
+                return result
+            except asyncio.CancelledError:
+                now = loop.time()
+                timed_out = (deadline is not None and now >= deadline) or (attempt > 1 and now >= retry_until)
+                outcome = {
+                    "status": RunModelAttemptStatus.TIMED_OUT if timed_out else RunModelAttemptStatus.CANCELLED,
+                }
+                raise
             except Exception as exc:
+                failure, status_code = classify_model_failure(exc)
+                if isinstance(exc, (TimeoutError, HttpTimeoutError, OpenAITimeoutError, AnthropicTimeoutError)):
+                    outcome = {
+                        "status": RunModelAttemptStatus.TIMED_OUT,
+                        "upstream_status_code": status_code,
+                    }
+                else:
+                    outcome = {
+                        "status": RunModelAttemptStatus.FAILED,
+                        "failure_code": failure,
+                        "upstream_status_code": status_code,
+                    }
                 fault = None if observer.received_data else model_retry_hint(exc)
                 if fault is None:
                     raise
@@ -177,7 +214,8 @@ async def invoke_model_with_connection_retry(
                     type(exc).__name__,
                 )
             finally:
-                await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence)
+                outcome["elapsed_ms"] = round((loop.time() - started) * 1000)
+                await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence, outcome)
                 if provider_id is not None and (probe is not None or cooldown is not None):
                     async with sessions.begin() as db:
                         if probe is not None:

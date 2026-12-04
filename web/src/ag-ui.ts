@@ -9,7 +9,7 @@ export type CallActivity = {
   finishedAt?: number; failureCode?: string; failureReason?: string; summary?: string;
 };
 export type ProcessEntry =
-  | { id: string; kind: "reasoning"; text: string; active: boolean }
+  | { id: string; kind: "reasoning"; active: boolean }
   | { id: string; kind: "text"; text: string; active: boolean }
   | { id: string; kind: "call"; call: CallActivity };
 export type ProcessState = {
@@ -41,12 +41,12 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     next.status = state.status === "failed" ? "failed" : event.outcome?.type === "interrupt" ? "interrupted"
       : event.outcome?.type === "cancelled" ? "cancelled" : "succeeded";
   } else if ((event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START")) {
-    if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push({
-      id: event.messageId, kind: event.type === "TEXT_MESSAGE_START" ? "text" : "reasoning", text: "", active: true,
-    });
+    if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push(event.type === "TEXT_MESSAGE_START"
+      ? { id: event.messageId, kind: "text", text: "", active: true }
+      : { id: event.messageId, kind: "reasoning", active: true });
     if (event.type === "TEXT_MESSAGE_START") next.previewId = event.messageId;
-  } else if (event.type === "TEXT_MESSAGE_CONTENT" || event.type === "REASONING_MESSAGE_CONTENT") {
-    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind !== "call"
+  } else if (event.type === "TEXT_MESSAGE_CONTENT") {
+    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind === "text"
       ? { ...entry, text: entry.text + event.delta } : entry);
   } else if (event.type === "TEXT_MESSAGE_END" || event.type === "REASONING_MESSAGE_END") {
     next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind !== "call" ? { ...entry, active: false } : entry);
@@ -84,6 +84,7 @@ export function processAnswer(state: ProcessState): string {
 export function observeProcess(runId: string, callbacks: {
   onFrame: (frame: AgUiFrame, replay: boolean) => void; onRun: (run: SessionRun) => void;
   onConnection?: (fallback: boolean) => void; onResource?: () => void; onDenied?: () => void;
+  shouldSubscribe?: (snapshot: { run: SessionRun; resources_complete?: boolean }) => boolean;
 }, live = true, resourcesOnly = false, initial?: AgUiStream): () => void {
   let active = true;
   let cursor = 0;
@@ -127,7 +128,7 @@ export function observeProcess(runId: string, callbacks: {
       } while (snapshot.has_more);
       callbacks.onRun(snapshot.run);
       if (resourcesOnly && snapshot.resources_complete) { callbacks.onResource?.(); return; }
-      if (!live || !active) return;
+      if (!live || !active || callbacks.shouldSubscribe?.(snapshot) === false) return;
       await issueRunStreamTicket(runId);
       if (!active) return;
       stream = new EventSource(runStreamUrl(runId, cursor));

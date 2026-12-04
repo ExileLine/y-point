@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Drawer, Empty, Form, Input, message, Modal, Pagination, Select, Skeleton, Switch, Tag, Typography } from "antd";
+import { App as AntApp, Alert, Button, Drawer, Empty, Form, Input, Modal, Pagination, Select, Skeleton, Switch, Tag, Typography } from "antd";
 import { NotebookPen, Plus } from "lucide-react";
 import { ApiError, listAgents, listSharedAgents } from "./api";
-import { PageHeader, ResourceCollection } from "./components/ResourcePage";
+import { PageHeader, ResourceCard, ResourceCollection } from "./components/ResourcePage";
 import {
   clearMemories, correctMemory, createMemory, deleteMemory, listMemories, listMemoryVersions, readMemory, readMemorySettings, saveMemorySettings,
   type MemoryDraft, type MemorySettings, type MemoryVersion, type PersonalMemory,
@@ -154,27 +154,29 @@ function MemoryDetail({ id, onClose, onEdit, onDelete }: {
     return () => controller.abort();
   }, [id, page, reload]);
 
-  return <Drawer open className="memory-drawer" title="记忆详情" width="min(100vw, 640px)" onClose={onClose}>
+  return <Drawer open className="memory-drawer" title="记忆详情" width="min(100vw, 840px)" onClose={onClose}>
     {error ? <Alert type="error" message={error} action={<Button onClick={() => setReload(number => number + 1)}>重试</Button>} />
-      : !memory ? <Skeleton active /> : <div className="memory-stack">
-        <section>
+      : !memory ? <Skeleton active /> : <div className="memory-detail-grid">
+        <section aria-label="当前记忆">
           <Typography.Title level={4} className="memory-title">{memory.title}</Typography.Title>
           <Tag>v{memory.version}</Tag><Tag>{sourceLabel(memory)}</Tag><Tag>{memory.agent_name ?? scopeLabel(memory)}</Tag>
           {memory.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}
           <p className="memory-text">{memory.memory_text}</p>
           {memory.expires_at && <Typography.Text type="secondary">{memory.expires_at.slice(0, 10)} 到期</Typography.Text>}
+          <div className="memory-actions">
+            <Button onClick={() => onEdit(memory)}>更正</Button>
+            <Button danger onClick={() => onDelete(memory)}>删除</Button>
+          </div>
         </section>
-        <div className="memory-actions">
-          <Button onClick={() => onEdit(memory)}>更正</Button>
-          <Button danger onClick={() => onDelete(memory)}>删除</Button>
-        </div>
-        <Typography.Title level={5}>更正历史</Typography.Title>
-        {versions.length === 0 ? <Typography.Text type="secondary">暂无更正记录</Typography.Text> : versions.map(version => <Card size="small" key={version.version}>
-          <strong className="memory-title">v{version.version} · {version.title}</strong>
-          <p className="memory-text">{version.memory_text}</p>
-          <Typography.Text type="secondary">{scopeLabel(version)}</Typography.Text>
-        </Card>)}
-        {total > PAGE_SIZE && <Pagination size="small" current={page} total={total} pageSize={PAGE_SIZE} showSizeChanger={false} onChange={setPage} />}
+        <section className="memory-history" aria-labelledby="memory-history-title">
+          <h2 id="memory-history-title">更正历史</h2>
+          {versions.length === 0 ? <Typography.Text type="secondary">暂无更正记录</Typography.Text> : versions.map(version => <article key={version.version}>
+            <strong className="memory-title">v{version.version} · {version.title}</strong>
+            <p className="memory-text">{version.memory_text}</p>
+            <Typography.Text type="secondary">{scopeLabel(version)}</Typography.Text>
+          </article>)}
+          {total > PAGE_SIZE && <Pagination size="small" current={page} total={total} pageSize={PAGE_SIZE} showSizeChanger={false} onChange={setPage} />}
+        </section>
       </div>}
   </Drawer>;
 }
@@ -182,7 +184,7 @@ function MemoryDetail({ id, onClose, onEdit, onDelete }: {
 type Confirmation = { revision: number } | { item: PersonalMemory };
 
 export default function Memories() {
-  const [notify, notificationHolder] = message.useMessage();
+  const { message: notify } = AntApp.useApp();
   const [settings, setSettings] = useState<MemorySettings>();
   const [items, setItems] = useState<PersonalMemory[]>([]);
   const [total, setTotal] = useState(0);
@@ -286,54 +288,55 @@ export default function Memories() {
   const open = (item: PersonalMemory) => setDetail(item.id);
   const label = (item: PersonalMemory) => item.agent_name ?? scopeLabel(item);
 
-  return <div className="memory-page">
-    {notificationHolder}
+  return <div className="memory-page resource-page">
     <PageHeader title="个人记忆" description="保存并管理仅归当前账号所有的事实和偏好。"
       actions={<Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor("new")}>新建记忆</Button>} />
     {error && <Alert showIcon type="error" message={error} action={<Button onClick={refresh}>重试</Button>} />}
-    <Card size="small" title="记忆设置">
-      {settings ? <div className="memory-stack">
-        <div className="memory-settings-row">
-          <span>允许从历史提炼</span>
-          <Switch aria-label="允许从历史提炼" checked={settings.allow_extraction} disabled={pending || loading || !!error}
-            onChange={checked => checked ? editSources(true) : void toggle("allow_extraction", false)} />
+    <div className="memory-layout">
+      <section className="resource-surface memory-directory" aria-labelledby="memory-list-title">
+        <div className="memory-list-bar">
+          <h2 id="memory-list-title">记忆 <span className="resource-count">{total} 条</span></h2>
+          <Button danger disabled={!settings || pending || loading || !!error} onClick={() => {
+            if (!settings) return;
+            setActionError("");
+            setConfirmation({ revision: settings.revision });
+          }}>彻底清除</Button>
         </div>
-        <div className="memory-settings-row">
-          <span>提炼来源 · {settings.extraction_agent_ids == null ? "全部 Agent" : `已选 ${settings.extraction_agent_ids.length} 个 Agent`}</span>
-          <Button disabled={pending || loading || !!error} onClick={() => editSources(settings.allow_extraction)}>配置提炼来源</Button>
-        </div>
-        <div className="memory-settings-row">
-          <span>允许检索与注入</span>
-          <Switch aria-label="允许检索与注入" checked={settings.allow_use} disabled={pending || loading || !!error}
-            onChange={checked => void toggle("allow_use", checked)} />
-        </div>
-        <Typography.Text type="secondary">开启提炼后，新完成的对话可生成长期偏好，初始范围为来源 Agent。开启检索与注入后，可回查记忆，相关的提炼记忆也可用于新对话。</Typography.Text>
-      </div> : loading && <Skeleton active paragraph={{ rows: 2 }} />}
-    </Card>
-    <div className="memory-list-bar">
-      <Typography.Text type="secondary">共 {total} 条记忆</Typography.Text>
-      <Button danger disabled={!settings || pending || loading || !!error} onClick={() => {
-        if (!settings) return;
-        setActionError("");
-        setConfirmation({ revision: settings.revision });
-      }}>彻底清除</Button>
+        {!error && <ResourceCollection items={items} rowKey="id" loading={loading} empty={<Empty description="还没有个人记忆" />}
+          serverPagination={{ current: page, total, pageSize: PAGE_SIZE, onChange: setPage }}
+          columns={[
+            { title: "标题", dataIndex: "title", render: (title: string) => <span className="memory-title">{title}</span> },
+            { title: "来源", render: (_, item) => sourceLabel(item) },
+            { title: "使用范围", render: (_, item) => <>{label(item)} {item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</> },
+            { title: "版本", render: (_, item) => `v${item.version}` },
+            { title: "操作", render: (_, item) => <Button onClick={() => open(item)} aria-label={`查看 ${item.title}`}>查看</Button> },
+          ]}
+          renderCard={item => <ResourceCard icon={<NotebookPen size={18} aria-hidden />} title={item.title}
+            meta={`${sourceLabel(item)} · v${item.version}`}
+            tags={<><Tag>{label(item)}</Tag>{item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</>}
+            actions={<Button onClick={() => open(item)} aria-label={`查看 ${item.title}`}>查看</Button>} />} />}
+      </section>
+      <aside className="resource-surface memory-preferences" aria-labelledby="memory-preferences-title">
+        <h2 id="memory-preferences-title">记忆设置</h2>
+        {settings ? <div className="memory-stack">
+          <div className="memory-settings-row">
+            <span>允许从历史提炼</span>
+            <Switch aria-label="允许从历史提炼" checked={settings.allow_extraction} disabled={pending || loading || !!error}
+              onChange={checked => checked ? editSources(true) : void toggle("allow_extraction", false)} />
+          </div>
+          <div className="memory-settings-row">
+            <span>提炼来源 · {settings.extraction_agent_ids == null ? "全部 Agent" : `已选 ${settings.extraction_agent_ids.length} 个 Agent`}</span>
+            <Button disabled={pending || loading || !!error} onClick={() => editSources(settings.allow_extraction)}>配置提炼来源</Button>
+          </div>
+          <div className="memory-settings-row">
+            <span>允许检索与注入</span>
+            <Switch aria-label="允许检索与注入" checked={settings.allow_use} disabled={pending || loading || !!error}
+              onChange={checked => void toggle("allow_use", checked)} />
+          </div>
+          <Typography.Text type="secondary">提炼记忆默认用于来源 Agent。开启检索与注入后，匹配的记忆可用于新对话。</Typography.Text>
+        </div> : loading && <Skeleton active paragraph={{ rows: 2 }} />}
+      </aside>
     </div>
-    {!error && <ResourceCollection items={items} rowKey="id" loading={loading} empty={<Empty description="还没有个人记忆" />}
-      columns={[
-        { title: "标题", dataIndex: "title", render: (title: string) => <span className="memory-title">{title}</span> },
-        { title: "来源", render: (_, item) => sourceLabel(item) },
-        { title: "使用范围", render: (_, item) => <>{label(item)} {item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</> },
-        { title: "版本", render: (_, item) => `v${item.version}` },
-        { title: "操作", render: (_, item) => <Button onClick={() => open(item)} aria-label={`查看 ${item.title}`}>查看</Button> },
-      ]}
-      renderCard={item => <Card size="small" className="resource-card">
-        <div className="memory-stack">
-          <strong className="memory-title"><NotebookPen size={16} aria-hidden /> {item.title}</strong>
-          <div><Tag>{label(item)}</Tag><Tag>{sourceLabel(item)}</Tag><Tag>v{item.version}</Tag>{item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</div>
-          <Button onClick={() => open(item)} aria-label={`查看 ${item.title}`}>查看</Button>
-        </div>
-      </Card>} />}
-    {total > PAGE_SIZE && <Pagination current={page} total={total} pageSize={PAGE_SIZE} showSizeChanger={false} onChange={setPage} />}
     {detail && <MemoryDetail key={detail} id={detail} onClose={() => setDetail(undefined)}
       onEdit={item => { setDetail(undefined); setEditor(item); }} onDelete={beginDelete} />}
     {editor && <MemoryEditor current={editor === "new" ? undefined : editor} onClose={() => setEditor(undefined)} onSaved={item => {

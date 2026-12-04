@@ -3,6 +3,7 @@ import { Alert, Button, Empty, Skeleton, Tag, Typography } from "antd";
 import { Download, RefreshCw } from "lucide-react";
 import { ApiError, getWorkerStatus, type WorkerStatus } from "./api";
 import { elapsedLabel, serverTime } from "./components/chat-format";
+import { PageHeader } from "./components/ResourcePage";
 import { pollVisible } from "./run-diagnostics";
 import "./styles/run-monitor.css";
 
@@ -23,6 +24,7 @@ function exportStatus(status: WorkerStatus) {
 
 export default function RunMonitor() {
   const [status, setStatus] = useState<WorkerStatus | null>(null);
+  const [loadedAt, setLoadedAt] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [denied, setDenied] = useState(false);
@@ -35,18 +37,21 @@ export default function RunMonitor() {
         const result = await getWorkerStatus(signal);
         if (!signal.aborted) {
           setStatus(result);
+          setLoadedAt(new Date().toISOString());
           setError("");
         }
       } catch (failure) {
         if (signal.aborted) return;
         if (failure instanceof ApiError && [401, 403].includes(failure.status)) {
           setStatus(null);
+          setLoadedAt(undefined);
           setDenied(true);
+          setLoading(false);
           setError("需要管理员权限才能查看运行监控");
           poll.stop();
         } else setError(failure instanceof Error ? failure.message : "状态查询失败");
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     }, 10000);
     refresh.current = poll.refresh;
@@ -59,16 +64,13 @@ export default function RunMonitor() {
   const noSamples = windowAvailable && status?.run_sample_count === 0 && status.tool_sample_count === 0;
   const percent = status?.run_failure_rate == null ? "—" : new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(status.run_failure_rate);
 
-  return <section className="run-monitor" aria-labelledby="run-monitor-title">
-    <div className="run-monitor-heading">
-      <Typography.Title id="run-monitor-title" level={2}>运行监控</Typography.Title>
-      <div className="run-monitor-actions">
-        <Button icon={<RefreshCw size={16} />} loading={loading} disabled={denied} onClick={() => refresh.current?.()}>刷新</Button>
-        <Button icon={<Download size={16} />} disabled={!status || Boolean(error)} onClick={() => { if (status) exportStatus(status); }}>导出 JSON</Button>
-      </div>
-    </div>
+  return <div className="run-monitor resource-page">
+    <PageHeader title="运行监控" actions={<>
+      <Button icon={<RefreshCw size={16} />} loading={loading} disabled={denied} onClick={() => refresh.current?.()}>刷新</Button>
+      <Button icon={<Download size={16} />} disabled={!status || Boolean(error)} onClick={() => { if (status) exportStatus(status); }}>导出 JSON</Button>
+    </>} />
     {error && <Alert showIcon type={status ? "warning" : "error"} message={status ? "数据未更新，显示上次结果" : error}
-      description={status ? error : undefined} action={!denied && <Button aria-label="重试" onClick={() => refresh.current?.()}>重试</Button>} />}
+      description={status ? <>{error}{loadedAt && <div>上次更新 <time dateTime={loadedAt}>{timeLabel(loadedAt)}</time></div>}</> : undefined} action={!denied && <Button aria-label="重试" onClick={() => refresh.current?.()}>重试</Button>} />}
     {!status && loading && <Skeleton active aria-label="正在载入运行监控" />}
     {status && <>
       {queueAlert && <Alert showIcon type="error" message="有运行正在排队，但无可用执行器" />}
@@ -90,12 +92,12 @@ export default function RunMonitor() {
         <Typography.Title id="run-metrics-title" level={4}>最近 15 分钟</Typography.Title>
         {windowAvailable ? <>
           <Typography.Text type="secondary">{timeLabel(status.window_started_at)} 至 {timeLabel(status.window_ended_at)}（不含结束时刻）</Typography.Text>
-          {noSamples ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="窗口内暂无样本 · 0 次运行 · 0 次工具调用" /> : <dl className="run-monitor-grid">
+          {noSamples ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="窗口内暂无样本 · 0 次运行 · 0 次工具调用" /> : <dl className="run-monitor-grid run-monitor-window">
             <div><dt>运行失败率</dt><dd>{percent}</dd><small>{status.run_sample_count ?? "—"} 次运行样本</small></div>
             <div><dt>平均工具耗时</dt><dd>{status.avg_tool_duration_ms == null ? "—" : elapsedLabel(status.avg_tool_duration_ms)}</dd><small>{status.tool_sample_count ?? "—"} 次工具调用样本</small></div>
           </dl>}
         </> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前服务端未提供窗口汇总" />}
       </section>
     </>}
-  </section>;
+  </div>;
 }

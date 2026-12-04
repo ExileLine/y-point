@@ -1,0 +1,13 @@
+$kind: collection
+name: Frontend runtime
+description: Read-only contract checks for platform history, a completed Run and its source Workflow.
+variables:
+  baseUrl: 'http://127.0.0.1:8000/api/v1'
+  ownerToken: ''
+  memberToken: ''
+  workflowId: ''
+  runId: ''
+auth:
+  type: bearer
+  credentials:
+    token: '{{ownerToken}}'
