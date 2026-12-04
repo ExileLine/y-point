@@ -22,7 +22,9 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Run、会话与实时恢复](runs-and-sessions.md) | 运行与检查点、会话模型、SSE、历史消息、产物、失败续聊与操作分支。 |
-| [AG-UI 1.0 与处理过程](ag-ui.md) | 标准提交/审批恢复、持久化观察扩展、消息身份、工具与 Skill 过程和公开边界。 |
+| [执行历史与 Execution Trace](runs-and-sessions.md#执行历史与-execution-trace) | 会话和平台历史、成功率口径、追踪权限与逐次模型调用。 |
+| [Workflow](workflows.md) | 固定步骤的草稿、发布、版本和运行，以及如何查看工作区交付。 |
+| [AG-UI 1.0 与处理过程](ag-ui.md) | 标准提交、审批与恢复、工具活动及[工作区协作派发](ag-ui.md#自动匹配与多方协作)。 |
 | [文件存储与附件](artifacts.md) | 上传与下载、存储后端、授权、保留期限和开发环境清理。 |
 | [Skill 文件包与报告模板](skills.md) | 草稿与发布、文件包、脚本、固定版本、DOCX 模板及字段契约。 |
 | [Tool、脚本沙箱与 MCP](tools.md) | Tool 生命周期、依赖准备、执行链、离线 wheel、授权和治理。 |
@@ -47,9 +49,7 @@
 
 ## 前端实现参考
 
-页面契约和设计规范适合参与前端开发时查阅；截图用于说明布局，页面验证过程另存本地 TODO。
-
-- [Agent 页面](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[会话工作台](web-sessions-page.md)、[知识库页面](web-knowledge-page.md)。
+- [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)、[知识库页面](web-knowledge-page.md)。
 - [设计简报](web-design-brief.md)、[布局规范](web-layout-spec.md)、[组件约定](web-component-guidelines.md)。
 
 ## 设计与调研
@@ -59,21 +59,6 @@
 - [Docker 部署调研](deployment-research.md)。
 - [AG-UI 协议与 SDK 参考](ag-ui-protocol-research-20261117.md)；当前实现见 [AG-UI 接口与处理过程](ag-ui.md)。
 
-<a id="历史验证与研究"></a>
-<a id="历史报告入口"></a>
-
-## 旧文档路径导航
-
-以下路径为旧链接提供当前使用文档的入口，不再维护阶段计划、实现对照或本机验收报告：
-
-- 部署：[部署验证](deployment-validation-20261113.md)、[HTTP/HTTPS](deployment-http-20261114.md)、[Redis](deployment-redis-20261115.md)。
-- 知识库：[PDF/OCR](m64-phase2-acceptance-20261113.md)、[多格式处理](m64-phase3-implementation-20261113.md)、[文档删除](m64-deletion-fix-20261113.md)。
-- 协议与工具：[AG-UI 接入](ag-ui-migration-plan-20261117.md)、[MCP 验证](mcp-acceptance.md)、[MCP Issues](mcp-issues-analysis-20261120.md)。
-
 ## 维护约定
 
-README 保留项目定位、主要能力、最短启动路径与文档入口；接口、配置、使用边界和排查步骤在对应专题维护。接口移除时同步修正调用示例和模块职责；仍注册但标记弃用的接口须说明兼容范围与推荐替代入口，不能写成已移除。
-
-过程性记录按职责保存：服务端真实模型验收、接口与 Worker 复验、迁移历史、枚举等重构经过记入工作区的 `y-point-server-todo.md`；前端设计迭代、页面交互及浏览器复验脚本和结果记入 `y-point-web-todo.md`。跨端任务分别记录对应结果，通过日期和主题关联。当前迁移操作、枚举职责、可复用测试入口和已知限制继续维护在公开专题中。
-
-两份本地 TODO 按仓库规则不纳入 Git；公开使用说明保持独立完整，不依赖私有记录，也不将历史验收结果视为当前环境保证。
+专题文档维护当前接口、配置、使用限制和排查步骤。接口变更时同步更新示例和模块职责。弃用接口应标明适用范围及替代入口。

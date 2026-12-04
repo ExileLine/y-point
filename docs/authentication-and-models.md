@@ -28,7 +28,7 @@ Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分
 
 `reasoning_summary` 专指 OpenAI Responses API 的公开推理摘要，当前仅 `openai` 类型连接提供此项验证。OpenAI 兼容模型返回的 `reasoning_content` 或 `reasoning` 是公开思考文本，不能据此标记 Responses 摘要能力通过。某项摘要验证未通过不会清除已验证的文本能力；Agent 模型选择仍按所需能力判断。
 
-OpenAI、OpenAI 兼容与 Ollama 的共享聊天适配器支持标准 JSON，以及兼容网关在非流式调用中返回的单条完整 `data: {JSON}` 响应（可带末尾 `[DONE]`）。正文、工具调用和用量沿用 SDK 解析，不为兼容回退重复发起请求；多条增量事件、损坏 JSON 和缺少完整消息的封装不会被截取为成功响应。该回退面向 Chat Completions 普通调用与函数调用，不绕过 Responses 或原生 `response_format` 的专用校验。流式与非流式公开思考文本优先读取非空字符串 `reasoning_content`，再读取字符串别名 `reasoning`；不拼接签名、密文或未知扩展。是否向用户展示思考仍受 Agent 的思考设置控制。
+OpenAI、OpenAI 兼容与 Ollama 的共享聊天适配器支持标准 JSON，以及兼容网关在非流式调用中返回的单条完整 `data: {JSON}` 响应（可带末尾 `[DONE]`）。正文、工具调用和用量沿用 SDK 解析，不为兼容回退重复发起请求；多条增量事件、损坏 JSON 和缺少完整消息的封装不会被截取为成功响应。该回退面向 Chat Completions 普通调用与函数调用，不绕过 Responses 或原生 `response_format` 的专用校验。流式与非流式公开思考文本优先读取非空字符串 `reasoning_content`，再读取字符串别名 `reasoning`；不拼接签名、密文或未知扩展。Agent 的思考设置控制 AG-UI 公开事件，Web 工作台呈现模型处理阶段。
 
 模型的 `availability_failure`、`availability_checked_at` 记录实际调用确认的访问故障及核验时间，与 `verified_capabilities` 独立。供应商返回 404、401、403 时，分别记录 `model_not_found`、`model_authentication`、`model_access_denied`，并阻断该模型的新选择与对话提交，页面显示受控原因及修复路径。网络故障、限流和服务端临时错误不会单独形成持续阻断。管理员核对模型部署、实际路由、接口地址和当前凭据授权，修复后重新测试文本调用；测试成功解除阻断，原 Agent 和会话可以继续使用。
 

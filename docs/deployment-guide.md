@@ -186,6 +186,8 @@ python3 -m ypoint_cli compose --environment production --sandbox -- exec api pyt
 
 访问 `http://服务器内网IP:18080`，登录后配置供应商、模型和 Agent，并验证实际模型连接。容器中的 `127.0.0.1` 指向容器自己；本机模型服务地址需要改为容器可达的地址。Docker Desktop 可使用 `host.docker.internal`，Linux 根据实际网络与模型服务监听设置。
 
+通过 Playground 完成一次有效会话，在执行历史中核对 Run 与用量。需要固定分工时，从 Workflow 目录发布并运行实际流程，在工作区对话中核对步骤交付。验证方法见 [Workflow](workflows.md) 和 [运行追踪](runs-and-sessions.md#执行历史与-execution-trace)。
+
 ## 4. 环境、配置与镜像
 
 `init` 通过显式 `--environment` 判断环境，未传默认 local，不根据主机名、操作系统或 Git 分支猜测。
@@ -297,6 +299,8 @@ python3 -m ypoint_cli deploy --environment production --sandbox
 `deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像、MCP stdio profile 镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
 
 本机环境省略 `--environment production`；自定义私有目录时继续传原 `--directory`。脚本会复用配置，构建镜像并执行所需迁移。回退镜像不会自动回退数据库结构，版本回退前必须核对迁移兼容性。
+
+更新后确认迁移任务成功退出，且业务库版本与当前代码的 Alembic head 一致。版本检查命令见 [数据库迁移与测试](testing.md)。
 
 失败时先看终端输出和脚本给出的日志命令。常见问题：
 

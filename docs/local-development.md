@@ -39,6 +39,8 @@ uv run python -m app.cli.create_admin admin
 uv run yp dev
 ```
 
+更新代码后可用 `uv run alembic heads` 和 `uv run alembic current` 核对源码与本地数据库版本。有待应用的迁移时先执行 `uv run alembic upgrade head`，再启动新版 API 和 Worker。迁移与回归入口见 [数据库迁移与测试](testing.md)。
+
 `yp` 由 `pyproject.toml` 的 `[project.scripts]` 注册，`uv sync --locked` 会安装依赖与项目，并在 `.venv/bin` 生成命令。`uv run yp dev` 使用项目虚拟环境，无需手动激活；若已执行 `source .venv/bin/activate`，可直接运行 `yp dev`，也可用模块入口 `python3 -m ypoint_cli dev`。`make dev` 是 `uv run yp dev` 的快捷入口，以上方式选择一种即可，都会管理同一组开发服务。模块入口启动开发服务同样需要上述 uv、应用依赖和前端环境。
 
 部署入口也遵循相同规则，例如 `uv run yp deploy --sandbox --http` 与激活环境后的 `yp deploy --sandbox --http` 等价。开发启动、Docker 部署和检查命令的完整对照见 [统一命令行与项目配置](cli.md#安装与入口)。

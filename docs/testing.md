@@ -6,7 +6,7 @@
 
 ## 数据库与测试
 
-SQLAlchemy 模型在 `app/models` 注册，Alembic 以其元数据管理业务表。修改模型后新增迁移；升级目标库前先备份并核对当前版本，再运行 `uv run alembic upgrade head` 和 `uv run alembic check`。应用启动时会检查业务模型需要的表和列；缺少迁移会在启动阶段报错。业务数据可选择 SQLite、MySQL 或 PostgreSQL；Checkpointer 独立配置。跨数据库场景需要对应的独立测试环境，测试结果须注明实际后端与跳过项。
+SQLAlchemy 模型在 `app/models` 注册，Alembic 以其元数据管理业务表。部署前以 `uv run alembic heads` 查看源码中的迁移头，以 `uv run alembic current` 查看目标库当前版本。备份后运行 `uv run alembic upgrade head` 和 `uv run alembic check`。应用启动时会检查业务模型需要的表和列。业务数据可选择 SQLite、MySQL 或 PostgreSQL，Checkpointer 独立配置。
 
 常用验证命令：
 
@@ -48,6 +48,8 @@ npm --prefix web run build
 
 沙箱镜像管理页面可运行 `WEB_BASE_URL=http://127.0.0.1:5173 npm --prefix web run verify:sandbox-images`，覆盖桌面/手机下 Python 与 Bash 的镜像展示和新版本准备；接口由浏览器拦截，不执行真实脚本。
 
+工作台变更可按范围选择 `verify:navigation`、`verify:appearance`、`verify:agents`、`verify:overview` 或 `verify:run-trace`。Workflow 的发布与幂等串行派发由下表的后端测试验证。
+
 数据库方言、真实模型、Docker、OCR 或对象存储相关测试需要对应依赖或显式启用；跳过项应与通过项分别记录。优先使用临时数据库和文件目录，不直接用个人业务数据执行破坏性场景。
 
 纯文档变更核对相对路径、锚点、代码块和实际命令入口即可，无需为排版变更运行整个业务测试集。
@@ -66,8 +68,7 @@ npm --prefix web run build
 | MCP 上下文、结果与动态搜索 | `test_mcp_context_budget.py`、`test_mcp_results.py`、`test_mcp_tool_search.py` |
 | 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_tool_failure_recovery.py`、`test_session_models.py`、`test_runtime_checkpoint.py` |
 | AG-UI 提交与公开历史 | `test_ag_ui.py`、`test_ag_ui_version_history.py`、`test_agent_sessions.py`、`test_session_models.py` |
+| Workflow 与运行观测 | `test_workflow_observability.py` 覆盖发布、串行派发、同键重试、平台窗口、模型调用分页和权限。 |
 | 知识格式、PDF/OCR 与删除 | `test_knowledge_formats.py`、`test_knowledge_pdf_acceptance.py`、`test_knowledge_deletion.py` |
 
-数据库变更同时运行对应的 `tests/test_*migration.py`，在临时数据库中核对升级、旧数据读取、结构一致性与回退保护。SQLite 结果不能代替 MySQL/PostgreSQL 的对应环境验证；测试中用受控模型、回环 MCP 或内存 S3 替换的部分，也不能证明真实上游已验收。
-
-本文维护可复用的测试入口与环境约定。特定日期的验收结论、现场脚本和执行经过按职责写入本地 TODO：服务端、真实模型、夹具镜像及数据库迁移记入 `y-point-server-todo.md`，页面与浏览器复验记入 `y-point-web-todo.md`。跨端验证分别记录实际覆盖范围，避免把受控接口结果写成真实业务验收。
+数据库变更同时运行对应的 `tests/test_*migration.py`，用目标方言的临时数据库检查升级、旧数据读取、结构一致性与回退保护。涉及模型、MCP 或对象存储的部署检查应使用目标环境配置。

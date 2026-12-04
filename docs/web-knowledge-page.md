@@ -46,16 +46,6 @@
 
 日常联调使用仓库的 `make dev`，由现有启动脚本配置 API 代理与 worker。独立启动前端时可用 `API_PROXY_TARGET=http://127.0.0.1:7769 npm --prefix web run dev`。
 
-以下截图仅说明页面布局，当前交互与权限以本页契约及实际实现为准。
-
-![知识库列表（桌面）](screenshots/web-knowledge-desktop.png)
-
-![知识库详情（手机）](screenshots/web-knowledge-detail-mobile.png)
-
-![检索测试（桌面）](screenshots/web-knowledge-search-desktop.png)
-
-![固定引用（手机）](screenshots/web-knowledge-citation-mobile.png)
-
 ## 新建默认检索策略
 
 新建知识库默认选择「混合检索 · 关键词 + 向量」，须选择或填写有效的嵌入模型后创建。没有可用的嵌入模型时可以明确改选关键词检索；页面不自动降级。编辑已有知识库保留原检索策略及模型配置。

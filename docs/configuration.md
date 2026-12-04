@@ -233,9 +233,11 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 
 ## 工作区整轮模型额度
 
-新轮次默认最多预留 48 次模型请求，由 `WORKSPACE_CHAT_MAX_MODEL_CALLS` 控制。路由分批、子 Run、补证及汇总共用此额度，连接重试也占一个名额。审批恢复或 Worker 重启会沿用已保存的额度。未产生的汇总会保留已完成的成员交付。
+新轮次默认最多预留 48 次模型请求，由 `WORKSPACE_CHAT_MAX_MODEL_CALLS` 控制。路由分批、子 Run、补证及汇总共用此额度，连接重试也占一个名额。Workflow 的步骤共用同一轮额度。审批恢复或 Worker 重启会沿用已保存的额度。预算耗尽时保留已完成的成员交付。
 
 可用 `WORKSPACE_CHAT_MAX_RESERVED_TOKENS` 和 `WORKSPACE_CHAT_MAX_RESERVED_COST` 启用保守预留。每次调用分别按模型目录窗口预留输入与输出，按目录的同币种输入、输出价格估价。成本币种由 `WORKSPACE_CHAT_BUDGET_CURRENCY` 指定。请求未完成时仍保留额度。额度数值以预留为准，实际用量和账单另行查看。部署改动应用于新轮次。
+
+`WORKSPACE_CHAT_DISPATCH_ENABLED` 默认开启，可暂停工作区的新任务派发和 Workflow 新执行。历史读取和在途任务继续按当前权限处理。详见 [Workflow](workflows.md)。
 
 ## MCP 审批部署约束
 

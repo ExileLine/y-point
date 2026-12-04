@@ -155,7 +155,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 内容 | 协议与显示语义 |
 | --- | --- |
 | 正文 | `TEXT_MESSAGE_START/CONTENT/END`。中间说明留在过程内，最终回答使用显式 `y-point.answer` 身份关联，失败历史仅显示最后模型片段为未完成回答。 |
-| 公开思考 | `REASONING_START/END` 与 `REASONING_MESSAGE_*`。仅来自供应商明确返回的公开文本，不读取隐藏链路、私有检查点、签名或密文。 |
+| 模型处理阶段 | `REASONING_START/END` 与 `REASONING_MESSAGE_*` 只映射供应商明确公开且符合 Agent 思考偏好的数据。Web 工作台展示阶段标签。协议投影排除隐式推理、私有检查点、签名和密文。 |
 | 工具参数 | `TOOL_CALL_START/ARGS/END`。ARGS 是合法 JSON 的展示投影，明确 `displayOnly/redacted`，不能用来重新执行。END 仅结束参数生成。 |
 | 执行状态 | `ACTIVITY_SNAPSHOT(activityType=y-point.call)`，使用 `messageId` 标识活动。实际结果通过 `TOOL_CALL_RESULT` 与状态快照更新，失败只给受控原因。 |
 | 外部写结果未知 | 显示“结果未确认”，不伪装成功或提供自动重放。取消中的在途工具也不合成成功结果。 |
@@ -195,6 +195,8 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 ### 自动匹配与多方协作
 
+工作区按消息生成当轮分工。可复用的固定步骤由 Workflow 目录管理，发布版从该目录发起运行，并把执行过程和交付写入新工作区对话。详见 [Workflow](workflows.md)。
+
 用户只选择模式并发送消息。「自动匹配」优先选择能独立交付的成员，任务包含独立职责时允许分工。「多方协作」按需求优先选择互补成员。服务端先检查本人和指定共享权限、启用状态、模型和供应商状态与已验证文本能力，再用文本模型依据问题、成员名称及职责描述匹配。路由可复用当前主对话最近的公开交付节选，并记录选中的来源 Run ID。成员在编辑页可配置工作区别名。自动匹配可使用 `@名称或别名：任务` 明确指派，遇到重名会要求明确选择。每个子任务收到本轮原始消息、所选附件，以及多人任务中的具体分工。
 
 `POST /api/v1/workspace/threads/{id}/dispatch` 接收 `mode`（`auto` 或 `collaborate`）、`request_id`（UUID）、`expected_version`、`message` 和可选的两组附件 ID。「多方协作」可用 `member_ids` 限定参与范围，并设置 `consult_all: true` 向至少两位选定成员发送同题。语义选人按授权目录分批匹配，单轮可派发的成员数量无固定上限。每轮同时最多执行两个成员任务，实际并发取决于 Worker 容量。已有相关成员但缺少其执行所需的信息时返回具体业务问题。「自动匹配」找不到合适成员时创建普通模型 Run，「多方协作」会提示无可用参与者。提交本轮的全部 Run、原始消息和版本在同一事务中完成。相同请求重试返回同一轮。
@@ -221,4 +223,4 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 - 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果与可选综合答复。撤销来源授权后，系统隐藏相应原答及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
 - 需要追查或交叉复核、且已选中两位成员时，可按路由决策启用本轮补证。支持 Tool 调用的成员可用 `request_workspace_evidence` 请求本轮另一位成员提供具体证据。每轮接受一条请求，Worker 最多追加一次补证和一次复核，并记录请求人与相关 Run ID。复核仅在补证 Run 成功后领取。
 - `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
-- 部署前应用迁移 `082`。可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。
+- 可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次派发，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。

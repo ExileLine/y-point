@@ -7,14 +7,14 @@
 | 全局框架 | `Layout`、`Layout.Sider`、`Layout.Content`、`Menu`；移动端 `Drawer` 承载导航。页标题、工具栏和内容区保持固定层级。 |
 | 页面切换 | 路由用于跨页面；`Tabs` 用于同一资源的子视图；`Segmented` 只用于卡片/表格等即时模式切换。 |
 | 资源列表 | `Table` + `Pagination`，少量资源可用单层 `Card`/列表；`Input.Search`、`Select` 放在同一工具栏。移动宽表格在自身容器滚动或改成逐项摘要。 |
-| 表单与设置 | `Form`、`Input`、`Select`、`InputNumber`、`Switch`、`Upload`；按服务端字段验证。创建/编辑优先 `Drawer`，短确认优先 `Modal` 或 `Popconfirm`。 |
+| 表单与设置 | 使用 `Form`、`Input`、`Select`、`InputNumber`、`Switch`、`Upload`，按服务端字段校验。Agent Studio、Workflow 等复杂编辑使用独立路由，短编辑使用 `Drawer`，确认使用 `Modal` 或 `Popconfirm`。 |
 | 状态与反馈 | 首屏 `Skeleton`/`Spin`，无资源 `Empty`，可恢复错误 `Alert`/`Result` + 重试，局部操作使用按钮 `loading`，结果用 `App.message`。不可把网络错误渲染成空数据。 |
 | 对话与文件 | `Input.TextArea`、`Upload`、`Button`、`Tooltip`、`Tag`、`Alert`、`Drawer`；消息流布局可定制。Run 过程预览与最终消息分开，下载逐次走授权接口。 |
 | 图标与辅助操作 | 使用 `lucide-react`；图标按钮必须有可访问名称，非显而易见的图标配 `Tooltip`。 |
 
 组件不自造表格、分页、表单校验、开关、抽屉、确认框或通知的视觉样式。组件 CSS 中不直接写颜色、字号、间距、圆角或阴影数值，统一引用 `--yp-*`；固定尺寸也应有对应 token 或由布局约束计算。状态语义由服务端响应决定，前端禁用或隐藏操作不能替代鉴权。
 
-视觉参照范围：Octop 的导航密度、标题到操作区的节奏、信息分组、筛选和空态层级。必须使用 Y-Point 自己的品牌色、文案、图标与文件；不复制 Octop 的源码和资源。Y-Point 的对话流程按[架构与业务](architecture.md)及[会话契约](runs-and-sessions.md)中的 Agent、Run、消息、事件、附件、产物关系实现；Octop 的聊天协议和功能入口不适用。
+主题从 `web/src/ThemeProvider.tsx` 映射到基础组件，并以语义化变量覆盖自定义工作区的颜色与尺寸。全局导航和工作区结构见 [布局规范](web-layout-spec.md)，对话数据关系见 [架构与业务](architecture.md)。
 
 ## 资源管理页统一约定
 

@@ -4,9 +4,9 @@
 
 # Y-Point
 
-**可自行部署的智能助手平台，让 Agent、知识库、工具和文件交付在同一个工作台中协作。**
+**可自行部署的 AI Agent 运行平台，覆盖 Agent 配置、调试、多方协作和执行追踪。**
 
-Y-Point 提供 React 工作台和 FastAPI 服务端。你可以接入模型供应商，创建和共享 Agent，通过多轮对话检索私有资料、调用授权工具，并生成可下载的文件。独立 worker 负责后台执行，消息、运行事件和检查点支持进度追踪与会话恢复；AG-UI 1.0 统一对话提交、公开历史、审批恢复及公开思考、工具、Skill 与交付过程。
+Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、知识库、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。执行历史可追踪到单次 Run 及其模型调用。
 
 [快速开始](#快速开始) · [文档](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
@@ -15,13 +15,16 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。你可以接入模型供�
 | 能力 | 说明 |
 | --- | --- |
 | 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现、能力验证及用量记录。 |
-| Agent 与多轮会话 | 自定义提示词、模型和预算；指定用户共享 Agent，会话、文件和运行按实际用户隔离；支持会话模型切换。 |
+| Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具、知识库和预算，并提供个人记忆入口。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
+| 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务共享整轮预算，可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
+| Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
 | 知识库与可追溯检索 | 处理文本、Office、PDF、HTML 和配置文件，支持本地 OCR、关键词与向量混合检索，区分原文证据与模型解释。 |
 | Skill 与报告模板 | 管理可版本固定的 Skill 文件包、参考资料和脚本；通过 DOCX 模板与字段契约交付报告。 |
-| Tool 与 MCP | 接入 Python/Bash 脚本及 MCP 工具；MCP 支持 HTTP/HTTPS 与受控 stdio、API Key/Headers、按连接选择工具子集及指定用户共享、Run 内会话复用和跨审批保活，支持按所有者配置审批、对话内固定工具版本放行与撤销、逐项拒绝后继续、工具上下文占用诊断、可配置的工具搜索与 Schema 按需加载，以及大结果私有留存/预览/分段读取；显示名称和调用标识独立，工具版本显式升级，统一展示可调用预检、阻断原因与修复提示，保留执行限制与调用记录。 |
-| 文件与运行追踪 | 上传对话附件、按需读取历史产物并生成文件；通过 AG-UI 1.0 + SSE 查看分段公开思考、工具和 Skill 过程、耗时及已报告 Token，支持持久化恢复、审批与取消；AG-UI 可携带会话版本仅提交新消息，公开历史按运行缓存，兼容完整历史提交。 |
+| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入 Streamable HTTP 和受控 stdio MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
+| 个人记忆与文件交付 | 按适用范围使用及管理个人记忆。会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
+| 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
 
-功能与限制详见 [架构与业务概览](docs/architecture.md)、[会话与运行](docs/runs-and-sessions.md)、[AG-UI 接口与过程展示](docs/ag-ui.md) 和 [知识库指南](docs/knowledge-base.md)。
+功能与使用边界见 [架构与业务概览](docs/architecture.md)、[Workflow](docs/workflows.md) 和 [会话与运行](docs/runs-and-sessions.md)。
 
 ## 快速开始
 
@@ -52,8 +55,9 @@ python3 -m ypoint_cli deploy --sandbox --create-admin admin
 首次登录后：
 
 1. 在模型管理中创建供应商连接，录入或发现模型，并验证所需能力。
-2. 创建 Agent，选择可用模型；按需关联知识库、Skill 或 Tool。
-3. 进入会话，发送消息或上传资料，查看回答、引用和生成文件。
+2. 在 Agent Studio 创建 Agent，选择可用模型，按需关联知识库、Skill、Tool 或 MCP 连接。
+3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料，从对话过程或执行历史打开 Run 详情。
+4. 在工作区对话尝试自动匹配或多方协作。需要重复执行固定分工时，从 Workflow 目录创建、发布并运行。
 
 后续更新使用相同入口运行 `deploy --sandbox`，已有管理员无需重复创建。例如，uv 环境执行：
 
@@ -104,19 +108,22 @@ yp verify-deployment -h  # 已有部署的检查参数
 
 ```mermaid
 flowchart LR
-    Browser["浏览器工作台"] --> Web["Nginx：页面与同源代理"]
-    Web --> API["FastAPI：认证、资源与运行接口"]
-    API --> DB[("业务数据库：队列、消息与事件")]
-    API --> Redis[("Redis：连接池基础设施")]
-    Worker["独立 worker：执行任务与构建索引"] <--> DB
+    Browser["React 工作台"] <-->|HTTP / SSE| Web["Nginx 或 Vite 开发代理"]
+    Web <--> API["FastAPI · 认证、资源、AG-UI 与运行查询"]
+    API <--> DB[("业务数据库 · 队列、会话、Workflow、Run 与事件")]
+    Worker["独立 Worker · 领取任务、执行 Agent、构建索引"] <--> DB
     Worker --> Models["模型供应商 / 本地模型"]
-    Worker --> Tools["授权 Tool、Skill 与知识检索"]
-    Worker --> Checkpoints[("LangGraph 检查点")]
+    Worker --> Tools["Tool 沙箱 / MCP / Skill / 知识检索"]
+    Worker <--> Checkpoints[("LangGraph 检查点")]
     API --> Files[("私有文件存储")]
     Worker --> Files
+    API -.-> Redis[("Redis · 可选缓存基础设施")]
+    Worker -.-> Redis
 ```
 
-默认 Docker 部署使用 PostgreSQL；本地开发默认使用 SQLite，业务数据库也支持 MySQL。文件正文保存到私有本地目录或 S3。API 与 worker 独立运行，Docker 部署同时提供启用认证和持久化的 Redis；Run 队列仍由数据库承载，无需 Celery 或 supervisor。
+API 校验身份和资源权限，并在业务数据库中保存请求、排队状态和事件。Worker 通过数据库租约领取任务，执行时持续记录状态。浏览器可在断线后通过快照和 SSE 游标继续观察，已完成消息和文件引用从服务端历史读取。
+
+默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
 
 主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、DeepAgents / LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
 
@@ -129,6 +136,7 @@ flowchart LR
 | 安装、开发与部署 | [统一 CLI 与参数](docs/cli.md) · [本地开发](docs/local-development.md) · [部署手册](docs/deployment-guide.md) · [部署配置参考](docs/deployment.md) |
 | 配置与模型 | [运行限额与参数](docs/configuration.md) · [认证、授权与模型](docs/authentication-and-models.md) |
 | 对话与文件 | [Run、会话与恢复](docs/runs-and-sessions.md) · [AG-UI 与处理过程](docs/ag-ui.md) · [文件存储与附件](docs/artifacts.md) |
+| Agent 调试与编排 | [Agent Studio](docs/web-agent-page.md) · [Playground 与会话工作台](docs/web-sessions-page.md) · [Workflow](docs/workflows.md) |
 | 扩展助手能力 | [Skill 与报告模板](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) · [知识库与检索](docs/knowledge-base.md) |
 | 开发与验证 | [架构与模块](docs/architecture.md) · [数据库与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
