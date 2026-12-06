@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.services.agent_sessions import (
@@ -67,7 +67,7 @@ async def delete_session_approval_policy(
 
 
 @router.post("", summary="创建智能体会话")
-async def create_session(agent_id: int, body: SessionCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def create_session(agent_id: int, body: SessionCreateIn, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """为当前用户的已启用 Agent 创建独立检查点线程。"""
     session = await create_agent_session(db, agent_id, actor.id, body.title)
     return api_response(http_code=201, code=201, data=(await session_output(db, session)).model_dump(mode="json"), datetime_format=False)
@@ -95,7 +95,7 @@ async def list_sessions(
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     archived: bool | None = Query(None, description="按归档状态筛选"),
     search: str | None = Query(None, max_length=128, description="按标题搜索"),
-    actor: Admin = Depends(get_current_admin),
+    actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """仅返回当前用户在指定 Agent 下的可见会话。"""
@@ -104,14 +104,14 @@ async def list_sessions(
 
 
 @router.get("/{session_id}", summary="查询智能体会话")
-async def get_session(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def get_session(agent_id: int, session_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """返回当前用户拥有的会话、当前模型及执行线程 ID。"""
     session = await require_agent_session(db, agent_id, session_id, actor.id)
     return api_response(data=(await session_output(db, session)).model_dump(mode="json"), datetime_format=False)
 
 
 @router.get("/{session_id}/models", summary="查询会话可切换模型")
-async def list_session_models(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def list_session_models(agent_id: int, session_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """向会话所有者展示已验证文本模型和当前配置下的不可选原因。"""
     await require_agent_session(db, agent_id, session_id, actor.id)
     agent = await require_session_agent(db, agent_id, actor.id)
@@ -158,7 +158,7 @@ async def list_session_runs(
     session_id: str,
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_admin),
+    actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """供刷新和会话切换后找回已有 Run 及其状态。"""

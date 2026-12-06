@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import models as model_api
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
@@ -87,6 +87,7 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
                 assert 'private-model-marker' not in str(record.__dict__) + str([e.__dict__ for e in events])
             app.dependency_overrides[get_db_session] = db_override
             app.dependency_overrides[get_current_admin] = lambda: actor
+            app.dependency_overrides[get_execution_admin] = lambda: actor
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
                 options = (await client.get('/api/v1/models/available')).json()['data']
                 assert options[0]['selectable'] is False and options[0]['notice']

@@ -43,6 +43,7 @@ MAX_RESOURCE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_BYTES = 128 * 1024
 TEXT_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yaml", ".yml", ".csv"}
 CONFIG_PATH = "y-point.yaml"
+SCRIPT_SUFFIXES = {".py", ".sh"}
 
 
 def package_path(path: str) -> str:
@@ -192,7 +193,7 @@ async def version_entries(db: AsyncSession, skill: Skill, number: int) -> dict:
             return {}
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 版本不存在")
     return {
-        entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file"}}
+        entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file", "community_script"}}
         for entry in version.manifest
         if entry.get("package_file")
     }
@@ -233,6 +234,33 @@ def execution_config(texts: dict[str, str]) -> dict:
         "scripts": scripts,
         "required_tools": required,
     }
+
+
+def community_script_fields(path: str, texts: dict[str, str]) -> dict:
+    """为标准 CLI 脚本构造仅允许字符串参数数组的受管 Tool 定义。"""
+    return script_fields(
+        path,
+        {
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "argv": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "pattern": r"^[^\u0000]*$",
+                            "maxLength": 4096,
+                        },
+                        "maxItems": 64,
+                        "description": "逐项传入脚本命令行参数，省略解释器和脚本路径",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+        },
+        texts,
+    )
 
 
 async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, check_scripts: bool = True) -> dict:
@@ -292,11 +320,20 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                     raise ValueError("当前文件包内容尚未通过脚本试运行，请准备依赖并重新试运行")
         except (ValueError, TypeError) as exc:
             errors.append(f"{path}: {exc}")
+    community_scripts = []
     for path in draft.files:
         if path.startswith("assets/templates/") and path.endswith(".docx") and path not in config.get("templates", {}):
             warnings.append(f"{path}: 尚未关联字段契约，不会成为报告模板")
         if path.startswith("scripts/") and path not in config.get("scripts", {}):
-            warnings.append(f"{path}: 未登记执行配置，仅作为只读文件")
+            if config.get("scripts") or PurePosixPath(path).suffix not in SCRIPT_SUFFIXES:
+                warnings.append(f"{path}: 作为包内只读文件保留")
+                continue
+            try:
+                community_script_fields(path, texts)
+                community_scripts.append(path)
+                warnings.append(f"{path}: 可作为标准脚本调用，首次执行需要审批")
+            except (ValueError, TypeError) as exc:
+                warnings.append(f"{path}: 作为包内只读文件保留（{exc}）")
     for path, text in texts.items():
         if path.endswith(".md"):
             for reference in re.findall(r"\]\(([^\s)]+)\)", text):
@@ -314,6 +351,7 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
         "content_hash": digest,
         "config": config,
         "scripts": script_statuses,
+        "community_scripts": community_scripts,
     }
 
 
@@ -326,7 +364,7 @@ def script_fields(path: str, spec: dict, texts: dict) -> dict:
     if set(spec) - {"description", "input_schema", "requirements", "requires_approval"}:
         raise ValueError("脚本仅支持 description、input_schema、requirements、requires_approval；沙箱禁止网络和外部写入")
     suffix = PurePosixPath(path).suffix
-    if suffix not in {".py", ".sh"}:
+    if suffix not in SCRIPT_SUFFIXES:
         raise ValueError("只支持 Python 或 Bash 脚本")
     body = {
         "visibility": Visibility.PRIVATE,

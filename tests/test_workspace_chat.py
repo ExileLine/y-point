@@ -602,17 +602,33 @@ def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path, monkeypa
     asyncio.run(exercise())
 
 
-def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, monkeypatch):
-    """普通 Run 和工作区竞争同一用户的额度，跨日结算调整原预留日期。"""
+@pytest.mark.parametrize("period", ["day", "month"])
+def test_user_model_budget_is_shared_between_runs_and_workspace(tmp_path, monkeypatch, period):
+    """普通 Run 和工作区竞争同一用户的额度，跨周期结算调整原预留日期。"""
     from datetime import datetime, timedelta
 
     from app.core.config import get_config
-    from app.models.workspace_thread import ModelUserDailyBudget, WorkspaceTurnBudget
+    from app.models.workspace_thread import ModelUserDailyBudget, ModelUserMonthlyBudget, WorkspaceTurnBudget
     from app.services import workspace_budget
     from app.services.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
 
-    monkeypatch.setattr(get_config(), "MODEL_CALL_USER_DAILY_MAX_TOKENS", 100)
-    now = datetime(2026, 12, 6, 23, 59)
+    now = datetime(2026, 12, 31, 23, 59)
+    if period == "month":
+        monkeypatch.setattr(get_config(), "MODEL_CALL_USER_MONTHLY_MAX_TOKENS", {
+            1: 100,
+            2: 150,
+        })
+        ledger = ModelUserMonthlyBudget
+        expected_error = "用户当月"
+    else:
+        monkeypatch.setattr(get_config(), "MODEL_CALL_USER_DAILY_MAX_TOKENS", 100)
+        ledger = ModelUserDailyBudget
+        expected_error = "用户当日"
+
+    def budget_date(instant):
+        """返回日额度日期或月额度首日。"""
+        return instant.date().replace(day=1) if period == "month" else instant.date()
+
     monkeypatch.setattr(workspace_budget, "shanghai_now", lambda **_: now)
 
     async def exercise():
@@ -630,7 +646,7 @@ def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, 
                 (settle_run,) = await reserve_model_call(db, run.id, run.lease_token, estimated_input=30)
                 (settle_other,) = await reserve_model_call(db, other.id, other.lease_token, estimated_input=30)
                 await settle_other(db, 100, 30, 70)
-            with pytest.raises(ModelCallBudgetExceeded, match="用户当日"):
+            with pytest.raises(ModelCallBudgetExceeded, match=expected_error):
                 async with sessions.begin() as db:
                     await reserve_model_call(db, run.id, run.lease_token, estimated_input=0)
 
@@ -642,12 +658,12 @@ def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, 
             results = await asyncio.gather(reserve(True), reserve(False), return_exceptions=True)
             charges = [result for result in results if isinstance(result, str)]
             assert len(charges) == 1
-            assert any(isinstance(result, workspace_budget.WorkspaceBudgetExceeded) and "用户当日" in str(result) for result in results)
+            assert any(isinstance(result, workspace_budget.WorkspaceBudgetExceeded) and expected_error in str(result) for result in results)
             async with sessions() as db:
                 assert (await db.get(WorkspaceTurnBudget, identity)).calls == 1
                 assert (await db.get(AgentRun, run.id)).model_call_count == 1
-                assert (await db.get(ModelUserDailyBudget, (1, now.date()))).tokens == 95
-                assert (await db.get(ModelUserDailyBudget, (2, now.date()))).tokens == 100
+                assert (await db.get(ledger, (1, budget_date(now)))).tokens == 95
+                assert (await db.get(ledger, (2, budget_date(now)))).tokens == 100
             async with sessions.begin() as db:
                 await settle_run(db, 30, 20, 10)
             pending_summary = await reserve(False)
@@ -661,8 +677,8 @@ def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, 
                 await workspace_budget.settle_workspace_model(db, 1, 1, 0, reservation_id=charges[0])
                 await reserve_model_call(db, run.id, run.lease_token, estimated_input=30)
             async with sessions() as db:
-                assert (await db.get(ModelUserDailyBudget, (1, now.date()))).tokens == 75
-                assert (await db.get(ModelUserDailyBudget, (1, next_day.date()))).tokens == 70
+                assert (await db.get(ledger, (1, budget_date(now)))).tokens == 75
+                assert (await db.get(ledger, (1, budget_date(next_day)))).tokens == 70
 
     asyncio.run(exercise())
 

@@ -39,6 +39,13 @@ class MemoryState(StrEnum):
     SCOPE_UNAVAILABLE = "scope_unavailable"
 
 
+class MemoryConflictDecision(StrEnum):
+    """所有者对待确认提炼候选的处理方式。"""
+
+    ACCEPT = "accept"
+    DISMISS = "dismiss"
+
+
 class MemoryRetrievalStatus(StrEnum):
     """一次显式记忆检索的可见结果。"""
 

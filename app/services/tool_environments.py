@@ -216,11 +216,11 @@ def _environment_signature(path: Path) -> dict[str, tuple[int, int, int, int, in
     return revisions
 
 
-async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
-    """在所有者显式试运行前原子固定无额外依赖版本的镜像，已有绑定永不覆盖。"""
+async def pin_script_image(db: AsyncSession, version: UserToolVersion, *, community_script: bool = False) -> None:
+    """在显式试运行或已放行的社区脚本执行前原子固定镜像。"""
     if version.requirements or version.environment_image is not None:
         return
-    if version.verified:
+    if version.verified and not community_script:
         raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
     try:
         metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))

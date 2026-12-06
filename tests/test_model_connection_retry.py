@@ -13,6 +13,9 @@ import struct
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
+from threading import Thread
 
 import pytest
 import httpx
@@ -21,6 +24,8 @@ from anthropic import APIStatusError as AnthropicStatusError
 from botocore.exceptions import ClientError
 from google.genai.errors import APIError as GeminiAPIError
 from openai import APIConnectionError, APIStatusError, APITimeoutError
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from pydantic import HttpUrl
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
@@ -32,7 +37,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.provider_retry_cooldown import ProviderRetryCooldown
 from app.services.model_adapter import build_chat_model
-from app.services.model_connection_retry import invoke_model_with_connection_retry, model_retry_hint
+from app.services.model_connection_retry import ModelFallback, invoke_model_with_connection_retry, model_retry_hint
 from app.services.provider_retry_cooldown import UpstreamCoolingDown
 from app.services.run_manager import claim_run, create_run, replay_events
 
@@ -79,7 +84,7 @@ def test_model_retry_classifies_supplier_status(provider: str) -> None:
     assert model_retry_hint(status_error(403)) is None
 
 
-@pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])
+@pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after", "fallback"])
 def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_phase: str) -> None:
     """让真实 SDK 遇到 TCP reset，确认仅响应前断连重试且逐次计数，部分流不会重发。"""
     monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 1)
@@ -99,8 +104,17 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 body = json.loads(await reader.readexactly(length))
                 assert body["stream"] is True
                 requests.append(1)
-                if len(requests) == 1 and failure_phase in {"429", "503", "401", "403", "long_retry_after"}:
-                    status = 429 if failure_phase == "long_retry_after" else int(failure_phase)
+                should_fail = (
+                    len(requests) == 1 and failure_phase in {"429", "503", "401", "403", "long_retry_after"}
+                    or len(requests) < 3 and failure_phase == "fallback"
+                )
+                if should_fail:
+                    status = {
+                        "long_retry_after": 429,
+                        "fallback": 503,
+                    }.get(failure_phase)
+                    if status is None:
+                        status = int(failure_phase)
                     payload = b'{"error":{"message":"local fault"}}'
                     retry_after = 3600 if failure_phase == "long_retry_after" else 0
                     writer.write(
@@ -174,21 +188,40 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                     """由正式适配器发出真实流式 HTTP 请求。"""
                     return await model.ainvoke("只回复 OK", stream=True)
 
+                fallback_resolutions = []
+
+                async def resolve_fallback():
+                    """只在允许降级时返回代表另一目录模型的正式 SDK 请求。"""
+                    fallback_resolutions.append(True)
+                    return ModelFallback(2, None, invoke)
+
+                async def call():
+                    """使用同一个运行租约发起主模型和备用模型请求。"""
+                    return await invoke_model_with_connection_retry(
+                        invoke,
+                        sessions,
+                        run.id,
+                        run.lease_token,
+                        model_id=1,
+                        resolve_fallback=resolve_fallback if failure_phase != "long_retry_after" else None,
+                    )
+
                 try:
                     async with asyncio.timeout(5):
-                        if failure_phase in {"before_headers", "429", "503"}:
-                            result = await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                        if failure_phase in {"before_headers", "429", "503", "fallback"}:
+                            result = await call()
                             assert result.content == "OK"
                         elif failure_phase in {"empty_chunk", "text_chunk"}:
                             with pytest.raises((httpx2.ReadError, httpx2.RemoteProtocolError, APIConnectionError)) as error:
-                                await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                                await call()
                             assert not isinstance(error.value, APITimeoutError)
                         else:
                             with pytest.raises(APIStatusError):
-                                await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                                await call()
                 finally:
                     await model.async_client._client.close()
-            expected = 2 if failure_phase in {"before_headers", "429", "503"} else 1
+            expected = 3 if failure_phase == "fallback" else 2 if failure_phase in {"before_headers", "429", "503"} else 1
+            assert fallback_resolutions == ([True] if failure_phase == "fallback" else [])
             if simulation is None:
                 assert len(requests) == expected
             async with sessions() as db:
@@ -196,13 +229,14 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 assert saved.model_call_count == expected
                 events = [event for event in await replay_events(db, run.id, 1) if event.event_type.startswith("model_attempt_")]
                 assert [event.event_type for event in events] == [
-                    *([RunEventType.MODEL_ATTEMPT_STARTED, RunEventType.MODEL_ATTEMPT_FINISHED] if expected == 2 else []),
+                    *([RunEventType.MODEL_ATTEMPT_STARTED, RunEventType.MODEL_ATTEMPT_FINISHED] * (expected - 1)),
                     RunEventType.MODEL_ATTEMPT_STARTED,
                     *([] if failure_phase in {"401", "403", "long_retry_after"} else [RunEventType.MODEL_ATTEMPT_RESPONDING]),
                     RunEventType.MODEL_ATTEMPT_FINISHED,
                 ]
                 started = next(event for event in reversed(events) if event.event_type == RunEventType.MODEL_ATTEMPT_STARTED)
                 assert events[-1].details["attempt_sequence"] == started.sequence
+                assert started.details["trace"]["model_id"] == (2 if failure_phase == "fallback" else 1)
                 if events[-2].event_type == RunEventType.MODEL_ATTEMPT_RESPONDING:
                     responding = events[-2].details
                     assert responding["attempt_sequence"] == started.sequence
@@ -297,3 +331,75 @@ def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: p
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+
+def test_genai_otlp_records_only_attempt_metadata(tmp_path, monkeypatch):
+    """从实际模型尝试路径收取 OTLP 数据，验证错误和用量字段及正文隔离。"""
+    batches = Queue()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            """接收 OTLP protobuf，保存原始载荷供测试核对。"""
+            assert self.path == "/v1/traces"
+            assert self.headers["Content-Type"] == "application/x-protobuf"
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            batches.put(payload)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    async def exercise():
+        """使用隔离 SQLite Run 连续记录成功和失败尝试。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'otlp.db'}")
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            async with sessions.begin() as db:
+                db.add(ProviderConnection(id=1, name="测试", name_key="otel", creator_id=1, kind="openai", base_url="https://provider.invalid"))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="metadata-model", display_name="测试模型", creator_id=1))
+                run = await create_run(db, owner_id=1, model_id=1, input_text="PRIVATE_REQUEST_MARKER")
+                claimed = await claim_run(db, run.id)
+                run_id, lease = run.id, claimed.lease_token
+
+            async def success():
+                """返回仅留在主应用的正文。"""
+                return "PRIVATE_RESPONSE_MARKER"
+
+            async def failure():
+                """触发一条失败遥测，不携带上游错误正文。"""
+                raise ValueError("PRIVATE_FAILURE_MARKER")
+
+            assert await invoke_model_with_connection_retry(
+                success, sessions, run_id, lease, reported_usage=lambda _: (7, 5, 2),
+            ) == "PRIVATE_RESPONSE_MARKER"
+            with pytest.raises(ValueError, match="PRIVATE_FAILURE_MARKER"):
+                await invoke_model_with_connection_retry(failure, sessions, run_id, lease)
+            return run_id
+        finally:
+            await engine.dispose()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        monkeypatch.setattr(get_config(), "GENAI_OTEL_TRACES_ENDPOINT", HttpUrl(f"http://127.0.0.1:{server.server_port}/v1/traces"))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            run_id = asyncio.run(exercise())
+            spans = []
+            while len(spans) < 2:
+                payload = batches.get(timeout=6)
+                assert b"PRIVATE_" not in payload
+                request = ExportTraceServiceRequest.FromString(payload)
+                spans.extend(span for resource in request.resource_spans for scope in resource.scope_spans for span in scope.spans)
+            assert [span.name for span in spans] == ["chat metadata-model", "chat metadata-model"]
+            success, failure = ({attr.key: attr.value for attr in span.attributes} for span in spans)
+            assert success["ypoint.run.id"].string_value == run_id and success["gen_ai.operation.name"].string_value == "chat"
+            assert success["gen_ai.provider.name"].string_value == "openai"
+            assert success["gen_ai.request.model"].string_value == "metadata-model"
+            assert success["gen_ai.usage.input_tokens"].int_value == 5 and success["gen_ai.usage.output_tokens"].int_value == 2
+            assert failure["error.type"].string_value
+            assert not spans[0].events and not spans[1].events
+        finally:
+            server.shutdown()
+            thread.join()

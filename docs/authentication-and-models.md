@@ -28,6 +28,18 @@ Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分
 
 API 和浏览器使用同一套会话轮换规则。成功轮换后，旧令牌在 10 秒窗口内收到 HTTP 409，两种响应通道都只向持有当前凭证的客户端签发访问令牌。Web 自动读取浏览器已更新的 Cookie 后重试。程序化调用使用已经收到的最新刷新令牌重试，收到 401 时重新登录。窗口内再次使用当前凭证可以取得访问令牌，同一代刷新令牌继续有效。失效凭证触发会话撤销时写入 `auth.refresh_reuse`。已有会话在下一次刷新时进入轮换流程。
 
+### 个人 API Key
+
+使用登录访问令牌管理自己的 Key。签发请求为 `POST /api/v1/auth/api-keys`，例如 `{"name":"外部前端","expires_in_days":90}`。HTTP 201 的 `data.key` 仅返回一次，随后以 `Authorization: Bearer <key>` 传给执行接口。有效期可设为 1–365 天。数据库保存密钥摘要，签发响应带 `Cache-Control: private, no-store`。
+
+`GET /api/v1/auth/api-keys?page=1` 返回 `data.items` 和 `data.has_more`，每页 50 条。列表包含 ID、用途、签发时间、到期时间和吊销时间。`DELETE /api/v1/auth/api-keys/{key_id}` 可幂等吊销，其他账号的 Key 返回 404。到期、吊销、账号停用或凭据版本变化后，后续鉴权返回 401。已打开的事件流按原有轮询周期重新鉴权。
+
+个人 Key 可创建、列出、读取本人 Agent 会话，查询可选模型与会话运行，读取 AG-UI 能力和线程历史，提交新一轮并读取 Run 详情、消息、调用、快照与 SSE。资源所有权和 Agent 共享规则与登录调用一致。Key 管理、账号管理、审批恢复和工作区管理使用登录访问令牌。吊销 Key 会撤销执行接口访问权限，已经提交的 Run 继续按原运行状态处理。
+
+`MODEL_CALL_USER_MONTHLY_MAX_TOKENS={"1":5000000,"2":9000000}` 按上海自然月设置两个账号各自的执行额度。同一账号用多个 Key 或登录令牌提交的普通 Run、工作区成员执行、路由和汇总使用同一月余额。额度配置生效后的调用才进入月账本。请求前原子预留，收到供应商用量后结算到原月份，未报告用量的请求保留预留。额度不足时终止模型调用，并在 Run 中记录 `model_call_budget_exceeded`。知识库构建和个人记忆后台任务沿用各自的预算。
+
+### 模型供应商与能力
+
 管理员通过 `/api/v1/providers` 管理供应商连接，通过 `/api/v1/models` 管理模型。`GET /api/v1/providers/kinds` 返回各类型的配置字段；支持 `openai_compatible`、`openai`、`anthropic`、`ollama`、`azure_openai`、`gemini` 和 `bedrock`。Ollama 可使用 `http://127.0.0.1:11434/v1`。模型记录外部 ID、能力、上下文窗口以及每百万 Token 的输入/输出价格；人工填写或导入的能力不等于已验证能力。
 
 模型录入通常依次调用：

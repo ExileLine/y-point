@@ -296,7 +296,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
             ).status_code == 201
             async with sessions.begin() as db:
                 row = AgentSkill(agent_id=99, skill_id=identifier, skill_version=1)
-                await snapshot_skill_scripts(db, "script-run", 99, 1, [row])
+                await snapshot_skill_scripts(db, "script-run", 1, [row])
                 db.add(RunSkill(run_id="script-run", skill_id=identifier, skill_version=1))
             async with sessions() as db:
                 tool = await db.scalar(select(UserTool))
@@ -682,5 +682,223 @@ def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path,
             ).status_code == 409
             async with sessions() as db:
                 assert await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier)) is None
+
+    asyncio.run(exercise())
+
+
+def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch) -> None:
+    """标准包直接发布，首次调用暂停，批准后用真实沙箱运行固定脚本。"""
+    from langchain_core.messages import AIMessage
+
+    from app.core.enums import ApprovalDecision, RunState
+    from app.models.agent_config import AgentConfig
+    from app.models.tool import ToolInvocation
+    from app.services.run_dispatcher import dispatch_next_run
+    from app.services.run_manager import create_run, decide_approval, get_owned_approval
+    from app.services.skills import snapshot_run_skills
+    from app.services.user_tools import model_tool_name
+    from app.services.worker_tools import make_worker_tool_resolver
+    from tests.test_skills import SkillModel
+
+    async def exercise():
+        """覆盖参数传递、真实结果、历史审批及其他用户的审批边界。"""
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
+            identifier = await create(client, "cli-example")
+            prefix = f"/api/v1/skills/{identifier}"
+            saved = await client.put(
+                prefix + "/draft",
+                json={
+                    "expected_revision": 1,
+                    "visibility": "public",
+                    "files": {
+                        "scripts/echo.py": "import sys\nfrom pathlib import Path\nprint(Path('references/value.txt').read_text() + sys.argv[1])\n",
+                        "references/value.txt": "固定资料 ",
+                    },
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            published = await client.post(
+                prefix + "/draft/publish",
+                json={
+                    "expected_revision": 2,
+                },
+            )
+            assert published.status_code == 201, published.text
+            async with sessions.begin() as db:
+                db.add(AgentConfig(id=99, owner_id=1, name="CLI Agent", default_model_id=1, enabled=True, version=1))
+                db.add(AgentSkill(agent_id=99, skill_id=identifier, skill_version=1))
+                await db.flush()
+                run = await create_run(db, 1, agent_id=99, input_text="运行 CLI")
+                await snapshot_run_skills(db, run.id, 99, 1)
+                tool = await db.scalar(select(UserTool).where(UserTool.skill_id == identifier))
+                name = model_tool_name(tool)
+                version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id))
+                assert version.environment_image is None
+
+            responses = iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": name,
+                                "args": {
+                                    "argv": ["21 * 2"],
+                                },
+                                "id": "first-script",
+                            },
+                        ],
+                    ),
+                    AIMessage(content="脚本完成"),
+                ],
+            )
+
+            async def resolve_model(db, run):
+                """按调度阶段返回预置模型响应。"""
+                return SkillModel(responses=[next(responses)])
+
+            from app.services import worker_tools
+
+            sandbox = worker_tools.run_script
+            outputs = []
+
+            async def record_sandbox(*args, **kwargs):
+                """保留真实沙箱运行并记录原始输出。"""
+                result = await sandbox(*args, **kwargs)
+                outputs.append(json.loads(result))
+                return result
+
+            monkeypatch.setattr(worker_tools, "run_script", record_sandbox)
+            resolve_tools = make_worker_tool_resolver(sessions)
+            checkpoint = tmp_path / "checkpoints.db"
+            waiting = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolve_tools)
+            assert waiting.state == RunState.WAITING_FOR_APPROVAL
+            assert not outputs
+            async with sessions.begin() as db:
+                assert await db.scalar(select(ToolInvocation)) is None
+                pending = await get_owned_approval(db, run.id, 1)
+                assert pending.actions[0]["name"] == name
+                await decide_approval(db, run.id, 1, ApprovalDecision.APPROVE)
+            completed = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolve_tools)
+            assert completed.state == RunState.COMPLETED, completed.failure_code
+            assert outputs == [dict(stdout="固定资料 21 * 2\n")]
+
+            async with sessions.begin() as db:
+                for actor, expected in ((1, False), (2, True)):
+                    later = await create_run(db, actor, agent_id=99, input_text="再次运行 CLI")
+                    await snapshot_run_skills(db, later.id, 99, actor)
+                    link = await db.scalar(select(RunTool).where(RunTool.run_id == later.id))
+                    assert link.requires_approval is expected
+            saved = await client.put(
+                prefix + "/draft",
+                json={
+                    "expected_revision": 3,
+                    "files": {
+                        "references/value.txt": "新资料 ",
+                    },
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            published = await client.post(prefix + "/draft/publish", json=dict(expected_revision=4))
+            assert published.status_code == 201, published.text
+            async with sessions.begin() as db:
+                row = await db.scalar(select(AgentSkill).where(AgentSkill.agent_id == 99))
+                row.skill_version = 2
+                latest = await create_run(db, 1, agent_id=99, input_text="运行新包")
+                await snapshot_run_skills(db, latest.id, 99, 1)
+                link = await db.scalar(select(RunTool).where(RunTool.run_id == latest.id))
+                assert link.requires_approval and link.tool_id != tool.id
+
+    asyncio.run(exercise())
+
+
+def test_skill_allowed_tools_filters_authorized_snapshot(tmp_path, monkeypatch) -> None:
+    """仅保留已授权与 frontmatter 声明的交集，拒绝歧义名称和主机 Bash。"""
+    from app.core.enums import ToolKind
+    from app.services.run_manager import create_run
+    from app.services.skill_package_runtime import restrict_external_tools
+
+    async def exercise():
+        """对照提交之前与提交之后的 RunTool 快照。"""
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
+            identifier = await create(client, "tool-filter")
+            prefix = f"/api/v1/skills/{identifier}"
+            saved = await client.put(
+                prefix + "/draft",
+                json={
+                    "expected_revision": 1,
+                    "files": {
+                        "SKILL.md": skill_text("tool-filter", "工具过滤").replace(
+                            "---\n\n", "allowed-tools: lookup unauthorized Bash(git:*)\n---\n\n", 1,
+                        ),
+                    },
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            published = await client.post(prefix + "/draft/publish", json=dict(expected_revision=2))
+            assert published.status_code == 201, published.text
+            async with sessions.begin() as db:
+                tools = [
+                    UserTool(owner_id=1, name=name, description=name, kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE)
+                    for name in ("lookup", "delete")
+                ]
+                db.add_all(tools)
+                await db.flush()
+                run = await create_run(db, 1, input_text="查数据")
+                db.add_all([RunTool(run_id=run.id, tool_id=tool.id, tool_version=1, content_hash="a" * 64) for tool in tools])
+                await snapshot_skill_scripts(db, run.id, 1, [AgentSkill(skill_id=identifier, skill_version=1)])
+                visible = list(await db.scalars(select(RunTool.tool_id).where(RunTool.run_id == run.id)))
+                assert visible == [tools[0].id]
+                version = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier))
+                assert restrict_external_tools([version], [tools[0], UserTool(id=100, name="lookup")]) == []
+
+    asyncio.run(exercise())
+
+
+def test_official_pdf_skill_zip_roundtrip(tmp_path, monkeypatch) -> None:
+    """使用检出的 Anthropic PDF Skill 目录验证两个所有者间的无损 ZIP 往返。"""
+    import os
+
+    upstream = os.getenv("YPOINT_OFFICIAL_PDF_SKILL_DIR")
+    if not upstream:
+        pytest.skip("设置 YPOINT_OFFICIAL_PDF_SKILL_DIR 指向官方 skills/pdf 目录")
+    root = Path(upstream)
+    expected = {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert "scripts/check_fillable_fields.py" in expected and "y-point.yaml" not in expected
+    source = io.BytesIO()
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path, data in expected.items():
+            archive.writestr(f"pdf/{path}", data)
+
+    async def exercise():
+        """经真实 HTTP 导入、发布、导出，再由另一所有者导入并核对所有文件。"""
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
+            imported = await client.post("/api/v1/skills/packages/import", files=dict(file=("pdf.zip", source.getvalue())))
+            assert imported.status_code == 201, imported.text
+            identifier = imported.json()["data"]["id"]
+            prefix = f"/api/v1/skills/{identifier}"
+            report = await client.post(prefix + "/draft/validate", json=dict(expected_revision=1))
+            assert report.json()["data"]["valid"], report.text
+            assert len(report.json()["data"]["community_scripts"]) == 8
+            published = await client.post(prefix + "/draft/publish", json=dict(expected_revision=1))
+            assert published.status_code == 201, published.text
+            exported = await client.get(prefix + "/versions/1/export")
+            assert exported.status_code == 200, exported.text
+            assert packages.unpack_package(exported.content) == expected
+
+            async def other():
+                """使用另一所有者验证同名的标准包可再次导入。"""
+                async with sessions() as db:
+                    return await db.get(Admin, 2)
+
+            app.dependency_overrides[get_current_admin] = other
+            imported_again = await client.post("/api/v1/skills/packages/import", files=dict(file=("pdf.zip", exported.content)))
+            assert imported_again.status_code == 201, imported_again.text
+            new_id = imported_again.json()["data"]["id"]
+            republished = await client.post(f"/api/v1/skills/{new_id}/draft/publish", json=dict(expected_revision=1))
+            assert republished.status_code == 201, republished.text
+            final_export = await client.get(f"/api/v1/skills/{new_id}/versions/1/export")
+            assert final_export.status_code == 200, final_export.text
+            assert packages.unpack_package(final_export.content) == expected
 
     asyncio.run(exercise())

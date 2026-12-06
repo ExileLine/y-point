@@ -27,6 +27,7 @@ from app.core.security import (
     STREAM_COOKIE_NAME,
     STREAM_TICKET_SECONDS,
     get_current_admin,
+    get_execution_admin,
     get_stream_admin,
     make_stream_ticket,
     require_admin,
@@ -158,7 +159,7 @@ async def read_platform_runs(
 
 
 @router.get("/{run_id}", summary="查询文本运行详情与诊断", response_model=RunDetailResponse)
-async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def read_run(run_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """返回当前用户有权查看的运行状态和可确认的执行阶段。"""
     run = await require_readable_run(db, run_id, actor.id)
     data = _run_data(run)
@@ -197,7 +198,7 @@ async def read_memory_retrievals(
 
 
 @router.get("/{run_id}/messages", summary="查询文本运行消息")
-async def read_messages(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def read_messages(run_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """返回用户输入及已落库的最终可见回答。"""
     await require_readable_run(db, run_id, actor.id)
     messages = await get_owned_messages(db, run_id, actor.id)
@@ -224,7 +225,7 @@ async def read_approval(run_id: str, actor: Admin = Depends(get_current_admin), 
 
 
 @router.get("/{run_id}/calls", summary="读取本轮实际调用名称与执行状态")
-async def read_run_calls(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def read_run_calls(run_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """复核运行和 Agent 当前权限，仅公开调用类型、名称和事件确认的状态。"""
     await require_readable_run(db, run_id, actor.id)
     calls = await load_run_calls(db, actor.id, [run_id])
@@ -238,7 +239,7 @@ async def read_run_model_calls(
     run_id: str,
     after: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
-    actor: Admin = Depends(get_current_admin),
+    actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
     """仅向仍有权访问 Run 的所有者返回逐次模型调用元数据。"""
@@ -255,7 +256,7 @@ async def ag_ui_snapshot(
     after: int = Query(0, ge=0, description="AG-UI 线事件游标"),
     limit: int = Query(200, ge=1, le=500, description="每页协议事件数量"),
     through: int | None = Query(None, ge=0, description="首个快照返回的固定源事件上界"),
-    actor: Admin = Depends(get_current_admin),
+    actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """按固定源事件上界回放，页间新增事件由后续实时订阅补齐。"""

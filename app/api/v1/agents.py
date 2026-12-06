@@ -7,6 +7,7 @@
 
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,11 +26,12 @@ from app.models.mcp_connection import AgentMcpTool
 from app.services.agent_mcp import connection_bindings, connection_selection_output, validate_binding_versions, validate_connection_selection, binding_conflict
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
+from app.models.agent_revision import AgentRevision
 from app.models.agent_share import AgentShare
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.models.model_catalog import ModelCatalog
-from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareIn, AgentShareOut, AgentUpdateIn, SharedAgentOut
+from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentRestoreIn, AgentShareIn, AgentShareOut, AgentUpdateIn, SharedAgentOut
 from app.services.session_models import check_cost_pricing, require_available_text_model
 from app.services.agent_access import can_use_agent, require_owned_agent
 from app.services.identity import audit
@@ -39,6 +41,7 @@ from app.services.skills import agent_skill_rows
 from app.services.skill_package_runtime import check_agent_dependencies
 from app.services.user_tools import agent_tool_rows, selected_tools
 from app.services.prompt_history import prompt_record
+from app.services.agent_revisions import save_agent_revision
 
 
 from app.models.knowledge import AgentKnowledgeBase
@@ -125,6 +128,7 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
     db.add_all([AgentMcpTool(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
     db.add_all([AgentKnowledgeBase(agent_id=agent.id, knowledge_base_id=item.id) for item in knowledge])
+    await save_agent_revision(db, agent, actor.id)
     audit(db, "agent.created", actor_id=actor.id, target_id=agent.id)
     await db.commit()
     await db.refresh(agent)
@@ -263,7 +267,20 @@ async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends
 @router.put("/{agent_id}", summary="修改我的智能体")
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
+    return await _save_agent(agent_id, body, actor, db)
+
+
+async def _save_agent(
+    agent_id: int,
+    body: AgentUpdateIn,
+    actor: Admin,
+    db: AsyncSession,
+    restored: AgentRevision | None = None,
+):
+    """在统一的授权和并发校验下保存编辑或恢复历史配置。"""
     agent = await require_owned_agent(db, agent_id, actor.id)
+    if agent.version != body.expected_version:
+        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
     requested_knowledge_ids = changes.pop("knowledge_base_ids", None)
     knowledge = await selected_knowledge_bases(db, requested_knowledge_ids, actor.id) if requested_knowledge_ids is not None else None
@@ -271,13 +288,31 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
         raise CustomException(status_code=400, custom_code=10005, detail="知识库列表不能为空")
     requested_skill_ids = changes.pop("skill_ids", None)
     selected = await selected_skills(db, requested_skill_ids, actor.id, lock=True) if requested_skill_ids is not None else None
+    if selected is not None:
+        selected = [
+            AgentSkill(
+                agent_id=agent_id,
+                skill_id=item.id,
+                skill_version=item.current_version if restored is None else restored.config["skill_versions"][str(item.id)],
+                is_deleted=0,
+                status=1,
+            )
+            for item in selected
+        ]
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
     existing_groups = await connection_bindings(db, agent_id)
-    grouped = await validate_connection_selection(db, requested_groups, actor.id, existing=existing_groups) if requested_groups is not None else None
+    grouped = (
+        await validate_connection_selection(db, requested_groups, actor.id, existing=existing_groups if restored is None else None)
+        if requested_groups is not None
+        else None
+    )
     requested_tool_ids = changes.pop("tool_ids", None)
-    selected_user_tools = await selected_tools(db, requested_tool_ids, actor.id) if requested_tool_ids is not None else None
+    restored_tools = {int(key): value for key, value in restored.config["tool_versions"].items()} if restored is not None else None
+    selected_user_tools = (
+        await selected_tools(db, requested_tool_ids, actor.id, versions=restored_tools) if requested_tool_ids is not None else None
+    )
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="Skill 列表不能为空")
     if requested_tool_ids is None and "tool_ids" in body.model_fields_set:
@@ -307,7 +342,9 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
     direct_versions = (
         {item.id: pinned_all.get(item.id, item.current_version) for item in selected_user_tools} if selected_user_tools is not None else pinned_direct
     )
-    if grouped is not None:
+    if restored_tools is not None:
+        direct_versions = restored_tools
+    if grouped is not None and restored is None:
         for row in grouped:
             if row["tool_id"] in pinned_all and pinned_all[row["tool_id"]] != row["tool_version"]:
                 raise binding_conflict(row["tool_id"])
@@ -344,14 +381,13 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
             db.add(prompt_record(agent.id, changes["prompt_version"], changes["system_prompt"], actor.id))
         if selected is not None:
             await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
-            db.add_all([AgentSkill(agent_id=agent_id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in selected])
+            db.add_all(selected)
         if selected_user_tools is not None:
             # 保留仍被选择的固定版本；升级须通过显式差异确认入口。
-            pinned = pinned_all
             await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent_id))
             db.add_all(
                 [
-                    AgentTool(agent_id=agent_id, tool_id=item.id, tool_version=pinned.get(item.id, item.current_version), is_deleted=0, status=1)
+                    AgentTool(agent_id=agent_id, tool_id=item.id, tool_version=direct_versions[item.id], is_deleted=0, status=1)
                     for item in selected_user_tools
                 ],
             )
@@ -361,12 +397,78 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
         if knowledge is not None:
             await db.execute(delete(AgentKnowledgeBase).where(AgentKnowledgeBase.agent_id == agent_id))
             db.add_all([AgentKnowledgeBase(agent_id=agent_id, knowledge_base_id=item.id) for item in knowledge])
-        audit(db, "agent.updated", actor_id=actor.id, target_id=agent_id)
+        source = restored.version if restored is not None else None
+        await save_agent_revision(db, agent, actor.id, restored_from=source)
+        audit(db, "agent.updated" if source is None else "agent.restored", actor_id=actor.id, target_id=agent_id, subject=str(source) if source else None)
         await db.commit()
         await db.refresh(agent)
-    elif agent.version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
     return api_response(data=await _agent_data(db, agent), datetime_format=False)
+
+
+def _revision_response(data):
+    """返回仅供所有者使用的配置，禁止缓存。"""
+    response = api_response(data=data, is_pop=False, datetime_format=False)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _revision_data(row: AgentRevision) -> dict:
+    """投影版本元数据，正文由详情接口返回。"""
+    return dict(version=row.version, editor_id=row.editor_id, restored_from=row.restored_from, saved_at=row.saved_at.isoformat())
+
+
+async def _read_revision(db: AsyncSession, agent_id: int, version: int) -> AgentRevision:
+    """在当前所有者已获授权的 Agent 内读取历史版本。"""
+    row = await db.get(AgentRevision, (agent_id, version))
+    if row is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体配置版本不存在")
+    return row
+
+
+@router.get("/{agent_id}/revisions", summary="分页查询智能体配置版本")
+async def list_agent_revisions(
+    agent_id: int,
+    before: int | None = Query(default=None, ge=1, description="下一页版本游标"),
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """仅向所有者返回版本历史。"""
+    agent = await require_owned_agent(db, agent_id, actor.id)
+    query = select(AgentRevision).where(AgentRevision.agent_id == agent_id)
+    if before is not None:
+        query = query.where(AgentRevision.version < before)
+    rows = list(await db.scalars(query.order_by(AgentRevision.version.desc()).limit(21)))
+    return _revision_response(dict(current_version=agent.version, items=[_revision_data(row) for row in rows[:20]],
+                                   next_before=rows[19].version if len(rows) > 20 else None))
+
+
+@router.get("/{agent_id}/revisions/{version}", summary="查看智能体历史配置")
+async def get_agent_revision(agent_id: int, version: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """仅向所有者显示历史配置及固定关联。"""
+    await require_owned_agent(db, agent_id, actor.id)
+    row = await _read_revision(db, agent_id, version)
+    return _revision_response(dict(**_revision_data(row), config=row.config))
+
+
+@router.post("/{agent_id}/revisions/{version}/restore", summary="将智能体恢复为新配置版本")
+async def restore_agent_revision(
+    agent_id: int,
+    version: int,
+    body: AgentRestoreIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """复核资源的当前权限后复制历史设置，保留现有 Run 快照。"""
+    await require_owned_agent(db, agent_id, actor.id)
+    row = await _read_revision(db, agent_id, version)
+    fields = {key: value for key, value in row.config.items() if key in AgentCreateIn.model_fields}
+    try:
+        update_body = AgentUpdateIn.model_validate(dict(expected_version=body.expected_version, **fields))
+    except ValidationError:
+        raise CustomException(status_code=409, custom_code=10005, detail="历史配置与当前限制不兼容") from None
+    response = await _save_agent(agent_id, update_body, actor, db, restored=row)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @router.delete("/{agent_id}", summary="删除我的智能体")
@@ -419,6 +521,7 @@ async def confirm_tool_upgrades(
         return api_response(data=replay, is_pop=False)
     try:
         result = await apply_agent_upgrades(db, agent, body)
+        await save_agent_revision(db, agent, actor.id)
         await db.commit()
     except (IntegrityError, CustomException) as exc:
         await db.rollback()

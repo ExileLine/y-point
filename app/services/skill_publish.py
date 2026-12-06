@@ -18,7 +18,8 @@ from app.models.skill_template import SkillTemplate
 from app.models.tool import UserTool
 from app.services.identity import audit
 from app.services.skill_access import skill_output
-from app.services.skill_packages import draft_texts, replace_draft, require_skill_draft, resource_transaction, validate_draft
+from app.services.skill_packages import community_script_fields, draft_texts, replace_draft, require_skill_draft, resource_transaction, validate_draft
+from app.services.skill_package_runtime import create_script_binding
 from app.services.skills import validate_package
 from app.services.skill_reports import validate_fields_schema
 
@@ -48,7 +49,19 @@ async def publish_skill_draft(db: AsyncSession, skill_id: int, owner_id: int, ex
         # 草稿 CAS 与发布版本 CAS 位于同一事务；过期发布不会留下半个版本。
         await replace_draft(db, draft, draft.files, expected_revision)
         draft.base_version = next_version
+        community = set(report["community_scripts"])
         manifest = [dict(entry, path=path, package_file=True) for path, entry in sorted(draft.files.items())]
+        digest = report["content_hash"]
+        query = select(SkillScript).where(SkillScript.skill_id == skill_id, SkillScript.package_hash == digest)
+        bindings = list(await db.scalars(query))
+        bound_paths = {binding.path for binding in bindings}
+        for entry in manifest:
+            path = entry["path"]
+            if path in community:
+                entry["community_script"] = True
+                if path not in bound_paths:
+                    binding, _ = await create_script_binding(db, item, digest, path, community_script_fields(path, texts), verified=True)
+                    bindings.append(binding)
         for path, entry in draft.files.items():
             db.add(SkillVersionFile(skill_id=skill_id, skill_version=next_version, path=path, artifact_id=entry["artifact_id"], sha256=entry["sha256"]))
         for path, schema_path in report["config"].get("templates", {}).items():
@@ -75,7 +88,6 @@ async def publish_skill_draft(db: AsyncSession, skill_id: int, owner_id: int, ex
                     fields_schema=schema,
                 ),
             )
-        bindings = list(await db.scalars(select(SkillScript).where(SkillScript.skill_id == skill_id, SkillScript.package_hash == report["content_hash"])))
         for binding in bindings:
             tool = await db.get(UserTool, binding.tool_id)
             tool.visibility, tool.enabled = draft.settings["visibility"], True

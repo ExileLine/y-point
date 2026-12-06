@@ -4,8 +4,8 @@ import { NotebookPen, Plus } from "lucide-react";
 import { ApiError, listAgents, listSharedAgents } from "./api";
 import { PageHeader, ResourceCard, ResourceCollection } from "./components/ResourcePage";
 import {
-  clearMemories, correctMemory, createMemory, deleteMemory, listMemories, listMemoryVersions, readMemory, readMemorySettings, saveMemorySettings,
-  type MemoryDraft, type MemorySettings, type MemoryVersion, type PersonalMemory,
+  clearMemories, correctMemory, createMemory, deleteMemory, listMemories, listMemoryVersions, readMemory, readMemorySettings, reviewMemoryConflict, saveMemorySettings,
+  type MemoryConflictDecision, type MemoryDraft, type MemorySettings, type MemoryVersion, type PersonalMemory,
 } from "./memory-api";
 import "./styles/memories.css";
 
@@ -126,15 +126,19 @@ function MemoryEditor({ current, onClose, onSaved }: { current?: PersonalMemory;
   </Drawer>;
 }
 
-function MemoryDetail({ id, onClose, onEdit, onDelete }: {
+function MemoryDetail({ id, onClose, onEdit, onDelete, onReviewed }: {
   id: string; onClose: () => void; onEdit: (item: PersonalMemory) => void; onDelete: (item: PersonalMemory) => void;
+  onReviewed: () => void;
 }) {
+  const { message: notify } = AntApp.useApp();
   const [memory, setMemory] = useState<PersonalMemory>();
   const [versions, setVersions] = useState<MemoryVersion[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState("");
+  const [reviewing, setReviewing] = useState<MemoryConflictDecision>();
+  const [reviewError, setReviewError] = useState<{ message: string; stale: boolean }>();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -154,7 +158,29 @@ function MemoryDetail({ id, onClose, onEdit, onDelete }: {
     return () => controller.abort();
   }, [id, page, reload]);
 
-  return <Drawer open className="memory-drawer" title="记忆详情" width="min(100vw, 840px)" onClose={onClose}>
+  async function review(decision: MemoryConflictDecision) {
+    if (!memory?.pending_conflict || reviewing) return;
+    setReviewing(decision);
+    setReviewError(undefined);
+    try {
+      const updated = await reviewMemoryConflict(memory.id, memory.version, memory.pending_conflict.id, decision);
+      setMemory(updated);
+      setPage(1);
+      setReload(number => number + 1);
+      onReviewed();
+      void notify.success(decision === "accept" ? "已采用新内容" : "已保留当前记忆");
+    } catch (problem) {
+      setReviewError({
+        message: errorText(problem),
+        stale: problem instanceof ApiError && [404, 409].includes(problem.status),
+      });
+    } finally {
+      setReviewing(undefined);
+    }
+  }
+
+  return <Drawer open className="memory-drawer" title="记忆详情" width="min(100vw, 840px)" onClose={onClose}
+    closable={!reviewing} maskClosable={!reviewing} keyboard={!reviewing}>
     {error ? <Alert type="error" message={error} action={<Button onClick={() => setReload(number => number + 1)}>重试</Button>} />
       : !memory ? <Skeleton active /> : <div className="memory-detail-grid">
         <section aria-label="当前记忆">
@@ -163,9 +189,29 @@ function MemoryDetail({ id, onClose, onEdit, onDelete }: {
           {memory.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}
           <p className="memory-text">{memory.memory_text}</p>
           {memory.expires_at && <Typography.Text type="secondary">{memory.expires_at.slice(0, 10)} 到期</Typography.Text>}
+          {memory.pending_conflict && <section className="memory-conflict" aria-labelledby="memory-conflict-title" aria-busy={!!reviewing}>
+            <div className="memory-conflict-heading">
+              <strong id="memory-conflict-title">建议更新</strong>
+              <Tag color="warning">待确认</Tag>
+            </div>
+            <p className="memory-text">{memory.pending_conflict.memory_text}</p>
+            <div className="memory-actions">
+              <Button type="primary" onClick={() => void review("accept")} loading={reviewing === "accept"}
+                disabled={reviewing === "dismiss" || reviewError?.stale}>采用新内容</Button>
+              <Button onClick={() => void review("dismiss")} loading={reviewing === "dismiss"}
+                disabled={reviewing === "accept" || reviewError?.stale}>保留当前记忆</Button>
+            </div>
+            {reviewError && <Alert type="error" showIcon message={reviewError.message}
+              action={reviewError.stale && <Button onClick={() => {
+                setMemory(undefined);
+                setReviewError(undefined);
+                setReload(number => number + 1);
+                onReviewed();
+              }}>刷新详情</Button>} />}
+          </section>}
           <div className="memory-actions">
-            <Button onClick={() => onEdit(memory)}>更正</Button>
-            <Button danger onClick={() => onDelete(memory)}>删除</Button>
+            <Button disabled={!!reviewing} onClick={() => onEdit(memory)}>更正</Button>
+            <Button danger disabled={!!reviewing} onClick={() => onDelete(memory)}>删除</Button>
           </div>
         </section>
         <section className="memory-history" aria-labelledby="memory-history-title">
@@ -305,7 +351,10 @@ export default function Memories() {
         {!error && <ResourceCollection items={items} rowKey="id" loading={loading} empty={<Empty description="还没有个人记忆" />}
           serverPagination={{ current: page, total, pageSize: PAGE_SIZE, onChange: setPage }}
           columns={[
-            { title: "标题", dataIndex: "title", render: (title: string) => <span className="memory-title">{title}</span> },
+            { title: "标题", dataIndex: "title", render: (title: string, item) => <span className="memory-conflict-heading">
+              <span className="memory-title">{title}</span>
+              {item.pending_conflict && <Tag color="warning">待确认</Tag>}
+            </span> },
             { title: "来源", render: (_, item) => sourceLabel(item) },
             { title: "使用范围", render: (_, item) => <>{label(item)} {item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</> },
             { title: "版本", render: (_, item) => `v${item.version}` },
@@ -313,7 +362,8 @@ export default function Memories() {
           ]}
           renderCard={item => <ResourceCard icon={<NotebookPen size={18} aria-hidden />} title={item.title}
             meta={`${sourceLabel(item)} · v${item.version}`}
-            tags={<><Tag>{label(item)}</Tag>{item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}</>}
+            tags={<><Tag>{label(item)}</Tag>{item.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}
+              {item.pending_conflict && <Tag color="warning">待确认</Tag>}</>}
             actions={<Button onClick={() => open(item)} aria-label={`查看 ${item.title}`}>查看</Button>} />} />}
       </section>
       <aside className="resource-surface memory-preferences" aria-labelledby="memory-preferences-title">
@@ -337,7 +387,7 @@ export default function Memories() {
         </div> : loading && <Skeleton active paragraph={{ rows: 2 }} />}
       </aside>
     </div>
-    {detail && <MemoryDetail key={detail} id={detail} onClose={() => setDetail(undefined)}
+    {detail && <MemoryDetail key={detail} id={detail} onClose={() => setDetail(undefined)} onReviewed={refresh}
       onEdit={item => { setDetail(undefined); setEditor(item); }} onDelete={beginDelete} />}
     {editor && <MemoryEditor current={editor === "new" ? undefined : editor} onClose={() => setEditor(undefined)} onSaved={item => {
       setEditor(undefined);

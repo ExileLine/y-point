@@ -20,7 +20,7 @@ from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import RunState, ToolBlockReason
 from app.core.response import api_response
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
@@ -100,6 +100,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                 yield db
 
         app.dependency_overrides[get_current_admin] = lambda: current[0]
+        app.dependency_overrides[get_execution_admin] = lambda: current[0]
         app.dependency_overrides[get_db_session] = database
         try:
             async with engine.begin() as db:
@@ -603,6 +604,10 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                     assert (await db.scalar(select(AgentMcpTool).where(AgentMcpTool.agent_id == aid, AgentMcpTool.tool_id == tid))).tool_version == 2
                     old = await db.scalar(select(RunTool).where(RunTool.run_id == old_run_id, RunTool.tool_id == tid))
                     assert old.tool_version == 1
+                previous_revision = await request("GET", f"/agents/{aid}/revisions/{plan['agent_version']}")
+                upgraded_revision = await request("GET", f"/agents/{aid}/revisions/{plan['agent_version'] + 1}")
+                assert previous_revision["config"]["tool_versions"][str(tid)] == 1
+                assert upgraded_revision["config"]["tool_versions"][str(tid)] == 2
                 current[0] = actors[1]
                 directory = await request("GET", "/mcp-connections/catalog")
                 assert len(directory[0]["tools"]) == 10

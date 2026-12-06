@@ -7,6 +7,7 @@
 from app.models.workspace_thread import (
     ModelOrganizationDailyBudget,
     ModelUserDailyBudget,
+    ModelUserMonthlyBudget,
     WorkspaceDispatchProjection,
     WorkspaceMemberProjection,
     WorkspaceModelReservation,
@@ -20,17 +21,19 @@ from app.models.workflow import Workflow
 from app.models.admin import Admin
 from app.models.aps_task import ApsTask
 from app.models.auth_session import AuthSession
+from app.models.personal_api_key import PersonalApiKey
 from app.models.auth_attempt import AuthAttempt
 from app.models.audit_event import AuditEvent
 from app.models.provider_connection import ProviderConnection
 from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.models.personal_memory import MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
+from app.models.personal_memory import MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryConflict, PersonalMemoryVersion
 from app.models.model_catalog import ModelCatalog
 from app.models.model_call_record import ModelCallRecord
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.models.agent_run import AgentRun
 from app.models.agent_config import AgentConfig
-from app.models.prompt_history import PromptEvaluation, PromptVersion
+from app.models.agent_revision import AgentRevision
+from app.models.prompt_history import PromptDataset, PromptEvaluation, PromptVersion
 from app.models.agent_share import AgentShare
 from app.models.agent_session import AgentSession
 from app.models.agent_run_event import AgentRunEvent
@@ -61,9 +64,11 @@ __all__ = [
     "WorkspaceTurnBudget",
     "ModelOrganizationDailyBudget",
     "ModelUserDailyBudget",
+    "ModelUserMonthlyBudget",
     "WorkspaceModelReservation",
     "WorkspacePageProjection",
     "Workflow",
+    "PromptDataset",
     "PromptEvaluation",
     "PromptVersion",
     "McpElicitation",
@@ -79,6 +84,7 @@ __all__ = [
     "Admin",
     "ApsTask",
     "AuthSession",
+    "PersonalApiKey",
     "AuthAttempt",
     "AuditEvent",
     "ProviderConnection",
@@ -86,12 +92,14 @@ __all__ = [
     "MemorySettings",
     "MemoryExtractionJob",
     "PersonalMemory",
+    "PersonalMemoryConflict",
     "PersonalMemoryVersion",
     "ModelCatalog",
     "ModelCallRecord",
     "AgentRun",
     "AgentRunPublicHistory",
     "AgentConfig",
+    "AgentRevision",
     "AgentShare",
     "AgentSession",
     "AgentRunEvent",

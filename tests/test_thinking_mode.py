@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ModelThinkingMode, ProviderKind, SessionModelReason
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
@@ -88,6 +88,7 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
                     )
             app.dependency_overrides[get_db_session] = database
             app.dependency_overrides[get_current_admin] = current_admin
+            app.dependency_overrides[get_execution_admin] = current_admin
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 denied = await client.post(
                     "/api/v1/agents",
@@ -179,6 +180,7 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             app.dependency_overrides.pop(get_current_admin, None)
+            app.dependency_overrides.pop(get_execution_admin, None)
             await engine.dispose()
 
     asyncio.run(exercise())

@@ -107,3 +107,79 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             assert (await client.put(review, headers=shared, json=payload)).status_code == 404
 
     asyncio.run(exercise())
+
+
+def test_config_restore_and_saved_dataset(tmp_path, monkeypatch):
+    """校验旧 Run 固定配置、版本冲突以及数据集权限与聚合。"""
+
+    class Model:
+        async def ainvoke(self, messages):
+            """让候选版本通过精确和结构评估，让旧版保留一次故障。"""
+            candidate = messages[0].content == "候选"
+            question = messages[-1].content
+            if not candidate and question == "超时样本":
+                raise TimeoutError
+            answer = '{"status":"APPROVED"}' if candidate and question == "返回 JSON" else "APPROVED" if candidate else "说明：APPROVED"
+            return AIMessage(content=answer, usage_metadata=dict(input_tokens=2, output_tokens=3, total_tokens=5))
+
+    monkeypatch.setattr(prompt_history, "build_chat_model", lambda *args, **kwargs: Model())
+
+    async def exercise():
+        """经真实应用路由提交、保存、评测和回滚。"""
+        async with environment(tmp_path) as (_, client, headers):
+            created = await client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json=dict(name="基线", system_prompt="基准", temperature="0.3", default_model_id=1),
+            )
+            assert created.status_code == 201
+            root = f"/api/v1/agents/{created.json()['data']['id']}"
+            session = (await client.post(root + "/sessions", headers=headers, json=dict(title="固定版本"))).json()["data"]["id"]
+            path = f"{root}/sessions/{session}/runs"
+            previous = await submit_agent_run(client, path, headers=headers, json=dict(input_text="排队快照"))
+            run = previous.json()["data"]
+            assert run["agent_config_version"] == 1
+            updated = await client.put(root, headers=headers, json=dict(expected_version=1, name="候选配置", system_prompt="候选", temperature="0.7"))
+            assert updated.status_code == 200
+            evaluation_root = root + "/prompts"
+            response = await client.post(
+                evaluation_root + "/datasets",
+                headers=headers,
+                json=dict(name="审批格式", samples=[
+                    dict(question="仅输出审批代码", expected_contains="APPROVED", expected_exact="APPROVED"),
+                    dict(question="返回 JSON", expected_json_keys=["status"]),
+                    dict(question="超时样本", expected_exact="APPROVED"),
+                ]),
+            )
+            assert response.status_code == 201
+            dataset = response.json()["data"]
+            report = await client.post(evaluation_root + "/evaluations", headers=headers, json=dict(base=1, candidate=2, dataset_id=dataset["id"]))
+            assert report.status_code == 201
+            results = report.json()["data"]
+            assert results["dataset_id"] == dataset["id"]
+            assert results["samples"][0]["answers"][0]["checks"] == dict(contains=True, exact=False)
+            assert results["metrics"][0]["automatic_pass_rate"] == 0
+            assert results["metrics"][0]["automatic_evaluated"] == 2 and results["metrics"][0]["errors"] == 1
+            assert results["metrics"][1]["automatic_pass_rate"] == 1 and results["metrics"][1]["total_tokens"] == 15
+            restore = root + "/revisions/1/restore"
+            assert (await client.post(restore, headers=headers, json=dict(expected_version=1))).status_code == 409
+            assert (await client.post(restore, headers=headers, json=dict(expected_version=2))).status_code == 200
+            listed = (await client.get(root + "/revisions", headers=headers)).json()["data"]
+            assert listed["current_version"] == 3 and listed["items"][0]["restored_from"] == 1
+            revision = (await client.get(root + "/revisions/3", headers=headers)).json()["data"]["config"]
+            assert revision["name"] == "基线" and float(revision["temperature"]) == 0.3 and revision["prompt_version"] == 3
+            run_path = f"/api/v1/runs/{run['id']}"
+            assert (await client.get(run_path, headers=headers)).json()["data"]["agent_config_version"] == 1
+            fresh_session = (await client.post(root + "/sessions", headers=headers, json=dict(title="回滚后快照"))).json()["data"]["id"]
+            fresh = await submit_agent_run(client, f"{root}/sessions/{fresh_session}/runs", headers=headers, json=dict(input_text="回滚后提交"))
+            assert fresh.json()["data"]["agent_config_version"] == 3
+            snapshot = await client.get(f"{evaluation_root}/runs/{run['id']}", headers=headers)
+            assert snapshot.json()["data"] == dict(version=1, content="基准")
+            assert (await client.post(root + "/shares", headers=headers, json=dict(user_id=2))).is_success
+            login = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
+            shared = dict(Authorization="Bearer " + login.json()["data"]["access_token"])
+            for route in [evaluation_root + "/datasets", root + "/revisions", root + "/revisions/1"]:
+                assert (await client.get(route, headers=shared)).status_code == 404
+            assert (await client.post(restore, headers=shared, json=dict(expected_version=3))).status_code == 404
+
+    asyncio.run(exercise())

@@ -30,6 +30,30 @@ MAX_TOTAL_BYTES = 512 * 1024
 TEMPLATE = "---\nname: example-skill\ndescription: 简要说明何时使用这个 Skill\n---\n\n# 操作说明\n\n写明步骤、约束和预期输出。\n"
 
 
+def skill_metadata(content: str) -> dict:
+    """读取标准 SKILL.md 的 YAML 元数据。"""
+    match = SKILL_FRONTMATTER.match(content)
+    if match is None:
+        raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
+    try:
+        metadata = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        raise ValueError("SKILL.md 元数据不是有效 YAML") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("SKILL.md 元数据必须是对象")
+    return metadata
+
+
+def allowed_tool_names(metadata: dict) -> frozenset[str] | None:
+    """读取可选的标准空白分隔声明，保留未知工具词供平台按精确名称匹配。"""
+    if "allowed-tools" not in metadata:
+        return None
+    value = metadata["allowed-tools"]
+    if not isinstance(value, str):
+        raise ValueError("allowed-tools 必须是空白分隔的工具名称字符串")
+    return frozenset(value.split())
+
+
 def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
     """校验路径、纯文本清单及标准 SKILL.md 元数据。"""
     if not files or len(files) > MAX_FILES or "SKILL.md" not in files:
@@ -60,15 +84,8 @@ def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
         normalized[path] = data
     if total > MAX_TOTAL_BYTES:
         raise ValueError("Skill 包超过 512 KiB")
-    match = SKILL_FRONTMATTER.match(files["SKILL.md"])
-    if match is None:
-        raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
-    try:
-        metadata = yaml.safe_load(match.group(1))
-    except yaml.YAMLError as exc:
-        raise ValueError("SKILL.md 元数据不是有效 YAML") from exc
-    if not isinstance(metadata, dict):
-        raise ValueError("SKILL.md 元数据必须是对象")
+    metadata = skill_metadata(files["SKILL.md"])
+    allowed_tool_names(metadata)
     name, description = metadata.get("name"), metadata.get("description")
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise ValueError("Skill 名称必须是小写字母、数字和连字符，最多 64 字符")
@@ -118,7 +135,7 @@ async def snapshot_run_skills(
     from app.services.skill_package_runtime import snapshot_skill_scripts
 
     if rows:
-        await snapshot_skill_scripts(db, run_id, agent_id, owner_id, rows)
+        await snapshot_skill_scripts(db, run_id, owner_id, rows)
     db.add_all([RunSkill(run_id=run_id, skill_id=row.skill_id, skill_version=row.skill_version, is_deleted=0, status=1) for row in rows])
 
 

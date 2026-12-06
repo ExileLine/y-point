@@ -93,3 +93,12 @@ uv run --locked python -m scripts.benchmark_knowledge_retrieval --check
 | Worker 日志与请求 ID | `test_worker_logging.py` |
 
 数据库变更同时运行对应的 `tests/test_*migration.py`，用目标方言的临时数据库检查升级、旧数据读取、结构一致性与回退保护。涉及模型、MCP 或对象存储的部署检查应使用目标环境配置。
+
+
+## 多 Worker 与 SSE 压测
+
+```bash
+uv run python -m scripts.benchmark_run_workers /path/to/new-log-directory
+```
+
+使用本地 Docker PostgreSQL 16、两个 API 进程和两个 Worker，每个 Worker 有八个运行槽。先排入 16 个独立会话 Run，在两个 API 上建立共 32 条 SSE 观察连接，再启动 Worker。受控 HTTP 模型同时接收 16 个请求，随后流式返回固定正文。断言每个 Run 只被领取一次，两条观察流的事件类型和序号一致，所有观察流收到完成事件，放行 Worker 至观察结束的 P95 不超过 15 秒。脚本将数据与进程日志写入指定目录，并清理压测数据库容器。

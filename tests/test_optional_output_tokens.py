@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ModelCapability, ProviderKind, SessionModelReason
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
@@ -89,6 +89,7 @@ def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
                 )
             app.dependency_overrides[get_db_session] = session_override
             app.dependency_overrides[get_current_admin] = lambda: actor
+            app.dependency_overrides[get_execution_admin] = lambda: actor
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 default = await client.post(
                     "/api/v1/agents",

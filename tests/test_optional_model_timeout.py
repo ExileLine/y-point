@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import BaseConfig, get_config
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin
@@ -68,6 +68,7 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 ])
             app.dependency_overrides[get_db_session] = session_override
             app.dependency_overrides[get_current_admin] = lambda: actor
+            app.dependency_overrides[get_execution_admin] = lambda: actor
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 for supplied, expected in (({}, 300), ({"model_timeout_seconds": None}, None)):
                     response = await client.post("/api/v1/agents", json={"name": "时限测试", "default_model_id": 1, **supplied})

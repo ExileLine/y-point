@@ -14,7 +14,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import MemoryScope, MemorySource, MemoryState, MessageRole, RunState
+from app.core.enums import MemoryConflictDecision, MemoryScope, MemorySource, MemoryState, MessageRole, RunState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -22,8 +22,10 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
 from app.models.base import shanghai_now
-from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
+from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryConflict, PersonalMemoryVersion
 from app.schemas.personal_memory import (
+    MemoryConflictOut,
+    MemoryConflictReview,
     MemoryCorrection,
     MemoryFields,
     MemoryOut,
@@ -98,6 +100,29 @@ def active_memory():
     )
 
 
+def active_conflict():
+    """待确认原话沿用提炼内容的到期和来源可见性规则。"""
+    return and_(
+        PersonalMemoryConflict.expires_at > shanghai_now(naive=True),
+        select(AgentRun.id)
+        .where(AgentRun.id == PersonalMemoryConflict.source_run_id, AgentRun.owner_id == PersonalMemoryConflict.owner_id, visible_source_run())
+        .correlate(PersonalMemoryConflict)
+        .exists(),
+    )
+
+
+async def _pending_conflicts(db: AsyncSession, owner_id: int, memory_ids: list[str]) -> dict[str, PersonalMemoryConflict]:
+    """批量读取记忆页中仍有效的待确认建议。"""
+    if not memory_ids:
+        return {}
+    query = select(PersonalMemoryConflict).where(
+        PersonalMemoryConflict.owner_id == owner_id,
+        PersonalMemoryConflict.memory_id.in_(memory_ids),
+        active_conflict(),
+    )
+    return {item.memory_id: item for item in await db.scalars(query)}
+
+
 def usable_agent(owner_id, agent_id):
     """限定当前账号可使用的启用 Agent。"""
     shared = (
@@ -164,7 +189,7 @@ async def _available_agents(db: AsyncSession, owner_id: int, ids: set[int]) -> d
     return {agent_id: name for agent_id, name in rows}
 
 
-def _memory_out(item: PersonalMemory, agents: dict[int, str]) -> MemoryOut:
+def _memory_out(item: PersonalMemory, agents: dict[int, str], conflict: PersonalMemoryConflict | None = None) -> MemoryOut:
     """返回所有者可见内容和当前范围状态。"""
     name = agents.get(item.agent_id)
     return MemoryOut(
@@ -173,6 +198,7 @@ def _memory_out(item: PersonalMemory, agents: dict[int, str]) -> MemoryOut:
         source=item.source,
         source_run_id=item.source_run_id,
         expires_at=item.expires_at,
+        pending_conflict=MemoryConflictOut.model_validate(conflict) if conflict is not None else None,
         agent_name=name,
         state=MemoryState.ACTIVE if item.scope == MemoryScope.ACCOUNT or name is not None else MemoryState.SCOPE_UNAVAILABLE,
     )
@@ -192,7 +218,9 @@ async def require_memory(db: AsyncSession, owner_id: int, memory_id: str, *, for
 async def read_memory(db: AsyncSession, owner_id: int, memory_id: str) -> MemoryOut:
     """查询本人记忆和当前 Agent 范围状态。"""
     item = await require_memory(db, owner_id, memory_id)
-    return _memory_out(item, await _available_agents(db, owner_id, {item.agent_id} if item.agent_id is not None else set()))
+    agents = await _available_agents(db, owner_id, {item.agent_id} if item.agent_id is not None else set())
+    conflicts = await _pending_conflicts(db, owner_id, [item.id])
+    return _memory_out(item, agents, conflicts.get(item.id))
 
 
 async def list_memories(db: AsyncSession, owner_id: int, page: int, page_size: int) -> MemoryPage:
@@ -202,7 +230,8 @@ async def list_memories(db: AsyncSession, owner_id: int, page: int, page_size: i
     result = await db.scalars(base.order_by(PersonalMemory.updated_at.desc(), PersonalMemory.id.desc()).offset((page - 1) * page_size).limit(page_size))
     items = result.all()
     agents = await _available_agents(db, owner_id, {item.agent_id for item in items if item.agent_id is not None})
-    return MemoryPage(total=total or 0, items=[_memory_out(item, agents) for item in items])
+    conflicts = await _pending_conflicts(db, owner_id, [item.id for item in items])
+    return MemoryPage(total=total or 0, items=[_memory_out(item, agents, conflicts.get(item.id)) for item in items])
 
 
 async def _scope_agents(db: AsyncSession, owner_id: int, agent_id: int | None) -> dict[int, str]:
@@ -282,11 +311,18 @@ async def correct_memory(db: AsyncSession, owner_id: int, memory_id: str, payloa
         agents = await _available_agents(db, owner_id, {item.agent_id} if item.agent_id is not None else set())
     else:
         agents = await _scope_agents(db, owner_id, payload.agent_id)
-    db.add(PersonalMemoryVersion(memory_id=item.id, owner_id=owner_id, **MemoryVersionOut.model_validate(item).model_dump()))
-    item.title = payload.title
-    item.memory_text = payload.memory_text
-    item.scope = payload.scope
-    item.agent_id = payload.agent_id
+    _replace_memory(db, item, payload)
+    await db.execute(delete(PersonalMemoryConflict).where(PersonalMemoryConflict.memory_id == item.id))
+    return _memory_out(item, agents)
+
+
+def _replace_memory(db: AsyncSession, item: PersonalMemory, fields: MemoryFields) -> None:
+    """保存旧版并应用本人确认的内容，清除提炼来源和旧向量。"""
+    db.add(PersonalMemoryVersion(memory_id=item.id, owner_id=item.owner_id, **MemoryVersionOut.model_validate(item).model_dump()))
+    item.title = fields.title
+    item.memory_text = fields.memory_text
+    item.scope = fields.scope
+    item.agent_id = fields.agent_id
     item.source = MemorySource.MANUAL
     item.source_run_id = None
     item.expires_at = None
@@ -295,6 +331,19 @@ async def correct_memory(db: AsyncSession, owner_id: int, memory_id: str, payloa
     item.embedding_space = None
     item.embedding_available_at = None
     item.updated_at = shanghai_now(naive=True)
+
+
+async def review_memory_conflict(db: AsyncSession, owner_id: int, memory_id: str, payload: MemoryConflictReview) -> MemoryOut:
+    """在账号写锁下核对候选与记忆版本，再采用建议或保留当前内容。"""
+    await advance_settings(db, owner_id)
+    item = await _require_current_version(db, owner_id, memory_id, payload.expected_version)
+    conflict = (await _pending_conflicts(db, owner_id, [item.id])).get(item.id)
+    if conflict is None or conflict.id != str(payload.conflict_id):
+        raise CustomException(status_code=409, custom_code=10005, detail="待确认建议已变更或失效，请刷新记忆详情")
+    agents = await _available_agents(db, owner_id, {item.agent_id} if item.agent_id is not None else set())
+    if payload.decision == MemoryConflictDecision.ACCEPT:
+        _replace_memory(db, item, MemoryFields(title=item.title, memory_text=conflict.memory_text, scope=item.scope, agent_id=item.agent_id))
+    await db.delete(conflict)
     return _memory_out(item, agents)
 
 
@@ -313,6 +362,7 @@ async def delete_memory(db: AsyncSession, owner_id: int, memory_id: str, expecte
     """删除指定记忆及其旧版，使删除前领取的提炼任务失效。"""
     settings = await advance_settings(db, owner_id)
     item = await _require_current_version(db, owner_id, memory_id, expected_version)
+    await db.execute(delete(PersonalMemoryConflict).where(PersonalMemoryConflict.memory_id == item.id))
     await db.execute(delete(PersonalMemoryVersion).where(PersonalMemoryVersion.owner_id == owner_id, PersonalMemoryVersion.memory_id == memory_id))
     await db.delete(item)
     settings.generation += 1
@@ -324,6 +374,7 @@ async def delete_memory(db: AsyncSession, owner_id: int, memory_id: str, expecte
 async def clear_memories(db: AsyncSession, owner_id: int, expected_revision: int) -> MemorySettingsOut:
     """物理清除本人记忆与旧版，并在同一事务推进历史边界。"""
     settings = await advance_settings(db, owner_id, expected_revision=expected_revision)
+    await db.execute(delete(PersonalMemoryConflict).where(PersonalMemoryConflict.owner_id == owner_id))
     await db.execute(delete(PersonalMemoryVersion).where(PersonalMemoryVersion.owner_id == owner_id))
     await db.execute(delete(PersonalMemory).where(PersonalMemory.owner_id == owner_id))
     now = shanghai_now(naive=True)
@@ -341,6 +392,14 @@ async def prune_inactive_memories(db: AsyncSession) -> int:
     if ids:
         await db.execute(delete(PersonalMemoryVersion).where(PersonalMemoryVersion.memory_id.in_(ids)))
         await db.execute(delete(PersonalMemory).where(PersonalMemory.id.in_(ids)))
+    target_exists = select(PersonalMemory.id).where(
+        PersonalMemory.id == PersonalMemoryConflict.memory_id,
+        PersonalMemory.owner_id == PersonalMemoryConflict.owner_id,
+    ).correlate(PersonalMemoryConflict).exists()
+    stale_conflicts = select(PersonalMemoryConflict.memory_id).where(or_(~active_conflict(), ~target_exists)).limit(100)
+    stale_ids = list(await db.scalars(stale_conflicts))
+    if stale_ids:
+        await db.execute(delete(PersonalMemoryConflict).where(PersonalMemoryConflict.memory_id.in_(stale_ids), or_(~active_conflict(), ~target_exists)))
     return len(ids)
 
 
@@ -349,8 +408,14 @@ async def purge_session_memories(db: AsyncSession, owner_id: int, session_id: st
     source_ids = select(AgentRun.id).where(AgentRun.session_id == session_id, AgentRun.owner_id == owner_id)
     scope = (PersonalMemory.owner_id == owner_id, PersonalMemory.source_run_id.in_(source_ids))
     await db.execute(update(MemorySettings).where(MemorySettings.owner_id == owner_id).values(revision=MemorySettings.revision))
+    conflicts = await db.execute(
+        delete(PersonalMemoryConflict).where(
+            PersonalMemoryConflict.owner_id == owner_id,
+            or_(PersonalMemoryConflict.source_run_id.in_(source_ids), PersonalMemoryConflict.memory_id.in_(select(PersonalMemory.id).where(*scope))),
+        ),
+    )
     await db.execute(delete(PersonalMemoryVersion).where(PersonalMemoryVersion.memory_id.in_(select(PersonalMemory.id).where(*scope))))
     removed = await db.execute(delete(PersonalMemory).where(*scope))
-    if removed.rowcount:
+    if removed.rowcount or conflicts.rowcount:
         await db.execute(update(MemorySettings).where(MemorySettings.owner_id == owner_id).values(revision=MemorySettings.revision + 1))
     await db.execute(delete(MemoryExtractionJob).where(MemoryExtractionJob.owner_id == owner_id, MemoryExtractionJob.run_id.in_(source_ids)))

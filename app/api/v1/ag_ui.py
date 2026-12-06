@@ -17,7 +17,7 @@ from app.services.run_access import require_readable_run
 from app.core.custom_exception import CustomException
 from app.core.enums import SessionApprovalScope, AgUiConflictReason, ApprovalState, MessageRole, SessionSubmissionReason
 from app.core.response import api_response
-from app.core.security import get_current_admin
+from app.core.security import get_execution_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -38,7 +38,7 @@ router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 
 
 @router.get("/capabilities", summary="读取 AG-UI 支持范围")
-async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def capabilities(agent_id: int, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """准确声明当前标准子集与版本化恢复扩展，不授予客户端工具执行权限。"""
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or not await can_use_agent(db, agent_id, actor.id):
@@ -95,7 +95,7 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
 
 
 @router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
-async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
     """让通用协议客户端使用准确的服务器公开历史与会话版本。"""
     session = await require_agent_session(db, agent_id, session_id, actor.id)
     prefix = await inherited_messages(db, session.id, actor.id) if session.source_run_id else []
@@ -119,7 +119,7 @@ async def run_agent(
     agent_id: int,
     body: RunAgentInput,
     request: Request,
-    actor: Admin = Depends(get_current_admin),
+    actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """按可选会话版本或旧完整历史校验提交，继续由服务器管理执行上下文。"""
@@ -145,6 +145,8 @@ async def submit_agent_input(
     if session.workspace_thread_id and not workspace and not body.resume:
         raise protocol_conflict("请从所属工作区主对话提交新轮次")
     if body.resume:
+        if getattr(request.state, "personal_api_key_id", None):
+            raise CustomException(status_code=403, custom_code=403, detail="恢复审批需要登录访问令牌")
         return await resume_agent(agent_id, body, request, actor, db)
     if not body.messages or body.messages[-1].role != MessageRole.USER or not isinstance(body.messages[-1].content, str):
         raise protocol_conflict("消息必须以一条纯文本用户消息结尾")

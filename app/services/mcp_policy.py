@@ -123,6 +123,7 @@ async def tool_callability(
     policy_version: UserToolVersion | None = None,
     require_all: bool = False,
     settings: McpApprovalSettings | None = None,
+    allow_unpinned_script: bool = False,
 ) -> dict:
     """预检当前授权和配置，不探测远端在线状态，也不返回私有连接配置。"""
 
@@ -172,7 +173,7 @@ async def tool_callability(
     if tool.kind == ToolKind.MCP and version.effect != ToolEffect.READ and version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
         if not version.idempotency_key_field or not version.write_contract_verified:
             return blocked(ToolBlockReason.IDEMPOTENCY_UNVERIFIED, "声明的幂等恢复契约尚未验收", "完成契约验收，或改用 manual 恢复策略")
-    if tool.kind == ToolKind.SCRIPT and re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
+    if tool.kind == ToolKind.SCRIPT and not allow_unpinned_script and re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本，再更新 Agent 绑定")
     if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")

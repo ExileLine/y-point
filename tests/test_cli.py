@@ -30,7 +30,7 @@ def test_dev_secret_is_private_and_stable(tmp_path: Path, monkeypatch: pytest.Mo
     assert dotenv_values(local)["RUN_PORT"] == "7777"
 
 
-@pytest.mark.parametrize("command", [[], ["dev"], ["deploy"], ["init"], ["compose"], ["sandbox-images"], ["verify-deployment"]])
+@pytest.mark.parametrize("command", [[], ["dev"], ["deploy"], ["init"], ["compose"], ["sandbox-images"], ["verify-deployment"], ["backup"], ["restore"]])
 def test_help_requires_only_standard_library(command: list[str], tmp_path: Path) -> None:
     """关闭 site-packages 后所有帮助仍可用，且不查找仓库或生成配置。"""
     script = "import sys; sys.path.insert(0, sys.argv.pop(1)); from ypoint_cli.main import main; raise SystemExit(main(sys.argv[1:]))"

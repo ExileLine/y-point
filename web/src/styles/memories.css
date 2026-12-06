@@ -34,6 +34,25 @@
   overflow-wrap: anywhere;
 }
 
+.memory-conflict {
+  margin-block: var(--yp-space-4);
+  padding: var(--yp-space-4);
+  border: var(--yp-border-width) solid var(--yp-color-border-subtle);
+  border-radius: var(--yp-radius-md);
+}
+
+.memory-conflict-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--yp-space-2);
+}
+
+.memory-conflict .ant-alert {
+  /* 给候选操作的错误反馈留出间距。 */
+  margin-top: var(--yp-space-3);
+}
+
 @media (max-width: 767px) {
   .memory-page .ant-btn,
   .memory-drawer .ant-btn {

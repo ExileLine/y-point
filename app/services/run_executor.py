@@ -65,13 +65,14 @@ from app.core.enums import (
 from app.services.call_timeouts import McpTransportLimits, ToolTimeouts
 from app.services.conversation_history import conversation_history_paths as _conversation_history_paths, read_conversation_history
 from app.services.model_availability import can_use_run_model, record_model_availability
-from app.services.model_adapter import classify_model_failure, is_model_context_overflow
-from app.services.model_connection_retry import ModelRetrySettings, ModelRetryWindowExpired, invoke_model_with_connection_retry
+from app.services.model_adapter import build_chat_model, classify_model_failure, is_model_context_overflow
+from app.services.model_connection_retry import ModelFallback, ModelRetrySettings, ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolResultUnknownError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.knowledge_policy import load_knowledge_scope, verified_knowledge_answer
 from app.services.memory_retrieval import prepare_memory_request, record_memory_search
 from app.models.personal_memory import MemorySettings
+from app.models.provider_connection import ProviderConnection
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolAdmissionLimits, ToolCapacityError, tool_execution_slot
@@ -81,6 +82,7 @@ from app.services.context_budget import count_request_tokens, estimate_context_b
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
+from app.models.agent_run_event import AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
@@ -328,6 +330,7 @@ class RunContext:
     cost_input_price: Decimal | None = None
     cost_output_price: Decimal | None = None
     provider_id: int | None = None
+    fallback_id: int | None = None
     allowed_names: frozenset[str] = frozenset()
     approved_call_ids: frozenset[str] = frozenset()
     skill_paths: frozenset[str] = frozenset()
@@ -376,6 +379,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.model_timeout_seconds = context.model_timeout_seconds
         self.model_retry = context.model_retry
         self.provider_id = context.provider_id
+        self.fallback_id = context.fallback_id
         self.memory_context = context.execution if context.memory_enabled else None
         self.model_usage = model_usage if model_usage is not None else []
         self.max_total_tokens = context.max_total_tokens
@@ -436,6 +440,48 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             return request
         return await prepare_memory_request(self.memory_context, request, input_budget)
 
+    async def load_fallback_model(self, request: ModelRequest) -> tuple[BaseChatModel, int, int] | None:
+        """在主模型失败后复核备选模型能力、窗口、价格和运行归属。"""
+        async with self.sessions() as db:
+            run = await db.get(AgentRun, self.run_id)
+            if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
+                return None
+            primary = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+            fallback = await db.get(ModelCatalog, self.fallback_id)
+            if (
+                primary is None
+                or fallback is None
+                or primary.id == fallback.id
+                or fallback.provider_id == primary.provider_id
+                or fallback.availability_failure
+                or primary.context_window is None
+                or primary.context_window != fallback.context_window
+                or (primary.input_price, primary.output_price, primary.price_currency) != (fallback.input_price, fallback.output_price, fallback.price_currency)
+                or run.max_estimated_cost is not None
+                and (run.cost_input_price, run.cost_output_price, run.cost_currency) != (fallback.input_price, fallback.output_price, fallback.price_currency)
+            ):
+                return None
+            capabilities = set(primary.verified_capabilities or []) - {ModelCapability.EMBEDDING}
+            capabilities.add(ModelCapability.TEXT)
+            if request.tools:
+                capabilities.add(ModelCapability.TOOLS)
+            if not capabilities.issubset(fallback.verified_capabilities or []):
+                return None
+            provider = await db.get(ProviderConnection, fallback.provider_id)
+            if provider is None:
+                return None
+            try:
+                model = build_chat_model(
+                    fallback,
+                    provider,
+                    temperature=run.agent_temperature,
+                    max_output_tokens=run.agent_max_output_tokens,
+                    thinking_mode=run.agent_thinking_mode,
+                )
+            except (CustomException, ValueError):
+                return None
+            return model, fallback.id, provider.id
+
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelResponse:
         """请求模型前计数，再次复核本轮可见工具集合。"""
         request = await self.prepare_model_request(request)
@@ -445,6 +491,19 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         async def invoke() -> ModelResponse:
             """只重新请求当前模型，不重新运行已完成工具或整轮图。"""
             return await handler(request)
+
+        async def resolve_fallback() -> ModelFallback[ModelResponse] | None:
+            """沿用原消息及工具定义，仅切换供应商适配器。"""
+            selected = await self.load_fallback_model(request)
+            if selected is None:
+                return None
+            model, model_id, provider_id = selected
+
+            async def invoke_fallback() -> ModelResponse:
+                """在同一模型节点中执行备用模型。"""
+                return await handler(request.override(model=model))
+
+            return ModelFallback(model_id, provider_id, invoke_fallback)
 
         started = time.perf_counter()
         logger.info("模型调用开始 run_id={} timeout_seconds={}", self.run_id, self.model_timeout_seconds)
@@ -462,6 +521,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     reported_cache_read=_reported_cache_read,
                     estimated_input=estimated_input,
                     settings=self.model_retry,
+                    resolve_fallback=resolve_fallback if self.fallback_id is not None else None,
                 )
         except TimeoutError as exc:
             if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
@@ -1184,7 +1244,18 @@ async def _finish_interrupted(
                         result = await timeout_run(db, run_id, lease_token, failure_code)
                     else:
                         result = await fail_run(db, run_id, lease_token, failure_code)
-                    await record_model_availability(db, catalog_model, failure=failure_code)
+                    if failure_code in {RunModelFailureReason.AUTHENTICATION, RunModelFailureReason.ACCESS_DENIED, RunModelFailureReason.NOT_FOUND}:
+                        attempt = await db.scalar(
+                            select(AgentRunEvent.details)
+                            .where(AgentRunEvent.run_id == run.id, AgentRunEvent.event_type == RunEventType.MODEL_ATTEMPT_STARTED)
+                            .order_by(AgentRunEvent.sequence.desc())
+                            .limit(1),
+                        )
+                        attempted_model_id = (attempt or {}).get("trace", {}).get("model_id")
+                        failed_model = catalog_model
+                        if attempted_model_id is not None:
+                            failed_model = await db.get(ModelCatalog, attempted_model_id)
+                        await record_model_availability(db, failed_model, failure=failure_code)
                     _record_runtime_call(db, run, catalog_model, started, failure=failure_code, messages=model_usage, upstream_status_code=upstream_status_code)
                     return result
                 return run
@@ -1222,6 +1293,7 @@ class RunExecutionSettings:
     sandbox_limits: ScriptSandboxLimits
     model_retry: ModelRetrySettings
     checkpoint: CheckpointSettings
+    model_fallback_ids: Mapping[int, int] = field(default_factory=dict)
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "RunExecutionSettings":
@@ -1247,6 +1319,7 @@ class RunExecutionSettings:
             result_limits=ToolResultLimits.capture(source),
             sandbox_limits=ScriptSandboxLimits.capture(source),
             model_retry=ModelRetrySettings.capture(source),
+            model_fallback_ids=dict(source.MODEL_FALLBACK_IDS),
             checkpoint=CheckpointSettings.capture(source),
         )
 
@@ -1565,6 +1638,7 @@ async def _prepare_run_context(
         fixed_tool_ids=fixed_tool_ids,
         memory_tool_names=frozenset(tool.name for tool in tools if (tool.metadata or {}).get("trace_kind") == RunCallKind.MEMORY),
         provider_id=catalog_model.provider_id if catalog_model is not None else None,
+        fallback_id=settings.model_fallback_ids.get(run.model_id) if resolve_model is not None else None,
         memory_enabled=run.session_id is not None,
     )
     return PreparedRunContext(

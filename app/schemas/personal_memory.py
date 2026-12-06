@@ -7,10 +7,11 @@
 
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from app.core.enums import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
+from app.core.enums import MemoryConflictDecision, MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
 
 
 def valid_memory_text(value: str) -> str:
@@ -48,6 +49,26 @@ class MemoryCorrection(MemoryFields):
     expected_version: int = Field(ge=1, description="开始编辑时读取的记忆版本", examples=[1])
 
 
+class MemoryConflictReview(BaseModel):
+    """绑定用户确认时看到的记忆版本与候选。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1, description="查看候选时读取的记忆版本", examples=[1])
+    conflict_id: UUID = Field(description="查看时返回的待确认候选 ID", examples=["58bee44d-e6ac-4e8e-bd54-97707232ef1a"])
+    decision: MemoryConflictDecision = Field(description="采用新内容或保留当前记忆", examples=["accept", "dismiss"])
+
+
+class MemoryConflictOut(BaseModel):
+    """所有者可以查看的待确认提炼建议。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str = Field(description="待确认候选 ID", examples=["58bee44d-e6ac-4e8e-bd54-97707232ef1a"])
+    memory_text: str = Field(description="从用户原话提炼的建议正文", examples=["今后周报先列风险。"])
+    expires_at: datetime = Field(description="候选到期时间（上海时间）", examples=["2027-01-01T09:00:00"])
+
+
 class MemoryVersionOut(BaseModel):
     """可查看的记忆内容版本。"""
 
@@ -70,6 +91,7 @@ class MemoryOut(MemoryVersionOut):
     agent_name: str | None = Field(description="当前有权查看的 Agent 名称", examples=[None])
     source_run_id: str | None = Field(default=None, description="历史提炼的来源运行", examples=[None])
     expires_at: datetime | None = Field(default=None, description="提炼记忆的到期时间", examples=[None])
+    pending_conflict: MemoryConflictOut | None = Field(default=None, description="等待所有者确认的建议", examples=[None])
 
 
 class MemoryPage(BaseModel):

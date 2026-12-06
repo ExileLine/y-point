@@ -45,6 +45,8 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | 仅初始化配置 | `uv run yp init --http` | `yp init --http` | `python3 -m ypoint_cli init --http` |
 | 查看 worker 日志 | `uv run yp compose --sandbox -- logs --follow --tail 100 worker` | `yp compose --sandbox -- logs --follow --tail 100 worker` | `python3 -m ypoint_cli compose --sandbox -- logs --follow --tail 100 worker` |
 | 检查已有部署 | `uv run yp verify-deployment --sandbox` | `yp verify-deployment --sandbox` | `python3 -m ypoint_cli verify-deployment --sandbox` |
+| 备份托管部署 | `uv run yp backup /private/backup` | `yp backup /private/backup` | `python3 -m ypoint_cli backup /private/backup` |
+| 恢复并校验备份 | `uv run yp restore --help` | `yp restore --help` | `python3 -m ypoint_cli restore --help` |
 | 查看部署帮助 | `uv run yp deploy --help` | `yp deploy --help` | `python3 -m ypoint_cli deploy --help` |
 
 表中部署命令默认选择 `local`；操作其他环境时，在相应子命令后继续传入 `--environment production` 或 `--environment staging`。`compose` 的 `--` 分隔符、`--sandbox` 以及已有的目录、协议、监听地址等参数在三种入口下都应保留。更换入口不会改变部署环境或配置，也不表示需要再执行一次部署。
@@ -64,6 +66,8 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | 已有部署检查 | `yp verify-deployment -h` | `uv run yp verify-deployment -h` | `python3 -m ypoint_cli verify-deployment -h` |
 
 例如，`yp deploy --help` 与 `yp deploy -h` 输出相同；`yp -h` 不会列出 `deploy` 的全部部署参数。`yp compose -h` 查看的是本项目包装入口的帮助，`--` 之后才是转发给 Docker Compose 的参数。
+
+备份与恢复的参数和维护窗口流程见[部署文档](deployment.md#迁移升级备份与恢复)。
 
 查看帮助不会启动开发服务、初始化部署配置、构建镜像、执行清理或运行部署检查；CLI 帮助本身不需要 Docker、有效部署配置或应用依赖。`uv run` 仍可能先同步项目依赖，三种入口的安装条件见 [安装与入口](#安装与入口)。
 

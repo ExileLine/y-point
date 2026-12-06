@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from time import time_ns
 from typing import Any, TypeVar
 
 from anthropic import APIConnectionError as AnthropicConnectionError
@@ -25,12 +26,17 @@ from loguru import logger
 from openai import APIConnectionError as OpenAIConnectionError
 from openai import APIStatusError as OpenAIStatusError
 from openai import APITimeoutError as OpenAITimeoutError
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BaseConfig, get_config
 from app.core.enums import RunEventType, RunModelAttemptStatus, UpstreamRetryOperation
+from app.models.agent_run import AgentRun
+from app.models.model_catalog import ModelCatalog
+from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import classify_model_failure
+from app.services.otel_model_calls import export_model_attempt
 from app.services.provider_retry_cooldown import claim_recovery_probe, finish_recovery_probe, open_cooldown
 from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds
 from app.services.run_manager import RunConflictError, append_model_attempt, reserve_model_call
@@ -55,6 +61,15 @@ class ModelRetrySettings:
 
 class ModelRetryWindowExpired(TimeoutError):
     """平台限定的额外模型尝试窗口到期。"""
+
+
+@dataclass(frozen=True)
+class ModelFallback[ResultT]:
+    """一次明确的备用模型调用及其目录身份。"""
+
+    model_id: int
+    provider_id: int | None
+    invoke: Callable[[], Awaitable[ResultT]]
 
 
 def _http_failure_details(error: Exception) -> tuple[int | None, Mapping[str, str], object]:
@@ -162,17 +177,34 @@ async def invoke_model_with_connection_retry(
     *,
     deadline: float | None = None,
     provider_id: int | None = None,
+    model_id: int | None = None,
     operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
     reported_usage: Callable[[ResultT], tuple[int | None, int | None, int | None]] | None = None,
     reported_cache_read: Callable[[ResultT], int | None] | None = None,
     estimated_input: int | None = None,
     settings: ModelRetrySettings | None = None,
+    resolve_fallback: Callable[[], Awaitable[ModelFallback[ResultT] | None]] | None = None,
 ) -> ResultT:
     """在原时限与重试窗口内恢复短暂故障，每次尝试重新核对租约和预算。"""
     settings = settings if settings is not None else ModelRetrySettings.capture()
     attempt = 1
     loop = asyncio.get_running_loop()
     retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
+    endpoint = get_config().GENAI_OTEL_TRACES_ENDPOINT
+    telemetry_model = None
+    if endpoint is not None:
+        try:
+            async with sessions() as db:
+                chosen_model = model_id if model_id is not None else select(AgentRun.model_id).where(AgentRun.id == run_id).scalar_subquery()
+                telemetry_model = (
+                    await db.execute(
+                        select(ModelCatalog.external_id, ProviderConnection.kind)
+                        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+                        .where(ModelCatalog.id == chosen_model),
+                    )
+                ).one_or_none()
+        except SQLAlchemyError as exc:
+            logger.warning("读取模型遥测目录失败 error_type={}", type(exc).__name__)
 
     async def record(event_type: RunEventType, attempt_sequence: int, trace: dict[str, int | str | None] | None = None) -> None:
         """用原租约追加证据，取消或租约失效时由运行状态结束活动阶段。"""
@@ -200,12 +232,17 @@ async def invoke_model_with_connection_retry(
                 settlements = await reserve_model_call(db, run_id, lease_token, estimated_input=estimated_input)
                 trace = {
                     "operation": operation,
+                    "model_id": model_id,
                 }
                 attempt_sequence = await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED, trace=trace)
 
+            first_data_ms = None
+
             async def record_response(received_at: float, sequence: int = attempt_sequence) -> None:
                 """相对于本次请求起点记录首份数据耗时。"""
-                await record(RunEventType.MODEL_ATTEMPT_RESPONDING, sequence, dict(first_data_ms=round((received_at - started) * 1000)))
+                nonlocal first_data_ms
+                first_data_ms = round((received_at - started) * 1000)
+                await record(RunEventType.MODEL_ATTEMPT_RESPONDING, sequence, dict(first_data_ms=first_data_ms))
 
             observer = ModelDataObserver(record_response)
             inherited = ensure_config()
@@ -216,6 +253,7 @@ async def invoke_model_with_connection_retry(
                 "status": RunModelAttemptStatus.UNKNOWN,
             }
             started = loop.time()
+            started_ns = time_ns() if endpoint is not None else 0
             try:
                 with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
                     result = await asyncio.create_task(invoke(), context=context)
@@ -263,7 +301,10 @@ async def invoke_model_with_connection_retry(
                 if status is not None and (not retry_allowed or hint > 0):
                     cooldown = status, (max(4.0, delay) if not retry_allowed else hint)
                 if not retry_allowed:
-                    raise
+                    if resolve_fallback is None or (deadline is not None and now >= deadline):
+                        raise
+                    last_failure = exc
+                    break
                 last_failure = exc
                 logger.warning(
                     "模型响应前发生短暂故障 run_id={} retry={} delay_seconds={:.3f} error_type={}",
@@ -276,6 +317,9 @@ async def invoke_model_with_connection_retry(
                 outcome["elapsed_ms"] = round((loop.time() - started) * 1000)
                 if observer.first_token_at is not None:
                     outcome["first_token_ms"] = round((observer.first_token_at - started) * 1000)
+                if endpoint is not None:
+                    name, kind = telemetry_model or (None, None)
+                    export_model_attempt(str(endpoint), run_id, attempt_sequence, operation, name, kind, started_ns, time_ns(), outcome, first_data_ms)
                 await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence, outcome)
                 if settlements and outcome["status"] == RunModelAttemptStatus.SUCCEEDED:
                     try:
@@ -296,3 +340,22 @@ async def invoke_model_with_connection_retry(
         if loop.time() >= retry_until:
             raise last_failure
         attempt += 1
+
+    assert resolve_fallback is not None
+    fallback = await resolve_fallback()
+    if fallback is None:
+        raise last_failure
+    return await invoke_model_with_connection_retry(
+        fallback.invoke,
+        sessions,
+        run_id,
+        lease_token,
+        deadline=deadline,
+        provider_id=fallback.provider_id,
+        model_id=fallback.model_id,
+        operation=operation,
+        reported_usage=reported_usage,
+        reported_cache_read=reported_cache_read,
+        estimated_input=estimated_input,
+        settings=ModelRetrySettings(max_retries=0, delay_seconds=settings.delay_seconds),
+    )

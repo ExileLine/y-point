@@ -202,3 +202,9 @@ class SharedAgentOut(BaseModel):
     icon: str | None = Field(description="图标标识", examples=["bot"])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
     enabled: bool = Field(description="是否启用", examples=[True])
+
+
+class AgentRestoreIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1, description="发起回滚时读取到的当前配置版本号", examples=[3])

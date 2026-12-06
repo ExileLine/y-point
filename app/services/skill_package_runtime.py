@@ -5,20 +5,98 @@
 
 """Skill 包资源与现有 Agent、Tool 和 Run 执行链路的授权边界。"""
 
+import hashlib
 import json
+from collections import Counter
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolCallability, Visibility
+from app.core.enums import ToolInvocationState, ToolKind, Visibility
 from app.models.agent_run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.skill_packages import execution_config, read_resource
-from app.services.mcp_policy import tool_callability
-from app.services.user_tools import agent_tool_rows, model_tool_name
+from app.services.skills import allowed_tool_names, skill_metadata
+from app.services.tool_environments import initial_environment_fields
+from app.services.user_tools import model_tool_name
+
+
+async def create_script_binding(
+    db: AsyncSession,
+    skill: Skill,
+    digest: str,
+    path: str,
+    fields: dict,
+    *,
+    verified: bool = False,
+) -> tuple[SkillScript, UserToolVersion]:
+    """在调用方事务内持久化固定包脚本及其内部 Tool 版本。"""
+    tool = UserTool(
+        skill_id=skill.id,
+        owner_id=skill.owner_id,
+        name=f"skill_{skill.id}_{digest[:16]}_{hashlib.sha256(path.encode()).hexdigest()[:8]}",
+        description=f"{skill.name}: {path}",
+        kind=ToolKind.SCRIPT,
+        visibility=Visibility.PRIVATE,
+        enabled=False,
+        current_version=1,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(tool)
+    await db.flush()
+    version = UserToolVersion(
+        tool_id=tool.id,
+        version=1,
+        content_hash=digest,
+        verified=verified,
+        is_deleted=0,
+        status=1,
+        **initial_environment_fields(fields["requirements"]),
+        **fields,
+    )
+    binding = SkillScript(skill_id=skill.id, package_hash=digest, path=path, tool_id=tool.id, tool_version=1)
+    db.add_all([version, binding])
+    return binding, version
+
+
+def restrict_external_tools(versions: list[SkillVersion], authorized: list[UserTool]) -> list[UserTool]:
+    """对已有授权工具应用每份 Skill 声明，重名时仅接受精确模型名。"""
+    tool_counts = Counter(tool.name for tool in authorized)
+    tools = authorized
+    for version in versions:
+        if "SKILL.md" not in version.files:
+            continue
+        try:
+            names = allowed_tool_names(skill_metadata(version.files["SKILL.md"]))
+        except ValueError:
+            # 历史版本可能持有旧系统忽略的无效声明。
+            names = frozenset()
+        if names is not None:
+            tools = [tool for tool in tools if model_tool_name(tool) in names or tool_counts[tool.name] == 1 and tool.name in names]
+    return tools
+
+
+async def community_script_approved(db: AsyncSession, actor_id: int, binding: SkillScript) -> bool:
+    """仅复用当前用户对该固定脚本已批准且完成的执行记录。"""
+    completed = await db.scalar(
+        select(ToolInvocation.id)
+        .join(AgentRun, AgentRun.id == ToolInvocation.run_id)
+        .join(RunTool, (RunTool.run_id == ToolInvocation.run_id) & (RunTool.tool_id == ToolInvocation.tool_id))
+        .where(
+            AgentRun.owner_id == actor_id,
+            ToolInvocation.tool_id == binding.tool_id,
+            ToolInvocation.tool_version == binding.tool_version,
+            ToolInvocation.state == ToolInvocationState.COMPLETED,
+            RunTool.content_hash == binding.package_hash,
+            RunTool.requires_approval.is_(True),
+        )
+        .limit(1),
+    )
+    return completed is not None
 
 
 async def require_dependencies(db: AsyncSession, versions: list[SkillVersion], tools: list[UserTool]) -> None:
@@ -40,38 +118,30 @@ async def check_agent_dependencies(db: AsyncSession, skills: list, tools: list[U
         if version is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
         versions.append(version)
-    await require_dependencies(db, versions, tools)
+    await require_dependencies(db, versions, restrict_external_tools(versions, tools))
 
 
-async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, skills: list[AgentSkill]) -> None:
+async def snapshot_skill_scripts(db: AsyncSession, run_id: str, actor_id: int, skills: list[AgentSkill]) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
-    run = await db.get(AgentRun, run_id)
-    if run is not None and "mcp_connection_ids" in (run.capability_selection or {}):
-        links = list(await db.scalars(select(RunTool).where(RunTool.run_id == run_id)))
-    else:
-        links = await agent_tool_rows(db, agent_id)
-    tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row.tool_id for row in links]), UserTool.skill_id.is_(None))))
-    by_id = {tool.id: tool for tool in tools}
-    verified_tools = []
-    for link in links:
-        tool = by_id.get(link.tool_id)
-        if tool is None:
-            continue
-        fixed = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == link.tool_version))
-        decision = await tool_callability(db, tool, fixed, actor_id)
-        if decision["status"] != ToolCallability.BLOCKED:
-            verified_tools.append(tool)
+    external = (
+        await db.execute(
+            select(RunTool, UserTool).join(UserTool, UserTool.id == RunTool.tool_id).where(RunTool.run_id == run_id, UserTool.skill_id.is_(None)),
+        )
+    ).all()
     versions = []
     for row in skills:
         version = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == row.skill_id, SkillVersion.version == row.skill_version))
         if version is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
         versions.append(version)
+        community = {entry["path"] for entry in version.manifest if entry.get("community_script")}
+        paths = community | execution_config(version.files)["scripts"].keys()
         bindings = list(
             await db.scalars(
                 select(SkillScript).where(
                     SkillScript.skill_id == row.skill_id,
                     SkillScript.package_hash == version.content_hash,
+                    SkillScript.path.in_(paths),
                 ),
             ),
         )
@@ -84,16 +154,24 @@ async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, a
             )
             if fixed is None or not fixed.verified or fixed.content_hash != version.content_hash:
                 raise CustomException(status_code=409, custom_code=10005, detail="Skill 包内脚本尚未验证")
+            requires_approval = fixed.requires_approval
+            if binding.path in community:
+                requires_approval = not await community_script_approved(db, actor_id, binding)
             db.add(
                 RunTool(
                     run_id=run_id,
                     tool_id=binding.tool_id,
                     tool_version=binding.tool_version,
                     content_hash=fixed.content_hash,
-                    requires_approval=fixed.requires_approval,
+                    requires_approval=requires_approval,
                 ),
             )
-    await require_dependencies(db, versions, verified_tools)
+    allowed = restrict_external_tools(versions, [tool for _, tool in external])
+    await require_dependencies(db, versions, allowed)
+    allowed_ids = {tool.id for tool in allowed}
+    for link, tool in external:
+        if tool.id not in allowed_ids:
+            await db.delete(link)
 
 
 async def managed_script_resources(
@@ -121,20 +199,27 @@ async def managed_script_resources(
     )
     if fixed is None or fixed.content_hash != version.content_hash or binding is None:
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本与固定包版本不一致")
-    if not read_files:
-        return {}
     entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
-    resources = {path: await read_resource(db, skill.owner_id, entry) for path, entry in entries.items()}
-    return {
-        "package_files": resources,
-        "entrypoint": binding.path,
-    }
+    entry = entries.get(binding.path)
+    if entry is None:
+        raise CustomException(status_code=409, custom_code=10005, detail="固定包中缺少脚本文件")
+    options = {}
+    if entry.get("community_script"):
+        options["community_script"] = True
+    if not read_files:
+        return options
+    options["package_files"] = {path: await read_resource(db, skill.owner_id, item) for path, item in entries.items()}
+    options["entrypoint"] = binding.path
+    return options
 
 
 async def package_instructions(db: AsyncSession, skill: Skill, version: SkillVersion) -> str:
     """附加受控资源目录和精确脚本工具映射，参考正文按需读取。"""
     entries = [entry["path"] for entry in version.manifest if entry.get("package_file")]
-    bindings = list(await db.scalars(select(SkillScript).where(SkillScript.skill_id == skill.id, SkillScript.package_hash == version.content_hash)))
+    community = {entry["path"] for entry in version.manifest if entry.get("community_script")}
+    paths = community | execution_config(version.files)["scripts"].keys()
+    query = select(SkillScript).where(SkillScript.skill_id == skill.id, SkillScript.package_hash == version.content_hash, SkillScript.path.in_(paths))
+    bindings = list(await db.scalars(query))
     scripts = {}
     for binding in bindings:
         tool = await db.get(UserTool, binding.tool_id)
@@ -143,12 +228,15 @@ async def package_instructions(db: AsyncSession, skill: Skill, version: SkillVer
     return (
         "\n\n## 本发布版本的文件包资源\n"
         f"虚拟根目录：/skills/{skill.name}/。参考资料可通过 read_file 按需读取；二进制模板由 render_skill_document 使用完整路径生成产物。\n"
-        "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络，JSON 输入输出；"
+        "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络。"
+        "标准脚本用 argv 逐项传入命令行参数，命令中的解释器和脚本路径由平台固定，首次执行等待审批。"
+        "扩展脚本使用 JSON 输入输出。"
         "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。\n"
         + json.dumps(
             {
                 "files": entries,
                 "scripts": scripts,
+                "community_scripts": sorted(community),
             },
             ensure_ascii=False,
         )

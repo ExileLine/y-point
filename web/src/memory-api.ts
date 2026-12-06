@@ -7,6 +7,8 @@ export type MemoryDraft = {
   agent_id?: number | null;
 };
 export type MemoryVersion = MemoryDraft & { version: number; updated_at: string };
+export type MemoryConflictDecision = "accept" | "dismiss";
+type MemoryConflict = { id: string; memory_text: string; expires_at: string };
 export type PersonalMemory = MemoryVersion & {
   id: string;
   source: "manual" | "extracted";
@@ -14,6 +16,7 @@ export type PersonalMemory = MemoryVersion & {
   expires_at?: string | null;
   state: "active" | "scope_unavailable";
   agent_name: string | null;
+  pending_conflict?: MemoryConflict | null;
 };
 export type MemorySettings = {
   allow_extraction: boolean;
@@ -60,6 +63,11 @@ export const correctMemory = (id: string, version: number, draft: MemoryDraft) =
   request<PersonalMemory>(route(id), {
     method: "PUT",
     body: JSON.stringify({ ...draft, expected_version: version }),
+  });
+export const reviewMemoryConflict = (id: string, version: number, conflictId: string, decision: MemoryConflictDecision) =>
+  request<PersonalMemory>(`${route(id)}/conflict`, {
+    method: "PUT",
+    body: JSON.stringify({ expected_version: version, conflict_id: conflictId, decision }),
   });
 export const deleteMemory = (id: string, version: number) =>
   request<MemorySettings>(`${route(id)}?expected_version=${version}`, { method: "DELETE" });

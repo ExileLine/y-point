@@ -55,6 +55,7 @@ dependencies = [
   "pdfplumber>=0.11.10,<0.12",
   "pypdfium2>=5.15,<6",
   "ag-ui-protocol==1.0.0",
+  "opentelemetry-exporter-otlp-proto-http>=1.39,<2",
 ]
 
 # 安装项目时生成 yp 可执行命令；冒号左侧为模块路径，右侧为入口函数。

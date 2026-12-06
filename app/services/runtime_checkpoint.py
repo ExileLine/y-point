@@ -5,6 +5,7 @@
 
 """运行时的持久化检查点入口。"""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -55,3 +56,19 @@ async def open_async_checkpointer(
             yield checkpointer
     else:
         raise ValueError("不支持的检查点存储后端")
+
+
+
+async def setup_async_checkpointer(checkpointer: AsyncSqliteSaver | AsyncPostgresSaver) -> None:
+    """在调用方提供的短连接上串行执行 PostgreSQL 检查点启动迁移。"""
+    if isinstance(checkpointer, AsyncPostgresSaver):
+        # 此连接只在初始化期间存活，关闭时 PostgreSQL 自动释放会话锁。
+        # LangGraph 含 CREATE INDEX CONCURRENTLY，等待方不能持有一个阻塞该 DDL 的活动事务。
+        while True:
+            async with checkpointer.conn.cursor() as cursor:
+                await cursor.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (0x59504F494E544350,))
+                result = await cursor.fetchone()
+            if result["acquired"]:
+                break
+            await asyncio.sleep(0.1)
+    await checkpointer.setup()

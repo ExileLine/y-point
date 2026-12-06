@@ -50,12 +50,13 @@ async def list_run_model_calls(db: AsyncSession, run: AgentRun, after: int, limi
     for start in starts[:limit]:
         finish = finished.get(start.sequence)
         trace = (finish.details or {}).get("trace", {}) if finish else {}
+        start_trace = (start.details or {}).get("trace", {})
         running = not finish and not has_more and start == starts[-1] and claim_sequence is not None and claim_sequence < start.sequence
         fallback_status = RunModelAttemptStatus.RUNNING if running else RunModelAttemptStatus.UNKNOWN
         item = RunModelCallOut(
             sequence=start.sequence,
-            model_id=run.model_id,
-            operation=(start.details or {}).get("trace", {}).get("operation"),
+            model_id=start_trace.get("model_id") or run.model_id,
+            operation=start_trace.get("operation"),
             started_at=start.create_time,
             finished_at=finish.create_time if finish else None,
             status=trace.get("status", fallback_status),

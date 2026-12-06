@@ -265,14 +265,18 @@ python3 -m ypoint_cli compose -- exec api alembic check
 
 使用脚本沙箱的部署在上述每次 Compose 调用都带 `--sandbox`。数据库迁移与检查点库不是一个跨库事务；这里放在同一 PostgreSQL 实例只简化备份，不改变业务补偿规则。
 
-备份必须同时覆盖 PostgreSQL（包含业务与 LangGraph 检查点表）、`data/` 下私有正文/依赖、四个私有 env 文件（含 `redis.env`）和 Redis 数据卷、供应商 Fernet 密钥及启用 HTTPS 时的证书。停止 API/worker 写入后，`pg_dump -Fc` 导出并同步备份文件目录；备份保存到本机以外的受限位置并加密。示例导出目标需先创建，避免把备份写进镜像或 stdout 日志：
+将备份命令安排在维护窗口。它暂停这个 Compose 项目中的 API、Worker 和 Redis，导出托管 PostgreSQL 的业务与同库 LangGraph 检查点，采集 Redis 卷、私有配置、`data/` 文件和已启用的 TLS 证书，然后恢复原来运行的服务。执行期间暂停来源相同的其他写入方。备份包含数据库密码、供应商 Fernet 密钥和用户文件，应加密后保存到本机以外的受限位置。
 
 ```bash
-mkdir -p .deployment/local/backups
-python3 -m ypoint_cli compose -- exec -T db pg_dump -U y_point -d y_point -Fc > .deployment/local/backups/database.dump
+uv run yp backup /path/to/private-backups/point-20261206
+uv run yp restore /path/to/private-backups/point-20261206 \
+  --directory /path/to/restore-drill \
+  --project-name y-point-restore-drill --verify
 ```
 
-正式恢复应先在隔离环境验证：使用匹配的镜像与私有密钥、恢复数据库及同一批文件、检查迁移版本/引用/下载/检查点/沙箱依赖，再切流。绑定路径变更需专门验证。更换 `DB_BACKEND` 不会把原 SQLite 数据迁移过去，复制一份业务库也不能代替文件和检查点恢复；代码回滚是否可行取决于迁移兼容性，不能直接对有业务数据的库自动 downgrade。
+源环境可通过 `--environment` 和 `--directory` 选定，启用脚本沙箱时追加 `--sandbox`。此流程适用于 Compose 托管 PostgreSQL 与 Redis，以及位于同一 PostgreSQL 数据库的检查点。外部存储和镜像仓库需要按部署方案同步保留相同恢复时点。
+
+恢复使用新的 Compose 项目名、私有目录和数据卷。它校验归档 SHA-256、还原 PostgreSQL 与 Redis，`--verify` 还会比对迁移版本及业务与检查点表行数，并检查 Redis 能否从恢复卷启动。验证容器退出后可用同一套配置启动隔离部署，应预先处理宿主端口冲突，使用原环境对应的 Compose 覆盖、镜像和沙箱镜像。恢复会重定位托管数据目录，业务中保存的外部绝对路径应在切流前验证。更换 `DB_BACKEND` 需要独立的数据迁移计划。
 
 恢复验收使用同一次停写时点的数据库及检查点、密钥、私有文件或对象桶版本和脚本镜像。记录备份时间、恢复完成时间及可接受的数据丢失窗口。用新恢复环境核对历史文件下载、待审批 Run 的审批与续跑、撤权资源拒绝访问，以及拟使用的模型能完成业务需要的文本、结构化输出或工具调用。将验证结果与恢复用的镜像和迁移版本一起保存。
 

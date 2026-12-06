@@ -173,7 +173,7 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
     return fields
 
 
-async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -> list[UserTool]:
+async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int, *, versions: dict[int, int] | None = None) -> list[UserTool]:
     """确认 Agent 可直接关联的工具，明确共享与公开授权均按实际使用者检查。"""
     if len(tool_ids) != len(set(tool_ids)):
         raise CustomException(status_code=400, custom_code=10005, detail="关联的 Tool 不能重复")
@@ -181,7 +181,12 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -
     if len(items) != len(tool_ids):
         raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在或不可用")
     for item in items:
-        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == item.id, UserToolVersion.version == item.current_version))
+        number = item.current_version if versions is None else versions[item.id]
+        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == item.id, UserToolVersion.version == number))
+        if versions is not None and (
+            item.skill_id is not None or (await tool_callability(db, item, version, actor_id))["status"] == ToolCallability.BLOCKED
+        ):
+            raise CustomException(status_code=409, custom_code=10005, detail=f"工具 #{item.id} 的历史版本不可用")
         if (
             item.is_deleted != 0
             or item.skill_id is not None
@@ -415,16 +420,26 @@ async def _validate_run_tool(
         or version.content_hash != row.content_hash
     ):
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
+    community_script = False
+    if tool.skill_id is not None:
+        from app.services.skill_package_runtime import managed_script_resources
+
+        options = await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
+        community_script = bool(options.get("community_script"))
     run = await db.get(AgentRun, row.run_id)
-    decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval), settings=approval_settings)
+    decision = await tool_callability(
+        db,
+        tool,
+        version,
+        actor_id,
+        require_all=bool(run and run.require_mcp_approval),
+        settings=approval_settings,
+        allow_unpinned_script=community_script and row.requires_approval is True,
+    )
     if decision["status"] == ToolCallability.BLOCKED:
         raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
     if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
-    if tool.skill_id is not None:
-        from app.services.skill_package_runtime import managed_script_resources
-
-        await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
     return tool, version
 
 

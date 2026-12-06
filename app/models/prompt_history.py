@@ -48,3 +48,21 @@ class PromptEvaluation(CustomBaseModel):
     report: Mapped[dict] = mapped_column(JSON, comment="版本、模型参数、固定样本与逐项结果")
     revision: Mapped[int] = mapped_column(Integer, default=1, comment="人工复核版本")
     saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="报告保存时间")
+
+
+class PromptDataset(CustomBaseModel):
+    __table_name__ = "prompt_dataset"
+    __table_args__ = (
+        {
+            "comment": "智能体私有指令评测数据集",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="评测数据集 ID")
+    agent_id: Mapped[int] = mapped_column(Integer, index=True, comment="智能体 ID")
+    name: Mapped[str] = mapped_column(String(120), comment="数据集名称")
+    samples: Mapped[list] = mapped_column(JSON, comment="样本及评估器参数")
+    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="数据集保存时间")

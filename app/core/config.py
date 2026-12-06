@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, List, Literal, Optional
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -357,11 +357,41 @@ class BaseConfig(BaseSettings):
 
     # 模型调用额度配置参数
     MODEL_CALL_USER_DAILY_MAX_TOKENS: int | None = Field(default=None, gt=0, description="每位用户按上海自然日累计的执行模型 Token 上限", examples=[500000])
+    MODEL_CALL_USER_MONTHLY_MAX_TOKENS: dict[Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0, le=10**15)]] = Field(
+        default_factory=dict,
+        description="按用户 ID 配置上海自然月内的模型 Token 上限",
+        examples=[dict.fromkeys([1], 5000000)],
+    )
     MODEL_CALL_BILLING_ORGANIZATIONS: dict[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")], ModelBillingOrganization] = Field(
         default_factory=dict,
         description="按组织标识配置计费成员和共享日 Token 上限",
         examples=[dict(finance=dict(owner_ids=[1, 2], daily_max_tokens=1000000))],
     )
+
+    MODEL_FALLBACK_IDS: dict[Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)]] = Field(
+        default_factory=dict,
+        description="按主模型目录 ID 配置备用模型目录 ID",
+        examples=[dict.fromkeys([1], 2)],
+    )
+
+    # 模型遥测配置参数
+    GENAI_OTEL_TRACES_ENDPOINT: HttpUrl | None = Field(
+        default=None, description="可选 OTLP/HTTP traces 完整地址，留空关闭模型元数据导出", examples=["http://collector:4318/v1/traces"]
+    )
+
+    @field_validator("GENAI_OTEL_TRACES_ENDPOINT", mode="before")
+    @classmethod
+    def normalize_genai_otel_endpoint(cls, value):
+        """将空的遥测接收地址解释为关闭导出。"""
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("GENAI_OTEL_TRACES_ENDPOINT")
+    @classmethod
+    def validate_genai_otel_endpoint(cls, value: HttpUrl | None) -> HttpUrl | None:
+        """凭据从 OTLP 请求头传入，避免敏感信息进入 URL 日志。"""
+        if value is not None and (value.username or value.password or value.query or value.fragment):
+            raise ValueError("遥测地址不能包含用户信息、查询参数或片段")
+        return value
 
     @field_validator("MODEL_CALL_BILLING_ORGANIZATIONS")
     @classmethod

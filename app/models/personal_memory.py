@@ -89,6 +89,29 @@ class PersonalMemory(CustomBaseModel):
     embedding_available_at: Mapped[datetime | None] = mapped_column(MEMORY_DATETIME, comment="嵌入任务可领取时间或租约截止")
 
 
+class PersonalMemoryConflict(CustomBaseModel):
+    """保存每条记忆最近一份需要所有者确认的提炼建议。"""
+
+    __table_name__ = "personal_memory_conflict"
+    __table_args__ = (
+        Index("ix_yp_memory_conflict_owner", "owner_id"),
+        Index("ix_yp_memory_conflict_origin", "source_run_id"),
+        {
+            "comment": "个人记忆待确认的冲突候选",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    memory_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="候选对应的个人记忆 ID")
+    id: Mapped[str] = mapped_column(String(36), comment="用于校验用户看过的候选 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, comment="记忆所有者账号 ID")
+    memory_text: Mapped[str] = mapped_column(Text, comment="待确认的提炼原话")
+    source_run_id: Mapped[str] = mapped_column(String(36), comment="提炼候选的来源运行 ID")
+    expires_at: Mapped[datetime] = mapped_column(MEMORY_DATETIME, comment="待确认候选的到期时间")
+
+
 class PersonalMemoryVersion(CustomBaseModel):
     """保存更正前的内容和范围。"""
 
@@ -137,4 +160,4 @@ class MemoryExtractionJob(CustomBaseModel):
     lease: Mapped[str | None] = mapped_column(String(36), comment="本次任务租约标识")
     outcome: Mapped[str | None] = mapped_column(String(32), comment="脱敏任务结果或失败原因")
     candidate_count: Mapped[int] = mapped_column(Integer, default=0, comment="校验后的候选数量")
-    conflict_count: Mapped[int] = mapped_column(Integer, default=0, comment="与现有记忆冲突而舍弃的数量")
+    conflict_count: Mapped[int] = mapped_column(Integer, default=0, comment="与现有记忆冲突的候选数量")

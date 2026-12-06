@@ -25,7 +25,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
-from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory
+from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryConflict
 from app.services.knowledge_backend import knowledge_tokens
 from app.services.model_connection_retry import model_retry_hint
 from app.services.personal_memory import active_memory, visible_source_run
@@ -53,7 +53,9 @@ _INSTRUCTION = (
     "根据上下文判断归属和适用时间，允许无需第一人称或固定用词即可明确归属用户的偏好。"
     "排除本次任务的临时要求、疑问、示例、假设、已撤销的偏好、他人偏好的转述和敏感信息。"
     "归属或长期性不明确时不提取。"
-    "每项提供含原话关键词的简短主题 title，并将输入的完整一行原样用作 evidence，不改写或拼接。"
+    "每项提供含原话关键词的简短主题 title，只写长期偏好所涉及的主题，不写次数、数值或偏好的具体选项。"
+    "例如「我以后写周报一律使用三段式」的主题是「周报格式」，具体选项只放在 evidence 里。"
+    "将输入的完整一行原样用作 evidence，不改写或拼接。"
     "只输出 JSON 数组，最多 3 项，无结果输出 []。"
 )
 
@@ -186,12 +188,38 @@ def _candidates(content: object, statements: tuple[str, ...]) -> list[tuple[str,
 
 
 def _key(text: str) -> str:
-    """规范化标题和原话，识别已有主题及重复内容。"""
+    """规范化标题，识别已有主题。"""
     return re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", text).casefold())
 
 
+def _body_key(text: str) -> str:
+    """去除排版差异，保留正文中可能改变含义的标点。"""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+async def _record_conflict(db, run: AgentRun, target: PersonalMemory, evidence: str, expires_at) -> bool:
+    """保留较新的会话建议，重复原话沿用用户已经看到的候选 ID。"""
+    pending = await db.get(PersonalMemoryConflict, target.id, with_for_update=True)
+    if pending is None:
+        pending = PersonalMemoryConflict(memory_id=target.id, owner_id=run.owner_id)
+        db.add(pending)
+    else:
+        origin = await db.get(AgentRun, pending.source_run_id)
+        if origin is not None and (origin.create_time, origin.id) >= (run.create_time, run.id):
+            return False
+        if pending.memory_text == evidence:
+            pending.source_run_id = run.id
+            pending.expires_at = expires_at
+            return True
+    pending.id = str(uuid4())
+    pending.memory_text = evidence
+    pending.source_run_id = run.id
+    pending.expires_at = expires_at
+    return True
+
+
 async def _publish(sessions, run_id, lease, candidates) -> None:
-    """与账号修改串行发布，复核租约和当前来源，优先保留现有条目。"""
+    """与账号修改串行发布，复核租约和来源并保存同名冲突。"""
     now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         owner = select(MemoryExtractionJob.owner_id).where(MemoryExtractionJob.run_id == run_id, MemoryExtractionJob.lease == lease).scalar_subquery()
@@ -206,40 +234,49 @@ async def _publish(sessions, run_id, lease, candidates) -> None:
             job.outcome = "source_unavailable"
             return
         existing = (
-            await db.execute(
-                select(PersonalMemory.title, PersonalMemory.memory_text).where(
+            await db.scalars(
+                select(PersonalMemory)
+                .where(
                     PersonalMemory.owner_id == run.owner_id,
                     (PersonalMemory.scope == MemoryScope.ACCOUNT) | (PersonalMemory.agent_id == run.agent_id),
                     active_memory(),
                 )
+                .order_by((PersonalMemory.scope == MemoryScope.AGENT).desc(), PersonalMemory.updated_at.desc(), PersonalMemory.id.desc()),
             )
         ).all()
-        titles = {_key(title) for title, _ in existing}
-        bodies = {_key(body) for _, body in existing}
+        by_title = {}
+        for item in existing:
+            by_title.setdefault(_key(item.title), item)
+        bodies = {_body_key(item.memory_text) for item in existing}
+        changed = False
+        expires = now + timedelta(days=RETENTION_DAYS)
         job.candidate_count = len(candidates)
         for title, evidence in candidates:
-            if _key(evidence) in bodies:
+            body_key = _body_key(evidence)
+            if body_key in bodies:
                 continue
-            if _key(title) in titles:
+            bodies.add(body_key)
+            title_key = _key(title)
+            if target := by_title.get(title_key):
                 job.conflict_count += 1
+                changed = await _record_conflict(db, run, target, evidence, expires) or changed
                 continue
-            titles.add(_key(title))
-            bodies.add(_key(evidence))
-            db.add(
-                PersonalMemory(
-                    id=str(uuid4()),
-                    owner_id=run.owner_id,
-                    title=title,
-                    memory_text=evidence,
-                    scope=MemoryScope.AGENT,
-                    agent_id=run.agent_id,
-                    source=MemorySource.EXTRACTED,
-                    source_run_id=run.id,
-                    updated_at=now,
-                    expires_at=now + timedelta(days=RETENTION_DAYS),
-                )
+            item = PersonalMemory(
+                id=str(uuid4()),
+                owner_id=run.owner_id,
+                title=title,
+                memory_text=evidence,
+                scope=MemoryScope.AGENT,
+                agent_id=run.agent_id,
+                source=MemorySource.EXTRACTED,
+                source_run_id=run.id,
+                updated_at=now,
+                expires_at=expires,
             )
-        if db.new:
+            db.add(item)
+            by_title[title_key] = item
+            changed = True
+        if changed:
             settings = await db.get(MemorySettings, run.owner_id)
             settings.revision += 1
         job.state = State.COMPLETED

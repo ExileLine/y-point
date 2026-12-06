@@ -673,3 +673,49 @@ def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path
                 assert (await db.get(AgentSession, "session")).version == thread["version"]
 
     asyncio.run(exercise())
+
+
+def test_personal_api_key_execution_scope_and_revocation(tmp_path: Path) -> None:
+    """复用登录签发 Key，验证创建会话、所有权、过期及吊销。"""
+    from datetime import timedelta
+
+    from app.models.base import shanghai_now
+    from app.models.personal_api_key import PersonalApiKey
+
+    async def exercise():
+        """从真实路由签发并使用独立的机器凭据。"""
+        async with environment(tmp_path) as (sessions, client, login):
+            root = "/api/v1"
+            keys_path = root + "/auth/api-keys"
+            issued = await client.post(keys_path, headers=login, json=dict(name="集成测试"))
+            assert issued.status_code == 201 and issued.headers["cache-control"] == "private, no-store"
+            key = issued.json()["data"]
+            machine = dict(Authorization="Bearer " + key["key"])
+            listing = (await client.get(keys_path, headers=login)).json()["data"]
+            assert listing["items"] == [{k: v for k, v in key.items() if k != "key"}]
+            assert (await client.get(keys_path, headers=machine)).status_code == 401
+            assert (await client.get(root + "/auth/me", headers=machine)).status_code == 401
+            assert (await client.post(root + "/agents/1/sessions", headers=machine, json=dict(title="机器会话"))).status_code == 201
+            assert (await client.get(root + "/agents/1/sessions/session", headers=machine)).status_code == 200
+            other = await client.post(root + "/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
+            other_headers = dict(Authorization="Bearer " + other.json()["data"]["access_token"])
+            assert (await client.delete(keys_path + "/" + key["id"], headers=other_headers)).status_code == 404
+            async with sessions.begin() as db:
+                row = await db.get(PersonalApiKey, key["id"])
+                assert row.digest != key["key"] and len(row.digest) == 64
+                row.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
+            assert (await client.get(root + "/agents/1/sessions/session", headers=machine)).status_code == 401
+            async with sessions.begin() as db:
+                row = await db.get(PersonalApiKey, key["id"])
+                row.expires_at = shanghai_now(naive=True) + timedelta(days=1)
+                account = await db.get(Admin, row.owner_id)
+                account.token_version += 1
+            assert (await client.get(root + "/agents/1/sessions/session", headers=machine)).status_code == 401
+            async with sessions.begin() as db:
+                account = await db.get(Admin, 1)
+                account.token_version -= 1
+            assert (await client.delete(keys_path + "/" + key["id"], headers=login)).status_code == 200
+            assert (await client.delete(keys_path + "/" + key["id"], headers=login)).status_code == 200
+            assert (await client.get(root + "/agents/1/sessions/session", headers=machine)).status_code == 401
+
+    asyncio.run(exercise())

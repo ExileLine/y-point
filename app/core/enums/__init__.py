@@ -33,7 +33,7 @@ from app.core.enums.mcp import (
     McpToolSchemaMode,
     McpTransport,
 )
-from app.core.enums.memory import MemoryExtractionState, MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
+from app.core.enums.memory import MemoryConflictDecision, MemoryExtractionState, MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
 from app.core.enums.model import ModelCapability, ModelOutputLimitReason, ModelProbeFailure, ModelThinkingMode, ProviderKind, UpstreamRetryOperation
 from app.core.enums.prompt import ContextBudgetScope, PromptDataSource
 from app.core.enums.run import (
@@ -116,6 +116,7 @@ __all__ = [
     "McpSyncState",
     "McpToolSchemaMode",
     "McpTransport",
+    "MemoryConflictDecision",
     "MemoryExtractionState",
     "MemoryRetrievalStatus",
     "MemoryScope",

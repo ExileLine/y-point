@@ -156,7 +156,7 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
                         methods = model.get("supportedGenerationMethods")
                         if not isinstance(methods, list):
                             raise ValueError("invalid generation methods")
-                        if "generateContent" not in methods:
+                        if not {"generateContent", "embedContent", "batchEmbedContents"}.intersection(methods):
                             continue
                     model_ids.append(model_id)
                     display_name = model.get("displayName") if provider.kind == ProviderKind.GEMINI else model.get("display_name") or model.get("name")

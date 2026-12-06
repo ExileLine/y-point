@@ -23,14 +23,14 @@ from jsonschema import Draft202012Validator, ValidationError
 from app.services.skill_access import require_owned_skill, selected_skills, skill_output
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
+from app.core.enums import ToolEnvironmentState, ToolLeaseKind, Visibility
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.skill import Skill, SkillVersion
 from app.models.skill_package import SkillDraft, SkillScript
-from app.models.tool import UserTool, UserToolVersion
+from app.models.tool import UserToolVersion
 from app.schemas.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
 from app.services.identity import audit
 from app.services.script_sandbox import run_script
@@ -54,6 +54,7 @@ from app.services.skill_packages import (
     version_entries,
     file_kind,
 )
+from app.services.skill_package_runtime import create_script_binding
 from app.services.skill_publish import publish_skill_draft
 from app.services.skills import validate_package
 from app.services.tool_environments import pin_script_image, initial_environment_fields, environment_output, require_script_environment
@@ -385,36 +386,7 @@ async def _script_binding(db: AsyncSession, item: Skill, draft: SkillDraft, path
     if binding:
         version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == binding.tool_id, UserToolVersion.version == binding.tool_version))
         return binding, version
-    tool = UserTool(
-        skill_id=item.id,
-        owner_id=item.owner_id,
-        name=f"skill_{item.id}_{digest[:16]}_{hashlib.sha256(path.encode()).hexdigest()[:8]}",
-        description=f"{item.name}: {path}",
-        kind=ToolKind.SCRIPT,
-        visibility=Visibility.PRIVATE,
-        enabled=False,
-        current_version=1,
-        is_deleted=0,
-        status=1,
-    )
-    db.add(tool)
-    await db.flush()
-    requires_approval = fields.pop("requires_approval")
-    effect = fields.pop("effect")
-    version = UserToolVersion(
-        tool_id=tool.id,
-        version=1,
-        content_hash=digest,
-        effect=effect,
-        requires_approval=requires_approval,
-        verified=False,
-        is_deleted=0,
-        status=1,
-        **initial_environment_fields(fields["requirements"]),
-        **fields,
-    )
-    binding = SkillScript(skill_id=item.id, package_hash=digest, path=path, tool_id=tool.id, tool_version=1)
-    db.add_all([version, binding])
+    binding, version = await create_script_binding(db, item, digest, path, fields)
     await db.commit()
     return binding, version
 

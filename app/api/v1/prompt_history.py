@@ -6,10 +6,11 @@
 """按 Agent 所有权提供已保存指令的查看、差异及评测。"""
 
 from difflib import unified_diff
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,12 +20,12 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
-from app.models.prompt_history import PromptEvaluation
+from app.models.prompt_history import PromptDataset, PromptEvaluation
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
 from app.services.agent_access import require_owned_agent
 from app.services.session_models import require_available_text_model
-from app.services.prompt_history import compare_samples, read_version
+from app.services.prompt_history import compare_samples, read_version, summarize_evaluation
 
 router = APIRouter(prefix="/agents/{agent_id}/prompts", tags=["系统指令版本"])
 
@@ -33,8 +34,12 @@ class EvaluationSampleIn(BaseModel):
     """一次对比使用的输入及可选的逐字检查条件。"""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    question: str = Field(min_length=1, max_length=4000)
-    expected_contains: str | None = Field(default=None, min_length=1, max_length=500)
+    question: str = Field(min_length=1, max_length=4000, description="评测问题", examples=["请输出审批代码"])
+    expected_contains: str | None = Field(default=None, min_length=1, max_length=500, description="期望包含的文本", examples=["APPROVED"])
+    expected_exact: str | None = Field(default=None, min_length=1, max_length=500, description="去除首尾空白后的完整回答", examples=["APPROVED"])
+    expected_json_keys: list[Annotated[str, Field(min_length=1, max_length=128)]] | None = Field(
+        default=None, min_length=1, max_length=20, description="JSON 对象应包含的键", examples=[["status"]]
+    )
 
 
 class ComparisonIn(BaseModel):
@@ -43,7 +48,27 @@ class ComparisonIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     base: int = Field(ge=1, description="基准版本", examples=[1])
     candidate: int = Field(ge=1, description="待比较版本", examples=[2])
-    samples: list[EvaluationSampleIn] = Field(min_length=1, max_length=2, description="两版共用的评测输入")
+    samples: list[EvaluationSampleIn] | None = Field(
+        default=None, min_length=1, max_length=2, description="两版共用的临时评测输入", examples=[[dict(question="请输出审批代码")]]
+    )
+    dataset_id: str | None = Field(default=None, min_length=36, max_length=36, description="已保存的数据集 ID", examples=["a" * 36])
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        """限制每次评测只使用一种样本来源。"""
+        if (self.samples is None) == (self.dataset_id is None):
+            raise ValueError("请指定临时样本或一个已保存的数据集")
+        return self
+
+
+class DatasetIn(BaseModel):
+    """定义可跨多次对比使用的固定样本。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=120, description="数据集名称", examples=["审批格式回归"])
+    samples: list[EvaluationSampleIn] = Field(
+        min_length=1, max_length=10, description="数据集中的固定样本", examples=[[dict(question="请输出审批代码", expected_exact="APPROVED")]]
+    )
 
 
 def _private(data, status=200):
@@ -87,6 +112,32 @@ async def run_prompt(agent_id: int, run_id: str, actor: Admin = Depends(get_curr
     return _private(dict(version=run.prompt_version, content=run.agent_system_prompt))
 
 
+def _dataset_data(row: PromptDataset) -> dict:
+    """输出不可变数据集和样本。"""
+    return dict(id=row.id, name=row.name, saved_at=row.saved_at.isoformat(), samples=row.samples)
+
+
+@router.post("/datasets", summary="保存智能体私有评测数据集")
+async def create_dataset(agent_id: int, body: DatasetIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """保存可复用的样本和评估条件。"""
+    await require_owned_agent(db, agent_id, actor.id)
+    row = PromptDataset(id=str(uuid4()), agent_id=agent_id, name=body.name, samples=[item.model_dump() for item in body.samples])
+    db.add(row)
+    await db.commit()
+    return _private(_dataset_data(row), 201)
+
+
+@router.get("/datasets", summary="分页查询智能体私有评测数据集")
+async def list_datasets(
+    agent_id: int, page: int = Query(1, ge=1, description="页码"), actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
+):
+    """读取当前所有者的可复用样本集。"""
+    await require_owned_agent(db, agent_id, actor.id)
+    query = select(PromptDataset).where(PromptDataset.agent_id == agent_id).order_by(PromptDataset.saved_at.desc(), PromptDataset.id.desc())
+    rows = list(await db.scalars(query.offset((page - 1) * 10).limit(11)))
+    return _private(dict(items=[_dataset_data(row) for row in rows[:10]], has_more=len(rows) > 10))
+
+
 @router.get("/evaluations", summary="分页查看指令评测报告")
 async def evaluations(agent_id: int, page: int = Query(1, ge=1), actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """按完成顺序读取本 Agent 保存的对比报告。"""
@@ -105,7 +156,9 @@ async def evaluations(agent_id: int, page: int = Query(1, ge=1), actor: Admin = 
 
 def _report_data(row: PromptEvaluation) -> dict:
     """生成带复核版本的报告响应。"""
-    return dict(id=row.id, saved_at=row.saved_at.isoformat(), revision=row.revision, **row.report)
+    data = dict(id=row.id, saved_at=row.saved_at.isoformat(), revision=row.revision, **row.report)
+    data["metrics"] = summarize_evaluation(data["samples"], (data["base"], data["candidate"]))
+    return data
 
 
 class ReviewIn(BaseModel):
@@ -156,6 +209,13 @@ async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get
     for number in (body.base, body.candidate):
         row = await read_version(db, agent_id, number)
         versions.append((number, row.content))
+    samples = body.samples
+    dataset = None
+    if body.dataset_id is not None:
+        dataset = await db.scalar(select(PromptDataset).where(PromptDataset.id == body.dataset_id, PromptDataset.agent_id == agent_id))
+        if dataset is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="评测数据集不存在")
+        samples = [EvaluationSampleIn.model_validate(item) for item in dataset.samples]
     cap = min(agent.max_output_tokens or 512, 512)
     model = await require_available_text_model(db, agent.default_model_id, cap, agent.thinking_mode)
     provider = await db.get(ProviderConnection, model.provider_id)
@@ -173,8 +233,10 @@ async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get
         max_output_tokens=cap,
         timeout_seconds=timeout,
     )
+    if dataset is not None:
+        report.update(suite="saved-dataset-v1", dataset_id=dataset.id, dataset_name=dataset.name)
     await db.commit()
-    report["samples"] = await compare_samples(adapter, versions, timeout, body.samples)
+    report["samples"] = await compare_samples(adapter, versions, timeout, samples)
     await require_owned_agent(db, agent_id, owner_id)
     entry = PromptEvaluation(id=str(uuid4()), agent_id=agent_id, report=report)
     db.add(entry)

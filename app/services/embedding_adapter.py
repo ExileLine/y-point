@@ -8,17 +8,30 @@
 import asyncio
 import json
 import math
+from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
 from urllib.parse import quote
 
 import httpx
+from boto3.session import Session
+from botocore.config import Config
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectTimeoutError,
+    CredentialRetrievalError,
+    NoCredentialsError,
+    PartialCredentialsError,
+    ReadTimeoutError,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, ModelCapability, ProviderKind
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.services.bedrock_probe import bedrock_failure
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.services.provider_probe import provider_request_headers
 from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds
@@ -26,6 +39,8 @@ from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_secon
 MAX_EMBEDDING_DIMENSIONS = 4096
 EMBEDDING_BATCH_SIZE = 16
 MAX_EMBEDDING_INPUT_BYTES = 8192
+BEDROCK_TITAN_V2 = "amazon.titan-embed-text-v2:0"
+MAX_EMBEDDING_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class EmbeddingTemporaryError(KnowledgeProcessingError):
@@ -59,7 +74,15 @@ async def load_embedding_model(db: AsyncSession, model_id: int, *, verified: boo
         or provider.is_deleted != 0
         or model.status != 1
         or provider.status != 1
-        or provider.kind not in (ProviderKind.OPENAI, ProviderKind.OPENAI_COMPATIBLE, ProviderKind.OLLAMA, ProviderKind.AZURE_OPENAI)
+        or provider.kind not in {
+            ProviderKind.OPENAI,
+            ProviderKind.OPENAI_COMPATIBLE,
+            ProviderKind.OLLAMA,
+            ProviderKind.AZURE_OPENAI,
+            ProviderKind.GEMINI,
+            ProviderKind.BEDROCK,
+        }
+        or provider.kind == ProviderKind.BEDROCK and (not provider.region or model.external_id != BEDROCK_TITAN_V2)
         or verified
         and (ModelCapability.EMBEDDING not in (model.verified_capabilities or []) or not model.embedding_dimensions)
     ):
@@ -104,6 +127,57 @@ def normalize_vectors(raw: object, count: int, dimensions: int | None) -> list[l
     return result
 
 
+def _embedding_result(model: ModelCatalog, texts: list[str], dimensions: int | None, raw: object, tokens: int | None) -> EmbeddingResult:
+    """使用同一套向量与计量规则校验不同供应商的结果。"""
+    vectors = normalize_vectors(raw, len(texts), dimensions)
+    if tokens is not None and (type(tokens) is not int or tokens < 0):
+        raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)
+    cost = Decimal(tokens) * model.input_price / Decimal(1000000) if tokens is not None and model.input_price is not None else None
+    return EmbeddingResult(vectors, tokens, cost)
+
+
+def _bedrock_embeddings(model: ModelCatalog, provider: ProviderConnection, text: str, timeout: float) -> tuple[list, int | None]:
+    """用部署环境的 AWS 凭据签名，调用 Titan Text Embeddings V2。"""
+    if model.external_id != BEDROCK_TITAN_V2 or not provider.region:
+        raise KnowledgeProcessingError(KnowledgeFailure.MODEL_UNAVAILABLE)
+    config = Config(connect_timeout=timeout, read_timeout=timeout, retries=dict(total_max_attempts=1))
+    try:
+        with closing(Session().client("bedrock-runtime", region_name=provider.region, config=config)) as bedrock:
+            response = bedrock.invoke_model(
+                modelId=model.external_id,
+                contentType="application/json",
+                accept="application/json",
+                body=json.dumps(dict(inputText=text, dimensions=1024, normalize=True)),
+            )
+            with response["body"] as body:
+                raw = body.read(MAX_EMBEDDING_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_EMBEDDING_RESPONSE_BYTES:
+            raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+        data = json.loads(raw)
+        count = data.get("inputTextTokenCount")
+        if count is not None and (type(count) is not int or count < 0):
+            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)
+        return data["embedding"], count
+    except ClientError as exc:
+        metadata = exc.response.get("ResponseMetadata", {})
+        status, failure = bedrock_failure(exc)
+        headers = metadata.get("HTTPHeaders", {})
+        code = {
+            "authentication": KnowledgeFailure.AUTHENTICATION,
+            "rate_limit": KnowledgeFailure.RATE_LIMIT,
+        }.get(failure, KnowledgeFailure.UPSTREAM)
+        permanent = exc.response.get("Error", {}).get("Code") == "ServiceQuotaExceededException"
+        if not permanent and status in RETRYABLE_HTTP_STATUSES and headers.get("x-should-retry", "").lower() != "false":
+            raise EmbeddingTemporaryError(code, status, retry_after_seconds(headers)) from None
+        raise KnowledgeProcessingError(code) from None
+    except (ConnectTimeoutError, ReadTimeoutError):
+        raise KnowledgeProcessingError(KnowledgeFailure.TIMEOUT) from None
+    except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError):
+        raise KnowledgeProcessingError(KnowledgeFailure.AUTHENTICATION) from None
+    except BotoCoreError:
+        raise KnowledgeProcessingError(KnowledgeFailure.UPSTREAM) from None
+
+
 async def embed_texts(
     model: ModelCatalog,
     provider: ProviderConnection,
@@ -115,12 +189,35 @@ async def embed_texts(
     """批量输入有界且关闭隐式截断，网络及响应错误只公开脱敏类别。"""
     if not 1 <= len(texts) <= EMBEDDING_BATCH_SIZE or any(not value.strip() or len(value.encode()) > MAX_EMBEDDING_INPUT_BYTES for value in texts):
         raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+    timeout = min(provider.timeout_seconds, get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS)
+    if provider.kind == ProviderKind.BEDROCK:
+        try:
+            async with asyncio.timeout(timeout):
+                # 每次只提交一个上游请求，批量超时后不再发出后续请求。
+                vectors = []
+                counts = []
+                for item in texts:
+                    vector, tokens = await asyncio.to_thread(_bedrock_embeddings, model, provider, item, timeout)
+                    vectors.append(vector)
+                    counts.append(tokens)
+            return _embedding_result(model, texts, dimensions, vectors, sum(counts) if None not in counts else None)
+        except TimeoutError:
+            raise KnowledgeProcessingError(KnowledgeFailure.TIMEOUT) from None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING) from None
     base = httpx.URL(provider.base_url)
     headers = {
         **provider_request_headers(provider),
         "Accept-Encoding": "identity",
     }
-    if provider.kind == ProviderKind.OLLAMA:
+    if provider.kind == ProviderKind.GEMINI:
+        resource = f"models/{model.external_id.removeprefix('models/')}"
+        path = f"/{provider.api_version or 'v1beta'}/models/{quote(resource.removeprefix('models/'), safe='')}:batchEmbedContents"
+        url = base.copy_with(path=path)
+        payload = {
+            "requests": [dict(model=resource, content=dict(parts=[dict(text=text)])) for text in texts],
+        }
+    elif provider.kind == ProviderKind.OLLAMA:
         path = base.path.rstrip("/")
         if path.endswith("/v1"):
             path = path[:-3]
@@ -146,12 +243,12 @@ async def embed_texts(
     owned = client is None
     if owned:
         client = httpx.AsyncClient(
-            timeout=min(provider.timeout_seconds, get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS),
+            timeout=timeout,
             trust_env=False,
             follow_redirects=False,
         )
     try:
-        async with asyncio.timeout(min(provider.timeout_seconds, get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS)):
+        async with asyncio.timeout(timeout):
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code != 200:
                     code = (
@@ -169,10 +266,12 @@ async def embed_texts(
                 output = bytearray()
                 async for part in response.aiter_bytes():
                     output.extend(part)
-                    if len(output) > 4 * 1024 * 1024:
+                    if len(output) > MAX_EMBEDDING_RESPONSE_BYTES:
                         raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
         data = json.loads(output)
-        if provider.kind == ProviderKind.OLLAMA:
+        if provider.kind == ProviderKind.GEMINI:
+            raw, tokens = [item["values"] for item in data["embeddings"]], None
+        elif provider.kind == ProviderKind.OLLAMA:
             raw, tokens = data.get("embeddings"), data.get("prompt_eval_count")
         else:
             records = data.get("data")
@@ -180,11 +279,7 @@ async def embed_texts(
                 raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)
             raw = [item.get("embedding") for item in sorted(records, key=lambda item: item["index"])]
             tokens = data.get("usage", {}).get("prompt_tokens")
-        vectors = normalize_vectors(raw, len(texts), dimensions)
-        if tokens is not None and (type(tokens) is not int or tokens < 0):
-            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)
-        cost = Decimal(tokens) * model.input_price / Decimal(1000000) if tokens is not None and model.input_price is not None else None
-        return EmbeddingResult(vectors, tokens, cost)
+        return _embedding_result(model, texts, dimensions, raw, tokens)
     except (httpx.TimeoutException, TimeoutError):
         raise KnowledgeProcessingError(KnowledgeFailure.TIMEOUT) from None
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:

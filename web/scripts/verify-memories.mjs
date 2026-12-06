@@ -15,6 +15,7 @@ try {
     let item;
     let history = [];
     let conflict = true;
+    const pending = { id: "1d8ad6f6-86d1-459c-9e47-05594c724540", memory_text: "风险放在首段", expires_at: "2027-01-01T09:00:00" };
     const settings = { allow_extraction: false, extraction_agent_ids: null, allow_use: false, revision: 0, generation: 0, cleared_at: null };
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -70,6 +71,7 @@ try {
           assert.equal(expected_version, 2);
           history = [item, ...history];
           item = { ...item, ...draft, version: 3 };
+          item = { ...item, pending_conflict: pending };
           settings.revision++;
         }
         if (method === "DELETE") {
@@ -79,6 +81,16 @@ try {
           settings.revision++;
           return send(settings);
         }
+        return send(item);
+      }
+      if (url.pathname === `${root}/${memoryId}/conflict` && method === "PUT") {
+        assert.deepEqual(request.postDataJSON(), { expected_version: 3, conflict_id: pending.id, decision: width === 1280 ? "accept" : "dismiss" });
+        if (width === 1280) {
+          history = [item, ...history];
+          item = { ...item, version: 4, memory_text: pending.memory_text };
+        }
+        item = { ...item, pending_conflict: null };
+        settings.revision++;
         return send(item);
       }
       throw new Error(`Unexpected request ${method} ${url.pathname}`);
@@ -138,7 +150,14 @@ try {
     await page.getByRole("button", { name: "保存记忆" }).click();
     await page.getByRole("dialog", { name: "记忆详情" }).getByText("四段式", { exact: true }).waitFor();
     await page.getByText("五段式", { exact: true }).waitFor();
+    const detail = page.getByRole("dialog", { name: "记忆详情" });
+    const suggestion = detail.getByRole("region", { name: "建议更新" });
+    await suggestion.getByText(pending.memory_text).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await suggestion.getByRole("button", { name: width === 1280 ? "采用新内容" : "保留当前记忆" }).click();
+    await suggestion.waitFor({ state: "hidden" });
+    await detail.getByRole("region", { name: "当前记忆" }).getByText(width === 1280 ? pending.memory_text : "四段式", { exact: true }).waitFor();
+    if (width === 1280) await detail.getByRole("region", { name: "更正历史" }).getByText("四段式", { exact: true }).waitFor();
     await page.getByRole("button", { name: /^删\s*除$/ }).click();
     await page.getByRole("button", { name: "确认删除", exact: true }).click();
     await page.getByText("还没有个人记忆").waitFor();
@@ -150,7 +169,7 @@ try {
     await page.getByRole("button", { name: "确认清除", exact: true }).click();
     await page.getByText("还没有个人记忆").waitFor();
     assert.deepEqual(errors, []);
-    console.log(`${width}px 个人记忆的开关、创建、指定 Agent、更正冲突、历史、删除与清除通过`);
+    console.log(`${width}px 个人记忆的开关、创建、指定 Agent、更正、提炼冲突处理、历史、删除与清除通过`);
     await page.close();
   }
 } finally {

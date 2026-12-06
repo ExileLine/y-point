@@ -14,7 +14,7 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.schemas.personal_memory import MemoryCorrection, MemoryFields, MemoryPreferencesUpdate
+from app.schemas.personal_memory import MemoryConflictReview, MemoryCorrection, MemoryFields, MemoryPreferencesUpdate
 from app.services import personal_memory
 
 router = APIRouter(prefix="/memories", tags=["个人记忆"])
@@ -89,6 +89,19 @@ async def correct_memory(
 ):
     """保存手动更正的版本并保留旧内容，解除当前记录的来源会话和到期时间。"""
     item = await personal_memory.correct_memory(db, actor.id, str(memory_id), payload)
+    await db.commit()
+    return _reply(item)
+
+
+@router.put("/{memory_id}/conflict", summary="处理待确认的个人记忆建议")
+async def review_conflict(
+    memory_id: UUID,
+    payload: MemoryConflictReview,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """仅所有者可采用建议或保留当前记忆，并校验所见候选与版本。"""
+    item = await personal_memory.review_memory_conflict(db, actor.id, str(memory_id), payload)
     await db.commit()
     return _reply(item)
 

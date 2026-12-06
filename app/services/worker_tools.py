@@ -54,7 +54,7 @@ from app.services.tool_registry import ToolContext, ToolRegistry, ToolSource, To
 from app.services.skill_discovery import skill_discovery_specs
 from app.services.user_tools import load_run_tools
 from app.services.script_sandbox import ScriptInputRejected, run_script
-from app.services.tool_environments import require_script_environment
+from app.services.tool_environments import pin_script_image, require_script_environment
 from app.services.skill_package_runtime import managed_script_resources
 from app.services.mcp_tool_provider import McpToolProvider
 from app.services.fixed_tools import confirm_tool_success, fixed_tool_specs, prepare_fixed_tool
@@ -645,13 +645,16 @@ async def _invoke_script(context: ToolContext, tool_id: int, tool_name: str, arg
         timeout = context.timeouts.effective(run.tool_timeout_seconds, kind=ToolKind.SCRIPT)
         validate_tool_arguments(version.input_schema, arguments)
         storage = context.sandbox_limits.storage
-        environment = await require_script_environment(version, dependency_dir=storage.dependency_dir if storage is not None else None)
-        cache = await script_result_cache(db, run, selected, version, arguments)
         options = {}
-        if environment is not None:
-            options["environment"] = environment
         if selected.skill_id is not None:
             options.update(await managed_script_resources(db, run.id, run.owner_id, selected, version))
+        if options.pop("community_script", False):
+            options["argv"] = arguments.get("argv", [])
+            await pin_script_image(db, version, community_script=True)
+        environment = await require_script_environment(version, dependency_dir=storage.dependency_dir if storage is not None else None)
+        cache = await script_result_cache(db, run, selected, version, arguments)
+        if environment is not None:
+            options["environment"] = environment
 
     output = None
     outcome = None

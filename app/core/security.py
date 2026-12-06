@@ -11,6 +11,7 @@ from uuid import uuid4
 import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import UserRole
@@ -19,6 +20,8 @@ from app.core.custom_exception import CustomException
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.auth_session import AuthSession
+from app.models.base import shanghai_now
+from app.models.personal_api_key import PersonalApiKey
 
 
 ACCESS_TOKEN_SECONDS = 7 * 24 * 60 * 60
@@ -26,6 +29,7 @@ BROWSER_ACCESS_TOKEN_SECONDS = 15 * 60
 REFRESH_DAYS = 30
 STREAM_TICKET_SECONDS = 5 * 60
 STREAM_COOKIE_NAME = "yp_stream_ticket"
+PERSONAL_API_KEY_PREFIX = "ypk_"
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
 
 
@@ -46,9 +50,9 @@ def validate_password(password: str) -> None:
         raise CustomException(status_code=400, custom_code=10005, detail="密码需为 12-72 位，且包含大小写字母和数字")
 
 
-def new_refresh_token() -> tuple[str, str]:
+def new_refresh_token(*, prefix: str = "") -> tuple[str, str]:
     """生成刷新令牌原文及供数据库保存的摘要。"""
-    token = secrets.token_urlsafe(48)
+    token = prefix + secrets.token_urlsafe(48)
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -152,7 +156,7 @@ async def get_stream_admin(
 ) -> Admin:
     """SSE 可使用原有 Bearer 或指定 Run 的短期 HttpOnly Cookie。"""
     if credentials is not None:
-        return await get_current_admin(request, credentials, db)
+        return await get_execution_admin(request, credentials, db)
     ticket = request.cookies.get(STREAM_COOKIE_NAME)
     if not ticket:
         raise unauthorized()
@@ -176,6 +180,36 @@ async def get_stream_admin(
     return await _verified_admin(request, db, admin_id, session_id, payload["ver"], payload["exp"])
 
 
+async def _verify_api_key(db: AsyncSession, key: PersonalApiKey | None) -> Admin:
+    """使用账号状态及签发时的凭据版本校验个人 Key。"""
+    if key is None or key.revoked_at is not None or key.expires_at <= shanghai_now(naive=True):
+        raise unauthorized()
+    admin = await db.get(Admin, key.owner_id)
+    if admin is None or admin.status != 1 or admin.is_deleted or admin.token_version != key.token_version:
+        raise unauthorized()
+    return admin
+
+
+async def get_execution_admin(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db_session),
+) -> Admin:
+    """在执行接口上允许使用个人 Key，复用现有账号资源授权。"""
+    token = credentials.credentials if credentials else ""
+    if not token.startswith(PERSONAL_API_KEY_PREFIX):
+        return await get_current_admin(request, credentials, db)
+    if len(token) != len(PERSONAL_API_KEY_PREFIX) + 64 or not token.isascii():
+        raise unauthorized()
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    key = await db.scalar(select(PersonalApiKey).where(PersonalApiKey.digest == digest))
+    admin = await _verify_api_key(db, key)
+    request.state.personal_api_key_id = key.id
+    remaining = (key.expires_at - shanghai_now(naive=True)).total_seconds()
+    request.state.auth_token_expires_at = datetime.now(timezone.utc).timestamp() + remaining
+    return admin
+
+
 async def stream_session_active(request: Request, db: AsyncSession, admin_id: int) -> bool:
     """从新事务复核已建立的事件流会话。"""
     await db.rollback()
@@ -183,6 +217,9 @@ async def stream_session_active(request: Request, db: AsyncSession, admin_id: in
     if datetime.now(timezone.utc).timestamp() >= state.auth_token_expires_at:
         return False
     try:
+        if key_id := getattr(state, "personal_api_key_id", None):
+            key = await db.get(PersonalApiKey, key_id, populate_existing=True)
+            return (await _verify_api_key(db, key)).id == admin_id
         await _verified_admin(request, db, admin_id, state.auth_session_id, state.auth_token_version, state.auth_token_expires_at)
     except CustomException as exc:
         if exc.status_code != 401:

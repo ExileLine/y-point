@@ -387,6 +387,87 @@ def test_extraction_respects_opt_in_sensitive_input_and_existing_correction(tmp_
             assert [(item["source"], item["version"], item["memory_text"]) for item in await list_memories(client, headers)] == [
                 ("manual", 2, "列表列出工作"),
             ]
+            item, = await list_memories(client, headers)
+            assert item["pending_conflict"]["memory_text"] == FACT
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("decision", ["accept", "dismiss", "source_deleted", "expired", "manual_edit"])
+def test_review_conflicting_memory(tmp_path, decision):
+    """验证所有者处理冲突、候选替换以及会话删除和到期。"""
+    from app.models.personal_memory import PersonalMemory, PersonalMemoryConflict
+    from app.services.memory_extraction import process_next_memory_job
+    from app.services.personal_memory import prune_inactive_memories
+
+    async def exercise():
+        """通过会话、提炼 Worker 和记忆管理接口走完候选生命周期。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            await set_preferences(client, headers)
+            root = "/api/v1/agents/1/sessions"
+            checkpoint = tmp_path / "checkpoint.db"
+            created = await client.post(MEMORIES, headers=headers, json=dict(title="周报格式", memory_text="按时间顺序"))
+            assert created.status_code == 201
+            memory_id = created.json()["data"]["id"]
+            detail_path = f"{MEMORIES}/{memory_id}"
+            review_path = f"{detail_path}/conflict"
+            other = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
+            other_headers = dict(Authorization="Bearer " + other.json()["data"]["access_token"])
+
+            async def extract(text):
+                """对一条确定的用户原话运行正常提炼任务。"""
+                run_id = await complete_turn(client, headers, sessions, checkpoint, root + "/session/runs", text)
+
+                async def resolve(db, run):
+                    """返回包含真实输入证据的固定候选。"""
+                    assert run.id == run_id
+                    return KnowledgeModel(responses=[AIMessage(content=json.dumps([dict(title="周报格式", evidence=text)]))])
+
+                assert await process_next_memory_job(sessions, resolve_model=resolve)
+                return (await client.get(detail_path, headers=headers)).json()["data"]
+
+            first = await extract(FACT)
+            first_id = first["pending_conflict"]["id"]
+            assert first["version"] == 1 and first["memory_text"] == "按时间顺序"
+            repeat = await extract(FACT)
+            assert repeat["pending_conflict"]["id"] == first_id
+            item = await extract(IMPLICIT_FACT)
+            pending = item["pending_conflict"]
+            assert pending["id"] != first_id and pending["memory_text"] == IMPLICIT_FACT
+            async with sessions() as db:
+                assert list(await db.scalars(select(PersonalMemory.memory_text))) == ["按时间顺序"]
+            payload = dict(expected_version=1, conflict_id=pending["id"], decision="accept")
+            assert (await client.put(review_path, headers=other_headers, json=payload)).status_code == 404
+            assert (await client.put(review_path, headers=headers, json=dict(payload, conflict_id=first_id))).status_code == 409
+
+            if decision == "source_deleted":
+                assert (await client.delete(root + "/session", headers=headers)).status_code == 200
+            elif decision == "expired":
+                async with sessions.begin() as db:
+                    row = await db.get(PersonalMemoryConflict, memory_id)
+                    row.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
+                assert (await client.get(detail_path, headers=headers)).json()["data"]["pending_conflict"] is None
+                async with sessions.begin() as db:
+                    await prune_inactive_memories(db)
+            elif decision == "manual_edit":
+                corrected = await client.put(detail_path, headers=headers, json=dict(title="周报格式", memory_text="按主题归类", expected_version=1))
+                assert corrected.status_code == 200
+            else:
+                reviewed = await client.put(review_path, headers=headers, json=dict(payload, decision=decision))
+                assert reviewed.status_code == 200 and reviewed.headers["cache-control"] == "private, no-store"
+            assert (await client.put(review_path, headers=headers, json=payload)).status_code == 409
+            async with sessions() as db:
+                assert await db.get(PersonalMemoryConflict, memory_id) is None
+            result = (await client.get(detail_path, headers=headers)).json()["data"]
+            assert result["pending_conflict"] is None and result["source"] == "manual"
+            assert result["scope"] == "account" and result["source_run_id"] is None and result["expires_at"] is None
+            history = (await client.get(detail_path + "/versions", headers=headers)).json()["data"]["items"]
+            if decision in ("accept", "manual_edit"):
+                assert result["version"] == 2 and result["memory_text"] == (IMPLICIT_FACT if decision == "accept" else "按主题归类")
+                assert [(row["version"], row["memory_text"]) for row in history] == [(1, "按时间顺序")]
+            else:
+                assert result["version"] == 1 and result["memory_text"] == "按时间顺序"
+                assert history == []
 
     asyncio.run(exercise())
 

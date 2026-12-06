@@ -897,3 +897,78 @@ def test_knowledge_no_hit_timeout_does_not_poison_following_turn(tmp_path, monke
                 assert audit.hit_count == 0
 
     asyncio.run(exercise())
+
+
+def test_gemini_embedding_batch_contract(monkeypatch) -> None:
+    """核对 Gemini 请求顺序、凭据头、归一化向量和未知用量。"""
+    from app.services import embedding_adapter
+
+    monkeypatch.setattr(embedding_adapter, "provider_request_headers", lambda _: dict({"x-goog-api-key": "test-key"}))
+    provider = ProviderConnection(kind=ProviderKind.GEMINI, base_url="https://gemini.test", api_version="v1beta", timeout_seconds=3)
+    model = ModelCatalog(id=2, external_id="gemini-embedding-001")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """模拟官方批量接口返回有序向量。"""
+        assert request.url.path == "/v1beta/models/gemini-embedding-001:batchEmbedContents"
+        assert request.url.query == b"" and request.headers["x-goog-api-key"] == "test-key"
+        records = json.loads(request.content)["requests"]
+        assert [row["model"] for row in records] == ["models/gemini-embedding-001"] * 2
+        assert [row["content"]["parts"][0]["text"] for row in records] == ["手册甲", "手册乙"]
+        return httpx.Response(200, json=dict(embeddings=[dict(values=[3, 4]), dict(values=[0, 1])]))
+
+    async def exercise() -> None:
+        """在正式适配器中走完 HTTP 与向量校验。"""
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            result = await embed_texts(model, provider, ["手册甲", "手册乙"], dimensions=2, client=client)
+        assert result.vectors == [[0.6, 0.8], [0, 1]]
+        assert result.tokens is None and result.cost is None
+
+    asyncio.run(exercise())
+
+
+def test_bedrock_embedding_uses_titan_protocol_and_reports_tokens(monkeypatch) -> None:
+    """用实际 Boto 客户端校验 Titan V2 请求参数和用量归并。"""
+    import io
+    from decimal import Decimal
+
+    from boto3.session import Session
+    from botocore.response import StreamingBody
+    from botocore.stub import Stubber
+
+    from app.services import embedding_adapter
+
+    model = ModelCatalog(id=2, external_id=embedding_adapter.BEDROCK_TITAN_V2, input_price=Decimal(1))
+    provider = ProviderConnection(kind=ProviderKind.BEDROCK, region="us-east-1", timeout_seconds=3)
+
+    def session():
+        """使用仅供协议测试的本地 AWS 凭据。"""
+        return Session(aws_access_key_id="fixture", aws_secret_access_key="fixture")
+
+    class FixtureSession:
+        """供嵌入线程创建带参数校验的 Bedrock 客户端。"""
+
+        def client(self, service, **kwargs):
+            """把 InvokeModel 请求接到 SDK 的 Stubber。"""
+            bedrock = session().client(service, **kwargs)
+            stubber = Stubber(bedrock)
+            text, token_count = samples.pop(0)
+            assert kwargs["region_name"] == "us-east-1"
+            encoded = json.dumps(dict(embedding=[1] * 1024, inputTextTokenCount=token_count)).encode()
+            stubber.add_response(
+                "invoke_model",
+                dict(body=StreamingBody(io.BytesIO(encoded), len(encoded)), contentType="application/json"),
+                dict(
+                    modelId=model.external_id,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=json.dumps(dict(inputText=text, dimensions=1024, normalize=True)),
+                ),
+            )
+            stubber.activate()
+            return bedrock
+
+    samples = [("文档甲", 4), ("文档乙", 5)]
+    monkeypatch.setattr(embedding_adapter, "Session", FixtureSession)
+    result = asyncio.run(embed_texts(model, provider, ["文档甲", "文档乙"], dimensions=1024))
+    assert len(result.vectors) == 2 and len(result.vectors[0]) == 1024 and not samples
+    assert result.tokens == 9 and result.cost == Decimal("0.000009")

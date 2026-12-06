@@ -23,7 +23,7 @@
 | Anthropic | `/models`，缺失时手动录入 | Messages 接口 | `ChatAnthropic` |
 | Ollama | OpenAI 兼容 `/models` | OpenAI 兼容聊天接口 | `ChatOpenAI` |
 | Azure OpenAI | 数据面不列部署，手动录入部署名 | 部署路径 + API 版本 | `AzureChatOpenAI` |
-| Gemini Developer API | 分页读取支持 `generateContent` 的模型 | `generateContent` | `ChatGoogleGenerativeAI` |
+| Gemini Developer API | 分页读取支持 `generateContent` 或嵌入方法的模型 | `generateContent` | `ChatGoogleGenerativeAI` |
 | AWS Bedrock | 区域内文本基础模型；推理配置文件手动录入 | Converse API | `ChatBedrockConverse` |
 
 模型声明能力与管理页面的探测结果分别维护；实际使用还受模型、供应商、Agent 与资源权限约束。供应商配置和能力验证步骤见[认证、授权与模型配置](authentication-and-models.md)。

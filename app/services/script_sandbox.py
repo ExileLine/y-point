@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : script_sandbox.py
 
-"""通过 Docker 运行仅接收 JSON 输入的用户脚本。"""
+"""通过 Docker 执行固定的用户脚本或 Skill 包脚本。"""
 
 import asyncio
 import errno
@@ -202,6 +202,7 @@ async def run_script(
     environment: ScriptEnvironment | None = None,
     package_files: dict[str, bytes] | None = None,
     entrypoint: str | None = None,
+    argv: list[str] | None = None,
     limits: ScriptSandboxLimits | None = None,
 ) -> str:
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
@@ -212,6 +213,8 @@ async def run_script(
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
+    if argv is not None and (package_files is None or entrypoint is None or any("\x00" in arg for arg in argv)):
+        raise ValueError("命令行参数只能传给固定包脚本，且不能含空字符")
     filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
     container_name = f"yp-tool-{uuid4().hex}"
     async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds, storage) as (filename, mount):
@@ -234,7 +237,7 @@ async def run_script(
                 f"sys.path.insert(0, {str(Path('/app') / filename).rsplit('/', 1)[0]!r}); "
                 f"runpy.run_path({str(Path('/app') / filename)!r}, run_name='__main__')",
             ]
-        command = ["timeout", "-s", "KILL", str(timeout_seconds + 2), *interpreter]
+        command = ["timeout", "-s", "KILL", str(timeout_seconds + 2), *interpreter, *(argv or [])]
         process = await asyncio.create_subprocess_exec(
             "docker",
             "run",
@@ -271,7 +274,7 @@ async def run_script(
         readers = []
         try:
             assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-            process.stdin.write(input_bytes)
+            process.stdin.write(input_bytes if argv is None else b"")
             await asyncio.wait_for(process.stdin.drain(), timeout=timeout_seconds)
             process.stdin.close()
             readers = [
@@ -300,6 +303,8 @@ async def run_script(
                     if feedback and len(feedback) <= 512 and feedback.isprintable():
                         raise ScriptInputRejected(feedback)
                 raise SandboxExecutionError(RunCallFailure.SCRIPT_FAILED, "脚本执行失败")
+            if argv is not None:
+                return json.dumps(dict(stdout=output.decode("utf-8", errors="replace")), ensure_ascii=False)
             try:
                 result = json.loads(output)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
