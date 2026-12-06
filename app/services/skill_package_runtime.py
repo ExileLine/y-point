@@ -16,13 +16,14 @@ from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.skill_packages import execution_config, read_resource
-from app.services.user_tools import model_tool_name
+from app.services.mcp_policy import tool_callability
+from app.services.user_tools import agent_tool_rows, model_tool_name
 
 
 async def require_dependencies(db: AsyncSession, versions: list[SkillVersion], tools: list[UserTool]) -> None:
     """仅接受显式关联且名称唯一的外部工具，Skill 配置不扩展工具授权。"""
     for version in versions:
-        config = execution_config(version.files) if any(entry.get("package_file") for entry in version.manifest) else {}
+        config = execution_config(version.files)
         missing = [name for name in config.get("required_tools", []) if sum(name in (tool.name, model_tool_name(tool)) for tool in tools) != 1]
         if missing:
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 必需工具未关联、不可用或重名：" + "、".join(missing))
@@ -43,9 +44,6 @@ async def check_agent_dependencies(db: AsyncSession, skills: list, tools: list[U
 
 async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, skills: list[AgentSkill]) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
-    from app.services.user_tools import agent_tool_rows
-    from app.services.mcp_policy import tool_callability
-
     links = await agent_tool_rows(db, agent_id)
     tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row.tool_id for row in links]), UserTool.skill_id.is_(None))))
     by_id = {tool.id: tool for tool in tools}

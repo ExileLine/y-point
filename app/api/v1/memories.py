@@ -87,7 +87,7 @@ async def correct_memory(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """保存当前版本的更正并保留旧内容。"""
+    """保存手动更正的版本并保留旧内容，解除当前记录的来源会话和到期时间。"""
     item = await personal_memory.correct_memory(db, actor.id, str(memory_id), payload)
     await db.commit()
     return _reply(item)

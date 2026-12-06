@@ -17,6 +17,8 @@ from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.mcp_helpers import http_snapshot
+
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run_event import AgentRunEvent
@@ -69,11 +71,13 @@ class ArgumentRepairModel(FakeMessagesListChatModel):
         if failures:
             self.errors.extend(failures)
             data = json.loads(failures[-1].content)
-            assert data["error"] == "invalid_tool_arguments"
-            assert data["retryable"] is True
             feedback = json.dumps(data, ensure_ascii=False)
-            assert "unchecked_scope" in feedback and "findings" in feedback
-            assert "PRIVATE-REVIEW-TEXT" not in feedback and "ValidationError" not in feedback
+            if failures[-1].tool_call_id == "missing-fields":
+                assert data["error"] == "invalid_tool_arguments" and data["retryable"] is True
+                assert "unchecked_scope" in feedback and "findings" in feedback
+            else:
+                assert data["error"] == "execution_error"
+            assert all(secret not in feedback for secret in ("PRIVATE-REVIEW-TEXT", "ValidationError", "PRIVATE-RUNTIME-DIAGNOSTIC"))
         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
@@ -109,7 +113,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
 
         monkeypatch.setattr(tool_environments, "_docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
-        monkeypatch.setattr(worker_tools, "invoke_mcp_tool", remote)
+        monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", remote)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -144,7 +148,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                         recovery_policy="idempotent" if kind == "mcp" else "safe",
                         idempotency_key_field="request_id" if kind == "mcp" else None,
                         write_contract_verified=kind == "mcp",
-                        mcp_url="https://example.invalid/mcp" if kind == "mcp" else None,
+                        mcp_config=http_snapshot("https://example.invalid/mcp") if kind == "mcp" else None,
                         mcp_tool_name="review" if kind == "mcp" else None,
                         requires_approval=False,
                         approval_mode="never" if kind == "mcp" else None,
@@ -202,11 +206,11 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                 lease_seconds=10,
                 poll_seconds=1,
             )
-            if execution_fails:
-                assert result.state == "failed" and result.failure_code == "tool_error"
+            if execution_fails and kind == "mcp":
+                assert result.state == "failed" and result.failure_code == "tool_result_unknown"
             else:
                 assert result.state == "completed", result.failure_code
-            assert result.tool_call_count == 2 and result.model_call_count == (2 if execution_fails else 3)
+            assert result.tool_call_count == 2 and result.model_call_count == (2 if execution_fails and kind == "mcp" else 3)
             assert len(executed) == 1 and ArgumentRepairModel.errors
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id).order_by(ToolInvocation.id))).all()

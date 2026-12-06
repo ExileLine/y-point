@@ -16,6 +16,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.mcp_helpers import save_http_connection
+
 from app.core.config import get_config
 from app.core.enums import ModelCapability, ProviderKind, UserRole
 from app.models.admin import Admin
@@ -23,6 +25,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.tool_environments import prepare_next_tool_environment
 from tests.test_m51_governance import _database, _http_platform
+from tests.test_skills import create_skill_draft, save_and_publish_skill
 from tests.test_tool_environments import _wheel
 
 
@@ -145,10 +148,11 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
                 },
             )
             assert published.status_code == 200, published.text
-            skill = await client.post(
-                "/api/v1/skills",
-                headers=owner,
-                json={
+            skill_id = await create_skill_draft(client, "m51-double", owner)
+            await save_and_publish_skill(
+                client,
+                skill_id,
+                {
                     "visibility": "public",
                     "files": {
                         "SKILL.md": (
@@ -157,9 +161,8 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
                         ),
                     },
                 },
+                owner,
             )
-            assert skill.status_code == 201, skill.text
-            skill_id = skill.json()["data"]["id"]
 
             async def create_session(tool_ids, skill_ids, prompt):
                 """以第二用户创建自己的 Agent 和隔离会话。"""
@@ -256,6 +259,7 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
             direct = await create_session([tool_id], [], "直接调用关联的 m51_double 工具并报告实际结果，不需要 Skill。")
             calls, text = await run_round(direct, "实际调用 m51_double，参数 value=21，告诉我工具返回的 result。")
             assert calls[0]["tool_version"] == 4 and "63" in text
+            saved = await save_http_connection(client, "https://mcp.deepwiki.com/mcp", headers=owner)
             mcp = await client.post(
                 "/api/v1/tools",
                 headers=owner,
@@ -263,7 +267,7 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
                     "name": "m51_wiki",
                     "description": "读取公开仓库的 DeepWiki 文档结构",
                     "kind": "mcp",
-                    "mcp_url": "https://mcp.deepwiki.com/mcp",
+                    "mcp_connection_id": saved["id"],
                     "mcp_tool_name": "read_wiki_structure",
                     "effect": "read",
                     "visibility": "public",

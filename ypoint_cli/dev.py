@@ -8,6 +8,7 @@
 import os
 import fcntl
 import json
+import secrets
 import shutil
 import signal
 import socket
@@ -17,6 +18,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
 API_PORT = 7769
@@ -152,11 +155,24 @@ def stop_processes(processes: list[subprocess.Popen], grace_seconds: float = 5) 
             process.wait()
 
 
+def ensure_dev_secret(root: Path) -> None:
+    """为开发服务保存独立的签名密钥，保留显式配置及现有本地设置。"""
+    if os.environ.get("SECRET_KEY"):
+        return
+    path = root / ".env.development.local"
+    if path.exists() and dotenv_values(path).get("SECRET_KEY") not in (None, "", "change-me"):
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as local_env:
+        local_env.write(f"\nSECRET_KEY={secrets.token_urlsafe(48)}\n")
+
+
 def run_services(*, root: Path = ROOT) -> int:
     """启动并监控三个开发服务，退出时清理子进程。"""
     try:
         web_port = check_prerequisites(root=root)
-    except RuntimeError as exc:
+        ensure_dev_secret(root)
+    except (OSError, RuntimeError) as exc:
         print(f"dev: {exc}", file=sys.stderr)
         return 1
 

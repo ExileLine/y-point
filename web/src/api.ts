@@ -24,6 +24,7 @@ export type Agent = {
   name: string;
   description: string | null;
   workspace_aliases?: string[] | null;
+  workspace_ledger?: string | null;
   icon: string | null;
   system_prompt: string;
   prompt_version?: number;
@@ -132,12 +133,14 @@ export class ApiError extends Error {
 let accessToken: string | null = null;
 let browserSessionId: string | null = null;
 let sessionGeneration = 0;
+let synchronizingSession = false;
 
 export function clearSession(): void {
   accessToken = null;
   browserSessionId = null;
   sessionGeneration += 1;
   refreshing = null;
+  synchronizingSession = false;
 }
 
 function expireSession(): void {
@@ -145,7 +148,15 @@ function expireSession(): void {
   window.dispatchEvent(new Event("yp:session-expired"));
 }
 
-sessionChannel.onmessage = () => expireSession();
+sessionChannel.onmessage = ({ data }: MessageEvent<unknown>) => {
+  if (data === "login") {
+    clearSession();
+    synchronizingSession = true;
+    window.dispatchEvent(new Event("yp:session-changed"));
+  } else if (data === "logout" || data === "changed") {
+    expireSession();
+  }
+};
 
 async function readResponse<T>(response: Response): Promise<T> {
   let payload: Envelope<T> | undefined;
@@ -162,16 +173,25 @@ async function readResponse<T>(response: Response): Promise<T> {
 
 let refreshing: Promise<boolean> | null = null;
 
+async function fetchBrowserRefresh(generation: number): Promise<Tokens | null> {
+  for (const delay of [0, 100, 250, 500]) {
+    if (delay > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+    if (generation !== sessionGeneration) return null;
+    const response = await fetch(`${API_ROOT}/auth/browser/refresh`, {
+      method: "POST",
+      headers: browserAuthHeaders,
+    });
+    if (response.status !== 409) return readResponse<Tokens>(response);
+  }
+  return null;
+}
+
 async function refreshSession(): Promise<boolean> {
   if (!refreshing) {
     const generation = sessionGeneration;
-    const request = fetch(`${API_ROOT}/auth/browser/refresh`, {
-      method: "POST",
-      headers: browserAuthHeaders,
-    })
-      .then(readResponse<Tokens>)
+    const request = fetchBrowserRefresh(generation)
       .then((tokens) => {
-        if (generation !== sessionGeneration) return false;
+        if (!tokens || generation !== sessionGeneration) return false;
         if (browserSessionId !== null && browserSessionId !== tokens.session_id) {
           expireSession();
           return false;
@@ -195,6 +215,9 @@ async function refreshSession(): Promise<boolean> {
 }
 
 async function authorizedFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+  if (synchronizingSession && path !== "/auth/me" && path !== "/auth/login" && path !== "/auth/browser/logout") {
+    throw new ApiError("正在同步登录状态，请稍后重试", 409);
+  }
   const sentToken = accessToken;
   const generation = sessionGeneration;
   const headers = new Headers(init.headers);
@@ -207,11 +230,14 @@ async function authorizedFetch(path: string, init: RequestInit = {}, retry = tru
     throw new ApiError("无法连接服务端", 0);
   }
   if (response.status === 401 && retry && generation === sessionGeneration
-    && ((accessToken !== null && accessToken !== sentToken) || await refreshSession())) {
+    && ((accessToken !== null && accessToken !== sentToken) || await refreshSession()) && generation === sessionGeneration) {
     return authorizedFetch(path, init, false);
   }
   if (response.status === 401 && generation === sessionGeneration && sentToken && sentToken === accessToken && path !== "/auth/login") {
     expireSession();
+  }
+  if (generation !== sessionGeneration && response.status !== 401) {
+    throw new ApiError("登录状态已更新，请重试", 409);
   }
   return response;
 }
@@ -229,30 +255,52 @@ export async function login(identifier: string, password: string): Promise<User>
   }, false);
   accessToken = tokens.access_token;
   browserSessionId = tokens.session_id;
-  sessionChannel.postMessage("changed");
   try {
-    return await getMe();
+    const user = await getMe();
+    sessionChannel.postMessage("login");
+    return user;
   } catch (error) {
     clearSession();
     throw error;
   }
 }
 
-export function getMe(): Promise<User> {
-  return request<User>("/auth/me");
+export async function getMe(): Promise<User> {
+  const generation = sessionGeneration;
+  const user = await request<User>("/auth/me");
+  if (generation === sessionGeneration) synchronizingSession = false;
+  return user;
 }
 
 export async function logout(): Promise<void> {
   await request<void>("/auth/browser/logout", { method: "POST", headers: browserAuthHeaders }, false);
-  clearSession();
-  sessionChannel.postMessage("changed");
+  expireSession();
+  sessionChannel.postMessage("logout");
 }
 
 export type ManagedUser = User & { mail: string | null; status: number | null; last_login_at: string | null };
-export type AuditEvent = { id: number; actor_id: number | null; target_id: number | null; action: string; create_time: string };
+export type AuditResourceType = "approval" | "auth_session" | "workflow" | "workspace_turn";
+export type AuditEvent = {
+  id: number;
+  actor_id: number | null;
+  target_id: number | null;
+  action: string;
+  create_time: string;
+  ip: string | null;
+  request_id: string | null;
+  resource_type: AuditResourceType | null;
+  resource_id: string | null;
+};
+export type AuditPage = { items: AuditEvent[]; next_before_id: number | null };
 
 export const listUsers = (page: number): Promise<{ items: ManagedUser[]; total: number }> => request(`/users?page=${page}&page_size=20`);
-export const listAuditEvents = (): Promise<AuditEvent[]> => request("/users/audit/events");
+export function listAuditEvents(beforeId: number | null, resourceType: string, requestId: string): Promise<AuditPage> {
+  const params = new URLSearchParams({ paginated: "true" });
+  if (beforeId !== null) params.set("before_id", String(beforeId));
+  if (resourceType) params.set("resource_type", resourceType);
+  if (requestId) params.set("request_id", requestId);
+  return request(`/users/audit/events?${params}`);
+}
 export const createUser = (draft: { username: string; password: string; role: string; nickname?: string; mail?: string }): Promise<ManagedUser> =>
   request("/users", { method: "POST", body: JSON.stringify(draft) });
 export const setUserStatus = (id: number, status: 0 | 1): Promise<ManagedUser> =>
@@ -262,7 +310,7 @@ export const resetUserPassword = (id: number, password: string): Promise<void> =
 export async function changePassword(current: string, password: string): Promise<void> {
   await request("/auth/password", { method: "POST", body: JSON.stringify({ current_password: current, new_password: password }) });
   expireSession();
-  sessionChannel.postMessage("changed");
+  sessionChannel.postMessage("logout");
 }
 
 export function listAgents(page: number): Promise<AgentPage> {
@@ -308,6 +356,7 @@ export type AgentDraft = {
   name: string;
   description?: string | null;
   workspace_aliases?: string[] | null;
+  workspace_ledger?: string | null;
   system_prompt: string;
   welcome_message?: string | null;
   default_model_id?: number;
@@ -345,7 +394,7 @@ export type UserTool = {
   kind: "script" | "mcp"; visibility: "private" | "public"; enabled: boolean; current_version: number;
   input_schema?: Record<string, unknown>; script_language?: "python" | "bash" | null;
   mcp_connection_id?: number | null; mcp_connection_version?: number | null; mcp_transport?: "streamable_http" | "stdio" | null;
-  source_code?: string | null; mcp_url?: string | null; mcp_tool_name?: string | null;
+  source_code?: string | null; mcp_tool_name?: string | null;
   has_credentials?: boolean; share_credentials?: boolean; requires_approval?: boolean;
   verified?: boolean; requirements?: string[]; environment?: ToolEnvironment;
   approval_mode?: ToolApprovalMode; effect?: "read" | "write"; effect_source?: string; callability?: ToolCallability; callability_checked_at?: string;
@@ -357,8 +406,8 @@ export type ToolDraft = {
   name?: string; display_name?: string; description: string; kind: "script" | "mcp"; visibility: "private" | "public";
   input_schema?: Record<string, unknown> | null; script_language?: "python" | "bash" | null;
   mcp_connection_id?: number | null;
-  source_code?: string | null; mcp_url?: string | null; mcp_tool_name?: string | null;
-  mcp_bearer_token?: string; share_credentials?: boolean; requires_approval?: boolean; requirements?: string[];
+  source_code?: string | null; mcp_tool_name?: string | null;
+  requires_approval?: boolean; requirements?: string[];
   approval_mode?: ToolApprovalMode; effect?: "read" | "write"; read_only_reason?: string;
   recovery_policy?: "manual" | "idempotent"; idempotency_key_field?: string;
 };
@@ -380,18 +429,15 @@ export const retryToolEnvironment = (id: number, expectedVersion: number): Promi
 export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${id}`, { method: "DELETE" });
 export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
   request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
-export const discoverMcpTools = (url: string, bearerToken?: string): Promise<DiscoveredTool[]> =>
-  request("/tools/mcp/discover", { method: "POST", body: JSON.stringify({ url, bearer_token: bearerToken || null }) });
-
 export type McpConnection = {
   auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
   id: number; name: string; version: number; transport: "streamable_http" | "stdio";
-  url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean;
+  url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean; stateful: boolean;
   has_credentials: boolean; share_credentials: boolean; credentials_revoked_through: number; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export type McpConnectionDraft = {
   auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
-  name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string;
+  name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string; stateful?: boolean;
   args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export const listMcpConnections = (): Promise<McpConnection[]> => request("/mcp-connections");
@@ -413,10 +459,6 @@ export type Skill = {
 };
 export const listSkills = (): Promise<Skill[]> => request("/skills");
 export const getSkill = (id: number): Promise<Skill> => request(`/skills/${id}`);
-export const createSkill = (draft: { files: Record<string, string>; category?: string | null; visibility: "private" | "public" }): Promise<Skill> =>
-  request("/skills", { method: "POST", body: JSON.stringify(draft) });
-export const updateSkill = (id: number, draft: { expected_version: number; files?: Record<string, string>; category?: string | null; visibility?: "private" | "public"; enabled?: boolean }): Promise<Skill> =>
-  request(`/skills/${id}`, { method: "PUT", body: JSON.stringify(draft) });
 export const deleteSkill = (id: number): Promise<void> => request(`/skills/${id}`, { method: "DELETE" });
 
 async function fileRequest(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
@@ -426,11 +468,6 @@ async function fileRequest(path: string, init: RequestInit = {}, retry = true): 
     throw new ApiError("文件操作失败", response.status);
   }
   return response;
-}
-export async function importSkill(file: File, visibility?: "private" | "public"): Promise<Skill> {
-  const form = new FormData();
-  form.append("file", file);
-  return readResponse<Skill>(await fileRequest(`/skills/import${visibility ? `?visibility=${visibility}` : ""}`, { method: "POST", body: form }));
 }
 export async function downloadSkill(id?: number): Promise<void> {
   const response = await fileRequest(id ? `/skills/${id}/export` : "/skills/template");
@@ -629,7 +666,32 @@ export const getAgUiThread = (agentId: number, sessionId: string, signal?: Abort
 
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
 export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
-export const openWorkspaceRun = (input: RunAgentInput) => openAgUiStream(`/workspace/threads/${encodeURIComponent(input.threadId)}/ag-ui`, input);
+export type WorkspaceMode = "auto" | "collaborate" | "manual";
+export type WorkspaceDispatchInput = {
+  mode: WorkspaceMode;
+  request_id: string;
+  expected_version: number;
+  message: string;
+  artifact_ids: string[];
+  context_artifact_ids: string[];
+  agent_id?: number;
+  member_ids?: number[];
+  consult_all?: boolean;
+  resume_turn?: number;
+};
+export type WorkspaceDispatchResult = { question?: string; turn?: number; focus_turn?: number; notice?: string };
+
+export async function openWorkspaceStream(path: string, cursor: string | undefined, signal: AbortSignal) {
+  const headers = new Headers({ Accept: "text/event-stream" });
+  if (cursor) headers.set("Last-Event-ID", cursor);
+  const response = await authorizedFetch(path, { headers, signal });
+  if (!response.ok) await readResponse<never>(response);
+  if (!response.body || !response.headers.get("Content-Type")?.includes("text/event-stream")) {
+    await response.body?.cancel();
+    throw new ApiError("服务端未返回工作区事件流", response.status);
+  }
+  return response.body;
+}
 
 async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiStream> {
   const response = await authorizedFetch(path, {
@@ -682,14 +744,6 @@ export const checkSessionAttachments = (agentId: number, sessionId: string, draf
     method: "POST",
     body: JSON.stringify({ artifact_ids: draft.artifact_ids, context_artifact_ids: draft.context_artifact_ids }),
   });
-export async function publishSkillTemplates(id: number, version: number, templates: { file: File; schema: Record<string, unknown> }[]): Promise<Skill> {
-  const form = new FormData();
-  form.append("expected_version", String(version));
-  form.append("fields_schema", JSON.stringify(Object.fromEntries(templates.map(item => [item.file.name, item.schema]))));
-  for (const item of templates) form.append("files", item.file);
-  return request(`/skills/${id}/templates`, { method: "POST", body: form });
-}
-
 export type SkillFile = { path: string; artifact_id?: string; bytes: number; sha256: string; media_type?: string; is_text?: boolean; kind?: string; package_file?: boolean };
 export type SkillDraft = { revision: number; base_version: number; content_hash: string; files: SkillFile[]; settings: { category: string | null; visibility: "private" | "public"; enabled: boolean } };
 export type SkillWorkspaceData = { skill: Skill; draft: SkillDraft | null; readonly: boolean; versions: { version: number; content_hash: string; create_time: string; manifest: SkillFile[] }[] };

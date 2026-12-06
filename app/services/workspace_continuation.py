@@ -21,7 +21,11 @@ from app.models.tool import ToolInvocation, UserToolVersion
 
 def is_workspace_continue(message: str) -> bool:
     """只识别独立的继续指令，含新任务的消息仍按正常流程派发。"""
-    return re.fullmatch(r"\s*(?:请\s*)?继续(?:执行)?[。.!！\s]*", message) is not None
+    return re.fullmatch(
+        r"(?:(?:请\s*)?继续(?:执行)?|(?:please\s+)?(?:continue|go\s+on)(?:[\s,，]+please)?)[。.!！?？\s]*",
+        message.strip(),
+        flags=re.IGNORECASE,
+    ) is not None
 
 
 async def workspace_retry_input(db: AsyncSession, run: AgentRun) -> tuple[str, list[str], list[str]]:

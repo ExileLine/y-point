@@ -87,7 +87,10 @@ def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT expires_at FROM yp_run_approval WHERE state = 'pending'").fetchone() == (None,)
         assert db.execute("SELECT id, state, expires_at, decision FROM yp_run_approval WHERE state != 'pending' ORDER BY id").fetchall() == history
-        assert db.execute("SELECT id, state, failure_code, version, event_seq FROM yp_agent_run ORDER BY id").fetchall() == runs
+        assert db.execute(
+            "SELECT r.id, r.state, r.failure_code, r.version, c.sequence "
+            "FROM yp_agent_run r JOIN yp_run_event_cursor c ON c.run_id = r.id ORDER BY r.id",
+        ).fetchall() == runs
         assert db.execute("SELECT count(*) FROM yp_agent_run_event").fetchone() == event_count
     migrate("downgrade", "068", succeeds=False)
     with sqlite3.connect(database) as db:

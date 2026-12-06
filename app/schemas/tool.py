@@ -67,16 +67,7 @@ class ToolCreateIn(_ToolDisplayNameIn):
     )
     source_code: str | None = Field(default=None, description="UTF-8 脚本源码", examples=["import json\nprint(json.dumps({'ok': True}))"])
     mcp_connection_id: int | None = Field(default=None, ge=1, description="复用的 MCP 连接 ID，发布时固定当前连接版本", examples=[1])
-    mcp_url: str | None = Field(
-        default=None,
-        max_length=512,
-        description="旧 HTTP 工具兼容地址，新建工具使用 mcp_connection_id",
-        deprecated=True,
-        examples=["https://mcp.example.com/mcp"],
-    )
     mcp_tool_name: str | None = Field(default=None, max_length=128, description="远端 MCP 工具名", examples=["search"])
-    mcp_bearer_token: str | None = Field(default=None, description="MCP Bearer 凭据，仅写入时接收", examples=["token-value"])
-    share_credentials: bool = Field(default=False, description="公开 MCP 工具时明确允许他人使用该凭据", examples=[False])
     requires_approval: bool = Field(default=False, strict=True, description="兼容审批开关；MCP 写操作仍受有效审批策略约束", examples=[False])
     approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.INHERIT, description="MCP 工具审批覆盖；inherit 沿用连接默认", examples=["inherit"])
     read_only_reason: str | None = Field(
@@ -119,17 +110,7 @@ class ToolUpdateIn(_ToolDisplayNameIn):
     )
     source_code: str | None = Field(default=None, description="新版脚本源码", examples=["print('{}')"])
     mcp_connection_id: int | None = Field(default=None, ge=1, description="新版工具采用的 MCP 连接 ID，重新固定该连接当前版本", examples=[1])
-    mcp_url: str | None = Field(
-        default=None,
-        max_length=512,
-        description="旧 HTTP 工具兼容地址，共享连接在连接管理中修改",
-        deprecated=True,
-        examples=["https://mcp.example.com/mcp"],
-    )
     mcp_tool_name: str | None = Field(default=None, max_length=128, description="新版远端工具名", examples=["search"])
-    mcp_bearer_token: str | None = Field(default=None, description="替换 MCP Bearer 凭据，留空时保留", examples=["new-token"])
-    share_credentials: bool | None = Field(default=None, description="公开时是否授权共享凭据", examples=[True])
-    clear_mcp_credentials: bool = Field(default=False, description="清除新版本凭据并撤销历史凭据版本，与替换密钥互斥", examples=[True])
     requires_approval: bool | None = Field(default=None, strict=True, description="兼容审批开关；省略保留，关闭不绕过写操作及部署约束", examples=[False])
     approval_mode: ToolApprovalMode | None = Field(default=None, description="新版 MCP 审批覆盖；inherit 恢复继承连接", examples=["writes"])
     read_only_reason: str | None = Field(
@@ -151,18 +132,6 @@ class ToolTestIn(BaseModel):
             },
         ],
     )
-
-
-class McpDiscoverIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    url: str = Field(
-        max_length=512,
-        description="旧 HTTP 工具兼容地址，新建工具使用 mcp_connection_id",
-        deprecated=True,
-        examples=["https://mcp.example.com/mcp"],
-    )
-    bearer_token: str | None = Field(default=None, description="可选的 MCP Bearer 凭据", examples=["token-value"])
 
 
 class ToolEnvironmentRetryIn(BaseModel):

@@ -40,7 +40,10 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
             return httpx.Response(status, json={'error': {'code': 'private-model-marker', 'message': 'private-model-marker credential=request-secret'}})
 
         async def accepted(request):
-            return httpx.Response(200, json={'choices': [{'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1}})
+            return httpx.Response(200, json={
+                'choices': [{'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+            })
 
         async def db_override():
             async with sessions() as db:
@@ -53,14 +56,23 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
             async with sessions.begin() as db:
                 db.add_all([
                     actor,
-                    ProviderConnection(id=1, name='部署服务', name_key='model-availability', kind='openai_compatible', base_url='http://model.invalid/v1', timeout_seconds=2, creator_id=1),
-                    ModelCatalog(id=1, provider_id=1, external_id='qwen3.6-35b-a3b', display_name='目标模型', capabilities=['text','tools'], verified_capabilities=['text','tools'], creator_id=1),
+                    ProviderConnection(
+                        id=1, name='部署服务', name_key='model-availability', kind='openai_compatible',
+                        base_url='http://model.invalid/v1', timeout_seconds=2, creator_id=1,
+                    ),
+                    ModelCatalog(
+                        id=1, provider_id=1, external_id='qwen3.6-35b-a3b', display_name='目标模型',
+                        capabilities=['text', 'tools'], verified_capabilities=['text', 'tools'], creator_id=1,
+                    ),
                     AgentConfig(id=1, owner_id=1, name='已有 Agent', default_model_id=1),
                     AgentSession(id='s'*36, owner_id=1, agent_id=1, thread_id='t'*36, model_id=1, title='已有会话'),
                 ])
                 run = await create_run(db, 1, model_id=1, input_text='测试模型', model_timeout_seconds=None)
             async with httpx.AsyncClient(transport=httpx.MockTransport(refused)) as upstream:
-                model = ReasoningChatOpenAI(model='qwen3.6-35b-a3b', api_key='request-secret', base_url='http://model.invalid/v1', http_async_client=upstream, max_retries=0)
+                model = ReasoningChatOpenAI(
+                    model='qwen3.6-35b-a3b', api_key='request-secret', base_url='http://model.invalid/v1',
+                    http_async_client=upstream, max_retries=0,
+                )
                 result = await execute_text_run(sessions, run.id, model, tmp_path/'checkpoints.db')
             assert result.state == 'failed' and result.failure_code == expected
             assert len(requests) == 1
@@ -148,10 +160,15 @@ def test_model_availability_migration_roundtrip(tmp_path: Path) -> None:
         subprocess.run([sys.executable,'-m','alembic',*args],cwd=root,env=env,capture_output=True,text=True,check=True)
     migrate('upgrade','060')
     with sqlite3.connect(database) as db:
-        db.execute("INSERT INTO yp_model_catalog (id,provider_id,external_id,display_name,capabilities,verified_capabilities,capabilities_verified,price_currency,is_default,creator_id,create_time,update_time,create_timestamp,update_timestamp,is_deleted,status) VALUES (1,1,'existing','历史模型','[\"text\"]','[\"text\"]',1,'USD',0,1,'2026-11-19','2026-11-19',1,1,0,1)")
+        db.execute(
+            "INSERT INTO yp_model_catalog (id,provider_id,external_id,display_name,capabilities,verified_capabilities,"
+            "capabilities_verified,price_currency,is_default,creator_id,create_time,update_time,create_timestamp,"
+            "update_timestamp,is_deleted,status) VALUES (1,1,'existing','历史模型','[\"text\"]','[\"text\"]',1,'USD',0,1,'2026-11-19','2026-11-19',1,1,0,1)",
+        )
     migrate('upgrade','head')
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT verified_capabilities, availability_failure, availability_checked_at FROM yp_model_catalog').fetchone() == ('["text"]',None,None)
+        row = db.execute('SELECT verified_capabilities, availability_failure, availability_checked_at FROM yp_model_catalog').fetchone()
+        assert row == ('["text"]', None, None)
         db.execute("UPDATE yp_model_catalog SET availability_failure='model_not_found'")
     migrate('downgrade','060')
     migrate('upgrade','head')

@@ -15,6 +15,7 @@ class McpConnectionCreateIn(BaseModel):
 
     name: str = Field(min_length=1, max_length=64, description="连接名称", examples=["文档服务"])
     transport: McpTransport = Field(description="标准传输方式", examples=["streamable_http"])
+    stateful: bool = Field(default=True, strict=True, description="是否依赖会话状态，仅 HTTP 可关闭，省略时保留现有配置", examples=[True])
     url: str | None = Field(
         default=None, max_length=512, description="HTTP/HTTPS 地址，支持公网、内网、回环及自定义端口", examples=["https://mcp.example.com/mcp"]
     )

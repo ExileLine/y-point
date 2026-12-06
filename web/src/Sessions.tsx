@@ -6,7 +6,7 @@ import { Activity, Archive, ArrowDown, ArrowLeft, Bot, History, MessageSquareTex
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   checkSessionAttachments, ApiError, cancelRun, createAgentSession, createSessionBranch, deleteAgentSession, getAgent, getAgentSession, getRun, getSharedAgent,
-  listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, updateAgentSession,
+  listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, request, updateAgentSession,
   type Agent, type AgentSession, type AgentSessionPage, type SessionMessage, type SessionRun,
   type AgUiStream, type SharedAgent, type SessionModelOption,
 } from "./api";
@@ -15,7 +15,7 @@ import MessageActions from "./components/MessageActions";
 import MessageFiles from "./components/MessageFiles";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
 import RunActivity, { HistoricalRunActivity } from "./components/RunActivity";
-import { emptyProcess, observeProcess, processAnswer, reduceProcess, type ProcessState } from "./ag-ui";
+import { emptyProcess, observeProcess, processAnswer, reduceProcess, type ProcessState, type WorkspaceRunObservation } from "./ag-ui";
 import StreamingMessage from "./components/StreamingMessage";
 import RunToolResults from "./components/RunToolResults";
 import RunInspector from "./components/RunInspector";
@@ -64,6 +64,7 @@ const failureLabels: Record<string, string> = {
   model_error: "模型请求失败，请检查模型测试结果及供应商连接；确认原因后再重试",
   workspace_handoff_unavailable: "前序步骤的交付或访问权限已变化，本步骤无法继续",
   tool_error: "工具执行失败，请展开失败的工具调用查看原因，并检查工具参数、服务状态或配置",
+  tool_result_unknown: "外部写入结果尚未确认。请先核实工单、文件或其他外部记录，再决定是否重新执行。",
   summary_error: "上下文摘要失败", checkpoint_mismatch: "会话状态不一致", attachment_unavailable: "附件不可用",
   artifact_required: "需要文件", context_window_exceeded: "超出模型上下文窗口",
 };
@@ -130,9 +131,13 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
   </div>;
 });
 
-type WorkspaceTask = { agentId: number; sessionId: string; initial?: AgUiStream; onState: (runId: string, state: string) => void };
+type WorkspaceTask = {
+  agentId: number; sessionId: string; workspacePath: string;
+  observation?: WorkspaceRunObservation; onState: (runId: string, state: string) => void;
+};
 
 export default function Sessions({ task }: { task?: WorkspaceTask }) {
+  const embedded = Boolean(task);
   const { message } = AntApp.useApp();
   const { agentId: agentIdParam, sessionId: routeSessionId } = useParams();
   const sessionId = task?.sessionId ?? routeSessionId;
@@ -208,7 +213,6 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const [submitting, setSubmitting] = useState(false);
   const pendingStream = useRef<AgUiStream | null>(null);
   const terminalStream = useRef<() => void>();
-  const consumedWorkspaceStream = useRef<AgUiStream>();
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const pendingResume = useRef<RunAgentInput | null>(null);
@@ -507,7 +511,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   }, [agentId, selected?.id, sessionId, replaceRuns, denyRunAccess]);
 
   useEffect(() => {
-    if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
+    if (embedded || !activeRun || !sessionId || activeRun.session_id !== sessionId) return;
     const runId = activeRun.id;
     const started = initialRead.current?.runId === runId ? initialRead.current.started : undefined;
     const poll = pollVisible(async signal => {
@@ -526,21 +530,16 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     }, 5000, started);
     diagnosticPoll.current = poll;
     return () => { poll.stop(); diagnosticPoll.current = null; };
-  }, [activeRun?.id, activeRun?.session_id, sessionId, denyRunAccess, publishRun]);
+  }, [embedded, activeRun?.id, activeRun?.session_id, sessionId, denyRunAccess, publishRun]);
 
   useEffect(() => {
-    if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
+    if (embedded || !activeRun || !sessionId || activeRun.session_id !== sessionId) return;
     const runId = activeRun.id;
     let state = emptyProcess();
     setStreamText(null);
     setProcess({ runId, state });
-    const workspaceStream = task?.initial;
-    let initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
+    const initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
     if (initial) pendingStream.current = null;
-    else if (workspaceStream?.runId === runId && consumedWorkspaceStream.current !== workspaceStream && !workspaceStream.response.body?.locked) {
-      initial = workspaceStream;
-      consumedWorkspaceStream.current = workspaceStream;
-    }
     const stop = observeProcess(runId, {
       onFrame: (frame, replay) => {
         state = reduceProcess(state, frame);
@@ -582,27 +581,29 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       onDenied: denyRunAccess,
     }, true, false, initial);
     return stop;
-  }, [activeRun?.id, activeRun?.session_id, sessionId, streamRevision, denyRunAccess, publishRun]);
+  }, [embedded, activeRun?.id, activeRun?.session_id, sessionId, streamRevision, denyRunAccess, publishRun]);
 
   useEffect(() => {
-    if (!lastRun || lastRun.state !== "completed" || !lastRun.publish_answer_artifact) return;
+    if (embedded || !lastRun || lastRun.state !== "completed" || !lastRun.publish_answer_artifact) return;
     return observeProcess(lastRun.id, {
       onFrame: () => undefined,
       onRun: () => setMessageRevision(value => value + 1),
       onResource: () => setMessageRevision(value => value + 1),
       onDenied: denyRunAccess,
     }, true, true);
-  }, [lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact, denyRunAccess]);
+  }, [embedded, lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact, denyRunAccess]);
 
   const currentRun = activeRun || lastRun;
-  const currentProcess = process?.runId === currentRun?.id ? process?.state : undefined;
+  const observedRun = task?.observation?.run;
+  const observedProcess = observedRun?.id === currentRun?.id ? task?.observation?.process : undefined;
+  const currentProcess = observedProcess ?? (process?.runId === currentRun?.id ? process?.state : undefined);
   useEffect(() => {
-    const initial = task?.initial;
-    if (initial && currentRun?.id === initial.runId && terminalStates.has(currentRun.state) && consumedWorkspaceStream.current !== initial) {
-      consumedWorkspaceStream.current = initial;
-      void initial.response.body?.cancel().catch(() => undefined);
-    }
-  }, [task?.initial, currentRun?.id, currentRun?.state]);
+    if (observedRun && observedRun.id === currentRun?.id) publishRun(observedRun);
+  }, [observedRun, currentRun?.id, publishRun]);
+  const resourceSequence = task?.observation?.resourceSequence;
+  useEffect(() => {
+    if (resourceSequence) setMessageRevision(value => value + 1);
+  }, [resourceSequence]);
   const reportState = task?.onState;
   useEffect(() => {
     if (currentRun) reportState?.(currentRun.id, currentRun.state);
@@ -610,8 +611,9 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
 
   const persistedAnswer = (runId: string) => messages.some(item => item.run_id === runId
     && (item.role === "assistant" || Boolean(item.partial_content)));
-  const preview = streamText && (activeRun?.id === streamText.runId || (lastRun?.id === streamText.runId && terminalStates.has(lastRun.state))) && !(terminalStates.has(lastRun?.state ?? "") && persistedAnswer(streamText.runId))
-    && !messages.some(item => item.role === "assistant" && item.run_id === streamText.runId) ? streamText : null;
+  const replyText = observedProcess && currentRun ? { runId: currentRun.id, text: processAnswer(observedProcess) } : streamText;
+  const preview = replyText && (activeRun?.id === replyText.runId || (lastRun?.id === replyText.runId && terminalStates.has(lastRun.state))) && !(terminalStates.has(lastRun?.state ?? "") && persistedAnswer(replyText.runId))
+    && !messages.some(item => item.role === "assistant" && item.run_id === replyText.runId) ? replyText : null;
   const pendingRunId = preview?.runId || (activeRun && !messages.some(item => item.role === "assistant" && item.run_id === activeRun.id) ? activeRun.id : null);
   const selectedModelIssue = models.find(item => item.id === selected?.model_id && !item.selectable);
   const canSend = Boolean(!selectedModelIssue && selected && !selected.archived && agent?.enabled && !activeRun && !submitting && !pendingDraft && !switchingModel && modelTarget === null && !runsLoading);
@@ -842,6 +844,12 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
 
   async function resumeRun(approvalId: string, decision: import("./api").ApprovalDecision, decisions?: import("./api").ApprovalActionDecision[], scope: import("./api").SessionApprovalScope = "once") {
     if (!selected || !activeRun) return;
+    if (task) {
+      await request(`${task.workspacePath}/runs/${encodeURIComponent(activeRun.id)}/approval`, {
+        method: "POST", body: JSON.stringify({ approval_id: approvalId, decision, decisions, scope }),
+      });
+      return;
+    }
     const targetSessionId = selected.id;
     const existing = pendingResume.current;
     let input: RunAgentInput;
@@ -895,11 +903,13 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
-            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
+            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={currentProcess ?? emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
+                observedRevision={embedded ? task?.observation?.approvalRevision ?? "" : undefined}
                 onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
-              {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
+              {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id)
+                && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} resourceSequence={embedded ? resourceSequence ?? 0 : undefined} />}
               {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
                 <RunDiagnosticStatus run={currentRun} />
                 {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}

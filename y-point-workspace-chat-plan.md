@@ -113,7 +113,7 @@ Worker 可并发推进多个主对话的子 Run 和汇总，两个队列分别�
 - [x] 工作区主对话持久化，按轮指定本人或获共享的 Agent，支持附件、独立子会话、正式 Run、公开过程、逐项审批、取消、下载及刷新恢复。
 - [x] 单成员阶段以主对话 ID 和轮次序号定位任务，以子业务 Run ID 和协议线游标恢复过程。轮次关联、子会话、用户消息与 Run 同事务提交；多成员的父事件归并放到 C 批。当前每轮独立执行，跨轮传递已授权的上下文归 B 批。
 - [x] 本地隔离 SQLite 验证相同请求并发重试、新请求竞争版本、在途轮次阻止重复派发、撤销共享、取消后继续和旧会话访问。受控模型经正式 Worker 执行器调用表格工具，得到实际 XLSX，下载并回读单元格通过。
-- [x] 1280px 和 375px 浏览器连接真实 API 与隔离数据库，使用受控执行器进入审批；刷新后批准、显示回答并下载与预期字节一致的文件。服务端和页面验证范围分别见[服务端 TODO](y-point-server-todo.md)和[前端 TODO](y-point-web-todo.md)。
+- [x] 1280px 和 375px 浏览器连接真实 API 与隔离数据库，使用受控执行器进入审批。刷新后批准、显示回答并下载与预期字节一致的文件。当前操作方式见 [Run 与会话](docs/runs-and-sessions.md)。
 - [ ] 真实供应商与业务数据的销售月报，以及需要联合使用的实际 Skill、知识库和目标环境部署，待现场验收。
 
 锁定的 DeepAgents 0.7.29 提供 `task`、子 Agent 工具配置及依赖检查点的中断机制。A 批由平台建立正式 Run，沿用平台的 Agent 共享、固定资源、审批 ID 和审计；上述 XLSX 用例通过现有 DeepAgents 执行图运行。SDK 原生子 Agent 跨成员的权限与中断行为留给多成员对照实验。使用和接口契约见[工作区指定 Agent 对话](docs/ag-ui.md#工作区指定-agent-对话)。
@@ -150,7 +150,12 @@ Worker 可并发推进多个主对话的子 Run 和汇总，两个队列分别�
 
 路由评测分别统计可判定单 Agent 请求的首选准确率、多 Agent 应选集合的精确率与召回率、歧义请求的澄清率、误派发率与用户改派率。端到端观测首个过程事件耗时、整轮耗时、实际子 Run 数和调用成本；按模式与策略版本对照直接会话基线。灰度前先固定标注样本、目标模型及通过标准。权限泄露、重复外部写入、错误审批归属和无法恢复的已提交任务均作为阻断用例。
 
-按 A → B → C → D 推进首期发布，再按第 6 节开展 E 批对账试点。每批分别在前后端 TODO 记录实际实现及验证。先采用增量表和独立功能开关，升级数据库后部署同版 API/worker，再开放入口。回退先关闭新轮次的提交，让在途轮次完成或显式取消，并保留查询与审批入口，排空后再撤回执行版本。正式接口名、模型选型与并行默认值在首批契约和目标环境测量中定稿。
+按 A → B → C → D 推进首期发布，再按第 6 节开展 E 批对账试点。各批次在本节记录实现和验证。先升级数据库，再部署同版 API 与 Worker 并开放入口。回退时先关闭新轮次提交，保留查询和审批入口，等待在途轮次完成或显式取消，再撤回执行版本。模型选型与并行默认值以目标环境测量定稿。
+
+### 2026-12-04 Workflow 与执行追踪
+
+- 同一组部门步骤可保存为私有 Workflow。工作区运行已发布版本时，按固化的顺序派发，后续成员可使用授权的前序结果。SQLite 与 PostgreSQL 16 的迁移 084 检查和真实 Worker 的两步 Ollama 执行通过。目标部署的模型、MCP 和存储验收见[优化清单 VAL-04](claude-optimization-plan.md#验证与数据val)。
+- 工作区成员卡片可进入 Execution Trace，查看成员 Run 的模型请求、工具调用及来源，返回时定位原对话。见 [Workflow](docs/workflows.md)和 [Run 与会话](docs/runs-and-sessions.md)。
 
 ## 6. E 批 Agent Teams 成员交接与验收
 
@@ -168,4 +173,4 @@ Worker 可并发推进多个主对话的子 Run 和汇总，两个队列分别�
 
 - Anthropic 将按职责路由、独立任务并行和动态分工分别描述为适合不同任务结构的模式。本方案据此让明确的单部门请求走最短执行路径，让可独立取数的部门任务并行。[Building effective agents](https://www.anthropic.com/research/building-effective-agents)
 - LangChain 的 Router 模式支持将输入分给零个、一个或多个领域 Agent，并汇总多个结果。其多轮讨论强调显式管理历史和选择传给各方的上下文。本方案据此由主对话持有历史，每个子任务接收按需裁剪的输入。[Router](https://docs.langchain.com/oss/python/langchain/multi-agent/router)
-- 本项目的分工边界、编码和交付要求见[Agent 平台迭代清单](y-point-agent-platform-iteration-plan.md)、[后端编码规范](y-point-backend-coding-standards.md)、[服务端 TODO](y-point-server-todo.md) 和[前端 TODO](y-point-web-todo.md)。
+- 本项目的分工边界、编码和交付要求见[Agent 平台迭代清单](y-point-agent-platform-iteration-plan.md)、[后端编码规范](BACKEND_GUIDELINES.md)和[前端开发规范](FRONTEND_GUIDELINES.md)。

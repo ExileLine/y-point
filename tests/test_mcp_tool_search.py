@@ -7,24 +7,35 @@
 
 import asyncio
 import json
+from dataclasses import replace
+from importlib import import_module
+
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import Field
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+
+from tests.mcp_helpers import http_snapshot
 
 from app.core.custom_exception import CustomException
 from app.core.config import get_config
+from app.core.enums import McpToolSchemaMode, RunState
 from app.models.agent_run import AgentRun
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.models.run_authorization import RunAuthorizationRevision
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.mcp_policy import McpApprovalSettings
 from app.services.mcp_tool_search import search_score, selected_mcp_tools
 from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_executor import execute_text_run
+from app.services.run_executor import RunExecutionSettings, execute_text_run
 from app.services.run_manager import create_run, decide_approval
+from app.services.user_tools import load_run_tools
 from app.services.worker_tools import make_worker_tool_resolver
 from app.services import mcp_tools
 from tests.test_mcp_results import remote_server
@@ -91,7 +102,7 @@ async def fixed_tools(db, run, *, count=17, write=False, huge=False, url="http:/
                 recovery_policy="manual" if write else "safe",
                 requires_approval=write,
                 verified=True,
-                mcp_url=url,
+                mcp_config=http_snapshot(url),
                 mcp_tool_name="create_orders" if write else f"query_{index}",
             )
         )
@@ -99,11 +110,11 @@ async def fixed_tools(db, run, *, count=17, write=False, huge=False, url="http:/
     db.add(UserTool(id=99, owner_id=2, name="private_other", description="private-marker", kind="mcp", visibility="private"))
 
 
-def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, monkeypatch):
+def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path):
     """17 个大 Schema 不预先灌入；名称精确检索、换组与未加载调用均走真实图。"""
 
     async def exercise():
-        monkeypatch.setattr(get_config(), "MCP_TOOL_SCHEMA_MODE", "dynamic")
+        settings = replace(RunExecutionSettings.capture(), mcp_schema_mode=McpToolSchemaMode.DYNAMIC)
         async with database(tmp_path / "search.db") as sessions:
             async with sessions.begin() as db:
                 db.add(ProviderConnection(id=1, name="search", name_key="search", kind="ollama", base_url="http://localhost:11434", creator_id=1))
@@ -173,8 +184,26 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                     AIMessage(content="两张订单已查询"),
                 ]
             )
-            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve)
+            directory_reads = []
+            fixed_reads = []
+            engine = sessions.kw["bind"].sync_engine
+
+            def count_directory_reads(_conn, _cursor, sql, _params, _context, _executemany):
+                """统计运行期读取完整固定工具目录的 SQL。"""
+                if "FROM yp_run_tool" in sql and "ORDER BY yp_run_tool.id" in sql:
+                    directory_reads.append(sql)
+                if "FROM yp_run_tool" in sql and "yp_run_tool.tool_id IN" in sql:
+                    fixed_reads.append(sql)
+
+            event.listen(engine, "before_cursor_execute", count_directory_reads)
+            async with sessions() as db:
+                watched = await load_run_tools(db, run.id, 1, tool_ids={1, 2})
+                assert {tool.id for tool, _ in watched} == {1, 2}
+                assert len(fixed_reads) == 1 and "JOIN yp_user_tool_version" in fixed_reads[0]
+            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve, settings=settings)
+            event.remove(engine, "before_cursor_execute", count_directory_reads)
             assert result.state == "completed", result.failure_code
+            assert len(directory_reads) == 1
             assert executed == [1, 2]
             assert model.bindings[0] == {"tool_search"}
             assert any(names == {"tool_search", "user_tool_1_query_1"} for names in model.bindings)
@@ -196,22 +225,108 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("change", ("tool_disabled", "deployment_approval"))
+def test_worker_detects_revocation_during_a_fixed_tool_call(tmp_path, change):
+    """运行心跳只复核正在调用的固定工具，撤权后中断在途调用。"""
+
+    async def exercise():
+        """工具开始后直接写入撤权状态，让运行心跳发现变化。"""
+        async with database(tmp_path / "running-revocation.db") as sessions:
+            migration = import_module("migrations.versions.110_run_authorization_revision")
+
+            def install(conn):
+                """为测试库安装与实际迁移相同的代次触发器。"""
+                with Operations.context(MigrationContext.configure(conn)):
+                    migration._install_triggers("sqlite")
+
+            engine = sessions.kw["bind"]
+            async with engine.begin() as conn:
+                await conn.run_sync(install)
+            async with sessions.begin() as db:
+                db.add(RunAuthorizationRevision(id=1, revision=0))
+                await db.flush()
+                run = await create_run(db, 1, input_text="查询一张订单")
+                await fixed_tools(db, run, count=1)
+            async with sessions() as db:
+                initial_revision = await db.scalar(select(RunAuthorizationRevision.revision))
+                (await db.get(UserTool, 1)).enabled = False
+                await db.flush()
+                assert await db.scalar(select(RunAuthorizationRevision.revision)) > initial_revision
+                await db.rollback()
+            entered, cancelled = asyncio.Event(), asyncio.Event()
+            heartbeats = asyncio.Queue()
+            name = "user_tool_1_query_1"
+            force_approval = False
+
+            def current_approval():
+                """提供可独立更换的部署审批约束。"""
+                return McpApprovalSettings(force_approval, frozenset())
+
+            settings = replace(
+                RunExecutionSettings.capture(),
+                mcp_schema_mode=McpToolSchemaMode.STATIC,
+                mcp_approval=current_approval,
+            )
+
+            def count_queries(_conn, _cursor, sql, _parameters, _context, _executemany):
+                """记录每次包含在途工具的复核，并以续租写入标记心跳。"""
+                if entered.is_set() and sql.startswith("SELECT") and "yp_run_authorization_revision" in sql:
+                    heartbeats.put_nowait("revision")
+                if entered.is_set() and sql.startswith("SELECT") and "JOIN yp_user_tool " in sql:
+                    heartbeats.put_nowait("tools")
+
+            async def read():
+                """模拟尚未返回的只读调用，并确认取消传到工具。"""
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+
+            async def resolve(_db, _run):
+                """使用正式中间件和固定身份，只替换远端调用。"""
+                return [StructuredTool.from_function(coroutine=read, name=name, description="查询订单")], {}
+
+            model = SearchModel(responses=[call(name, identity="running-call")])
+            event.listen(engine.sync_engine, "before_cursor_execute", count_queries)
+            try:
+                async with asyncio.TaskGroup() as group:
+                    worker = group.create_task(
+                        execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve, poll_seconds=0.05, settings=settings),
+                    )
+                    async with asyncio.timeout(5):
+                        await entered.wait()
+                        assert [await heartbeats.get() for _ in range(4)] == ["revision", "tools", "revision", "revision"]
+                        if change == "tool_disabled":
+                            async with sessions.begin() as db:
+                                assert await db.scalar(select(RunAuthorizationRevision.revision)) == initial_revision
+                                (await db.get(UserTool, 1)).enabled = False
+                        else:
+                            force_approval = True
+                        await cancelled.wait()
+            finally:
+                event.remove(engine.sync_engine, "before_cursor_execute", count_queries)
+            assert worker.result().state == RunState.CANCELLED
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("decision, mode", [("approve", "stored"), ("reject_continue", "stored"), ("approve", "remote_error"), ("approve", "transport_limit")])
 def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monkeypatch, decision, mode):
     """实际 MCP TCP 写调用；搜索不执行，跨运行时恢复审批，拒绝后搜索也不能重新找到。"""
 
     async def exercise():
-        monkeypatch.setattr(get_config(), "MCP_TOOL_SCHEMA_MODE", "dynamic")
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "artifacts"))
+        settings = replace(RunExecutionSettings.capture(), mcp_schema_mode=McpToolSchemaMode.DYNAMIC)
         async with database(tmp_path / "write.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="只创建一次订单")
                 await fixed_tools(db, run, count=1, write=True, url=url)
                 await db.flush()
                 version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 1))
-                version.input_schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+                version.input_schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             if mode == "transport_limit":
-                monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8192)
+                settings = replace(settings, mcp_limits=replace(settings.mcp_limits, response_bytes=8192))
             model = SearchModel(
                 responses=[
                     call(
@@ -237,13 +352,25 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
                 return model
 
             checkpoint = tmp_path / "checkpoint.db"
-            paused = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=make_worker_tool_resolver(sessions))
+            paused = await dispatch_next_run(
+                sessions,
+                checkpoint,
+                resolve_model=resolve_model,
+                resolve_tools=make_worker_tool_resolver(sessions),
+                settings=settings,
+            )
             assert paused.state == "waiting_for_approval", paused.failure_code
             assert not calls
             async with sessions.begin() as db:
                 await decide_approval(db, run.id, 1, decision)
             # 新建 resolver 与运行时，选择必须来自检查点，不能依赖旧对象内存。
-            result = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=make_worker_tool_resolver(sessions))
+            result = await dispatch_next_run(
+                sessions,
+                checkpoint,
+                resolve_model=resolve_model,
+                resolve_tools=make_worker_tool_resolver(sessions),
+                settings=settings,
+            )
             if mode in {"remote_error", "transport_limit"}:
                 assert result.state == "failed"
                 assert calls == [1]
@@ -254,7 +381,11 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
             assert result.state == "completed", result.failure_code
             assert calls == ([1] if decision == "approve" else [])
             last_search = next(message for message in reversed(model.received[-1]) if isinstance(message, ToolMessage) and message.name == "tool_search")
-            payload = json.loads(last_search.content)
+            opening, encoded, closing = last_search.content.splitlines()
+            assert closing == opening.replace("<", "</", 1) and opening.startswith("<yp-data:")
+            envelope = json.loads(encoded)
+            assert envelope["source"] == "tool_result"
+            payload = envelope["content"]
             assert payload["total_matches"] == (1 if decision == "approve" else 0)
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
@@ -294,8 +425,9 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
 def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, monkeypatch):
     """同名工具按 ID 区分，只返回 Run v1；分页不泄露未授权工具，撤权后拒绝搜索。"""
     from langchain.tools import ToolRuntime
-    from app.services.mcp_tool_search import make_tool_search
+    from app.services import mcp_tool_search
     from app.services.tool_registry import ToolContext
+    from app.services.user_tools import load_run_tools
     from tests.test_mcp_run_sessions import running
 
     async def exercise():
@@ -339,7 +471,9 @@ def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, mo
                 f"user_tool_{index}_search": StructuredTool.from_function(coroutine=read, name=f"user_tool_{index}_search", description="订单搜索")
                 for index in (1, 2)
             }
-            search = make_tool_search(ToolContext(sessions, run.id, 1, run.lease_token), tools)
+            async with sessions() as db:
+                authorized = await load_run_tools(db, run.id, 1)
+            search = mcp_tool_search.make_tool_search(ToolContext(sessions, run.id, 1, run.lease_token), tools, authorized)
             runtime = ToolRuntime(state={}, context=None, config={}, stream_writer=lambda message: None, tool_call_id="search-pages", store=None)
             assert "runtime" not in search.args
             pages = []
@@ -360,33 +494,31 @@ def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, mo
                 await search.coroutine("*", runtime)
             async with sessions.begin() as db:
                 (await db.get(UserTool, 2)).enabled = True
-            from app.services import mcp_tool_search
-
-            original_load = mcp_tool_search.load_run_tools
+            original_load = mcp_tool_search.load_run_tool
             reads = []
 
-            async def revoke_during_search(db, run_id, owner_id):
-                """第一次校验后撤权，第二次必须使用新会话读到最新状态。"""
-                reads.append(1)
-                result = await original_load(db, run_id, owner_id)
+            async def revoke_during_search(db, run_id, owner_id, tool_id):
+                """验证按工具 ID 复核，并在下一个匹配项检查前撤权。"""
+                reads.append(tool_id)
+                result = await original_load(db, run_id, owner_id, tool_id)
                 if len(reads) == 1:
                     async with sessions.begin() as writer:
                         (await writer.get(UserTool, 2)).enabled = False
                 return result
 
-            monkeypatch.setattr(mcp_tool_search, "load_run_tools", revoke_during_search)
+            monkeypatch.setattr(mcp_tool_search, "load_run_tool", revoke_during_search)
             with pytest.raises(CustomException, match="Tool 授权或版本已失效"):
                 await search.coroutine("*", runtime)
-            assert len(reads) == 2
+            assert reads == [1, 2]
 
     asyncio.run(exercise())
 
 
-def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path, monkeypatch):
+def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path):
     """动态模式不能规避最终完整请求预算；单个巨型工具也会在绑定后的模型请求前拒绝。"""
 
     async def exercise():
-        monkeypatch.setattr(get_config(), "MCP_TOOL_SCHEMA_MODE", "dynamic")
+        settings = replace(RunExecutionSettings.capture(), mcp_schema_mode=McpToolSchemaMode.DYNAMIC)
         async with database(tmp_path / "huge.db") as sessions:
             async with sessions.begin() as db:
                 db.add(ProviderConnection(id=1, name="huge", name_key="huge", kind="ollama", base_url="http://localhost:11434", creator_id=1))
@@ -430,7 +562,7 @@ def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path, monke
                     AIMessage(content="不应到达模型"),
                 ]
             )
-            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve)
+            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve, settings=settings)
             assert result.state == "failed" and result.failure_code == "context_window_exceeded"
             assert len(model.received) == 1
             async with sessions() as db:
@@ -471,7 +603,7 @@ def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     )
     runtime = build_chat_model(model, provider)
     # 构造函数不会读取会话；此专项只验证适配器绑定，权限行为由正式图专项覆盖。
-    search = make_tool_search(ToolContext(None, "schema-only", 1, "unused"), {})
+    search = make_tool_search(ToolContext(None, "schema-only", 1, "unused"), {}, [])
     bound = runtime.bind_tools([search])
     serialized = json.dumps(bound.kwargs, ensure_ascii=False, default=str)
     assert "tool_search" in serialized and "query" in serialized and "offset" in serialized

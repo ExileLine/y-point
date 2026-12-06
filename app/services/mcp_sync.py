@@ -32,6 +32,7 @@ from app.models.mcp_connection import McpConnection, McpOperation
 from app.models.mcp_connection import AgentMcpTool
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.identity import audit
+from app.services.mcp_access import connection_valid
 from app.services.mcp_connections import bind_connection
 from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability
 from app.services.user_tools import cancel_tool_runs, model_tool_name, validate_tool_definition, version_fields
@@ -105,9 +106,7 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
                 changes.append("execution_config")
             if version.share_credentials != connection.share_credentials:
                 changes.append("credential_sharing")
-            if (version.mcp_connection_version or 0) <= (connection.config_revoked_through or 0) or (
-                version.encrypted_credentials and (version.mcp_connection_version or 0) <= connection.credentials_revoked_through
-            ):
+            if connection_valid(version, connection, owner_id=tool.owner_id) == ToolBlockReason.CREDENTIALS_REVOKED:
                 changes.append("revoked_config")
             if not tool.enabled:
                 changes.append("disabled")
@@ -214,7 +213,7 @@ async def publish_selection(db: AsyncSession, connection: McpConnection, selecti
         },
         previous,
     )
-    await bind_connection(db, fields, connection.owner_id)
+    await bind_connection(db, fields, connection.owner_id, previous=previous, credentials_revoked_through=tool.credentials_revoked_through or 0)
     prepare_mcp_effect(fields, remote, connection.owner_id, previous)
     effect, _, approval, definition_hash = validate_tool_definition(ToolKind.MCP, tool.name, fields)
     for key in ("visibility", "effect", "requires_approval"):

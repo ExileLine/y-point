@@ -241,8 +241,9 @@ def test_extraction_over_http_retries_rate_limit(tmp_path):
     asyncio.run(exercise())
 
 
-def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_path):
-    """另一会话自动获得偏好，删除来源后旧引用不可用。"""
+@pytest.mark.parametrize("corrected", [False, True], ids=["extracted", "corrected"])
+def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_path, corrected):
+    """另一会话自动获得偏好，删除来源只清除仍关联的提炼记忆。"""
     from app.services.memory_extraction import process_next_memory_job
 
     async def exercise():
@@ -266,8 +267,11 @@ def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_pa
                 """观察最终供应商请求中有无本轮记忆正文。"""
 
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-                    """捕获系统消息中的本轮记忆。"""
-                    delivered.append(any(IMPLICIT_FACT in str(message.content) for message in messages if isinstance(message, SystemMessage)))
+                    """捕获当前用户消息中的记忆资料并确认系统消息没有正文。"""
+                    assert all(IMPLICIT_FACT not in str(message.content) for message in messages if isinstance(message, SystemMessage))
+                    current = next(message for message in reversed(messages) if isinstance(message, HumanMessage))
+                    content = str(current.content)
+                    delivered.append(IMPLICIT_FACT in content and "<yp-data:" in content)
                     return ChatResult(generations=[ChatGeneration(message=AIMessage(content="已整理周报。"))])
 
             path = f"{root}/{second_session}/runs"
@@ -287,8 +291,29 @@ def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_pa
             await complete_turn(client, headers, sessions, target_checkpoint, path, question, ProbeModel(responses=[]))
             assert delivered == [True, False, False]
             await set_preferences(client, headers)
+            if corrected:
+                memory = (await list_memories(client, headers))[0]
+                assert memory["source"] == "extracted" and memory["source_run_id"] and memory["expires_at"]
+                detail = f"{MEMORIES}/{memory['id']}"
+                saved = await client.put(
+                    detail,
+                    headers=headers,
+                    json=dict(title="周报格式", memory_text="改用风险和计划两栏", scope="agent", agent_id=1, expected_version=memory["version"]),
+                )
+                assert saved.status_code == 200
+                updated = saved.json()["data"]
+                assert (updated["source"], updated["source_run_id"], updated["expires_at"], updated["version"]) == ("manual", None, None, 2)
             assert (await client.delete(f"{root}/session", headers=headers)).status_code == 200
-            assert await list_memories(client, headers) == []
+            if corrected:
+                from tests.test_memory_retrieval import _query
+
+                assert await list_memories(client, headers) == [updated]
+                versions = (await client.get(f"{detail}/versions", headers=headers)).json()["data"]["items"]
+                assert [(row["version"], row["memory_text"]) for row in versions] == [(1, IMPLICIT_FACT)]
+                _, tool_results = await _query(client, headers, sessions, target_checkpoint, path, question, tool_query="周报格式")
+                assert [hit["memory_text"] for result in tool_results for hit in result["hits"]] == ["改用风险和计划两栏"]
+            else:
+                assert await list_memories(client, headers) == []
             assert (await client.get(url, headers=headers)).json()["data"][0]["references"] == []
             await complete_turn(client, headers, sessions, target_checkpoint, path, question, ProbeModel(responses=[]))
             assert delivered == [True, False, False, False]

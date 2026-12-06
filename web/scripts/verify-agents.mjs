@@ -163,7 +163,7 @@ try {
     await page.getByRole("button", { name: "查看详情" }).click();
     await page.getByText("用户 #7").last().waitFor();
     assert.equal(await page.getByText("请梳理需求").count(), 0);
-    await page.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "关闭" }).click();
 
     await page.getByRole("tab", { name: /我的 Agent/ }).click();
     await page.getByRole("button", { name: "查看详情" }).click();
@@ -178,7 +178,7 @@ try {
     await prompts.getByRole("button", { name: "判为通过", exact: true }).last().click();
     await prompts.getByText("人工通过", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
-    await prompts.getByRole("button", { name: "Close" }).click();
+    await prompts.getByRole("button", { name: "关闭" }).click();
     await page.waitForTimeout(350);
     await page.screenshot({ path: `${screenshotDir}/web-agent-detail-${name}.png`, fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
@@ -337,9 +337,17 @@ try {
 
   for (const [width, height, theme] of [[1440, 900, "dark"], [1280, 720, "light"], [768, 1024, "light"], [390, 664, "dark"]]) {
     const layout = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce" });
-    await withFixture(layout, "user");
+    const { getUpdate } = await withFixture(layout, "user");
     await layout.addInitScript(value => localStorage.setItem("yp.theme", value), theme);
     await layout.goto(`${baseURL}/agents/11/studio`);
+    await openStudioSection(layout, "基本信息");
+    await layout.getByRole("textbox", { name: "负责台账" }).fill(" 销售台账 ");
+    await layout.getByRole("button", { name: /^保\s*存$/ }).click();
+    await layout.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
+    assert.equal(getUpdate().workspace_ledger, "销售台账");
+    await layout.reload();
+    assert.equal(await layout.getByRole("textbox", { name: "负责台账" }).inputValue(), "销售台账");
+    assert.equal(await layout.evaluate(() => document.documentElement.scrollWidth), width);
     await openStudioSection(layout, "运行设置");
     assert.equal(await layout.evaluate(() => document.documentElement.scrollWidth), width);
     assert.equal(await layout.getByRole("complementary", { name: "当前草稿摘要" }).isVisible(), width >= 1260);
@@ -351,7 +359,7 @@ try {
     await layout.screenshot({ path: `${screenshotDir}/web-agent-studio-runtime-${width}x${height}-${theme}.png`, fullPage: true });
     await layout.close();
   }
-  console.log("studio: runtime layout and save passed at four additional viewports");
+  console.log("studio: ledger and runtime save passed at four additional viewports");
 
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
   await withFixture(page, "user");
@@ -371,7 +379,7 @@ try {
 
   const loginPage = await browser.newPage({ viewport: { width: 375, height: 812 } });
   await loginPage.goto(`${baseURL}/agents`, { waitUntil: "networkidle" });
-  assert.equal(await loginPage.getByRole("heading", { name: "登录" }).isVisible(), true);
+  await loginPage.getByRole("heading", { name: "登录" }).waitFor();
   assert.equal(await loginPage.evaluate(() => document.documentElement.scrollWidth), 375);
   console.log("login: unauthenticated route and width passed");
   await loginPage.close();

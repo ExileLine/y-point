@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-from app.core.enums import UserRole
+from app.core.enums import AuditResourceType, UserRole
 
 
 class LoginIn(BaseModel):
@@ -100,3 +100,12 @@ class AuditOut(BaseModel):
     target_id: int | None = Field(description="操作对象 ID", examples=[2])
     action: str = Field(description="操作类型", examples=["auth.password_changed"])
     create_time: datetime = Field(description="事件发生时间", examples=["2026-10-22T10:00:00"])
+    ip: str | None = Field(description="HTTP 请求来源 IP 地址", examples=["192.0.2.5"])
+    request_id: str | None = Field(description="关联的 HTTP 请求 ID", examples=["workflow-audit-1"])
+    resource_type: AuditResourceType | None = Field(description="业务资源类型", examples=["workflow"])
+    resource_id: str | None = Field(description="业务资源标识", examples=["42"])
+
+
+class AuditPage(BaseModel):
+    items: list[AuditOut] = Field(description="按事件 ID 倒序排列的审计记录", examples=[[]])
+    next_before_id: int | None = Field(description="下一页的事件 ID 排他上界", examples=[50])

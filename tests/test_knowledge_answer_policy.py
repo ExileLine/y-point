@@ -262,7 +262,9 @@ def test_knowledge_only_publishes_conflicting_excerpts_if_still_authorized(tmp_p
                         async with sessions() as db:
                             audit = await db.scalar(select(KnowledgeRetrieval).where(KnowledgeRetrieval.run_id == run_id))
                             assert audit.hit_count == 2
-                        result = json.loads(messages[-1].content)
+                        envelope = json.loads(messages[-1].content.splitlines()[1])
+                        assert envelope["source"] == "knowledge" and envelope["run_id"] == run_id
+                        result = envelope["content"]
                         assert {hit["filename"] for hit in result["hits"]} == set(excerpts)
                         self.responses[1] = AIMessage(content="```JSON\n" + json.dumps([
                             {"citation": hit["citation"], "quote": excerpts[hit["filename"]]} for hit in result["hits"]

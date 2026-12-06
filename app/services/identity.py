@@ -5,6 +5,7 @@
 
 import hashlib
 from datetime import timedelta
+from hmac import compare_digest
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
@@ -15,14 +16,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.password import hash_password, verify_password
 from app.core.custom_exception import CustomException
-from app.core.security import REFRESH_DAYS, new_refresh_token, utc_now, validate_password
+from app.core.enums import AuditResourceType
+from app.core.logging import current_client_ip, current_request_id
+from app.core.security import REFRESH_DAYS, new_refresh_token, unauthorized, utc_now, validate_password
 from app.models.admin import Admin
 from app.models.audit_event import AuditEvent
 from app.models.auth_attempt import AuthAttempt
 from app.models.auth_session import AuthSession
 
+DUMMY_PASSWORD_HASH = "$2b$12$DqZcP5bbvfoKrHtbTxAZCOwi6gjwt6AKR.VHY4lGTJR9bS.4WVuW6"
+REFRESH_ROTATION_GRACE = timedelta(seconds=10)
 
-def audit(db: AsyncSession, action: str, actor_id: int | None = None, target_id: int | None = None, subject: str | None = None) -> None:
+
+def login_attempt_ids(identifier: str, client_ip: str) -> tuple[str, str]:
+    """定位登录标识和来源地址的组合计数，以及来源地址总计数。"""
+    account = hashlib.sha256(f"account-ip:{client_ip}:{identifier.lower()}".encode()).hexdigest()
+    address = hashlib.sha256(f"ip:{client_ip}".encode()).hexdigest()
+    return account, address
+
+
+def audit(
+    db: AsyncSession,
+    action: str,
+    actor_id: int | None = None,
+    target_id: int | None = None,
+    subject: str | None = None,
+    *,
+    resource_type: AuditResourceType | None = None,
+    resource_id: str | None = None,
+) -> None:
     """在当前事务中记录不包含明文凭据的审计事件。"""
     db.add(
         AuditEvent(
@@ -30,6 +52,10 @@ def audit(db: AsyncSession, action: str, actor_id: int | None = None, target_id:
             actor_id=actor_id,
             target_id=target_id,
             subject_hash=hashlib.sha256(subject.encode()).hexdigest() if subject else None,
+            ip=current_client_ip.get(),
+            request_id=current_request_id.get(),
+            resource_type=resource_type,
+            resource_id=resource_id,
         ),
     )
 
@@ -54,8 +80,8 @@ async def ensure_unique_identity(db: AsyncSession, *, username: str | None = Non
 async def check_login_limit(db: AsyncSession, identifier: str, client_ip: str) -> None:
     """检查账号及来源地址是否处于登录限制期。"""
     now = utc_now()
-    for key in (f"account:{identifier.lower()}", f"ip:{client_ip}"):
-        attempt = await db.get(AuthAttempt, hashlib.sha256(key.encode()).hexdigest())
+    for attempt_id in login_attempt_ids(identifier, client_ip):
+        attempt = await db.get(AuthAttempt, attempt_id)
         if attempt and attempt.locked_until and attempt.locked_until > now:
             raise CustomException(status_code=429, custom_code=429, detail="登录尝试过多，请稍后重试")
 
@@ -64,8 +90,7 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
     """累计账号及来源地址的登录失败次数并记录审计事件。"""
     now = utc_now()
     table = AuthAttempt.__table__
-    for key in (f"account:{identifier.lower()}", f"ip:{client_ip}"):
-        attempt_id = hashlib.sha256(key.encode()).hexdigest()
+    for attempt_id in login_attempt_ids(identifier, client_ip):
         values = {
             "id": attempt_id,
             "failures": 0,
@@ -93,7 +118,7 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
 
 async def clear_login_limit(db: AsyncSession, identifier: str, client_ip: str) -> None:
     """登录成功后清除账号及来源地址的失败计数。"""
-    ids = [hashlib.sha256(key.encode()).hexdigest() for key in (f"account:{identifier.lower()}", f"ip:{client_ip}")]
+    ids = login_attempt_ids(identifier, client_ip)
     await db.execute(update(AuthAttempt).where(AuthAttempt.id.in_(ids)).values(failures=0, locked_until=None))
 
 
@@ -103,6 +128,56 @@ async def create_session(db: AsyncSession, admin: Admin) -> tuple[AuthSession, s
     session = AuthSession(id=str(uuid4()), admin_id=admin.id, refresh_hash=token_hash, expires_at=utc_now() + timedelta(days=REFRESH_DAYS))
     db.add(session)
     return session, f"{session.id}.{token}"
+
+
+async def rotate_session(db: AsyncSession, refresh_token: str) -> tuple[Admin, AuthSession, str | None]:
+    """轮换当前令牌，协调短时间内的并发刷新，并对确认失效的会话保留审计。"""
+    session_id, sep, secret = refresh_token.partition(".")
+    if not sep or len(session_id) != 36 or not secret:
+        raise unauthorized()
+    presented_hash = hashlib.sha256(secret.encode()).hexdigest()
+    while True:
+        now = utc_now()
+        session = await db.get(AuthSession, session_id)
+        if session is None or session.revoked_at is not None or session.expires_at <= now:
+            raise unauthorized()
+        admin = await db.get(Admin, session.admin_id)
+        if admin is None or admin.status != 1 or admin.is_deleted != 0:
+            raise unauthorized()
+        in_grace = session.rotated_at is not None and now - session.rotated_at < REFRESH_ROTATION_GRACE
+        current = compare_digest(session.refresh_hash, presented_hash)
+        if in_grace and current:
+            return admin, session, None
+        if in_grace and session.previous_refresh_hash and compare_digest(session.previous_refresh_hash, presented_hash):
+            raise CustomException(status_code=409, custom_code=409, detail="会话令牌刚刚轮换，请使用最近收到的刷新令牌重试")
+
+        query = (
+            update(AuthSession)
+            .where(
+                AuthSession.id == session_id,
+                AuthSession.refresh_hash == session.refresh_hash,
+                AuthSession.revoked_at.is_(None),
+                AuthSession.expires_at > now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if current:
+            new_secret, new_hash = new_refresh_token()
+            result = await db.execute(query.values(refresh_hash=new_hash, previous_refresh_hash=presented_hash, rotated_at=now))
+            if result.rowcount != 1:
+                await db.rollback()
+                continue
+            audit(db, "auth.refresh", actor_id=admin.id, target_id=admin.id)
+            await db.commit()
+            return admin, session, f"{session_id}.{new_secret}"
+
+        result = await db.execute(query.values(revoked_at=now))
+        if result.rowcount != 1:
+            await db.rollback()
+            continue
+        audit(db, "auth.refresh_reuse", target_id=admin.id, subject=session_id, resource_type=AuditResourceType.AUTH_SESSION, resource_id=session_id)
+        await db.commit()
+        raise unauthorized()
 
 
 async def revoke_sessions(db: AsyncSession, admin: Admin) -> None:
@@ -119,9 +194,11 @@ def set_user_password(admin: Admin, password: str) -> None:
 
 def check_user_password(admin: Admin | None, password: str) -> bool:
     """核对用户密码；无用户或无效哈希均返回失败。"""
-    if not admin or len(password.encode()) > 72:
+    if len(password.encode()) > 72:
         return False
     try:
-        return verify_password(password, admin.password)
+        matched = verify_password(password, admin.password if admin and admin.password else DUMMY_PASSWORD_HASH)
+        return bool(admin and admin.password and matched)
     except (TypeError, ValueError):
+        verify_password(password, DUMMY_PASSWORD_HASH)
         return False

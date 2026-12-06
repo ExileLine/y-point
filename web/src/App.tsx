@@ -33,18 +33,32 @@ function App() {
   const [restoring, setRestoring] = useState(true);
 
   useEffect(() => {
-    let active = true;
-    getMe()
-      .then((current) => { if (active) setUser(current); })
-      .catch(() => { if (active) clearSession(); })
-      .finally(() => { if (active) setRestoring(false); });
-    return () => { active = false; };
-  }, []);
-
-  useEffect(() => {
-    const onExpired = () => setUser(null);
+    let attempt = 0;
+    const restore = () => {
+      const currentAttempt = ++attempt;
+      getMe()
+        .then((current) => { if (currentAttempt === attempt) setUser(current); })
+        .catch(() => {
+          if (currentAttempt === attempt) {
+            clearSession();
+            setUser(null);
+          }
+        })
+        .finally(() => { if (currentAttempt === attempt) setRestoring(false); });
+    };
+    const onExpired = () => {
+      attempt += 1;
+      setUser(null);
+      setRestoring(false);
+    };
+    window.addEventListener("yp:session-changed", restore);
     window.addEventListener("yp:session-expired", onExpired);
-    return () => window.removeEventListener("yp:session-expired", onExpired);
+    restore();
+    return () => {
+      attempt += 1;
+      window.removeEventListener("yp:session-changed", restore);
+      window.removeEventListener("yp:session-expired", onExpired);
+    };
   }, []);
 
   async function signOut() {

@@ -176,6 +176,21 @@ async def get_stream_admin(
     return await _verified_admin(request, db, admin_id, session_id, payload["ver"], payload["exp"])
 
 
+async def stream_session_active(request: Request, db: AsyncSession, admin_id: int) -> bool:
+    """从新事务复核已建立的事件流会话。"""
+    await db.rollback()
+    state = request.state
+    if datetime.now(timezone.utc).timestamp() >= state.auth_token_expires_at:
+        return False
+    try:
+        await _verified_admin(request, db, admin_id, state.auth_session_id, state.auth_token_version, state.auth_token_expires_at)
+    except CustomException as exc:
+        if exc.status_code != 401:
+            raise
+        return False
+    return True
+
+
 async def require_admin(admin: Admin = Depends(get_current_admin)) -> Admin:
     """检查当前用户是否具有管理员角色。"""
     if admin.role != UserRole.ADMIN:

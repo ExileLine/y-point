@@ -16,7 +16,6 @@ import anyio
 from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
 
-from app.core.config import get_config
 from app.services.mcp_connections import stdio_profiles
 from app.services.script_sandbox import SANDBOX_ROOT
 from app.services.tool_resources import managed_workspace, resource_labels
@@ -55,7 +54,7 @@ async def _spawn_stdio(command: list[str], limit: int):
 
 
 @asynccontextmanager
-async def stdio_connection(config: dict, env: dict[str, str], timeout: int, *, mcp_run_id: str | None = None):
+async def stdio_connection(config: dict, env: dict[str, str], timeout: int, *, response_bytes: int, mcp_run_id: str | None = None):
     """用有界 JSON-RPC 管道连接容器，禁止自动拉镜像、网络及业务目录挂载。"""
     profile = stdio_profiles().get(config.get("stdio_profile"))
     if profile is None or any(config.get(key) != profile.get(key, []) for key in ("image", "command", "env_keys")):
@@ -63,7 +62,7 @@ async def stdio_connection(config: dict, env: dict[str, str], timeout: int, *, m
     if config["args"] != [*profile.get("args", []), *config.get("user_args", [])] or not set(env) <= set(profile.get("env_keys", [])):
         raise ValueError("stdio 执行配置或凭据白名单已变化，请重新发布")
     failure: list[str] = []
-    limit = get_config().MCP_RESPONSE_MAX_BYTES
+    limit = response_bytes
     name = "yp-mcp-" + uuid4().hex
     receive_writer, receive = anyio.create_memory_object_stream(0)
     send, send_reader = anyio.create_memory_object_stream(0)

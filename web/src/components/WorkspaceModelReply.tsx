@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Spin } from "antd";
 import { Bot, Square } from "lucide-react";
-import { emptyProcess, observeProcess, processAnswer, reduceProcess } from "../ag-ui";
-import { cancelRun, getRun, getRunMessages, request, type RunMessage, type SessionRun } from "../api";
-import { mergeRunSnapshot, pollVisible, terminalRunStates } from "../run-diagnostics";
+import { emptyProcess, processAnswer, type WorkspaceRunObservation } from "../ag-ui";
+import { cancelRun, getRunMessages, request, type RunMessage, type SessionRun } from "../api";
+import { mergeRunSnapshot, terminalRunStates } from "../run-diagnostics";
 import MessageActions from "./MessageActions";
 import { MessageContent } from "./MessageContent";
 import MessageFiles from "./MessageFiles";
@@ -13,55 +13,27 @@ import RunDiagnosticStatus from "./RunDiagnosticStatus";
 import RunMetrics from "./RunMetrics";
 import StreamingMessage from "./StreamingMessage";
 
-export default function WorkspaceModelReply({ runId, path, modelName, state, onState }: {
+export default function WorkspaceModelReply({ runId, path, modelName, state, observation, onState }: {
   runId: string; path: string; modelName: string; state: string;
+  observation?: WorkspaceRunObservation;
   onState: (runId: string, state: string) => void;
 }) {
-  const [process, setProcess] = useState(emptyProcess);
+  const process = observation?.process ?? emptyProcess();
   const [run, setRun] = useState<SessionRun>();
   const [messages, setMessages] = useState<RunMessage[]>([]);
   const [error, setError] = useState("");
   const [messagesError, setMessagesError] = useState("");
   const [revision, refresh] = useState(0);
   const [cancelling, setCancelling] = useState(false);
-  const current = run && terminalRunStates.has(run.state) ? run.state : terminalRunStates.has(state) ? state : run?.state ?? state;
+  const current = run && terminalRunStates.has(run.state) ? run.state : state;
   const live = !terminalRunStates.has(current);
   const runPath = "/runs/" + encodeURIComponent(runId);
+  const resourceSequence = observation?.resourceSequence ?? 0;
 
   useEffect(() => {
-    let next = emptyProcess();
-    return observeProcess(runId, {
-      onFrame: frame => {
-        next = reduceProcess(next, frame);
-        setProcess(next);
-      },
-      onRun: result => {
-        setRun(old => old ? mergeRunSnapshot(old, result) : result);
-        onState(runId, result.state);
-      },
-      onDenied: () => {
-        setMessages([]);
-        setProcess(emptyProcess());
-        setError("本轮对话不可访问");
-      },
-    }, live);
-  }, [runId, live, onState]);
-
-  useEffect(() => {
-    if (!live) return;
-    const poll = pollVisible(async signal => {
-      try {
-        const result = await getRun(runId, signal);
-        if (!signal.aborted) {
-          setRun(old => old ? mergeRunSnapshot(old, result) : result);
-          onState(runId, result.state);
-        }
-      } catch {
-        // 主对话和事件流也会同步状态。
-      }
-    }, 5000);
-    return poll.stop;
-  }, [runId, live, onState]);
+    const observed = observation?.run;
+    if (observed) setRun(old => old ? mergeRunSnapshot(old, observed) : observed);
+  }, [observation?.run]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,7 +43,7 @@ export default function WorkspaceModelReply({ runId, path, modelName, state, onS
       if (!controller.signal.aborted) setMessagesError(failure instanceof Error ? failure.message : "本轮消息加载失败");
     });
     return () => controller.abort();
-  }, [runId, live, revision]);
+  }, [runId, live, revision, resourceSequence]);
 
   async function stop() {
     setCancelling(true);
@@ -106,7 +78,8 @@ export default function WorkspaceModelReply({ runId, path, modelName, state, onS
           <MessageActions text={text} />
         </>}
         <MessageFiles files={reply?.artifacts ?? []} generated />
-        {current === "waiting_for_approval" && <RunApproval runId={runId} onRefreshRun={() => refresh(value => value + 1)}
+        {current === "waiting_for_approval" && <RunApproval runId={runId} observedRevision={observation?.approvalRevision ?? ""}
+          onRefreshRun={() => refresh(value => value + 1)}
           onResume={async (approvalId, decision, decisions) => {
             await request(path + runPath + "/approval", {
               method: "POST", body: JSON.stringify({ approval_id: approvalId, decision, decisions }),

@@ -5,12 +5,14 @@
 
 """集中维护会话模型选择、兼容性与跨模型文字上下文。"""
 
+from decimal import Decimal
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import MessageRole, ModelCapability, RunState, SessionModelReason
+from app.core.enums import MessageRole, ModelCapability, ModelThinkingMode, RunState, SessionModelReason
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
@@ -41,6 +43,13 @@ def session_model_conflict(reason: SessionModelReason, detail: str, *, version: 
     if version is not None:
         data["version"] = version
     return CustomException(status_code=409, custom_code=10005, detail=detail, data=data)
+
+
+def check_cost_pricing(model: ModelCatalog, max_estimated_cost: Decimal | None) -> None:
+    """启用估算成本预算时要求当前模型有完整价格。"""
+    if max_estimated_cost is not None and (model.input_price is None or model.output_price is None):
+        raise CustomException(status_code=409, custom_code=10005, detail="估算成本预算要求模型配置输入和输出价格")
+
 
 
 async def effective_session_model(db: AsyncSession, session: AgentSession, agent: AgentConfig) -> int:
@@ -232,3 +241,26 @@ async def handoff_messages(db: AsyncSession, run: AgentRun, *, workspace_thread_
     for turn in reversed(selected):
         result.extend(turn)
     return result
+
+
+async def require_available_text_model(
+    db: AsyncSession,
+    model_id: int,
+    max_output_tokens: int | None,
+    thinking_mode: str = ModelThinkingMode.AUTO,
+) -> ModelCatalog:
+    """确认默认模型及供应商可用，且模型已经通过文本能力验证。"""
+    model = await db.get(ModelCatalog, model_id, with_for_update=True)
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    if model is None or model.is_deleted != 0 or model.status != 1 or provider is None or provider.is_deleted != 0 or provider.status != 1:
+        raise CustomException(status_code=409, custom_code=10005, detail="默认模型或供应商不可用")
+    notice = model_availability_notice(model)
+    if notice:
+        raise CustomException(status_code=409, custom_code=10005, detail=notice, data={"reason": model.availability_failure})
+    thinking_request_options(provider.kind, thinking_mode)
+    validate_output_token_setting(provider.kind, max_output_tokens)
+    if ModelCapability.TEXT not in (model.verified_capabilities or []):
+        raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过文本能力验证")
+    if model.context_window is not None and model.context_window - (max_output_tokens or 0) < CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS:
+        raise CustomException(status_code=409, custom_code=10005, detail="模型上下文窗口无法容纳输出上限和最低输入空间")
+    return model

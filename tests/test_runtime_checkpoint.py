@@ -10,23 +10,67 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from deepagents import create_deep_agent
+from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
-from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer, open_sqlite_checkpointer
-from app.services import runtime_checkpoint
+from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer, open_async_sqlite_checkpointer
+from app.services import runtime_adapter
+
+
+def test_anthropic_prompt_cache_keeps_dynamic_context_after_breakpoint(monkeypatch):
+    """使用 Anthropic 适配器实际生成请求体，比较两轮稳定前缀。"""
+    model = ChatAnthropic(model="claude-sonnet-4-6", api_key="test-key", max_tokens=64)
+    created = []
+
+    def record_graph(**options):
+        """保留 DeepAgents 收到的系统提示供编码检查。"""
+        created.append(options["system_prompt"])
+
+    monkeypatch.setattr(runtime_adapter, "create_deep_agent", record_graph)
+    for turn in ("first", "second"):
+        config = runtime_adapter.RuntimeRunConfig(
+            run_id=turn,
+            owner_id=1,
+            thread_id="continued",
+            model_id=None,
+            tool_names=(),
+            recursion_limit=512,
+            attachment_context_max_bytes=20 * 1024 * 1024,
+            system_prompt="你是制度问答助手。",
+            knowledge_mode=runtime_adapter.KnowledgeAnswerMode.KNOWLEDGE_ONLY,
+            knowledge_scope=f"目录 {turn}",
+        )
+        runtime_adapter.DeepAgentsRuntimeAdapter(config, model=model, tools=[], interrupt_on={}, checkpointer=None, middleware=[])
+
+    first, second = [model._get_request_payload([system, HumanMessage(content="请简要回答")])["system"] for system in created]
+    assert first[0] == second[0] and first[0]["cache_control"]["type"] == "ephemeral"
+    assert "目录 first" in first[1]["text"] and "目录 second" in second[1]["text"]
+    assert "cache_control" not in first[1]
+
+
+@contextmanager
+def open_sqlite_checkpointer(database_path: Path) -> Iterator[SqliteSaver]:
+    """为独立测试进程打开同步 SQLite 检查点文件。"""
+    if database_path == Path(":memory:"):
+        raise ValueError("持久化检查点必须使用文件路径")
+    database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with SqliteSaver.from_conn_string(str(database_path)) as checkpointer:
+        yield checkpointer
 
 
 class ScriptedModel(FakeMessagesListChatModel):
@@ -237,27 +281,23 @@ def test_async_sqlite_checkpoint_recovers_approval(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_postgres_checkpoint_requires_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_postgres_checkpoint_requires_connection(tmp_path: Path) -> None:
     """配置错误必须在 worker 领取运行前暴露。"""
-    monkeypatch.setattr(runtime_checkpoint, "get_config", lambda: SimpleNamespace(CHECKPOINT_BACKEND="postgres", CHECKPOINT_POSTGRES_DSN=""))
+    settings = CheckpointSettings(backend="postgres")
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：配置错误必须在 worker 领取运行前暴露。"""
         with pytest.raises(ValueError, match="独立连接地址"):
-            async with open_async_checkpointer(tmp_path / "unused.sqlite"):
+            async with open_async_checkpointer(tmp_path / "unused.sqlite", settings):
                 pass
 
     asyncio.run(exercise())
 
 
 @pytest.mark.skipif(not os.environ.get("YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"), reason="需显式提供隔离 PostgreSQL 检查点库")
-def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_postgres_checkpoint_recovers_approval(tmp_path: Path) -> None:
     """真实 PostgreSQL 检查点在断开连接后恢复同一审批和工具结果。"""
-    monkeypatch.setattr(
-        runtime_checkpoint,
-        "get_config",
-        lambda: SimpleNamespace(CHECKPOINT_BACKEND="postgres", CHECKPOINT_POSTGRES_DSN=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"]),
-    )
+    settings = CheckpointSettings(backend="postgres", postgres_dsn=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"])
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：真实 PostgreSQL 检查点在断开连接后恢复同一审批和工具结果。"""
@@ -278,7 +318,7 @@ def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pyte
                 },
             ],
         )
-        async with open_async_checkpointer(tmp_path / "unused.sqlite") as checkpointer:
+        async with open_async_checkpointer(tmp_path / "unused.sqlite", settings) as checkpointer:
             await checkpointer.setup()
             agent = create_deep_agent(
                 model=ScriptedModel(responses=[tool_call]),
@@ -301,7 +341,7 @@ def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pyte
             )
             assert paused["__interrupt__"]
             paused_id = (await agent.aget_state(config)).config["configurable"]["checkpoint_id"]
-        async with open_async_checkpointer(tmp_path / "unused.sqlite") as checkpointer:
+        async with open_async_checkpointer(tmp_path / "unused.sqlite", settings) as checkpointer:
             agent = create_deep_agent(
                 model=ScriptedModel(responses=[AIMessage(content="finished")]),
                 tools=[echo],

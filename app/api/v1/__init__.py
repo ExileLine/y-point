@@ -19,7 +19,6 @@ from app.api.v1.prompt_history import router as prompt_history_router
 from app.api.v1.agent_sessions import router as agent_sessions_router
 from app.api.v1.skills import router as skills_router
 from app.api.v1.skill_packages import router as skill_packages_router
-from app.api.v1.skill_templates import router as skill_templates_router
 from app.api.v1.tools import router as tools_router
 from app.api.v1.mcp_connections import router as mcp_connections_router
 from app.api.v1.memories import router as memories_router
@@ -42,7 +41,6 @@ api_router.include_router(prompt_history_router)
 api_router.include_router(agent_sessions_router)
 api_router.include_router(skill_packages_router)
 api_router.include_router(skills_router)
-api_router.include_router(skill_templates_router)
 api_router.include_router(tools_router)
 api_router.include_router(mcp_connections_router)
 api_router.include_router(memories_router)

@@ -13,14 +13,13 @@ from langchain_core.tools import ToolException, tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums import ArtifactState, ToolKind, ToolResultDelivery, ToolResultScope
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact
 from app.services.private_blob_store import read_blob
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
-from app.services.tool_registry import ToolContext
+from app.services.tool_registry import ToolContext, ToolResultLimits
 
 
 def dump_result(value) -> str:
@@ -51,18 +50,10 @@ def bounded_preview(value, max_bytes: int):
     return preview
 
 
-def _result_limits(tool_kind: str | None) -> tuple[int, int]:
-    """按来源返回留存和预览字节预算，历史结果沿用 MCP 限制。"""
-    config = get_config()
-    if tool_kind == ToolKind.SCRIPT:
-        return config.SCRIPT_RESULT_MAX_BYTES, config.SCRIPT_RESULT_PREVIEW_BYTES
-    return config.MCP_RESULT_MAX_BYTES, config.MCP_RESULT_PREVIEW_BYTES
-
-
 async def deliver_large_result(payload, data: bytes, context: ToolContext, *, source: dict, notice: str) -> str:
     """保存已确认成功的大 JSON，存储失败只改变结果交付状态。"""
     tool_kind = source["tool_kind"]
-    max_bytes, preview_bytes = _result_limits(tool_kind)
+    max_bytes, preview_bytes = context.result_limits.for_kind(tool_kind)
     result = {
         "operation_succeeded": True,
         "delivery": ToolResultDelivery.UNAVAILABLE,
@@ -112,7 +103,7 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
 async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int, tool_name: str) -> str:
     """保留脚本小 JSON 协议，并为大 JSON 提供私有快照。"""
     data = text.encode(errors="backslashreplace")
-    if len(data) <= get_config().SCRIPT_RESULT_PREVIEW_BYTES:
+    if len(data) <= context.result_limits.script_preview_bytes:
         return data.decode()
     source = {
         "tool_kind": ToolKind.SCRIPT,
@@ -169,7 +160,7 @@ async def read_result_page(db: AsyncSession, artifact_id: str, owner_id: int, *,
     digest = item.sha256
     if expected_sha256 is not None and expected_sha256 != digest:
         raise ValueError("结果摘要不匹配，请重新获取引用")
-    max_bytes, preview_bytes = _result_limits(item.tool_result.get("tool_kind"))
+    max_bytes, preview_bytes = ToolResultLimits.capture().for_kind(item.tool_result.get("tool_kind"))
     try:
         content = await read_blob(artifact_root(), item.storage_key, max_bytes=max_bytes)
     except Exception:

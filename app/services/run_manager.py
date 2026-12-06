@@ -14,7 +14,10 @@ from uuid import uuid4
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import current_request_id
+
 from app.core.enums import (
+    AuditResourceType,
     ApprovalDecision,
     ApprovalState,
     SessionApprovalScope,
@@ -25,6 +28,7 @@ from app.core.enums import (
     KnowledgeAnswerMode,
     RunEventType,
     RunCallFailure,
+    RunCancellationReason,
     RunCallKind,
     SkillActivityPhase,
     RunModelFailureReason,
@@ -32,7 +36,6 @@ from app.core.enums import (
     RunState,
     RunTimeoutReason,
     ToolInvocationState,
-    WorkspaceCoordination,
 )
 from app.core.config import get_config
 from app.models.agent_run import AgentRun
@@ -41,15 +44,14 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
 from app.models.run_approval import RunApproval
+from app.models.run_event_cursor import RunEventCursor
 from app.models.tool import ToolInvocation
-from app.models.workspace_thread import WorkspaceDispatch
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
-from app.services.workspace_handoff import workspace_origin
-
-WORKSPACE_PARALLEL_LIMIT = 2
-WORKSPACE_SLOT_STATES = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
+from app.services.ag_ui_projection import load_projection
+from app.services.identity import audit
+from app.services.run_event_cursor import reserve_event_sequences, reserve_stream_sequences, set_stream_lease
+from app.services.run_policies import DEFAULT_RUN_POLICIES, ModelCallSettlement, RunPolicies, run_dependencies_completed
+from app.services.session_approval import prepare_session_grant, save_session_grant
 
 
 class RunConflictError(Exception):
@@ -79,8 +81,15 @@ class ToolCallBudgetExceeded(Exception):
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
-    RunState.RUNNING: frozenset({RunState.WAITING_FOR_APPROVAL, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
-    RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT}),
+    RunState.RUNNING: frozenset({
+        RunState.WAITING_FOR_APPROVAL,
+        RunState.COMPLETED,
+        RunState.FAILED,
+        RunState.CANCEL_REQUESTED,
+        RunState.CANCELLED,
+        RunState.TIMED_OUT,
+    }),
+    RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
 
@@ -133,6 +142,12 @@ async def create_run(
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
     agent_knowledge_mode = KnowledgeAnswerMode(agent_knowledge_mode)
     config = get_config()
+    requested_runtime_limits = {
+        "max_model_calls": max_model_calls,
+        "max_tool_calls": max_tool_calls,
+    }
+    if model_timeout_seconds is not ...:
+        requested_runtime_limits["model_timeout_seconds"] = model_timeout_seconds
     if model_timeout_seconds is ...:
         model_timeout_seconds = config.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS
     tool_timeout_seconds = config.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS if tool_timeout_seconds is None else tool_timeout_seconds
@@ -164,6 +179,14 @@ async def create_run(
     if request_key is not None:
         existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
         if existing is not None:
+            if existing.requested_runtime_limits is not None:
+                same_limits = existing.requested_runtime_limits == requested_runtime_limits
+            else:
+                same_limits = (
+                    existing.max_model_calls == max_model_calls
+                    and existing.max_tool_calls == max_tool_calls
+                    and ("model_timeout_seconds" not in requested_runtime_limits or existing.model_timeout_seconds == model_timeout_seconds)
+                )
             if (
                 existing.agent_id != agent_id
                 or existing.model_id != model_id
@@ -174,15 +197,13 @@ async def create_run(
                 or existing.agent_max_output_tokens != agent_max_output_tokens
                 or existing.agent_thinking_mode != agent_thinking_mode
                 or existing.agent_knowledge_mode != agent_knowledge_mode
-                or existing.model_timeout_seconds != model_timeout_seconds
+                or not same_limits
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
                 or existing.enable_text_artifact_tool != enable_text_artifact_tool
                 or existing.publish_answer_artifact != publish_answer_artifact
-                or existing.max_model_calls != max_model_calls
                 or existing.max_total_tokens != max_total_tokens
                 or existing.max_estimated_cost != max_estimated_cost
-                or existing.max_tool_calls != max_tool_calls
                 or existing.require_mcp_approval != require_mcp_approval
                 or thread_id is not None
                 and existing.thread_id != thread_id
@@ -245,17 +266,19 @@ async def create_run(
         agent_thinking_mode=agent_thinking_mode,
         agent_knowledge_mode=agent_knowledge_mode,
         request_key=request_key,
+        request_id=current_request_id.get(),
         model_timeout_seconds=model_timeout_seconds,
         tool_timeout_seconds=tool_timeout_seconds,
         max_queue_wait_seconds=max_queue_wait_seconds,
         queue_expires_at=now + timedelta(seconds=max_queue_wait_seconds) if max_queue_wait_seconds is not None else None,
+        execution_timeout_seconds=config.AGENT_DEFAULT_RUN_TIMEOUT_SECONDS,
+        requested_runtime_limits=requested_runtime_limits if request_key is not None else None,
         enable_text_artifact_tool=enable_text_artifact_tool,
         publish_answer_artifact=publish_answer_artifact,
         create_time=now,
         state=RunState.QUEUED,
         version=0,
-        event_seq=1,
-        max_model_calls=max_model_calls,
+        max_model_calls=config.AGENT_DEFAULT_MAX_MODEL_CALLS if max_model_calls is None else max_model_calls,
         model_call_count=0,
         max_total_tokens=max_total_tokens,
         reported_total_tokens=0,
@@ -264,20 +287,22 @@ async def create_run(
         cost_input_price=cost_pricing[0] if max_estimated_cost is not None else None,
         cost_output_price=cost_pricing[1] if max_estimated_cost is not None else None,
         cost_currency=cost_pricing[2] if max_estimated_cost is not None else None,
-        max_tool_calls=max_tool_calls,
+        max_tool_calls=config.AGENT_DEFAULT_MAX_TOOL_CALLS if max_tool_calls is None else max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
     )
     run.active_thread_id = run.thread_id
     db.add(run)
+    db.add(RunEventCursor(run_id=run.id, sequence=1))
     db.add(AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED))
     if input_text is not None:
         db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text))
     await db.flush()
+    await db.refresh(run, ["event_seq"])
     return run
 
 
-async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
+async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str, *, estimated_input: int | None = None) -> list[ModelCallSettlement]:
     """在请求模型前按有效租约原子计数，并阻止超过运行上限的调用。"""
     now = shanghai_now(naive=True)
     statement = (
@@ -296,14 +321,14 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) ->
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount == 1:
         run = await db.get(AgentRun, run_id)
-        identity = await workspace_origin(db, run)
-        if identity is not None:
-            model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-            try:
-                await reserve_workspace_model(db, identity, model)
-            except WorkspaceBudgetExceeded as exc:
-                raise ModelCallBudgetExceeded(str(exc)) from exc
-        return
+        settlements = []
+        for guard in DEFAULT_RUN_POLICIES.model_call_guards:
+            decision = await guard(db, run, estimated_input)
+            if isinstance(decision, str):
+                raise ModelCallBudgetExceeded(decision)
+            if decision is not None:
+                settlements.append(decision)
+        return settlements
     run = await db.get(AgentRun, run_id)
     if (
         run is not None
@@ -457,7 +482,6 @@ async def _change_state(
     values = {
         "state": state,
         "version": run.version + 1,
-        "event_seq": run.event_seq + 1,
         "lease_token": lease_token if state == RunState.RUNNING else run.lease_token if state == RunState.CANCEL_REQUESTED else None,
         "lease_expires_at": (
             now + timedelta(seconds=lease_seconds)
@@ -471,6 +495,14 @@ async def _change_state(
         "failure_code": failure_code,
         "active_thread_id": None if state in TERMINAL_STATES else run.active_thread_id,
     }
+    if run.execution_timeout_seconds is not None:
+        if state == RunState.RUNNING:
+            remaining_ms = run.execution_remaining_ms if run.execution_remaining_ms is not None else run.execution_timeout_seconds * 1000
+            values["execution_deadline_at"] = now + timedelta(milliseconds=remaining_ms)
+            values["execution_remaining_ms"] = None
+        elif state == RunState.WAITING_FOR_APPROVAL and run.execution_deadline_at is not None:
+            values["execution_remaining_ms"] = max(0, int((run.execution_deadline_at - now).total_seconds() * 1000))
+            values["execution_deadline_at"] = None
     statement = update(AgentRun).where(AgentRun.id == run.id, AgentRun.version == run.version, AgentRun.state == run.state)
     if require_lease:
         statement = statement.where(AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
@@ -485,6 +517,14 @@ async def _change_state(
     result = await db.execute(statement.values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
         raise RunConflictError("运行状态已被其他执行器更新")
+    if run.state == RunState.RUNNING or state == RunState.RUNNING:
+        await set_stream_lease(
+            db,
+            run.id,
+            lease_token if state == RunState.RUNNING else None,
+            now + timedelta(seconds=lease_seconds) if state == RunState.RUNNING and lease_seconds else None,
+        )
+    sequence = await reserve_event_sequences(db, run.id)
     if state in TERMINAL_STATES:
         await db.execute(
             update(ToolInvocation)
@@ -494,7 +534,7 @@ async def _change_state(
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq + 1,
+            sequence=sequence,
             protocol_version=1,
             event_type=RunEventType.STATE,
             state=state,
@@ -503,61 +543,35 @@ async def _change_state(
     )
     await db.flush()
     await db.refresh(run)
-    if run.workspace_step is not None and state in TERMINAL_STATES and state != RunState.COMPLETED:
-        next_step = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.workspace_predecessor_id == run.id, AgentRun.owner_id == run.owner_id, AgentRun.state == RunState.QUEUED)
-            .with_for_update(),
-        )
-        if next_step is not None:
-            await _change_state(db, next_step, RunState.CANCELLED, now=now, failure_code=RunRuntimeFailureReason.WORKSPACE_DEPENDENCY_FAILED)
+    if state in TERMINAL_STATES:
+        async def cancel(dependent: AgentRun, reason: str) -> None:
+            """在当前事务内发布由终态监听器要求的依赖取消。"""
+            await _change_state(db, dependent, RunState.CANCELLED, now=now, failure_code=reason)
+
+        for listener in DEFAULT_RUN_POLICIES.terminal_listeners:
+            await listener(db, run, cancel)
     return run
 
 
-async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
+async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30, policies: RunPolicies = DEFAULT_RUN_POLICIES) -> AgentRun:
     """原子领取排队任务；领取者持有返回的租约令牌。"""
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    if run.workspace_predecessor_id:
-        predecessor = await db.get(AgentRun, run.workspace_predecessor_id)
-        if predecessor is None or predecessor.owner_id != run.owner_id or predecessor.state != RunState.COMPLETED:
-            raise RunConflictError("前置任务尚未完成")
-    await reserve_workspace_slot(db, run)
+    if run.workspace_predecessor_id and not await db.scalar(
+        select(AgentRun.id).where(AgentRun.id == run.id, run_dependencies_completed()),
+    ):
+        raise RunConflictError("前置任务尚未完成")
+    await _reserve_run_slot(db, run, policies)
     return await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
 
 
-async def reserve_workspace_slot(db: AsyncSession, run: AgentRun) -> None:
-    """串行占用主轮次并核对执行槽，审批等待期间归还槽位。"""
-    if run.session_id is None:
-        return
-    session = await db.get(AgentSession, run.session_id)
-    if session is None or session.workspace_thread_id is None or session.workspace_turn is None:
-        return
-    conditions = (WorkspaceDispatch.thread_id == session.workspace_thread_id, WorkspaceDispatch.turn == session.workspace_turn)
-    dispatch = await db.get(WorkspaceDispatch, (session.workspace_thread_id, session.workspace_turn))
-    if dispatch is None or dispatch.coordination is None:
-        return
-    locked = await db.execute(
-        update(WorkspaceDispatch)
-        .where(*conditions, WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING)
-        .values(coordination=WorkspaceCoordination.PENDING),
-    )
-    if not locked.rowcount:
-        raise RunConflictError("协作轮次已停止")
-    siblings = select(AgentSession.id).where(
-        AgentSession.workspace_thread_id == session.workspace_thread_id,
-        AgentSession.workspace_turn == session.workspace_turn,
-        AgentSession.owner_id == run.owner_id,
-    )
-    occupied = await db.scalars(
-        select(AgentRun.id)
-        .where(AgentRun.session_id.in_(siblings), AgentRun.state.in_(WORKSPACE_SLOT_STATES))
-        .limit(WORKSPACE_PARALLEL_LIMIT)
-        .with_for_update(),
-    )
-    if len(occupied.all()) >= WORKSPACE_PARALLEL_LIMIT:
-        raise RunConflictError("工作区协作执行槽已满")
+async def _reserve_run_slot(db: AsyncSession, run: AgentRun, policies: RunPolicies) -> None:
+    """依次运行已注册的调度名额规则，并统一报告可重试冲突。"""
+    for reserve in policies.slot_reservations:
+        failure = await reserve(db, run)
+        if failure is not None:
+            raise RunConflictError(failure)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -586,14 +600,16 @@ async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, leas
     if lease_seconds <= 0:
         raise ValueError("租约时长必须大于零")
     now = shanghai_now(naive=True)
+    expires_at = now + timedelta(seconds=lease_seconds)
     statement = (
         update(AgentRun)
         .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(version=AgentRun.version + 1, heartbeat_at=now, lease_expires_at=now + timedelta(seconds=lease_seconds))
+        .values(version=AgentRun.version + 1, heartbeat_at=now, lease_expires_at=expires_at)
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount != 1:
         raise RunConflictError("执行器租约已失效")
+    await set_stream_lease(db, run_id, lease_token, expires_at)
     run = await db.get(AgentRun, run_id)
     await db.refresh(run)
     return run
@@ -603,14 +619,36 @@ async def append_text_delta(db: AsyncSession, run_id: str, lease_token: str, con
     """仅由有效执行器持久化可公开文本片段和单调游标。"""
     if not content or len(content) > 2048:
         raise ValueError("文本片段为空或超过长度限制")
-    return await _append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
+    return await append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
 
 
 async def append_reasoning_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
     """使用相同租约和游标保存上游公开思考文本，供授权浏览器重连回放。"""
     if not content or len(content) > 2048:
         raise ValueError("思考片段为空或超过长度限制")
-    return await _append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
+    return await append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
+
+
+async def append_model_deltas(db: AsyncSession, run_id: str, lease_token: str, fragments: list[tuple[RunEventType, str]]) -> None:
+    """一次核对租约并推进一批正文和思考事件的连续游标。"""
+    if not fragments:
+        return
+    size = len(fragments)
+    last_sequence = await reserve_stream_sequences(db, run_id, lease_token, size)
+    if last_sequence is None:
+        raise RunConflictError("执行器租约已失效")
+    db.add_all(
+        AgentRunEvent(
+            run_id=run_id,
+            sequence=last_sequence - size + offset,
+            protocol_version=1,
+            event_type=kind,
+            state=RunState.RUNNING,
+            content=content,
+        )
+        for offset, (kind, content) in enumerate(fragments, start=1)
+    )
+    await db.flush()
 
 
 async def append_tool_event(
@@ -637,7 +675,7 @@ async def append_tool_event(
         raise ValueError("无效的技能公开阶段")
     if call_kind is not None and call_kind not in set(RunCallKind) or display_name is not None and not 1 <= len(display_name) <= 512:
         raise ValueError("无效的工具公开类型或名称")
-    return await _append_running_event(
+    return await append_running_event(
         db,
         run_id,
         lease_token,
@@ -658,7 +696,7 @@ async def append_tool_event(
 
 async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str, segment_id: str, *, finished: bool = False) -> AgentRunEvent:
     """持久化模型消息边界，使公开思考与正文按真实模型调用分段。"""
-    return await _append_running_event(
+    return await append_running_event(
         db,
         run_id,
         lease_token,
@@ -685,7 +723,7 @@ async def append_model_attempt(
     }
     if trace is not None:
         details["trace"] = trace
-    event = await _append_running_event(
+    event = await append_running_event(
         db,
         run_id,
         lease_token,
@@ -696,7 +734,7 @@ async def append_model_attempt(
     return event.sequence
 
 
-async def _append_running_event(
+async def append_running_event(
     db: AsyncSession,
     run_id: str,
     lease_token: str,
@@ -715,11 +753,12 @@ async def _append_running_event(
     statement = (
         update(AgentRun)
         .where(AgentRun.id == run_id, AgentRun.state.in_(states), AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(version=AgentRun.version + 1, event_seq=AgentRun.event_seq + 1)
+        .values(version=AgentRun.version + 1)
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount != 1:
         raise RunConflictError("执行器租约已失效")
+    sequence = await reserve_event_sequences(db, run_id)
     run = await db.get(AgentRun, run_id)
     await db.refresh(run)
     if event_type in {RunEventType.MODEL_FINISHED, RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
@@ -733,7 +772,7 @@ async def _append_running_event(
         }
     event = AgentRunEvent(
         run_id=run_id,
-        sequence=run.event_seq,
+        sequence=sequence,
         protocol_version=1,
         event_type=event_type,
         state=RunState.RUNNING,
@@ -750,18 +789,16 @@ async def _append_running_event(
 
 async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
     """在最终消息与模型产物就绪后写入交付屏障，协议仅在此处成功结束。"""
-    from app.services.ag_ui_projection import load_projection
-
     projection, _ = await load_projection(db, run)
     final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
     if final_message is not None:
         final_message.ag_ui_message_id = projection.last_text_id if final_text == projection.last_text else projection.identity("final-answer")
-    run.event_seq += 1
     run.version += 1
+    sequence = await reserve_event_sequences(db, run.id)
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq,
+            sequence=sequence,
             protocol_version=1,
             event_type=RunEventType.DELIVERY_COMPLETED,
             state=RunState.COMPLETED,
@@ -772,6 +809,7 @@ async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | No
         ),
     )
     await db.flush()
+    await db.refresh(run, ["event_seq"])
 
 
 async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, checkpoint_id: str | None = None, final_text: str | None = None) -> AgentRun:
@@ -817,13 +855,14 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
         if retention_days < 1:
             raise ValueError("文件保留天数必须大于零")
         expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)
-        for offset, artifact in enumerate(pending, start=1):
+        last_sequence = await reserve_event_sequences(db, run_id, len(pending))
+        for sequence, artifact in enumerate(pending, start=last_sequence - len(pending) + 1):
             artifact.state = ArtifactState.READY
             artifact.expires_at = expires_at
             db.add(
                 AgentRunEvent(
                     run_id=run_id,
-                    sequence=completed.event_seq + offset,
+                    sequence=sequence,
                     protocol_version=1,
                     event_type=RunEventType.ARTIFACT_PUBLISHED,
                     state=RunState.COMPLETED,
@@ -833,7 +872,7 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
         await db.execute(
             update(AgentRun)
             .where(AgentRun.id == run_id)
-            .values(version=completed.version + len(pending), event_seq=completed.event_seq + len(pending))
+            .values(version=completed.version + len(pending))
             .execution_options(synchronize_session=False),
         )
         await db.flush()
@@ -854,6 +893,23 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
     await db.flush()
     await _append_delivery(db, completed, final_text)
     return completed
+
+
+async def fail_lost_mcp_session(db: AsyncSession, run_id: str, *, expired_only: bool = False) -> None:
+    """会话丢失不把 Run 重新排队；已执行写操作仍保留未知结果审计。"""
+    run = await db.get(AgentRun, run_id)
+    if run is not None and run.state in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
+        await _change_state(
+            db,
+            run,
+            RunState.FAILED,
+            now=shanghai_now(naive=True),
+            failure_code=RunRuntimeFailureReason.MCP_SESSION_LOST,
+            require_expired_mcp_owner=expired_only,
+        )
+        await db.execute(
+            update(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.PENDING).values(state=ApprovalState.CANCELLED)
+        )
 
 
 async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code: str, *, checkpoint_id: str | None = None) -> AgentRun:
@@ -935,9 +991,11 @@ async def create_approval_request(
     checkpoint_id: str,
     actions: list[dict],
     *,
-    ttl_seconds: int | None = None,
+    ttl_seconds: int | None | EllipsisType = ...,
 ) -> RunApproval:
-    """同事务保存人工审批，默认不设截止时间；显式 TTL 仅保留内部兼容。"""
+    """同事务保存人工审批，省略期限时使用平台默认有效期。"""
+    if ttl_seconds is ...:
+        ttl_seconds = get_config().AGENT_APPROVAL_TTL_SECONDS
     if not actions or len(actions) > 20 or ttl_seconds is not None and ttl_seconds <= 0:
         raise ValueError("无效的审批动作或到期时长")
     allowed = {
@@ -1063,8 +1121,6 @@ async def decide_approval(
         raise RunConflictError("运行或审批状态已变化")
     if approval.expires_at is not None and approval.expires_at <= now:
         raise RunConflictError("审批请求已过期")
-    from app.services.session_approval import prepare_session_grant, save_session_grant
-
     grant = await prepare_session_grant(db, run, approval, scope)
     statement = (
         update(RunApproval)
@@ -1102,19 +1158,20 @@ async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
         result = await db.execute(
             update(RunApproval)
             .where(RunApproval.id == approval.id, RunApproval.state == ApprovalState.PENDING)
-            .values(state=ApprovalState.EXPIRED)
+            .values(state=ApprovalState.EXPIRED, decided_at=now)
             .execution_options(synchronize_session=False),
         )
         if result.rowcount != 1:
             continue
         run = await db.get(AgentRun, approval.run_id)
         if run is not None and run.state == RunState.WAITING_FOR_APPROVAL and run.checkpoint_id == approval.checkpoint_id:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code="approval_expired")
+            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code=RunTimeoutReason.APPROVAL)
+        audit(db, "approval.expired", target_id=approval.owner_id, subject=approval.id, resource_type=AuditResourceType.APPROVAL, resource_id=approval.id)
         count += 1
     return count
 
 
-async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
+async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30, policies: RunPolicies = DEFAULT_RUN_POLICIES) -> AgentRun:
     """仅在匹配当前检查点的审批已同意时分配新租约。"""
     run = await db.get(AgentRun, run_id)
     if run is None:
@@ -1122,7 +1179,7 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
     approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
     if approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}:
         raise RunConflictError("审批尚未同意")
-    await reserve_workspace_slot(db, run)
+    await _reserve_run_slot(db, run, policies)
     resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
     if approval.ag_ui_run_id:
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == resumed.event_seq))
@@ -1160,6 +1217,27 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: str) ->
     if run is None:
         raise RunNotFoundError("运行不存在")
     return await _change_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
+
+
+async def cancel_worker_run(db: AsyncSession, run_id: str, lease_token: str) -> AgentRun | None:
+    """执行停止后，只结束仍由当前执行器租约标识持有的 Run。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None:
+        return None
+    for _ in range(3):
+        if run.lease_token != lease_token or run.state not in {RunState.RUNNING, RunState.CANCEL_REQUESTED}:
+            return run
+        try:
+            return await _change_state(
+                db,
+                run,
+                RunState.CANCELLED,
+                now=shanghai_now(naive=True),
+                failure_code=RunCancellationReason.WORKER_SHUTDOWN,
+            )
+        except RunConflictError:
+            await db.refresh(run)
+    raise RunConflictError("停止执行器时运行状态持续变化")
 
 
 async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:

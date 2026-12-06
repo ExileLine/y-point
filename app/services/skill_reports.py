@@ -11,7 +11,6 @@ import io
 import json
 import re
 import zipfile
-import unicodedata
 from copy import deepcopy
 from itertools import islice
 from xml.etree import ElementTree
@@ -32,6 +31,7 @@ from app.models.skill import RunSkill, Skill
 from app.models.skill_template import SkillTemplate
 from app.services.artifact_store import artifact_root, stage_generated_artifact
 from app.services.private_blob_store import read_blob
+from app.services.skill_access import selected_skills
 from app.services.tool_registry import ToolContext
 from app.services.tool_arguments import ToolArgumentsError
 
@@ -49,37 +49,6 @@ class ReportEnvironment(SandboxedEnvironment):
 
 
 MAX_SKILL_TEMPLATES = 10
-
-
-def template_key(filename: str) -> str:
-    """规范化资源文件名，禁止目录路径并按不区分大小写的名称定位。"""
-    key = unicodedata.normalize("NFC", filename).casefold()
-    if not key.endswith(".docx") or len(key) > 255 or any(char in filename for char in ("/", "\\", "\x00")):
-        raise ValueError("模板必须使用不含目录的 DOCX 文件名，最多 255 字符")
-    return key
-
-
-def report_package_hash(files: dict, templates: dict | list[dict]) -> str:
-    """按文本与有序模板资源集合计算稳定指纹，兼容旧单模板调用。"""
-    entries = [templates] if isinstance(templates, dict) else templates
-    resources = [
-        {
-            "template_key": entry.get("template_key") or template_key(entry["filename"]),
-            "sha256": entry["sha256"],
-            "fields_schema": entry["fields_schema"],
-        }
-        for entry in entries
-    ]
-    return hashlib.sha256(
-        json.dumps(
-            {
-                "files": files,
-                "templates": sorted(resources, key=lambda entry: entry["template_key"]),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        ).encode(),
-    ).hexdigest()
 
 
 def report_environment() -> SandboxedEnvironment:
@@ -282,23 +251,6 @@ async def template_for_version(db: AsyncSession, skill_id: int, version: int, te
     return templates[0] if templates else None
 
 
-async def copy_template(db: AsyncSession, skill_id: int, previous_version: int, next_version: int) -> None:
-    """正文更新时沿用全部不可变模板引用，不复制二进制正文。"""
-    previous = await templates_for_version(db, skill_id, previous_version)
-    db.add_all(
-        [
-            SkillTemplate(
-                skill_id=skill_id,
-                skill_version=next_version,
-                template_key=item.template_key,
-                artifact_id=item.artifact_id,
-                fields_schema=item.fields_schema,
-            )
-            for item in previous
-        ],
-    )
-
-
 async def activate_skill_report(db: AsyncSession, run_id: str, skill_id: int) -> None:
     """模型成功读取模板 Skill 正文后，在同一租约事务中登记本轮交付要求。"""
     fixed = await db.scalar(
@@ -435,8 +387,6 @@ def skill_document_tool(context: ToolContext):
     @tool
     async def render_skill_document(skill_id: int, report_data: dict, filename: str, template_name: str | None = None) -> str:
         """按本轮固定模板生成 DOCX；单模板省略 template_name 或传空值，多模板指定 SKILL.md 中的完整模板文件名。"""
-        from app.services.skills import selected_skills
-
         canonical = json.dumps(report_data, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
         if not filename.lower().endswith(".docx") or len(canonical) > 64 * 1024:
             raise ValueError("报告必须是 DOCX，结构化数据最多 64 KiB")

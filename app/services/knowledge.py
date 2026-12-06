@@ -13,9 +13,11 @@ from collections import defaultdict
 from sqlalchemy import literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums import RunState
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode
+from app.core.enums import KnowledgeFailure, KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode
+from app.models.agent_run import AgentRun
 from app.models.admin import Admin
 from app.models.base import shanghai_now
 from app.models.knowledge import (
@@ -226,13 +228,20 @@ async def snapshot_run_knowledge(db: AsyncSession, run_id: str, agent_id: int, a
     """提交时仅固定实际用户可见资源的当前完整索引代。"""
     identifiers = await agent_knowledge_ids(db, agent_id)
     if identifiers:
-        items = (await db.scalars(select(KnowledgeBase).where(KnowledgeBase.id.in_(identifiers), knowledge_access(actor_id)))).all()
+        items = (
+            await db.scalars(
+                select(KnowledgeBase)
+                .where(KnowledgeBase.id.in_(identifiers), knowledge_access(actor_id))
+                .order_by(KnowledgeBase.id)
+                .with_for_update()
+                .execution_options(populate_existing=True),
+            )
+        ).all()
         db.add_all([RunKnowledgeBase(run_id=run_id, knowledge_base_id=item.id, index_id=item.active_index_id) for item in items])
 
 
 async def cancel_knowledge_runs(db: AsyncSession, knowledge_base_id: int, *, actor_id: int | None = None) -> None:
     """资源删除或撤权时取消正在运行、排队或等待审批的受影响运行。"""
-    from app.models.agent_run import AgentRun
     from app.services.run_manager import TERMINAL_STATES, request_cancel
 
     statement = (
@@ -282,9 +291,18 @@ def _citation(chunk: KnowledgeChunk, version: KnowledgeDocumentVersion, index: K
     }
 
 
-async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_base_id: int, chunk_id: int) -> dict:
+async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_base_id: int, chunk_id: int, *, index_id: int | None = None) -> dict:
     """片段读取始终重新核对知识库与文档删除状态，旧引用不能绕过撤权。"""
     await require_knowledge_base(db, knowledge_base_id, actor_id)
+    if index_id is not None:
+        index = await db.get(KnowledgeIndex, index_id)
+        if index is not None and index.knowledge_base_id == knowledge_base_id and index.state == KnowledgeIndexState.RETIRED:
+            raise CustomException(
+                status_code=410,
+                custom_code=410,
+                detail="引用所在版本已更新",
+                data=dict(reason=KnowledgeFailure.INDEX_RETIRED),
+            )
     row = (
         await db.execute(
             select(KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex)
@@ -293,6 +311,7 @@ async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_bas
             .join(KnowledgeIndex, KnowledgeIndex.id == KnowledgeChunk.index_id)
             .where(
                 KnowledgeChunk.id == chunk_id,
+                KnowledgeIndex.id == index_id if index_id is not None else True,
                 KnowledgeIndex.knowledge_base_id == knowledge_base_id,
                 KnowledgeIndex.state == KnowledgeIndexState.READY,
                 KnowledgeIndex.is_deleted == 0,
@@ -342,6 +361,16 @@ async def search_knowledge(
                 if embedding_identity(model, provider) != identity:
                     raise CustomException(status_code=409, custom_code=10005, detail="嵌入模型身份已变化，请重建索引")
             result = await embed_texts(model, provider, [body.query], dimensions=identity["dimensions"])
+            async with sessions() as db:
+                current = await allowed_knowledge_indices(db, actor_id, group_ids)
+                candidates = await vector_candidates(
+                    db,
+                    [index.id for index in current],
+                    result.vectors[0],
+                    80,
+                    body.min_similarity,
+                    get_config().KNOWLEDGE_VECTOR_BACKEND,
+                )
         except KnowledgeProcessingError as exc:
             raise CustomException(status_code=409, custom_code=10005, detail=f"知识检索暂不可用：{exc.code}") from None
         embedding_usage.append(
@@ -352,16 +381,6 @@ async def search_knowledge(
                 "cost": str(result.cost) if result.cost is not None else None,
             },
         )
-        async with sessions() as db:
-            current = await allowed_knowledge_indices(db, actor_id, group_ids)
-            candidates = await vector_candidates(
-                db,
-                [index.id for index in current],
-                result.vectors[0],
-                80,
-                body.min_similarity,
-                get_config().KNOWLEDGE_VECTOR_BACKEND,
-            )
         for rank, (identifier, _) in enumerate(candidates, 1):
             ranks[identifier] += 1 / (60 + rank)
     hits, byte_count = [], 0
@@ -398,8 +417,6 @@ async def search_knowledge(
             seen_content.add(digest)
             byte_count += size
         if run_id is not None:
-            from app.models.agent_run import AgentRun
-            from app.core.enums import RunState
 
             run = await db.get(AgentRun, run_id)
             if run is None or run.owner_id != actor_id or run.state != RunState.RUNNING:

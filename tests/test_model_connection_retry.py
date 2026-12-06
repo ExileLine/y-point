@@ -15,7 +15,11 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import httpx
 import httpx2
+from anthropic import APIStatusError as AnthropicStatusError
+from botocore.exceptions import ClientError
+from google.genai.errors import APIError as GeminiAPIError
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -28,9 +32,51 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.provider_retry_cooldown import ProviderRetryCooldown
 from app.services.model_adapter import build_chat_model
-from app.services.model_connection_retry import invoke_model_with_connection_retry
+from app.services.model_connection_retry import invoke_model_with_connection_retry, model_retry_hint
 from app.services.provider_retry_cooldown import UpstreamCoolingDown
 from app.services.run_manager import claim_run, create_run, replay_events
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "httpx", "httpx2", "bedrock", "gemini", "google-api-core"])
+def test_model_retry_classifies_supplier_status(provider: str) -> None:
+    """各 SDK 用真实异常对象验证暂时性错误与永久失败的界限。"""
+
+    def status_error(status: int) -> Exception:
+        """构造供应商已解析的 HTTP 错误，无需调用外部服务。"""
+        if provider == "bedrock":
+            return ClientError(
+                {
+                    "ResponseMetadata": {
+                        "HTTPStatusCode": status,
+                        "HTTPHeaders": {
+                            "retry-after": "2",
+                        },
+                    },
+                    "Error": {
+                        "Code": "ThrottlingException" if status == 429 else "AccessDeniedException",
+                    },
+                },
+                "ConverseStream",
+            )
+        if provider == "google-api-core":
+            exceptions = pytest.importorskip("google.api_core.exceptions")
+            return (exceptions.TooManyRequests if status == 429 else exceptions.Forbidden)("验证")
+        client = httpx2 if provider in ("openai", "httpx2") else httpx
+        request = client.Request("POST", "https://fixture.invalid")
+        headers = {
+            "retry-after": "2",
+        }
+        response = client.Response(status, request=request, headers=headers)
+        if provider == "openai":
+            return APIStatusError("验证", response=response, body=None)
+        if provider == "anthropic":
+            return AnthropicStatusError("验证", response=response, body=None)
+        if provider == "gemini":
+            return GeminiAPIError(status, {}, response)
+        return client.HTTPStatusError("验证", request=request, response=response)
+
+    assert model_retry_hint(status_error(429)) == (0 if provider == "google-api-core" else 2, 429)
+    assert model_retry_hint(status_error(403)) is None
 
 
 @pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])
@@ -157,6 +203,12 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 ]
                 started = next(event for event in reversed(events) if event.event_type == RunEventType.MODEL_ATTEMPT_STARTED)
                 assert events[-1].details["attempt_sequence"] == started.sequence
+                if events[-2].event_type == RunEventType.MODEL_ATTEMPT_RESPONDING:
+                    responding = events[-2].details
+                    assert responding["attempt_sequence"] == started.sequence
+                    assert 0 <= responding["trace"]["first_data_ms"] <= events[-1].details["trace"]["elapsed_ms"]
+                    if failure_phase == "empty_chunk":
+                        assert "first_token_ms" not in events[-1].details["trace"]
         finally:
             await engine.dispose()
 

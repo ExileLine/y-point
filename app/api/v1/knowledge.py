@@ -54,6 +54,11 @@ from pydantic import ValidationError
 from app.services.knowledge_formats import ROUTED_MEDIA_TYPES
 from app.services.private_blob_store import delete_blob, read_blob
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.run_manager import RunNotFoundError, get_owned_run
+from app.services.knowledge_jobs import KNOWLEDGE_MAX_ATTEMPTS
+from app.services.agent_access import can_access_run_agent
+from app.models.provider_connection import ProviderConnection
+from app.models.model_catalog import ModelCatalog
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge"])
 embedding_router = APIRouter(prefix="/models", tags=["models"])
@@ -152,8 +157,6 @@ async def retry_knowledge_job(
     db: AsyncSession = Depends(get_db_session),
 ):
     """仅重试仍是最新期望代的任务，过期配置必须创建新代，最多三次尝试。"""
-    from app.services.knowledge_jobs import KNOWLEDGE_MAX_ATTEMPTS
-
     job = await _owned_job(db, job_id, actor.id)
     index = await db.get(KnowledgeIndex, job.index_id)
     kb = await require_knowledge_base(db, index.knowledge_base_id, actor.id, manage=True)
@@ -593,19 +596,18 @@ async def search_knowledge_base(
 async def get_knowledge_citation(
     knowledge_base_id: int,
     chunk_id: int,
+    index_id: int | None = Query(default=None, gt=0, description="引用中的固定索引代，传入可识别已退役的引用"),
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """每次读取重新验证当前权限和文档删除状态。"""
-    result = await read_knowledge_citation(db, actor.id, knowledge_base_id, chunk_id)
+    result = await read_knowledge_citation(db, actor.id, knowledge_base_id, chunk_id, index_id=index_id)
     return api_response(data=result, is_pop=False, datetime_format=False)
 
 
 @embedding_router.post("/{model_id}/embedding-test", summary="独立验证模型嵌入能力与实际维度")
 async def test_embedding_model(model_id: int, actor: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
     """文本能力不能替代嵌入验证，只保存实际通过的维度，不返回向量或凭据。"""
-    from app.models.model_catalog import ModelCatalog
-
     started, failure, dimensions = time.monotonic(), None, None
     probed_identity = None
     try:
@@ -621,8 +623,6 @@ async def test_embedding_model(model_id: int, actor: Admin = Depends(require_adm
         raise CustomException(status_code=429, custom_code=10005, detail="嵌入探测资源并发已满") from None
     model = await db.scalar(select(ModelCatalog).where(ModelCatalog.id == model_id).with_for_update().execution_options(populate_existing=True))
     if probed_identity is not None:
-        from app.models.provider_connection import ProviderConnection
-
         provider = (
             await db.scalar(
                 select(ProviderConnection).where(ProviderConnection.id == model.provider_id).with_for_update().execution_options(populate_existing=True),
@@ -668,9 +668,6 @@ async def list_run_knowledge_retrievals(
     db: AsyncSession = Depends(get_db_session),
 ):
     """仅运行所有者读取有界审计，不返回查询正文、向量、文档原文或凭据。"""
-    from app.services.agent_access import can_access_run_agent
-    from app.services.run_manager import RunNotFoundError, get_owned_run
-
     try:
         run = await get_owned_run(db, run_id, actor.id)
     except RunNotFoundError:

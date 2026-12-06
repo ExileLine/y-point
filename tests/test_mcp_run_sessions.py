@@ -6,14 +6,15 @@
 """以实际协议和隔离业务库验证 Run MCP 会话跨审批、归属及资源清理。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from dataclasses import replace
 import json
 from pathlib import Path
 import socket
 import sys
 
-import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
@@ -21,12 +22,15 @@ from mcp.types import ToolAnnotations
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
+from tests.mcp_helpers import http_snapshot
+
 from app.core.config import get_config
+from app.services.call_timeouts import McpTransportLimits
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services import mcp_tools, mcp_stdio
-from app.services.mcp_sessions import RunMcpSessions, McpSessionLostError, expire_mcp_owners
+from app.services.mcp_sessions import McpSessionLostError, McpSessionSettings, RunMcpSessions, expire_mcp_owners
 from app.services.run_manager import claim_run, create_run, create_approval_request, decide_approval, resume_approved_run, request_cancel
 from app.services.tool_delivery import ToolNotSentError
 
@@ -54,12 +58,30 @@ async def running(sessions, owner=1):
 
 
 @asynccontextmanager
-async def http_server(monkeypatch):
+async def http_server(monkeypatch, *, change_notifications=False):
     """真实 TCP + 官方有状态 MCP Server；记录握手、调用、取消与 DELETE。"""
     remote = FastMCP("stateful", json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
     counters, requests, deleted = {}, [], []
     entered = asyncio.Event()
     entered.release = asyncio.Event()
+    entered.expired_session = None
+    entered.session_ids = []
+    entered.reject_call = False
+
+    if change_notifications:
+        capabilities = remote._mcp_server.get_capabilities
+
+        def report_capabilities(*args, **kwargs):
+            """声明测试服务会主动报告工具列表变更。"""
+            result = capabilities(*args, **kwargs)
+            result.tools.listChanged = True
+            return result
+
+        remote._mcp_server.get_capabilities = report_capabilities
+
+    def updated(required: int) -> str:
+        """以不同请求结构替换原有工具。"""
+        return str(required)
 
     @remote.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def inspect(value: str, ctx: Context) -> str:
@@ -71,6 +93,10 @@ async def http_server(monkeypatch):
         if value == "slow":
             entered.set()
             await entered.release.wait()
+        if change_notifications and value == "change-definition":
+            remote.remove_tool("inspect")
+            remote.add_tool(updated, name="inspect", annotations=ToolAnnotations(readOnlyHint=True))
+            await ctx.session.send_tool_list_changed()
         return f"{identity}:{counters[identity]}:{value}"
 
     application = remote.streamable_http_app()
@@ -89,8 +115,40 @@ async def http_server(monkeypatch):
             return message
 
         async def traced_send(message):
+            if message["type"] == "http.response.start":
+                session_id = dict(message["headers"]).get(b"mcp-session-id")
+                if session_id is not None and session_id not in entered.session_ids:
+                    entered.session_ids.append(session_id)
             await send(message)
 
+        if scope["method"] == "POST" and entered.expired_session == dict(scope["headers"]).get(b"mcp-session-id") and entered.expired_session is not None:
+            message = await traced_receive()
+            if not entered.reject_call or json.loads(body)["method"] == "tools/call":
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 404,
+                        "headers": [],
+                    }
+                )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"",
+                    }
+                )
+                return
+
+            async def replay_receive():
+                """将已读取的请求正文交给真实 MCP 服务。"""
+                nonlocal message
+                if message is not None:
+                    original, message = message, None
+                    return original
+                return await receive()
+
+            await application(scope, replay_receive, traced_send)
+            return
         if scope["method"] == "DELETE":
             deleted.append(dict(scope["headers"]).get(b"mcp-session-id"))
         await application(scope, traced_receive, traced_send)
@@ -105,7 +163,7 @@ async def http_server(monkeypatch):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     try:
         yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
@@ -114,10 +172,10 @@ async def http_server(monkeypatch):
         sock.close()
 
 
-async def call(pool, run, url, schema, value="page", timeout=5, connection=11):
+async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *, read_only=True, limits=None):
     """走正式 MCP 调用入口，使用真实 Schema 校验和会话池。"""
     return await mcp_tools.invoke_mcp_tool(
-        url,
+        http_snapshot(url) if isinstance(url, str) else url,
         "inspect",
         {
             "value": value,
@@ -125,8 +183,9 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11):
         None,
         timeout,
         schema,
-        expected_read_only=True,
+        expected_read_only=read_only,
         session_pool=pool,
+        limits=limits,
         session_identity={
             "run_id": run.id,
             "owner_id": run.owner_id,
@@ -141,12 +200,52 @@ def text(result):
     return json.loads(result)["content"][0]["text"]
 
 
+def test_http_session_catalog_reuses_and_refreshes_after_tool_list_changed(tmp_path, monkeypatch):
+    """真实 HTTP 会话缓存工具定义，通知与新会话均触发发送前重新核对。"""
+
+    async def exercise():
+        """统计远端列表和业务调用数量，拒绝被替换结构的固定工具。"""
+        notified = asyncio.Event()
+        original_receive = mcp_tools._SessionToolCatalog.receive
+
+        async def receive(catalog, message):
+            """在真正收到并处理 SDK 通知后唤醒断言。"""
+            before = catalog.generation
+            await original_receive(catalog, message)
+            if catalog.generation > before:
+                notified.set()
+
+        monkeypatch.setattr(mcp_tools._SessionToolCatalog, "receive", receive)
+        async with database(tmp_path / "catalog-notify.db") as sessions, http_server(monkeypatch, change_notifications=True) as (url, requests, _, _):
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+            requests.clear()
+            run = await running(sessions)
+            pool = RunMcpSessions(sessions, "catalog-worker")
+            try:
+                for value in ("one", "two", "change-definition"):
+                    assert text(await call(pool, run, url, schema, value)).endswith(f":{value}")
+                await asyncio.wait_for(notified.wait(), timeout=2)
+                assert sum(item["method"] == "tools/list" for item in requests) == 1
+                with pytest.raises(ToolNotSentError, match="MCP 业务调用尚未发送"):
+                    await call(pool, run, url, schema)
+                fresh = await running(sessions)
+                with pytest.raises(ToolNotSentError, match="MCP 业务调用尚未发送"):
+                    await call(pool, fresh, url, schema)
+                assert sum(item["method"] == "tools/list" for item in requests) == 3
+                assert sum(item["method"] == "tools/call" for item in requests) == 3
+                assert sum(item["method"] == "initialize" for item in requests) == 2
+            finally:
+                await pool.aclose()
+
+    asyncio.run(exercise())
+
+
 def test_http_sessions_survive_approval_and_isolate_users_runs(tmp_path, monkeypatch):
     """同 Run 跨租约保留状态；同用户其他 Run、不同用户均不能继承。"""
 
     async def exercise():
         async with database(tmp_path / "sessions.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "worker-a")
             other = RunMcpSessions(sessions, "worker-b")
@@ -200,13 +299,13 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
 
     async def exercise():
         async with database(tmp_path / "loss.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
-            pool = RunMcpSessions(sessions, "worker-a")
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+            settings = replace(McpSessionSettings.capture(), max_per_run=1, idle_seconds=20, lifetime_seconds=30)
+            pool = RunMcpSessions(sessions, "worker-a", settings=settings)
             run = await running(sessions)
             try:
                 await call(pool, run, url, schema)
                 if expiry == "quota":
-                    monkeypatch.setattr(get_config(), "MCP_SESSION_MAX_PER_RUN", 1)
                     with pytest.raises(ToolNotSentError):
                         await call(pool, run, url, schema, connection=22)
                     assert len(pool.entries) == 1
@@ -214,9 +313,9 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
                 if expiry in {"idle", "lifetime"}:
                     entry = next(iter(pool.entries.values()))
                     if expiry == "idle":
-                        entry.touched -= get_config().MCP_SESSION_IDLE_SECONDS + 1
+                        entry.touched -= settings.idle_seconds + 1
                     else:
-                        entry.created -= get_config().MCP_SESSION_MAX_SECONDS + 1
+                        entry.created -= settings.lifetime_seconds + 1
                     await pool.sweep()
                 elif expiry == "crash":
                     async with sessions.begin() as db:
@@ -251,12 +350,12 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
     asyncio.run(exercise())
 
 
-def test_http_timeout_sends_cancel_then_deletes_without_replay(tmp_path, monkeypatch):
-    """SDK 1.30.0 的实际远端收包包括匹配 ID 的取消，且只执行一次业务调用。"""
+def test_http_timeout_sends_cancel_and_keeps_session(tmp_path, monkeypatch):
+    """真实慢调用超时后取消对应请求，同一会话仍可继续执行。"""
 
     async def exercise():
         async with database(tmp_path / "timeout.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "worker-a")
             run = await running(sessions)
@@ -267,7 +366,9 @@ def test_http_timeout_sends_cancel_then_deletes_without_replay(tmp_path, monkeyp
                 calls = [item for item in requests if item.get("method") == "tools/call"]
                 cancelled = [item for item in requests if item.get("method") == "notifications/cancelled"]
                 assert len(calls) == 1 and cancelled[0]["params"]["requestId"] == calls[0]["id"]
-                assert len(deleted) == 1 and not pool.entries
+                assert len(deleted) == 0 and len(pool.entries) == 1
+                assert ":2:next" in text(await call(pool, run, url, schema, "next"))
+                assert sum(item["method"] == "initialize" for item in requests) == 2
             finally:
                 await pool.aclose()
 
@@ -370,11 +471,26 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                         await pending
                 elif stop == "revoked":
                     async with sessions.begin() as db:
+                        await create_approval_request(
+                            db,
+                            run.id,
+                            run.lease_token,
+                            "revoked",
+                            [
+                                {
+                                    "name": "inspect",
+                                    "arguments_hash": "a" * 64,
+                                }
+                            ],
+                        )
                         (await db.get(Admin, 1)).status = 0
                     await pool.sweep()
                 else:
                     next(iter(pool.entries.values())).created -= get_config().MCP_SESSION_MAX_SECONDS + 1
                     await pool.sweep()
+                if stop in {"timeout", "cancel"}:
+                    assert len(pool.entries) == 1 and processes[0].returncode is None
+                    await pool.close_run(run.id)
                 assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
                 assert not list((tmp_path / "sandbox").glob("mcp-*"))
                 requests = [json.loads(line) for line in log.read_text().splitlines()]
@@ -392,39 +508,74 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
     asyncio.run(exercise())
 
 
-def test_http_404_does_not_reinitialize_or_replay(tmp_path, monkeypatch):
-    """远端会话消失后保留一次原操作事实，不握手新会话补做同一业务请求。"""
+@pytest.mark.parametrize("mode", ["stateful", "stateless-list", "stateless-read", "stateless-write"])
+def test_http_session_404_rebuilds_only_safe_operations(tmp_path, monkeypatch, mode):
+    """真实 HTTP 404 仅允许无状态连接重做读取或尚未发送的业务调用。"""
 
     async def exercise():
-        async with database(tmp_path / "404.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+        """记录旧会话失效后的实际握手和业务请求。"""
+        async with database(tmp_path / "404.db") as sessions, http_server(monkeypatch) as (url, requests, _, entered):
+            config = http_snapshot(url)
+            schema = (await mcp_tools.discover_mcp_tools(config))[0]["input_schema"]
+            config["stateful"] = mode == "stateful"
             pool = RunMcpSessions(sessions, "worker-404")
             run = await running(sessions)
             try:
-                await call(pool, run, url, schema)
-                original = mcp_tools._PinnedMcpTransport.handle_async_request
+                await call(pool, run, config, schema)
+                entered.expired_session = entered.session_ids[-1]
+                entered.reject_call = mode in {"stateless-read", "stateless-write"}
+                requests.clear()
+                if mode == "stateful":
+                    with pytest.raises(ToolNotSentError):
+                        await call(pool, run, config, schema)
+                    await pool.sweep()
+                    async with sessions() as db:
+                        assert (await db.get(AgentRun, run.id)).failure_code == "mcp_session_lost"
+                    assert [item["method"] for item in requests] == ["tools/list"]
+                elif mode == "stateless-write":
+                    with pytest.raises(mcp_tools.McpHttpSessionExpired):
+                        await call(pool, run, config, schema, read_only=False)
+                    assert [item["method"] for item in requests] == ["tools/list", "tools/call"]
+                    assert run.id not in pool.lost
+                else:
+                    read_only = mode == "stateless-read"
+                    assert ":1:page" in text(await call(pool, run, config, schema, read_only=read_only))
+                    assert entered.session_ids[-1] != entered.expired_session
+                    assert sum(item["method"] == "initialize" for item in requests) == 1
+                    assert sum(item["method"] == "tools/call" for item in requests) == (2 if read_only else 1)
+            finally:
+                await pool.aclose()
 
-                async def missing(transport, request):
-                    """只让既有会话的后续请求获得真实 HTTP 404 响应。"""
-                    if request.method == "POST":
-                        return httpx.Response(
-                            404,
-                            json={
-                                "error": "session lost",
-                            },
-                            request=request,
-                        )
-                    return await original(transport, request)
+    asyncio.run(exercise())
 
-                monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "handle_async_request", missing)
-                with pytest.raises(ToolNotSentError):
-                    await call(pool, run, url, schema)
+
+@pytest.mark.parametrize("stateful", [True, False])
+def test_http_session_idle_400_seconds(tmp_path, monkeypatch, stateful):
+    """使用真实连接并移动空闲计时，验证经过 400 秒后的两种会话语义。"""
+
+    async def exercise():
+        """让巡检处理空闲会话，再通过正式调用入口验证结果。"""
+        async with database(tmp_path / "idle-400.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
+            config = http_snapshot(url)
+            schema = (await mcp_tools.discover_mcp_tools(config))[0]["input_schema"]
+            config["stateful"] = stateful
+            pool = RunMcpSessions(sessions, "worker-idle")
+            run = await running(sessions)
+            try:
+                await call(pool, run, config, schema)
+                deleted.clear()
+                next(iter(pool.entries.values())).touched -= 400
                 await pool.sweep()
-                async with sessions() as db:
-                    row = await db.get(AgentRun, run.id)
-                    assert row.failure_code == "mcp_session_lost" and row.state == "failed"
-                assert sum(item.get("method") == "tools/call" for item in requests) == 1
-                assert sum(item.get("method") == "initialize" for item in requests) == 2  # 独立发现和首个 Run 会话
+                assert len(deleted) == 1
+                if stateful:
+                    with pytest.raises(ToolNotSentError) as lost:
+                        await call(pool, run, config, schema)
+                    assert isinstance(lost.value.__cause__, McpSessionLostError)
+                    async with sessions() as db:
+                        assert (await db.get(AgentRun, run.id)).failure_code == "mcp_session_lost"
+                else:
+                    assert ":1:page" in text(await call(pool, run, config, schema))
+                    assert sum(item["method"] == "initialize" for item in requests) == 3
             finally:
                 await pool.aclose()
 
@@ -448,7 +599,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
 
     async def exercise():
         async with database(tmp_path / "worker.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             async with sessions.begin() as db:
                 # 两个固定 Tool 共享同一远端连接，但审批策略不同。
                 from app.models.mcp_connection import McpConnection
@@ -491,7 +642,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                             verified=True,
                             mcp_connection_id=11,
                             mcp_connection_version=1,
-                            mcp_url=url,
+                            mcp_config=http_snapshot(url),
                             mcp_tool_name="inspect",
                         )
                     )
@@ -548,7 +699,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                     from app.services.run_manager import get_owned_approval
 
                     saved_approval = await get_owned_approval(db, run.id, 1)
-                    assert saved_approval.expires_at is None
+                    assert (saved_approval.expires_at - saved_approval.create_time).total_seconds() == pytest.approx(86400, abs=2)
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
                 from app.models.run_mcp_resource import RunMcpResource
@@ -619,7 +770,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
 
     async def exercise():
         async with database(tmp_path / "write.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             monkeypatch.setattr(get_config(), "MCP_CALL_TIMEOUT_SECONDS", 0.3)
             async with sessions.begin() as db:
                 db.add(
@@ -637,7 +788,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
                         recovery_policy="manual",
                         requires_approval=True,
                         verified=True,
-                        mcp_url=url,
+                        mcp_config=http_snapshot(url),
                         mcp_tool_name="inspect",
                     )
                 )
@@ -679,6 +830,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
                     assert len(invocations) == 1 and invocations[0].state == "unknown" and invocations[0].failure_code == "external_result_unknown"
                 assert sum(item.get("method") == "tools/call" for item in requests) == 1
                 assert any(item.get("method") == "notifications/cancelled" for item in requests)
+                await pool.sweep()
                 assert not pool.entries
             finally:
                 await pool.aclose()
@@ -691,7 +843,7 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 
     async def exercise():
         async with database(tmp_path / "ordered.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "ordered-worker")
             run = await running(sessions)
             try:
@@ -707,16 +859,16 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("mode", ["crash", "retired", "retry"])
+@pytest.mark.parametrize("mode", ["crash", "retired", "retry", "legacy"])
 def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp_path, monkeypatch, mode):
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
     from app.models.run_mcp_resource import RunMcpResource
-    from app.services.mcp_sessions import cleanup_abandoned_sessions
+    from app.services.mcp_sessions import _cipher, cleanup_abandoned_sessions
 
     async def exercise():
         async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "crashed-worker")
             run = await running(sessions)
@@ -725,6 +877,12 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
                 async with sessions.begin() as db:
                     receipt = await db.scalar(select(RunMcpResource))
                     assert receipt is not None and url not in receipt.encrypted_payload and '"session_id"' not in receipt.encrypted_payload
+                    if mode == "legacy":
+                        cipher = _cipher(pool.settings.signing_key)
+                        payload = json.loads(cipher.decrypt(receipt.encrypted_payload.encode()))
+                        payload["url"] = url
+                        payload["credentials"] = "legacy-bearer"
+                        receipt.encrypted_payload = cipher.encrypt(json.dumps(payload).encode()).decode()
                     if mode == "retired":
                         receipt.retired = True
                     else:
@@ -763,15 +921,15 @@ def test_connection_receive_budget_is_cumulative_without_reinitializing(tmp_path
 
     async def exercise():
         async with database(tmp_path / "budget.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
-            monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 2048)
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+            limits = replace(McpTransportLimits.capture(), response_bytes=2048)
             pool = RunMcpSessions(sessions, "budget-worker")
             run = await running(sessions)
             try:
                 delivered = 0
                 for _ in range(20):
                     try:
-                        await call(pool, run, url, schema)
+                        await call(pool, run, url, schema, limits=limits)
                     except Exception:
                         break
                     delivered += 1
@@ -792,7 +950,7 @@ def test_queued_call_rechecks_cancellation_before_sending(tmp_path, monkeypatch)
 
     async def exercise():
         async with database(tmp_path / "queued.db") as sessions, http_server(monkeypatch) as (url, requests, _, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "queued-worker")
             run = await running(sessions)
             first = second = None

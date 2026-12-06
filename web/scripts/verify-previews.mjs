@@ -78,7 +78,7 @@ try {
     assert.equal(await generated.getByRole('button', { name: '预览 已删除.md', exact: true }).isDisabled(), true); checks++;
     const open = async filename => { await generated.getByRole('button', { name: `预览 ${filename}`, exact: true }).click(); await page.getByRole('dialog', { name: '文件预览', exact: true }).waitFor(); };
     const drawer = () => page.getByRole('dialog', { name: '文件预览', exact: true });
-    const close = async () => { await drawer().getByRole('button', { name: 'Close', exact: true }).click(); await drawer().waitFor({ state: 'hidden' }); };
+    const close = async () => { await drawer().getByRole('button', { name: '关闭', exact: true }).click(); await drawer().waitFor({ state: 'hidden' }); };
     for (const [id, filename, kind, content] of entries.slice(0, 10)) {
       await open(filename);
       await drawer().getByText('正在加载预览…', { exact: true }).waitFor({ state: 'hidden' });

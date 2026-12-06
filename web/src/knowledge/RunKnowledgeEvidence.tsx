@@ -35,7 +35,7 @@ export default function RunKnowledgeEvidence({ runId, legacyCitation }: { runId:
     const seq = ++citationSequence.current;
     if (!quiet) { setCitation(null); setReading(true); setError(""); }
     try {
-      const response = await getKnowledgeCitation(reference.knowledge_base_id, reference.chunk_id);
+      const response = await getKnowledgeCitation(reference.knowledge_base_id, reference.chunk_id, reference.index_id);
       if (seq === citationSequence.current) setCitation(response);
     } catch (failure) {
       if (seq === citationSequence.current) { setCitation(null); setError(failure instanceof Error ? failure.message : "原文引用不可用"); }

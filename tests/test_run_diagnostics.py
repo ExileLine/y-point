@@ -14,6 +14,7 @@ from uuid import uuid4
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_config
 from app.core.enums import RunDiagnosticPhase as Phase
 from app.core.enums import RunDiagnosticReason as Reason
 from app.core.enums import RunEventType as Event
@@ -93,6 +94,7 @@ def test_run_diagnostics_phases(tmp_path: Path) -> None:
                 await append_tool_event(db, run.id, token, Event.TOOL_COMPLETED, call_a, "tool")
             assert (await diagnostic()).phase == Phase.EXECUTING_TOOL
             async with sessions.begin() as db:
+                expires_after = shanghai_now(naive=True) + timedelta(seconds=get_config().AGENT_APPROVAL_TTL_SECONDS)
                 approval = await create_approval_request(
                     db,
                     run.id,
@@ -105,7 +107,7 @@ def test_run_diagnostics_phases(tmp_path: Path) -> None:
                         },
                     ],
                 )
-                assert approval.expires_at is None
+                assert approval.expires_at >= expires_after
             assert (await diagnostic()).phase == Phase.WAITING_FOR_APPROVAL
             async with sessions.begin() as db:
                 await decide_approval(db, run.id, 1, "approve")

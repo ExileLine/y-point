@@ -5,25 +5,28 @@
 
 """运行时的持久化检查点入口。"""
 
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from app.core.config import get_config
+from app.core.config import BaseConfig
 
 
-@contextmanager
-def open_sqlite_checkpointer(database_path: Path) -> Iterator[SqliteSaver]:
-    """打开独立的 SQLite 检查点文件，并在使用结束后关闭连接。"""
-    if database_path == Path(":memory:"):
-        raise ValueError("持久化检查点必须使用文件路径")
-    database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with SqliteSaver.from_conn_string(str(database_path)) as checkpointer:
-        yield checkpointer
+@dataclass(frozen=True, kw_only=True)
+class CheckpointSettings:
+    """保存检查点后端及其独立连接配置。"""
+
+    backend: str = "sqlite"
+    postgres_dsn: str = field(default="", repr=False)
+
+    @classmethod
+    def capture(cls, config: BaseConfig) -> "CheckpointSettings":
+        """从部署配置提取检查点后端和连接地址。"""
+        return cls(backend=config.CHECKPOINT_BACKEND.lower(), postgres_dsn=config.CHECKPOINT_POSTGRES_DSN)
 
 
 @asynccontextmanager
@@ -37,17 +40,18 @@ async def open_async_sqlite_checkpointer(database_path: Path) -> AsyncIterator[A
 
 
 @asynccontextmanager
-async def open_async_checkpointer(database_path: Path) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
+async def open_async_checkpointer(
+    database_path: Path,
+    settings: CheckpointSettings,
+) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
     """按部署配置打开检查点；业务库后端与检查点后端相互独立。"""
-    config = get_config()
-    backend = config.CHECKPOINT_BACKEND.lower()
-    if backend == "sqlite":
+    if settings.backend == "sqlite":
         async with open_async_sqlite_checkpointer(database_path) as checkpointer:
             yield checkpointer
-    elif backend == "postgres":
-        if not config.CHECKPOINT_POSTGRES_DSN:
+    elif settings.backend == "postgres":
+        if not settings.postgres_dsn:
             raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
-        async with AsyncPostgresSaver.from_conn_string(config.CHECKPOINT_POSTGRES_DSN) as checkpointer:
+        async with AsyncPostgresSaver.from_conn_string(settings.postgres_dsn) as checkpointer:
             yield checkpointer
     else:
         raise ValueError("不支持的检查点存储后端")

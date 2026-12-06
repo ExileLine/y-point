@@ -25,6 +25,7 @@ from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_secon
 
 MAX_EMBEDDING_DIMENSIONS = 4096
 EMBEDDING_BATCH_SIZE = 16
+MAX_EMBEDDING_INPUT_BYTES = 8192
 
 
 class EmbeddingTemporaryError(KnowledgeProcessingError):
@@ -112,7 +113,7 @@ async def embed_texts(
     client: httpx.AsyncClient | None = None,
 ) -> EmbeddingResult:
     """批量输入有界且关闭隐式截断，网络及响应错误只公开脱敏类别。"""
-    if not 1 <= len(texts) <= EMBEDDING_BATCH_SIZE or any(not value.strip() or len(value.encode()) > 8192 for value in texts):
+    if not 1 <= len(texts) <= EMBEDDING_BATCH_SIZE or any(not value.strip() or len(value.encode()) > MAX_EMBEDDING_INPUT_BYTES for value in texts):
         raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
     base = httpx.URL(provider.base_url)
     headers = {

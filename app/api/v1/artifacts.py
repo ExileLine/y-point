@@ -30,6 +30,7 @@ from app.schemas.artifact import ArtifactOut
 from app.schemas.artifact_cleanup import ArtifactCleanupIn
 from app.services.artifact_cleanup import cleanup_files, list_cleanup_files
 from app.services.artifact_store import (
+    cleanup_failed_uploads,
     MAX_FILES,
     artifact_read_max_bytes,
     upload_max_bytes,
@@ -73,19 +74,6 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, 
     return artifact
 
 
-async def _cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path) -> None:
-    """逐项尝试清理整批文件，保留上传或提交时的原始错误。"""
-    for item, path in saved:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
-        try:
-            await delete_blob(root, item.storage_key)
-        except Exception as exc:
-            logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)
-
-
 @router.post("/uploads", summary="上传多个私有文件")
 async def upload_artifacts(
     request: Request,
@@ -109,11 +97,11 @@ async def upload_artifacts(
         await db.commit()
     except ArtifactValidationError as exc:
         await db.rollback()
-        await _cleanup_failed_uploads(saved, root)
+        await cleanup_failed_uploads(saved, root)
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     except BaseException:
         await db.rollback()
-        await _cleanup_failed_uploads(saved, root)
+        await cleanup_failed_uploads(saved, root)
         raise
     return api_response(
         http_code=201,

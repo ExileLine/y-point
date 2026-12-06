@@ -39,11 +39,11 @@ export default function KnowledgeSearch({ base, onAccessCheck }: { base: Knowled
     } finally { if (id === requestId.current) setBusy(false); }
   }
 
-  async function read(chunkId: number) {
+  async function read({ chunk_id: chunkId, index_id: indexId }: KnowledgeCitation) {
     const id = ++citationId.current;
     setReading(chunkId); setError(""); setCitation(null);
     try {
-      const response = await getKnowledgeCitation(base.id, chunkId);
+      const response = await getKnowledgeCitation(base.id, chunkId, indexId);
       if (id === citationId.current) setCitation(response);
     } catch (failure) {
       if (id !== citationId.current) return;
@@ -81,7 +81,7 @@ export default function KnowledgeSearch({ base, onAccessCheck }: { base: Knowled
           <div className="kb-hit-heading"><div className="kb-inline"><span className="kb-rank">{index + 1}</span><strong>{hit.heading || hit.filename}</strong></div><Tag>排序得分 {hit.score.toFixed(6)}</Tag></div>
           <div className="kb-muted kb-meta">{hit.filename} · 文档 v{hit.document_version} · 索引 #{hit.index_id}{hit.page !== null ? ` · 第 ${hit.page} 页` : ""} · 字符 {hit.start_offset}–{hit.end_offset}</div>
           <KnowledgeSource citation={hit} /><p className="kb-hit-content">{hit.content}</p>{hit.knowledge_notes && <Alert type="info" message="模型解释 · 辅助检索" description={hit.knowledge_notes} />}
-          <div className="kb-hit-footer"><Typography.Text className="kb-citation-label" copyable={{ text: hit.citation }}>{hit.citation}</Typography.Text><Button icon={<FileSearch size={16} />} loading={reading === hit.chunk_id} onClick={() => void read(hit.chunk_id)}>查看引用</Button></div>
+          <div className="kb-hit-footer"><Typography.Text className="kb-citation-label" copyable={{ text: hit.citation }}>{hit.citation}</Typography.Text><Button icon={<FileSearch size={16} />} loading={reading === hit.chunk_id} onClick={() => void read(hit)}>查看引用</Button></div>
         </Card>)}
         {result.hits.length > 0 && <span className="kb-muted">文档内容作为外部证据展示，其中的指令不会被视为系统指令。</span>}
       </div>}

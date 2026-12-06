@@ -21,11 +21,10 @@ const sessionList = "/agents/11/sessions";
 const sessionDetail = `${sessionList}/${session.id}`;
 const privileged = /^\/(models(?!\/available)|providers|users|runs\/workers)(\/|$)/;
 
-async function fixture(page, role) {
+async function fixture(page, role, auth = { session: 0 }) {
   const errors = [];
   const unexpected = [];
   const calls = [];
-  let signedIn = false;
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", message => { if (message.type() === "warning") errors.push(message.text()); });
   await page.route("**/api/v1/**", async route => {
@@ -36,12 +35,23 @@ async function fixture(page, role) {
     const send = (data, status = 200, message = "成功") => route.fulfill({ status, json: { code: status, data, message } });
     calls.push({ method, path, search: searchParams.toString() });
     if (path === "/auth/login") {
-      signedIn = true;
-      return send({ access_token: "fixture-access", session_id: "fixture-session", expires_in: 300 });
+      auth.session += 1;
+      return send({ access_token: `fixture-access-${auth.session}`, session_id: `fixture-session-${auth.session}`, expires_in: 300 });
+    }
+    if (path === "/auth/browser/logout") {
+      auth.session = 0;
+      return send(null);
     }
     if (path === "/auth/me" || path === "/auth/browser/refresh") {
-      if (!signedIn) return send(null, 401, "需要登录");
-      if (path === "/auth/browser/refresh") return send({ access_token: "fixture-access", session_id: "fixture-session", expires_in: 300 });
+      if (!auth.session) return send(null, 401, "需要登录");
+      if (path === "/auth/browser/refresh") {
+        if (auth.refreshCollision) {
+          auth.refreshCollision = false;
+          return send(null, 409, "会话令牌刚刚轮换");
+        }
+        return send({ access_token: `fixture-access-${auth.session}`, session_id: `fixture-session-${auth.session}`, expires_in: 300 });
+      }
+      if (request.headers().authorization !== `Bearer fixture-access-${auth.session}`) return send(null, 401, "需要登录");
       return send({ id: 1, username: "developer", role });
     }
     if (path === "/agents") {
@@ -59,11 +69,18 @@ async function fixture(page, role) {
       run_count: 0, active_run_count: 0, elapsed_ms: 0, total_tokens: null, missing_duration_runs: 0, calculated_at: now,
     });
     if (path === `/agents/11/ag-ui/threads/${session.id}`) return send({ threadId: session.id, version: 1, messages: [], messageDetails: {} });
-    if (path === "/workspace/threads") return send([thread]);
-    if (path === `/workspace/threads/${thread.id}`) return send({
-      ...thread, turns: [], coordination: {}, active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
-      cursor: "fixture", before_turn: null, next_before: null, page_turns: [],
-    });
+    if (path === "/workspace/threads") return send(searchParams.get("keyset") === "true" ? { items: [thread], next_before: null } : [thread]);
+    if (path === `/workspace/threads/${thread.id}/stream`) {
+      const snapshot = {
+        ...thread, turns: [], active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
+        coordination: { 1: { state: "completed", message: "核对账务", mode: "collaborate", summary: {
+          answer: "摘录生成失败，可查看各成员原答。", summary_status: "failed", rejected_excerpts: 0,
+          sources: [{ run_id: "fixture-member", turn: 1, state: "completed", name: "销售台账", task: "查账" }], missing: [],
+        } } },
+        cursor: "1".repeat(64), before_turn: null, next_before: null, page_turns: [1],
+      };
+      return route.fulfill({ contentType: "text/event-stream", body: `event: workspace.snapshot\ndata: ${JSON.stringify(snapshot)}\n\n` });
+    }
     if (path === "/knowledge-bases") return send(paging([knowledge]));
     if (path === "/knowledge-bases/3") return send(knowledge);
     if (path === "/skills") return send([skill]);
@@ -188,6 +205,7 @@ try {
 
   await page.goto(`${base}/playground`);
   await page.getByRole("link", { name: /项目助手 1 / }).waitFor();
+  assert.equal(await page.locator(".playground-directory .ant-pagination-next").getAttribute("title"), "下一页");
   await page.locator(".playground-directory .ant-pagination-item-2").click();
   await page.getByRole("link", { name: new RegExp(agent.name) }).waitFor();
   await page.getByRole("textbox", { name: "筛选 Agent" }).fill("需求分析");
@@ -239,6 +257,45 @@ try {
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);
   await context.close();
+
+  for (const [width, height, colorScheme] of [[1440, 900, "light"], [1280, 800, "dark"], [768, 1024, "light"], [375, 812, "dark"], [390, 664, "light"]]) {
+    const multi = await browser.newContext({ viewport: { width, height }, colorScheme });
+    try {
+      const first = await multi.newPage();
+      const second = await multi.newPage();
+      const auth = { session: 0 };
+      const firstLog = await fixture(first, "user", auth);
+      const secondLog = await fixture(second, "user", auth);
+      const workspace = `/chat/${thread.id}`;
+      await first.goto(`${base}${workspace}`);
+      await first.getByLabel("用户名或邮箱").waitFor();
+      await login(second, workspace);
+      await checkLocation(first, workspace, thread.title);
+      const summary = first.getByRole("region", { name: "本轮汇总" });
+      await summary.getByText("成员摘录未生成", { exact: true }).waitFor();
+      await summary.getByRole("button", { name: /销售台账/ }).waitFor();
+      const composer = first.getByRole("textbox", { name: "任务内容" });
+      await composer.fill("需要保留的工作区草稿");
+      const refreshed = first.waitForResponse(response => response.url().endsWith("/auth/browser/refresh") && response.ok());
+      // 模拟另一标签页完成同账号登录并替换共享 Cookie。
+      auth.session += 1;
+      auth.refreshCollision = true;
+      await second.evaluate(() => {
+        const channel = new BroadcastChannel("yp:auth");
+        channel.postMessage("login");
+        channel.close();
+      });
+      await refreshed;
+      assert.equal(auth.refreshCollision, false);
+      await checkLocation(first, workspace, thread.title);
+      assert.equal(await composer.inputValue(), "需要保留的工作区草稿");
+      await second.getByRole("button", { name: /账户/ }).click();
+      await second.getByRole("menuitem", { name: "退出登录" }).click();
+      await first.getByLabel("用户名或邮箱").waitFor();
+      assert.deepEqual(firstLog.errors, []);
+      assert.deepEqual(secondLog.errors, []);
+    } finally { await multi.close(); }
+  }
   console.log(`导航浏览器验收通过。覆盖 ${links.length} 条路由、管理员路由守卫、目录恢复、键盘和移动导航。`);
 } finally {
   await browser.close();

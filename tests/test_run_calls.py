@@ -26,16 +26,16 @@ from app.models.agent_share import AgentShare
 from app.models.base import Base
 from app.models.knowledge import KnowledgeBase, KnowledgeShare, RunKnowledgeBase
 from app.services.run_calls import load_run_calls
+from app.services.run_event_cursor import reserve_event_sequences
 from app.services.run_manager import create_run, claim_run, complete_run
 
 
-def add_event(db, run, call_id: str, name: str, event_type: RunEventType) -> None:
+async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) -> None:
     """向隔离测试库写入带连续序号的公开工具事件。"""
-    run.event_seq += 1
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq,
+            sequence=await reserve_event_sequences(db, run.id),
             protocol_version=1,
             event_type=event_type,
             state=RunState.RUNNING,
@@ -90,11 +90,11 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                     ("list_session_artifacts", None),
                 ]:
                     call_id = str(uuid4())
-                    add_event(db, run, call_id, name, RunEventType.TOOL_STARTED)
+                    await add_event(db, run, call_id, name, RunEventType.TOOL_STARTED)
                     if result:
-                        add_event(db, run, call_id, name, result)
-                add_event(db, active, str(uuid4()), "skill:live@v1", RunEventType.TOOL_STARTED)
-                add_event(db, foreign, str(uuid4()), "private-tool", RunEventType.TOOL_FAILED)
+                        await add_event(db, run, call_id, name, result)
+                await add_event(db, active, str(uuid4()), "skill:live@v1", RunEventType.TOOL_STARTED)
+                await add_event(db, foreign, str(uuid4()), "private-tool", RunEventType.TOOL_FAILED)
             async with sessions() as db:
                 calls = await load_run_calls(db, 1, [run.id, untouched.id, active.id, foreign.id])
                 rows = calls[run.id]
@@ -161,14 +161,13 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 run.session_id = session.id
                 claimed = await claim_run(db, run.id)
                 call_id = str(uuid4())
-                add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_STARTED)
-                add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_COMPLETED)
+                await add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_STARTED)
+                await add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_COMPLETED)
                 run.reported_total_tokens = 1250
-                run.event_seq += 1
                 db.add(
                     AgentRunEvent(
                         run_id=run.id,
-                        sequence=run.event_seq,
+                        sequence=await reserve_event_sequences(db, run.id),
                         event_type=RunEventType.REASONING_DELTA,
                         state=RunState.RUNNING,
                         content="模型公开返回的思考",
@@ -179,7 +178,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 failed.agent_id = 1
                 failed.session_id = session.id
                 failed.state = RunState.FAILED
-                add_event(db, failed, str(uuid4()), "user_tool_1_broken", RunEventType.TOOL_FAILED)
+                await add_event(db, failed, str(uuid4()), "user_tool_1_broken", RunEventType.TOOL_FAILED)
 
             async def database():
                 """将正式 API 绑定到本测试的隔离数据库。"""

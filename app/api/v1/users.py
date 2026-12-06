@@ -8,14 +8,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import UserRole
+from app.core.enums import AuditResourceType, UserRole
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.audit_event import AuditEvent
-from app.schemas.auth import AuditOut, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
+from app.schemas.auth import AuditOut, AuditPage, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
 from app.services.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
 
 
@@ -31,11 +31,35 @@ async def get_user_or_404(db: AsyncSession, user_id: int) -> Admin:
 
 
 @router.get("/audit/events", summary="查询用户操作审计")
-async def list_audit_events(limit: int = Query(50, ge=1, le=200), actor: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
-    """按时间倒序返回管理员可见的审计记录。"""
-    events = (await db.scalars(select(AuditEvent).order_by(AuditEvent.id.desc()).limit(limit))).all()
-    data = [AuditOut.model_validate(event).model_dump(mode="json") for event in events]
-    return api_response(data=data, is_pop=False)
+async def list_audit_events(
+    limit: int = Query(50, ge=1, le=200, description="每页最多返回的事件数"),
+    before_id: int | None = Query(None, ge=1, description="仅返回 ID 小于此值的事件"),
+    paginated: bool = Query(False, description="是否返回带下一页游标的对象"),
+    action: str | None = Query(None, min_length=1, max_length=64, description="按操作类型精确筛选"),
+    actor_id: int | None = Query(None, ge=1, description="按操作用户 ID 筛选"),
+    resource_type: AuditResourceType | None = Query(None, description="按业务资源类型筛选"),
+    resource_id: str | None = Query(None, min_length=1, max_length=128, description="按业务资源标识筛选"),
+    request_id: str | None = Query(None, min_length=1, max_length=64, description="按 HTTP 请求 ID 筛选"),
+    actor: Admin = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """按事件 ID 倒序筛选，支持游标分页和既有数组响应。"""
+    filters = (
+        (AuditEvent.action, action),
+        (AuditEvent.actor_id, actor_id),
+        (AuditEvent.resource_type, resource_type),
+        (AuditEvent.resource_id, resource_id),
+        (AuditEvent.request_id, request_id),
+    )
+    query = select(AuditEvent).where(*(column == value for column, value in filters if value is not None))
+    if before_id is not None:
+        query = query.where(AuditEvent.id < before_id)
+    events = (await db.scalars(query.order_by(AuditEvent.id.desc()).limit(limit + int(paginated)))).all()
+    items = [AuditOut.model_validate(event) for event in events[:limit]]
+    if paginated:
+        page = AuditPage(items=items, next_before_id=items[-1].id if len(events) > limit else None)
+        return api_response(data=page.model_dump(mode="json"), is_pop=False)
+    return api_response(data=[item.model_dump(mode="json") for item in items], is_pop=False)
 
 
 async def commit_or_conflict(db: AsyncSession) -> None:

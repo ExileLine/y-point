@@ -8,6 +8,7 @@
 from tests.ag_ui_helpers import read_thread_messages, submit_agent_run
 
 import asyncio
+import json
 import os
 from io import BytesIO
 from pathlib import Path
@@ -31,7 +32,7 @@ from app.models.artifact import Artifact
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.run_dispatcher import dispatch_next_run
-from app.services.runtime_checkpoint import open_async_checkpointer
+from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
 from app.services.artifact_store import ArtifactValidationError, artifact_root, storage_path, validate_file
 from app.services.run_executor import _summary_messages_without_images
 
@@ -213,7 +214,7 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                     },
                 )
                 assert result is not None and result.id == run_id and result.state == "completed"
-                async with open_async_checkpointer(tmp_path / "checkpoints.db") as checkpointer:
+                async with open_async_checkpointer(tmp_path / "checkpoints.db", CheckpointSettings()) as checkpointer:
                     graph = create_deep_agent(model=VisionModel(responses=[AIMessage(content="unused")]), checkpointer=checkpointer)
                     state = await graph.aget_state(
                         {
@@ -233,6 +234,13 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                 ]
                 assert len(image_urls) == 1
                 assert image_urls[0].startswith("data:image/png;base64,")
+                last_human = next(message for message in state.values["messages"] if message.type == "human")
+                assert last_human.content[0]["text"] == body["input_text"]
+                start, encoded, end = last_human.content[1]["text"].splitlines()
+                assert end == start.replace("<", "</", 1)
+                attachment = json.loads(encoded)
+                assert attachment["source"] == "attachment" and attachment["run_id"] == run_id and attachment["owned_by_current_user"]
+                assert attachment["content"]["artifact_id"] == image_id
                 messages = (await read_thread_messages(client, f"{base}/messages", headers=headers)).json()["data"]
                 assert messages[0]["attachments"][0]["artifact_id"] == image_id
                 assert messages[0]["attachments"][0]["included_in_context"] is True

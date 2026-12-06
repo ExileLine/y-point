@@ -13,6 +13,12 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 class RunMcpResource(CustomBaseModel):
     __table_name__ = "run_mcp_resource"
+    __table_args__ = (
+        {
+            "comment": "MCP 远端会话回收凭单",
+        },
+    )
+
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="远端会话回收凭单 ID")

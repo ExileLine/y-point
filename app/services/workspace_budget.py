@@ -5,21 +5,30 @@
 
 """为路由、成员运行和汇总提供统一的持久化模型额度。"""
 
+from collections.abc import Awaitable, Callable
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_UP
+from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
+from app.core.enums import RunState
+from app.models.agent_run import AgentRun
+from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
-from app.models.workspace_thread import WorkspaceThread, WorkspaceTurnBudget
+from app.models.workspace_thread import ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
 
 
 class WorkspaceBudgetExceeded(Exception):
-    """整轮额度已耗尽，或当前模型缺少计算限额所需的配置。"""
+    """模型请求额度已耗尽，或当前模型缺少计算限额所需的配置。"""
 
 
-async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: int, *, before_claim: bool = False) -> bool:
+async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: int, *, before_claim: bool = False, workflow: bool = False) -> bool:
     """持有主对话写锁时初始化预算，路由阶段先校验当前版本再锁定。"""
     if before_claim:
         locked = await db.execute(
@@ -35,7 +44,8 @@ async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: in
         db.add(WorkspaceTurnBudget(
             thread_id=thread_id,
             turn=turn,
-            max_calls=config.WORKSPACE_CHAT_MAX_MODEL_CALLS,
+            max_calls=(config.WORKFLOW_MAX_MODEL_CALLS if workflow else None) or config.WORKSPACE_CHAT_MAX_MODEL_CALLS,
+            max_routing_calls=config.WORKSPACE_CHAT_MAX_ROUTING_CALLS,
             max_tokens=config.WORKSPACE_CHAT_MAX_RESERVED_TOKENS,
             max_cost=config.WORKSPACE_CHAT_MAX_RESERVED_COST,
             currency=config.WORKSPACE_CHAT_BUDGET_CURRENCY,
@@ -44,23 +54,83 @@ async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: in
     return True
 
 
-async def reserve_workspace_model(db: AsyncSession, identity: tuple[str, int], model: ModelCatalog | None, *, routing: bool = False) -> None:
+def _estimated_cost(input_tokens: int, output_tokens: int, input_price: Decimal, output_price: Decimal) -> Decimal:
+    """统一按列精度向上取整，支持预留和结算使用同一算法。"""
+    cost = (Decimal(input_tokens) * input_price + Decimal(output_tokens) * output_price) / 1_000_000
+    return cost.quantize(Decimal("0.000000000001"), rounding=ROUND_UP)
+
+
+async def _reserve_owner_tokens(db: AsyncSession, owner_id: int | None, input_tokens: int | None, output_tokens: int | None) -> date | None:
+    """在提交请求前占用用户日额度，并为跨日结算保留原记账日期。"""
+    maximum = get_config().MODEL_CALL_USER_DAILY_MAX_TOKENS
+    if maximum is None:
+        return None
+    if owner_id is None or input_tokens is None or output_tokens is None:
+        raise WorkspaceBudgetExceeded("模型请求缺少用户归属或可用于日额度的 Token 估计")
+    tokens = input_tokens + output_tokens
+    budget_date = shanghai_now().date()
+    budget = ModelUserDailyBudget
+    table = budget.__table__
+    values = {
+        "owner_id": owner_id,
+        "budget_date": budget_date,
+        "tokens": 0,
+    }
+    identity = [table.c.owner_id, table.c.budget_date]
+    dialect = db.get_bind().dialect.name
+    if dialect == "mysql":
+        insert_budget = mysql_insert(table).values(**values).on_duplicate_key_update(tokens=table.c.tokens)
+    elif dialect == "postgresql":
+        insert_budget = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=identity)
+    else:
+        insert_budget = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=identity)
+    await db.execute(insert_budget)
+    reserved = await db.execute(
+        update(budget)
+        .where(budget.owner_id == owner_id, budget.budget_date == budget_date, budget.tokens + tokens <= maximum)
+        .values(tokens=budget.tokens + tokens)
+        .execution_options(synchronize_session=False),
+    )
+    if not reserved.rowcount:
+        raise WorkspaceBudgetExceeded("用户当日模型 Token 额度不足")
+    return budget_date
+
+
+async def reserve_workspace_model(
+    db: AsyncSession,
+    identity: tuple[str, int],
+    model: ModelCatalog | None,
+    *,
+    routing: bool = False,
+    estimated_input: int | None = None,
+    max_output: int | None = None,
+    run: AgentRun | None = None,
+) -> str | None:
     """先预留再发请求，失败和进程退出后的不确定请求也保留额度。"""
     budget = await db.get(WorkspaceTurnBudget, identity)
     if budget is None:
-        if routing:
-            raise WorkspaceBudgetExceeded("工作区路由额度不可用")
-        return
-    tokens = model.context_window if model is not None else None
-    # 输入与输出分别按窗口保守预留，避免依赖供应商是否将输出计入窗口。
-    if not tokens and (budget.max_tokens is not None or budget.max_cost is not None):
-        raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的上下文窗口")
+        thread = await db.get(WorkspaceThread, identity[0]) if not routing else None
+        if thread is not None and identity[1] < thread.budget_from_turn:
+            return None
+        raise WorkspaceBudgetExceeded("工作区整轮模型额度不可用")
+    window = model.context_window if model is not None else None
+    input_tokens = estimated_input if estimated_input is not None else window
+    output_tokens = max_output if max_output is not None else window
+    if (input_tokens is None or output_tokens is None) and (budget.max_tokens is not None or budget.max_cost is not None):
+        raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的 Token 估计")
+    input_price = output_price = None
     cost = Decimal(0)
-    if model is not None and tokens and model.price_currency == budget.currency and model.input_price is not None and model.output_price is not None:
-        cost = (Decimal(tokens) * (model.input_price + model.output_price) / 1_000_000).quantize(Decimal("0.000000000001"), rounding=ROUND_UP)
+    if (
+        model is not None
+        and model.price_currency == budget.currency
+        and model.input_price is not None
+        and (model.output_price is not None or max_output == 0)
+    ):
+        input_price, output_price = model.input_price, model.output_price if max_output != 0 else Decimal(0)
+        cost = _estimated_cost(input_tokens or 0, output_tokens or 0, input_price, output_price)
     elif budget.max_cost is not None:
         raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的同币种价格")
-    tokens = 2 * (tokens or 0)
+    tokens = (input_tokens or 0) + (output_tokens or 0)
     reserved_cost = WorkspaceTurnBudget.reserved_cost + cost
     if db.bind.dialect.name == "sqlite":
         # SQLite 以浮点存储 Numeric，按列精度归整后再比较，避免边界额度被浮点余量提前拒绝。
@@ -72,7 +142,13 @@ async def reserve_workspace_model(db: AsyncSession, identity: tuple[str, int], m
         or_(WorkspaceTurnBudget.max_tokens.is_(None), WorkspaceTurnBudget.reserved_tokens + tokens <= WorkspaceTurnBudget.max_tokens),
         or_(WorkspaceTurnBudget.max_cost.is_(None), reserved_cost <= WorkspaceTurnBudget.max_cost),
     ]
+    changes = {
+        "calls": WorkspaceTurnBudget.calls + 1,
+        "reserved_tokens": WorkspaceTurnBudget.reserved_tokens + tokens,
+        "reserved_cost": reserved_cost,
+    }
     if routing:
+        conditions.append(or_(WorkspaceTurnBudget.max_routing_calls.is_(None), WorkspaceTurnBudget.routing_calls < WorkspaceTurnBudget.max_routing_calls))
         conditions.append(
             select(WorkspaceThread.id)
             .where(
@@ -83,14 +159,183 @@ async def reserve_workspace_model(db: AsyncSession, identity: tuple[str, int], m
             )
             .exists(),
         )
+        changes["routing_calls"] = WorkspaceTurnBudget.routing_calls + 1
     reserved = await db.execute(
         update(WorkspaceTurnBudget).where(*conditions)
-        .values(
-            calls=WorkspaceTurnBudget.calls + 1,
-            reserved_tokens=WorkspaceTurnBudget.reserved_tokens + tokens,
-            reserved_cost=reserved_cost,
-        )
+        .values(**changes)
         .execution_options(synchronize_session=False),
     )
     if not reserved.rowcount:
+        if routing:
+            raise WorkspaceBudgetExceeded("工作区路由或整轮模型额度已用完，或轮次已更新")
         raise WorkspaceBudgetExceeded("工作区整轮模型额度已用完或轮次已更新")
+    reservation_id = str(uuid4())
+    owner_id = run.owner_id if run is not None else await db.scalar(select(WorkspaceThread.owner_id).where(WorkspaceThread.id == identity[0]))
+    owner_budget_date = await _reserve_owner_tokens(db, owner_id, input_tokens, output_tokens)
+    db.add(WorkspaceModelReservation(
+        id=reservation_id,
+        thread_id=identity[0],
+        turn=identity[1],
+        owner_id=owner_id,
+        owner_budget_date=owner_budget_date,
+        currency=budget.currency,
+        tokens=tokens,
+        cost=cost,
+        estimated_tokens=tokens,
+        estimated_cost=cost,
+        input_price=input_price,
+        output_price=output_price,
+        run_id=run.id if run is not None else None,
+        lease_token=run.lease_token if run is not None else None,
+        expires_at=None if run is not None else shanghai_now(naive=True) + timedelta(minutes=2),
+    ))
+    return reservation_id
+
+
+async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: int | None) -> str:
+    """将无工作区预算的运行请求写入同一账本，由运行租约关联回收。"""
+    model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+    context_window = model.context_window if model is not None else None
+    input_tokens = estimated_input if estimated_input is not None else context_window
+    output_tokens = run.agent_max_output_tokens if run.agent_max_output_tokens is not None else context_window
+    input_price, output_price = run.cost_input_price, run.cost_output_price
+    currency = run.cost_currency
+    if currency is None and model is not None:
+        input_price, output_price, currency = model.input_price, model.output_price, model.price_currency
+    tokens = (input_tokens or 0) + (output_tokens or 0)
+    has_price = input_price is not None and output_price is not None
+    cost = _estimated_cost(input_tokens or 0, output_tokens or 0, input_price, output_price) if has_price else Decimal(0)
+    reservation_id = str(uuid4())
+    owner_budget_date = await _reserve_owner_tokens(db, run.owner_id, input_tokens, output_tokens)
+    db.add(WorkspaceModelReservation(
+        id=reservation_id,
+        owner_id=run.owner_id,
+        owner_budget_date=owner_budget_date,
+        currency=currency,
+        tokens=tokens,
+        cost=cost,
+        estimated_tokens=tokens if input_tokens is not None and output_tokens is not None else None,
+        estimated_cost=cost if currency is not None and has_price else None,
+        input_price=input_price,
+        output_price=output_price,
+        run_id=run.id,
+        lease_token=run.lease_token,
+    ))
+    return reservation_id
+
+
+async def settle_workspace_model(
+    db: AsyncSession,
+    total_tokens: int | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    *,
+    reservation_id: str,
+) -> None:
+    """结算一次真实用量，无用量或进程中断时保留预留额度。"""
+    valid_split = type(input_tokens) is int and input_tokens >= 0 and type(output_tokens) is int and output_tokens >= 0
+    if type(total_tokens) is not int or total_tokens < 0:
+        if not valid_split:
+            return
+        total_tokens = input_tokens + output_tokens
+    applied = await db.execute(
+        update(WorkspaceModelReservation)
+        .where(
+            WorkspaceModelReservation.id == reservation_id,
+            WorkspaceModelReservation.settled.is_(False),
+            WorkspaceModelReservation.conservative.is_(False),
+        )
+        .values(settled=True)
+        .execution_options(synchronize_session=False),
+    )
+    if not applied.rowcount:
+        return
+    charge = await db.get(WorkspaceModelReservation, reservation_id, populate_existing=True)
+    actual_cost = charge.cost
+    if valid_split and charge.input_price is not None and charge.output_price is not None:
+        actual_cost = _estimated_cost(input_tokens, output_tokens, charge.input_price, charge.output_price)
+    if charge.thread_id is not None:
+        adjusted_cost = WorkspaceTurnBudget.reserved_cost + (actual_cost - charge.cost)
+        if db.bind.dialect.name == "sqlite":
+            adjusted_cost = func.round(adjusted_cost, 12)
+        await db.execute(
+            update(WorkspaceTurnBudget)
+            .where(WorkspaceTurnBudget.thread_id == charge.thread_id, WorkspaceTurnBudget.turn == charge.turn)
+            .values(
+                reserved_tokens=WorkspaceTurnBudget.reserved_tokens + (total_tokens - charge.tokens),
+                reserved_cost=adjusted_cost,
+            )
+            .execution_options(synchronize_session=False),
+        )
+    if charge.owner_budget_date is not None:
+        budget = ModelUserDailyBudget
+        await db.execute(
+            update(budget)
+            .where(budget.owner_id == charge.owner_id, budget.budget_date == charge.owner_budget_date)
+            .values(tokens=budget.tokens + (total_tokens - charge.tokens))
+            .execution_options(synchronize_session=False),
+        )
+    charge.tokens, charge.cost = total_tokens, actual_cost
+
+
+def workspace_reply_usage(reply) -> tuple[int | None, int | None, int | None]:
+    """从单条供应商响应读取标准用量，保留未报告字段。"""
+    usage = getattr(reply, "usage_metadata", None) or {}
+    return usage.get("total_tokens"), usage.get("input_tokens"), usage.get("output_tokens")
+
+
+async def call_with_workspace_budget[Result](
+    sessions: async_sessionmaker[AsyncSession],
+    identity: tuple[str, int] | None,
+    model: ModelCatalog,
+    invoke: Callable[[], Awaitable[Result]],
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    usage: Callable[[Result], tuple[int | None, int | None, int | None]],
+    routing: bool = False,
+) -> Result:
+    """用同一预留和结算路径约束脱离 Run 租约的工作区模型请求。"""
+    reservation_id = None
+    if identity is not None:
+        async with sessions.begin() as db:
+            reservation_id = await reserve_workspace_model(
+                db,
+                identity,
+                model,
+                estimated_input=input_tokens,
+                max_output=output_tokens,
+                routing=routing,
+            )
+    result = await invoke()
+    if reservation_id is not None:
+        async with sessions.begin() as db:
+            await settle_workspace_model(db, *usage(result), reservation_id=reservation_id)
+    return result
+
+
+async def close_unknown_workspace_model_calls(db: AsyncSession, *, limit: int = 100) -> int:
+    """失去运行租约或超出独立请求有效期后，按现有预留额结束记账。"""
+    charge = WorkspaceModelReservation
+    now = shanghai_now(naive=True)
+    live_run_lease = select(AgentRun.id).where(
+        AgentRun.id == charge.run_id,
+        AgentRun.lease_token == charge.lease_token,
+        AgentRun.lease_expires_at > now,
+        AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+    ).exists()
+    expired = (
+        charge.settled.is_(False),
+        charge.conservative.is_(False),
+        or_(charge.expires_at <= now, and_(charge.run_id.is_not(None), ~live_run_lease)),
+    )
+    candidates = list(await db.scalars(select(charge.id).where(*expired).order_by(charge.id).limit(limit)))
+    if not candidates:
+        return 0
+    closed = await db.execute(
+        update(charge)
+        .where(charge.id.in_(candidates), *expired)
+        .values(conservative=True)
+        .execution_options(synchronize_session=False),
+    )
+    return closed.rowcount

@@ -16,13 +16,15 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | --- | --- |
 | 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现、能力验证及用量记录。 |
 | Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具、知识库和预算，并提供个人记忆入口。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
-| 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务共享整轮预算，可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
-| Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
-| 知识库与可追溯检索 | 处理文本、Office、PDF、HTML 和配置文件，支持本地 OCR、关键词与向量混合检索，区分原文证据与模型解释。 |
+| 工作区对话 | 支持自动匹配、指定 Agent 和多方协作，可用开头的 `@名称：` 直接指派成员。自动匹配可回退到普通模型对话。路由、成员执行和汇总共用轮次额度。模型调用先预留，再按上游报告的用量结算。未取得用量时保留预留额。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。财务对账按统一口径复算多方数值。页面通过一条实时状态流接收轮次和成员过程。 |
+| Workflow | 手动配置 1～20 个串行 Agent 步骤，选择通用或财务对账交付，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付；步骤调用上界超过整轮额度时编辑页给出提示。 |
+| 知识库与可追溯检索 | 处理文本、Office、PDF、HTML 和配置文件，支持本地 OCR、关键词与向量混合检索，区分原文证据与模型解释。向量默认精确检索，PostgreSQL 可选用 pgvector 在数据库内执行精确余弦距离排序。旧索引代按保留规则自动回收，未变化的片段跨代复用向量，固定评测集在 CI 中回归检索质量。 |
 | Skill 与报告模板 | 管理可版本固定的 Skill 文件包、参考资料和脚本；通过 DOCX 模板与字段契约交付报告。 |
-| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入 Streamable HTTP 和受控 stdio MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
+| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入 Streamable HTTP 和受控 stdio MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。无状态 HTTP 连接在会话丢失后自动重新握手；只读工具出错时把错误交回模型自行处理，结果未知的外部写仍停止本轮并提示人工核对。 |
 | 个人记忆与文件交付 | 按适用范围使用及管理个人记忆。会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
-| 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
+| 运行控制 | 新 Run 默认限制累计执行时间和模型、工具调用次数，排队与等待审批时不计时；工具审批默认 24 小时到期，到期后释放会话。Worker 停止时在宽限期内完成在途任务。送入模型的工具结果、检索片段、附件和前序交付统一标注来源，与用户指令分开。 |
+| 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。请求 ID 贯穿 API 与 Worker 日志，日志可输出为 JSON 行。 |
+| 账号与部署安全 | 登录按来源限流，刷新令牌轮换并在重用时撤销会话；操作审计记录请求 ID、来源 IP 和业务资源。Web 统一发送安全响应头，生产环境默认关闭调试与接口文档，并拒绝仓库内置的开发密钥。 |
 
 功能与使用边界见 [架构与业务概览](docs/architecture.md)、[Workflow](docs/workflows.md) 和 [会话与运行](docs/runs-and-sessions.md)。
 
@@ -117,15 +119,15 @@ flowchart LR
     Worker <--> Checkpoints[("LangGraph 检查点")]
     API --> Files[("私有文件存储")]
     Worker --> Files
-    API -.-> Redis[("Redis · 可选缓存基础设施")]
+    API -.-> Redis[("Redis · 可选脚本结果缓存")]
     Worker -.-> Redis
 ```
 
-API 校验身份和资源权限，并在业务数据库中保存请求、排队状态和事件。Worker 通过数据库租约领取任务，执行时持续记录状态。浏览器可在断线后通过快照和 SSE 游标继续观察，已完成消息和文件引用从服务端历史读取。
+API 校验身份和资源权限，并在业务数据库中保存请求、排队状态和事件。Worker 通过数据库租约领取任务，执行时持续记录状态。PostgreSQL 部署中，Worker 领取时跳过其他事务已锁定的 Run，事件提交后由数据库通知唤醒 SSE 观察端。浏览器可在断线后通过快照和 SSE 游标继续观察，已完成消息和文件引用从服务端历史读取。
 
-默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
+生产支持 PostgreSQL，本地开发默认使用 SQLite，MySQL 保留兼容入口。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，用于可选的脚本结果缓存；Run 队列、租约和工作区额度均由业务数据库维护。各数据库的调度和通知差异见[部署文档](docs/deployment.md#数据库支持范围)。
 
-主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、DeepAgents / LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
+主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、DeepAgents / LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)；前端设计与编码约定见 [前端设计规范](FRONTEND_GUIDELINES.md)。
 
 ## 文档导航
 

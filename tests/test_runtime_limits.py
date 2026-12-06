@@ -171,30 +171,27 @@ def test_authenticated_limits_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_upload_and_context_use_live_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """非默认的小容量覆盖上传、提取与 worker 累计正文及元数据检查。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_UPLOAD_MAX_BYTES", 1024)
-    monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
     monkeypatch.setattr(message_attachments, "artifact_root", lambda: tmp_path)
 
     async def exercise() -> None:
         """使用真实临时 Blob 验证边界，避免只验证提示文字。"""
         first, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="first.txt"), 1, tmp_path)
         second, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="second.txt"), 1, tmp_path)
-        assert "x" * 600 in await message_attachments.build_attachment_context([first])
+        assert "x" * 600 in await message_attachments.build_attachment_context([first], max_bytes=1024)
         with pytest.raises(message_attachments.AttachmentContextUnavailable):
-            await message_attachments.build_attachment_context([first, second])
-        first_context = await message_attachments.build_attachment_context([first])
-        second_context = await message_attachments.build_attachment_context([second])
+            await message_attachments.build_attachment_context([first, second], max_bytes=1024)
+        first_context = await message_attachments.build_attachment_context([first], max_bytes=1024)
+        second_context = await message_attachments.build_attachment_context([second], max_bytes=1024)
         serialized_bytes = len(first_context.encode()) + len(second_context.encode())
-        monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", serialized_bytes)
         with pytest.raises(message_attachments.AttachmentContextUnavailable):
-            await message_attachments.build_attachment_context([first, second])
-        monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", serialized_bytes + 1)
-        assert len((await message_attachments.build_attachment_context([first, second])).encode()) == serialized_bytes + 1
-        monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
+            await message_attachments.build_attachment_context([first, second], max_bytes=serialized_bytes)
+        fitting_context = await message_attachments.build_attachment_context([first, second], max_bytes=serialized_bytes + 1)
+        assert len(fitting_context.encode()) == serialized_bytes + 1
         with pytest.raises(ArtifactValidationError):
             await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="overflow.txt"), 1, tmp_path)
-        assert extract_context_text(b"x" * 1024, "text/plain") == "x" * 1024
+        assert extract_context_text(b"x" * 1024, "text/plain", max_bytes=1024) == "x" * 1024
         with pytest.raises(ValueError):
-            extract_context_text(b"x" * 1025, "text/plain")
+            extract_context_text(b"x" * 1025, "text/plain", max_bytes=1024)
         # 显式指定的知识库上传限额独立于对话配置。
         independent, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="knowledge.txt"), 1, tmp_path, max_bytes=2048)
         assert independent.byte_size == 1025
@@ -240,7 +237,7 @@ def test_multipart_limit_follows_upload_configuration(monkeypatch: pytest.Monkey
             assert (await client.post("/api/v1/artifacts/uploads", content=b"x" * (limit + 1))).status_code == 413
             assert (await client.post("/api/v1/artifacts/uploads", content=streamed())).status_code == 413
             assert (await client.post("/api/v1/knowledge-bases/1/documents", content=b"x" * (limit + 1))).status_code == 204
-            assert (await client.post("/api/v1/skills/1/templates", content=b"x" * (limit + 1))).status_code == 204
+            assert (await client.post("/api/v1/skills/1/draft/files", content=b"x" * (limit + 1))).status_code == 204
 
     asyncio.run(exercise())
 

@@ -21,7 +21,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.base import shanghai_now
 from app.services.run_manager import RunConflictError, complete_expired_run
-from app.services.runtime_checkpoint import open_async_checkpointer
+from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
 
 
 class CheckpointReadModel(BaseChatModel):
@@ -41,7 +41,13 @@ class CheckpointReadModel(BaseChatModel):
         return self
 
 
-async def reconcile_expired_runs(sessions: async_sessionmaker[AsyncSession], checkpoint_path: Path, *, limit: int = 100) -> int:
+async def reconcile_expired_runs(
+    sessions: async_sessionmaker[AsyncSession],
+    checkpoint_path: Path,
+    *,
+    checkpoint: CheckpointSettings,
+    limit: int = 100,
+) -> int:
     """只补写能由当前 Run 的最终检查点证明已完成的过期运行。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的检查点补偿数量")
@@ -57,7 +63,7 @@ async def reconcile_expired_runs(sessions: async_sessionmaker[AsyncSession], che
         return 0
 
     completed = 0
-    async with open_async_checkpointer(checkpoint_path) as checkpointer:
+    async with open_async_checkpointer(checkpoint_path, checkpoint) as checkpointer:
         agent = create_deep_agent(model=CheckpointReadModel(), tools=[], checkpointer=checkpointer)
         for run_id, owner_id, thread_id in candidates:
             try:

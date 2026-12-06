@@ -3,21 +3,23 @@
 # @Author  : yangyuexiong
 # @File    : lifespan.py
 
+import asyncio
 import datetime
+import hashlib
 import os
 import platform
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
-from apscheduler.schedulers.base import SchedulerNotRunningError
 from fastapi import FastAPI
 from loguru import logger
 
 import app.db.redis_client as redis_module
 from app.core.config import get_config
+from app.core.logging import configure_application_logging
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
+from app.db.run_event_notifications import RunEventNotifications
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler, scheduler_init
 
 project_config = get_config()
 
@@ -51,25 +53,6 @@ async def _init_redis() -> None:
     logger.info(">>> Redis 连接池初始化完成")
 
 
-async def _init_scheduler() -> None:
-    """加载并启动定时任务调度器。"""
-    await scheduler_init()
-    logger.info(">>> 定时任务初始化")
-
-
-async def _shutdown_scheduler() -> None:
-    """关闭已启动的调度器并记录关闭异常。"""
-    if getattr(scheduler, "running", False):
-        try:
-            with suppress(SchedulerNotRunningError):
-                scheduler.shutdown(wait=False)
-            logger.info(">>> 定时任务已关闭")
-        except Exception:
-            logger.exception(">>> 定时任务关闭失败")
-    else:
-        logger.info(">>> 定时任务未启动，跳过关闭")
-
-
 async def _shutdown_redis() -> None:
     """关闭 Redis 连接池并记录关闭异常。"""
     try:
@@ -94,20 +77,21 @@ async def startup_event(app: FastAPI) -> None:
     _log_startup_info()
     logger.info(f">>> Config初始化: {project_config.ENV}")
 
-    if project_config.ENV_NAME in {"production", "staging"} and (
-        len(project_config.SECRET_KEY) < 32 or project_config.SECRET_KEY in {"change-me", "your-secret-key"}
-    ):
-        raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
+    if project_config.ENV_NAME in {"production", "staging"}:
+        secret = project_config.SECRET_KEY
+        # 只保留已公开过的开发密钥的摘要，用于拒绝旧配置。
+        if len(secret) < 32 or hashlib.sha256(secret.encode()).hexdigest() == "5faccb452ab2ece763c9a4bec685947a996b17783a11cf3c7698b5c0f2a7cdc5":
+            raise RuntimeError("生产和预发布环境必须配置独立的 SECRET_KEY，且至少 32 字符")
+    if project_config.IS_PROD and (project_config.DEBUG or project_config.DOCS_ENABLE):
+        raise RuntimeError("生产环境必须关闭 DEBUG 和 DOCS_ENABLE")
 
     try:
         app.state.project_config = project_config.model_dump()
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
-        # await _init_scheduler()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
-        await _shutdown_scheduler()
         await _shutdown_redis()
         await _shutdown_db()
         raise
@@ -117,7 +101,6 @@ async def shutdown_event(app: FastAPI) -> None:
     """应用关闭事件"""
 
     logger.info(">>> shutdown")
-    # await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()
 
@@ -126,8 +109,18 @@ async def shutdown_event(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     """应用生命周期"""
 
+    configure_application_logging(project_config.LOG_FORMAT, "api")
     await startup_event(app)
+    listener = None
+    if project_config.DB_BACKEND.lower() in {"postgres", "postgresql"}:
+        notifications = RunEventNotifications()
+        app.state.run_event_notifications = notifications
+        listener = asyncio.create_task(notifications.listen(project_config.database_url))
     try:
         yield
     finally:
+        if listener is not None:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+            del app.state.run_event_notifications
         await shutdown_event(app)

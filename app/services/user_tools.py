@@ -10,29 +10,24 @@ from collections import Counter
 import hashlib
 import json
 import re
-import socket
-from ipaddress import ip_address
-from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums import RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
 from app.core.custom_exception import CustomException
+from app.models.agent_run import AgentRun
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-from app.services.provider_credentials import encrypt_credentials
+from app.services.agent_mcp import connection_bindings, validate_binding_versions
+from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access
+from app.services.mcp_policy import McpApprovalSettings, tool_callability
 from app.services.tool_environments import normalize_requirements
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_SOURCE_BYTES = 64 * 1024
 MAX_SCHEMA_BYTES = 16 * 1024
-
-
-class McpEndpointDenied(ValueError):
-    """部署出站策略拒绝 MCP 目标。"""
 
 
 def tool_display_name(tool: UserTool) -> str:
@@ -67,43 +62,6 @@ def skill_tool_catalog(tools: list[UserTool], aliases: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
-def validate_mcp_url(url: str) -> str:
-    """解析实际端口并固定到公网地址，内网端点必须匹配管理员登记的 URL 和 IP。"""
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-        valid = (
-            parts.scheme in ("http", "https")
-            and parts.hostname
-            and parts.username is None
-            and parts.password is None
-            and not parts.fragment
-            and (port is None or 1 <= port <= 65535)
-            and not any(char.isspace() or ord(char) < 32 for char in url)
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ValueError("MCP 地址必须是无内嵌凭据的 HTTP 或 HTTPS 地址，端口范围为 1–65535")
-    try:
-        addresses = socket.getaddrinfo(parts.hostname, port or (80 if parts.scheme == "http" else 443), type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError("MCP 域名无法解析") from exc
-    if not addresses:
-        raise ValueError("MCP 域名无法解析")
-    approved = {ip_address(value) for value in get_config().MCP_PRIVATE_ENDPOINTS.get(url, [])}
-    resolved = [ip_address(entry[4][0].split("%", 1)[0]) for entry in addresses]
-    resolved = [getattr(address, "ipv4_mapped", None) or address for address in resolved]
-    for address in resolved:
-        if address.is_link_local or address.is_unspecified or address.is_multicast or (address.is_reserved and not address.is_loopback):
-            raise McpEndpointDenied("MCP 地址解析到禁止访问的网络目标")
-        if not address.is_global and address not in approved:
-            raise McpEndpointDenied("MCP 内网端点须由管理员批准")
-        if approved and address not in approved:
-            raise McpEndpointDenied("MCP 端点解析地址与管理员登记不一致")
-    return str(resolved[0])
-
-
 def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, str, bool, str]:
     """校验脚本或 MCP 执行定义，并返回读写属性、审批策略及摘要。"""
     if TOOL_NAME_RE.fullmatch(name) is None:
@@ -124,7 +82,7 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         language, source = fields.get("script_language"), fields.get("source_code")
         if language not in ScriptLanguage or not isinstance(source, str) or not 1 <= len(source.encode()) <= MAX_SOURCE_BYTES:
             raise ValueError("脚本需提供 64 KiB 内的 Python 或 Bash 源码")
-        if any(fields.get(key) for key in ("mcp_url", "mcp_connection_id", "mcp_tool_name", "mcp_bearer_token", "encrypted_credentials")):
+        if any(fields.get(key) for key in ("mcp_url", "mcp_connection_id", "mcp_tool_name", "encrypted_credentials")):
             raise ValueError("脚本 Tool 不能包含 MCP 连接配置")
         if language == ScriptLanguage.PYTHON:
             try:
@@ -135,11 +93,9 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         fields["recovery_policy"] = RecoveryPolicy.SAFE
         fields["idempotency_key_field"] = None
     elif kind == ToolKind.MCP:
-        url, remote_name = fields.get("mcp_url"), fields.get("mcp_tool_name")
-        if (not fields.get("mcp_config") and not isinstance(url, str)) or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128:
-            raise ValueError("MCP Tool 需要连接地址与远端工具名")
-        if not fields.get("mcp_config"):
-            validate_mcp_url(url)
+        remote_name = fields.get("mcp_tool_name")
+        if not fields.get("mcp_config") or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128:
+            raise ValueError("MCP Tool 需要连接配置与远端工具名")
         if fields.get("source_code") or fields.get("script_language"):
             raise ValueError("MCP Tool 不能包含脚本源码")
         if fields.get("visibility") == Visibility.PUBLIC and fields.get("encrypted_credentials") and not fields.get("share_credentials"):
@@ -174,7 +130,7 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
 
 
 def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
-    """构造新版本的完整执行定义并加密新增凭据。"""
+    """构造新版本的完整执行定义，连接绑定时固定其加密凭据。"""
     keys = (
         "requirements",
         "input_schema",
@@ -210,29 +166,14 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
     fields["read_only_reason"] = body.get("read_only_reason")
     fields["effect_explicit"] = "effect" in body
     fields["effect"] = body.get("effect", previous.effect if previous is not None else None)
-    if body.get("clear_mcp_credentials"):
-        if body.get("mcp_bearer_token"):
-            raise ValueError("清除凭据与替换凭据不能同时提交")
-        fields["encrypted_credentials"] = None
-        fields["share_credentials"] = False
     fields["requirements"] = normalize_requirements(fields.get("requirements"))
-    token = body.get("mcp_bearer_token")
-    if token:
-        fields["encrypted_credentials"] = encrypt_credentials(token, {})
     fields["share_credentials"] = bool(fields["share_credentials"])
-    if body.get("mcp_connection_id") is not None and any(body.get(key) for key in ("mcp_url", "mcp_bearer_token", "clear_mcp_credentials")):
-        raise ValueError("选择共享连接后，请在连接管理中修改地址和凭据")
-    if body.get("mcp_url") or body.get("mcp_bearer_token") or body.get("clear_mcp_credentials"):
-        if previous is not None and previous.mcp_connection_id is not None:
-            raise ValueError("此工具使用共享连接，请在连接管理中修改地址和凭据")
     fields["visibility"] = body["visibility"]
     return fields
 
 
 async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -> list[UserTool]:
     """确认 Agent 可直接关联的工具，明确共享与公开授权均按实际使用者检查。"""
-    from app.services.mcp_access import can_access_tool, can_borrow_credentials
-
     if len(tool_ids) != len(set(tool_ids)):
         raise CustomException(status_code=400, custom_code=10005, detail="关联的 Tool 不能重复")
     items = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids)).with_for_update())) if tool_ids else []
@@ -259,8 +200,6 @@ async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool 
     rows = list(await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id)))
     if direct_only:
         return rows
-    from app.services.agent_mcp import connection_bindings, validate_binding_versions
-
     grouped = await connection_bindings(db, agent_id)
     validate_binding_versions({row.tool_id: row.tool_version for row in rows}, grouped)
     merged = {row.tool_id: row for row in rows}
@@ -272,9 +211,6 @@ async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool 
 async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor_id: int) -> None:
     """固定明确选择的工具版本；连接选择缺权时返回修复提示，不静默丢弃。"""
     rows = await agent_tool_rows(db, agent_id)
-    from app.services.mcp_access import can_access_tool, require_group_access
-    from app.services.agent_mcp import connection_bindings
-
     grouped_rows = await connection_bindings(db, agent_id)
     grouped_ids = {row.tool_id for row in grouped_rows}
     for grouped in grouped_rows:
@@ -312,9 +248,6 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
         if policy is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Tool 当前审批配置不可用")
-        from app.models.agent_run import AgentRun
-        from app.services.mcp_policy import tool_callability
-
         run = await db.get(AgentRun, run_id)
         decision = await tool_callability(db, by_id[row.tool_id], version, actor_id, policy_version=policy, require_all=run.require_mcp_approval)
         if decision["status"] == ToolCallability.BLOCKED:
@@ -334,45 +267,82 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
-async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int) -> list[tuple[UserTool, UserToolVersion]]:
-    """在执行前重新核对版本摘要、状态与当前用户权限。"""
-    rows = (await db.scalars(select(RunTool).where(RunTool.run_id == run_id).order_by(RunTool.id))).all()
-    result = []
-    from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access
+async def load_run_tools(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    tool_ids: set[int] | None = None,
+    approval_settings: McpApprovalSettings | None = None,
+) -> list[tuple[UserTool, UserToolVersion]]:
+    """批量取得固定版本与工具状态，再逐个复核当前权限。"""
+    if tool_ids is not None and not tool_ids:
+        return []
+    statement = (
+        select(RunTool, UserTool, UserToolVersion)
+        .outerjoin(UserTool, UserTool.id == RunTool.tool_id)
+        .outerjoin(UserToolVersion, (UserToolVersion.tool_id == RunTool.tool_id) & (UserToolVersion.version == RunTool.tool_version))
+        .where(RunTool.run_id == run_id)
+        .execution_options(populate_existing=True)
+    )
+    if tool_ids is None:
+        statement = statement.order_by(RunTool.id)
+    else:
+        statement = statement.where(RunTool.tool_id.in_(tool_ids))
+    rows = (await db.execute(statement)).all()
+    if tool_ids is not None and len(rows) != len(tool_ids):
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 未在本轮授权")
+    return [await _validate_run_tool(db, row, actor_id, tool, version, approval_settings) for row, tool, version in rows]
 
-    for row in rows:
-        if row.mcp_connection_id is not None:
-            await require_group_access(db, row.mcp_connection_id, row.tool_id, actor_id)
-        tool = await db.get(UserTool, row.tool_id)
-        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
-        if (
-            tool is None
-            or tool.is_deleted != 0
-            or not tool.enabled
-            or not await can_access_tool(db, tool, version, actor_id)
-            or version is None
-            or not version.verified
-            or version.encrypted_credentials is not None
-            and version.version <= (tool.credentials_revoked_through or 0)
-            or not await can_borrow_credentials(db, tool, version, actor_id)
-            or version.content_hash != row.content_hash
-        ):
-            raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
-        from app.models.agent_run import AgentRun
-        from app.services.mcp_policy import tool_callability
 
-        run = await db.get(AgentRun, run_id)
-        decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval))
-        if decision["status"] == ToolCallability.BLOCKED:
-            raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
-        if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
-            raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
-        if tool.skill_id is not None:
-            from app.services.skill_package_runtime import managed_script_resources
+async def load_run_tool(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    tool_id: int,
+    *,
+    approval_settings: McpApprovalSettings | None = None,
+) -> tuple[UserTool, UserToolVersion]:
+    """只复核当前调用使用的固定工具。"""
+    (fixed,) = await load_run_tools(db, run_id, actor_id, tool_ids={tool_id}, approval_settings=approval_settings)
+    return fixed
 
-            await managed_script_resources(db, run_id, actor_id, tool, version, read_files=False)
-        result.append((tool, version))
-    return result
+
+async def _validate_run_tool(
+    db: AsyncSession,
+    row: RunTool,
+    actor_id: int,
+    tool: UserTool | None,
+    version: UserToolVersion | None,
+    approval_settings: McpApprovalSettings | None,
+) -> tuple[UserTool, UserToolVersion]:
+    """按本轮记录核对工具状态、固定版本、凭据及审批规则。"""
+    if row.mcp_connection_id is not None:
+        await require_group_access(db, row.mcp_connection_id, row.tool_id, actor_id)
+    if (
+        tool is None
+        or tool.is_deleted != 0
+        or not tool.enabled
+        or not await can_access_tool(db, tool, version, actor_id)
+        or version is None
+        or not version.verified
+        or version.encrypted_credentials is not None
+        and version.version <= (tool.credentials_revoked_through or 0)
+        or not await can_borrow_credentials(db, tool, version, actor_id)
+        or version.content_hash != row.content_hash
+    ):
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
+    run = await db.get(AgentRun, row.run_id)
+    decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval), settings=approval_settings)
+    if decision["status"] == ToolCallability.BLOCKED:
+        raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
+    if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
+    if tool.skill_id is not None:
+        from app.services.skill_package_runtime import managed_script_resources
+
+        await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
+    return tool, version
 
 
 async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:
@@ -383,7 +353,6 @@ async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:
 
 async def cancel_tool_runs(db: AsyncSession, tool: UserTool, *, credentials_only: bool = False, others_only: bool = False) -> int:
     """取消受禁用、撤权或密钥轮换影响的运行，等待审批的运行同步关闭。"""
-    from app.models.agent_run import AgentRun
     from app.services.run_manager import request_cancel
 
     query = select(AgentRun).join(RunTool, RunTool.run_id == AgentRun.id).where(RunTool.tool_id == tool.id)

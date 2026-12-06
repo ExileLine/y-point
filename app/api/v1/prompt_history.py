@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agents import _available_text_model, _owned_agent
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
@@ -23,6 +22,8 @@ from app.models.agent_run import AgentRun
 from app.models.prompt_history import PromptEvaluation
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
+from app.services.agent_access import require_owned_agent
+from app.services.session_models import require_available_text_model
 from app.services.prompt_history import compare_samples, read_version
 
 router = APIRouter(prefix="/agents/{agent_id}/prompts", tags=["系统指令版本"])
@@ -57,7 +58,7 @@ async def version_detail(
     agent_id: int, version: int, base: int | None = Query(None, ge=1), actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
 ):
     """从固定版本读取原文并按行比较两个已保存版本。"""
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     record = await read_version(db, agent_id, version)
     diff = ""
     if base is not None:
@@ -79,7 +80,7 @@ async def version_detail(
 @router.get("/runs/{run_id}", summary="查看本人运行的系统指令快照")
 async def run_prompt(agent_id: int, run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只向同时拥有 Agent 和 Run 的用户提供历史指令。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.agent_id == agent_id, AgentRun.owner_id == actor.id, AgentRun.is_deleted == 0))
     if run is None:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
@@ -89,7 +90,7 @@ async def run_prompt(agent_id: int, run_id: str, actor: Admin = Depends(get_curr
 @router.get("/evaluations", summary="分页查看指令评测报告")
 async def evaluations(agent_id: int, page: int = Query(1, ge=1), actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """按完成顺序读取本 Agent 保存的对比报告。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     rows = list(
         await db.scalars(
             select(PromptEvaluation)
@@ -120,7 +121,7 @@ class ReviewIn(BaseModel):
 @router.put("/evaluations/{report_id}/review", summary="记录指令评测人工判定")
 async def review(agent_id: int, report_id: str, body: ReviewIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """以报告版本防止并行复核覆盖。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     row = await db.scalar(select(PromptEvaluation).where(PromptEvaluation.id == report_id, PromptEvaluation.agent_id == agent_id))
     if row is None:
         raise CustomException(status_code=404, custom_code=10002, detail="评测不存在")
@@ -148,7 +149,7 @@ async def review(agent_id: int, report_id: str, body: ReviewIn, actor: Admin = D
 async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """固定模型参数和测试上下文，保存两版逐条结果。"""
     owner_id = actor.id
-    agent = await _owned_agent(db, agent_id, owner_id)
+    agent = await require_owned_agent(db, agent_id, owner_id)
     if body.base == body.candidate:
         raise CustomException(status_code=422, custom_code=10005, detail="请选择两个不同的版本")
     versions = []
@@ -156,7 +157,7 @@ async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get
         row = await read_version(db, agent_id, number)
         versions.append((number, row.content))
     cap = min(agent.max_output_tokens or 512, 512)
-    model = await _available_text_model(db, agent.default_model_id, cap, agent.thinking_mode)
+    model = await require_available_text_model(db, agent.default_model_id, cap, agent.thinking_mode)
     provider = await db.get(ProviderConnection, model.provider_id)
     adapter = build_chat_model(model, provider, temperature=agent.temperature, max_output_tokens=cap, thinking_mode=agent.thinking_mode)
     timeout = min(agent.model_timeout_seconds or 30, provider.timeout_seconds, 30)
@@ -174,7 +175,7 @@ async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get
     )
     await db.commit()
     report["samples"] = await compare_samples(adapter, versions, timeout, body.samples)
-    await _owned_agent(db, agent_id, owner_id)
+    await require_owned_agent(db, agent_id, owner_id)
     entry = PromptEvaluation(id=str(uuid4()), agent_id=agent_id, report=report)
     db.add(entry)
     await db.commit()

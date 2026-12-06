@@ -5,27 +5,28 @@
 
 """从持久化队列中发现并执行一个待处理运行。"""
 
+import asyncio
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from sqlalchemy import and_, func, or_, select
+from loguru import logger
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import aliased
 
-from app.core.enums import ApprovalState, RunState, WorkspaceCoordination
+from app.core.enums import ApprovalState, RunState
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_approval import RunApproval
-from app.models.workspace_thread import WorkspaceDispatch
 from app.services.agent_access import can_access_run_agent
 from app.services.model_adapter import build_chat_model
-from app.services.run_executor import ModelResolver, ToolResolver, execute_text_run
-from app.services.run_manager import RunConflictError, WORKSPACE_PARALLEL_LIMIT, WORKSPACE_SLOT_STATES
+from app.services.run_executor import ModelResolver, RunExecutionSettings, ToolResolver, execute_text_run
+from app.services.run_manager import RunConflictError, claim_run, resume_approved_run
+from app.services.run_policies import DEFAULT_RUN_POLICIES, RunPolicies, run_dependencies_completed
 
 
 async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
@@ -53,25 +54,40 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
     )
 
 
-async def find_next_run(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    include_approved: bool,
-    mcp_worker_id: str | None = None,
-    exclude_ids: Collection[str] = (),
-) -> tuple[str, RunState] | None:
-    """查找最早可领取的运行，跳过本进程已提交到执行槽的任务。"""
-    async with sessions() as db:
-        predecessor = aliased(AgentRun)
-        predecessor_completed = select(predecessor.id).where(
-            predecessor.id == AgentRun.workspace_predecessor_id,
-            predecessor.owner_id == AgentRun.owner_id,
-            predecessor.state == RunState.COMPLETED,
-        ).exists()
+@dataclass(frozen=True)
+class QueuedRun:
+    """保留入队状态，区分全新执行与恢复审批。"""
+
+    id: str
+    previous_state: RunState
+    claimed: AgentRun | None = None
+    request_id: str | None = None
+
+
+class RunQueue:
+    """按数据库能力读取或直接批量领取执行槽。"""
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], *, policies: RunPolicies = DEFAULT_RUN_POLICIES):
+        """固定会话工厂和调度策略。"""
+        self.sessions = sessions
+        self.policies = policies
+
+    async def claim_batch(
+        self,
+        limit: int,
+        *,
+        include_approved: bool,
+        mcp_worker_id: str | None = None,
+        exclude_ids: Collection[str] = (),
+        lease_seconds: int = 30,
+    ) -> list[QueuedRun]:
+        """PostgreSQL 在短事务内跳过锁住的行，其他数据库在执行入口用状态比较领取。"""
+        if limit < 1:
+            return []
         eligible = and_(
             AgentRun.state == RunState.QUEUED,
             or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-            or_(AgentRun.workspace_predecessor_id.is_(None), predecessor_completed),
+            run_dependencies_completed(),
         )
         if include_approved:
             approved = (
@@ -84,43 +100,31 @@ async def find_next_run(
                 .exists()
             )
             eligible = or_(eligible, and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, approved))
-        eligible = and_(
-            eligible, or_(AgentRun.mcp_worker_id.is_(None), AgentRun.mcp_worker_id == mcp_worker_id) if mcp_worker_id else AgentRun.mcp_worker_id.is_(None)
-        )
-        active_run = aliased(AgentRun)
-        sibling = aliased(AgentSession)
-        occupied = (
-            select(func.count())
-            .select_from(sibling)
-            .join(active_run, active_run.session_id == sibling.id)
-            .where(
-                sibling.workspace_thread_id == AgentSession.workspace_thread_id,
-                sibling.workspace_turn == AgentSession.workspace_turn,
-                sibling.owner_id == AgentSession.owner_id,
-                active_run.state.in_(WORKSPACE_SLOT_STATES),
-            )
-            .correlate(AgentSession)
-            .scalar_subquery()
-        )
-        blocked = (
-            select(AgentSession.id)
-            .join(WorkspaceDispatch, and_(
-                WorkspaceDispatch.thread_id == AgentSession.workspace_thread_id,
-                WorkspaceDispatch.turn == AgentSession.workspace_turn,
-            ))
-            .where(
-                AgentSession.id == AgentRun.session_id,
-                WorkspaceDispatch.coordination.is_not(None),
-                or_(WorkspaceDispatch.coordination != WorkspaceCoordination.PENDING, occupied >= WORKSPACE_PARALLEL_LIMIT),
-            )
-            .exists()
-        )
-        statement = select(AgentRun.id, AgentRun.state).where(eligible, ~blocked)
+        owner = AgentRun.mcp_worker_id.is_(None)
+        if mcp_worker_id is not None:
+            owner = or_(owner, AgentRun.mcp_worker_id == mcp_worker_id)
+        statement = select(AgentRun.id, AgentRun.state, AgentRun.request_id).where(eligible, owner, *(predicate() for predicate in self.policies.queue_filters))
         if exclude_ids:
             statement = statement.where(AgentRun.id.not_in(exclude_ids))
-        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(1)
-        candidate = (await db.execute(statement)).first()
-    return (candidate.id, candidate.state) if candidate is not None else None
+        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(limit)
+        async with self.sessions.begin() as db:
+            postgres = db.bind.dialect.name == "postgresql"
+            if postgres:
+                statement = statement.with_for_update(of=AgentRun, skip_locked=True)
+            rows = (await db.execute(statement)).all()
+            if not postgres:
+                return [QueuedRun(row.id, RunState(row.state), request_id=row.request_id) for row in rows]
+            claimed = []
+            for row in rows:
+                state = RunState(row.state)
+                acquire = resume_approved_run if state == RunState.WAITING_FOR_APPROVAL else claim_run
+                try:
+                    async with db.begin_nested():
+                        run = await acquire(db, row.id, lease_seconds=lease_seconds, policies=self.policies)
+                except RunConflictError:
+                    continue
+                claimed.append(QueuedRun(run.id, state, run, run.request_id))
+            return claimed
 
 
 async def dispatch_run(
@@ -135,22 +139,30 @@ async def dispatch_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     mcp_worker_id: str | None = None,
+    worker_shutdown: asyncio.Event | None = None,
+    claimed_run: AgentRun | None = None,
+    request_id: str | None = None,
+    settings: RunExecutionSettings | None = None,
 ) -> AgentRun | None:
     """原子领取或恢复指定运行，由数据库租约解决跨进程竞争。"""
     try:
-        return await execute_text_run(
-            sessions,
-            run_id,
-            None,
-            checkpoint_path,
-            resolve_model=resolve_model,
-            resolve_tools=resolve_tools,
-            resume=state == RunState.WAITING_FOR_APPROVAL,
-            timeout_seconds=timeout_seconds,
-            lease_seconds=lease_seconds,
-            poll_seconds=poll_seconds,
-            mcp_worker_id=mcp_worker_id,
-        )
+        with logger.contextualize(run_id=run_id, request_id=request_id):
+            return await execute_text_run(
+                sessions,
+                run_id,
+                None,
+                checkpoint_path,
+                resolve_model=resolve_model,
+                resolve_tools=resolve_tools,
+                resume=state == RunState.WAITING_FOR_APPROVAL,
+                timeout_seconds=timeout_seconds,
+                lease_seconds=lease_seconds,
+                poll_seconds=poll_seconds,
+                mcp_worker_id=mcp_worker_id,
+                worker_shutdown=worker_shutdown,
+                claimed_run=claimed_run,
+                settings=settings,
+            )
     except RunConflictError:
         return None
 
@@ -165,19 +177,25 @@ async def dispatch_next_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     mcp_worker_id: str | None = None,
+    settings: RunExecutionSettings | None = None,
 ) -> AgentRun | None:
     """扫描并执行一个待处理运行。"""
-    candidate = await find_next_run(sessions, include_approved=resolve_tools is not None, mcp_worker_id=mcp_worker_id)
-    if candidate is None:
+    candidates = await RunQueue(sessions).claim_batch(1, include_approved=resolve_tools is not None, mcp_worker_id=mcp_worker_id, lease_seconds=lease_seconds)
+    if not candidates:
         return None
+    candidate = candidates[0]
     return await dispatch_run(
         sessions,
         checkpoint_path,
-        *candidate,
+        candidate.id,
+        candidate.previous_state,
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
         timeout_seconds=timeout_seconds,
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
         mcp_worker_id=mcp_worker_id,
+        claimed_run=candidate.claimed,
+        request_id=candidate.request_id,
+        settings=settings,
     )

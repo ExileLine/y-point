@@ -126,7 +126,7 @@ result = {
 print(json.dumps(result))
 ```
 
-只读脚本可通过“标准输出为空、标准错误为一行最多 512 字的可打印 UTF-8 校验提示、退出码为 1”主动拒绝输入。该提示会作为 `status=error`、`error=script_input_rejected`、`retryable=true` 的 ToolMessage 交给模型，供其依据 Skill 规则修正后用新的调用 ID 再调用；提示属于工具公开反馈，不应包含凭据或内部日志。脚本已经执行，调用审计保留 `failed/execution_error`，仍消耗工具预算。写工具不自动修正重试；多行日志、堆栈、超长或非文本错误、非空标准输出、其他退出码及依赖/容器/超时故障继续走原失败处理。
+只读脚本可通过“标准输出为空、标准错误为一行最多 512 字的可打印 UTF-8 校验提示、退出码为 1”主动拒绝输入。该提示会作为 `status=error`、`error=script_input_rejected`、`retryable=true` 的 ToolMessage 交给模型，供其依据 Skill 规则修正后用新的调用 ID 再调用；提示属于工具公开反馈，不应包含凭据或内部日志。脚本已经执行，调用审计保留 `failed/script_input_rejected`，仍消耗工具预算。写工具不自动修正重试；多行日志、堆栈、超长或非文本错误、非空标准输出、其他退出码及依赖/容器/超时故障使用公开错误码及固定说明交回模型。
 
 试运行检查退出码为 0、输出可解析为 JSON，并通过统一响应返回；`data.result` 是 JSON 字符串，例如 `{"code":200,"message":"操作成功","data":{"result":"{\"ok\": true}"}}`。这验证了受限环境中的执行和输出协议，业务结果是否符合预期仍由 Tool 创建者确认。常驻 Web 服务不适用于该任务模式：脚本需在时限内完成并输出 JSON。
 
@@ -206,9 +206,9 @@ docker load -i y-point-script-sandbox.tar
 在目标机的项目根目录运行以下命令。Docker 引擎需要能挂载本次创建的临时目录，并已有配置指定的脚本镜像。压测沿用应用配置中的 CPU、内存和并发上限。
 
 ```bash
-mkdir -p .run-private/it13
-uv run python -m scripts.benchmark_script_sandbox --concurrency 20 --waves 3 --users 4 --hold-ms 1000 > .run-private/it13/capacity-baseline.json
-uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --users 4 --hold-ms 0 > .run-private/it13/capacity-startup.json
+mkdir -p .run-private/benchmarks
+uv run python -m scripts.benchmark_script_sandbox --concurrency 20 --waves 3 --users 4 --hold-ms 1000 > .run-private/benchmarks/capacity-baseline.json
+uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --users 4 --hold-ms 0 > .run-private/benchmarks/capacity-startup.json
 ```
 
 每次比较串行和指定并发的固定 Python 负载。脚本固定实际镜像 ID，使用临时 SQLite 和独立资源标签，每批检查容器与租约是否释放。JSON 包含请求数、准入拒绝率、成功吞吐、各计时样本数、中位数和最大值，以及脚本进程的 CPU 时间和峰值 RSS。吞吐按各批请求完成的时间计算。容器启动样本从 Docker 的 `create` 事件起算，容器运行样本从 `start` 到 `die`，包含 `--hold-ms`。Docker 事件窗口缺少样本或脚本失败时，命令返回非零。对比时保留相同的镜像 ID、参数和资源配置。
@@ -254,12 +254,6 @@ uv run python -m scripts.report_tool_reuse --ttl-seconds 300 .logs/worker.log
 
 Worker 事件 `script_result_cache` 的 `outcome` 记录命中、未命中、读取后失效和缓存不可用。对成功取得结果的试点调用，以 `hit / (hit + miss + invalidated + unavailable)` 计算实际命中率。`elapsed_ms` 计算缓存查找、命中后的复核或沙箱执行及填充耗时。整轮耗时读取 Run 诊断。命中仍记一条正常工具调用并计入工具调用预算，模型费用继续按实际模型调用的用量计量。模型响应缓存应单独评估。
 
-本地复现需要 `redis-server` 和已构建的沙箱镜像。测试启动临时 Redis，以受控模型在真实 Run 中重复查询固定快照，输出执行次数、整轮耗时中位数和命中阶段 P95。
-
-```bash
-uv run pytest -q -s tests/test_user_tools.py::test_private_script_result_cache
-```
-
 ### 调用审批设置
 
 脚本 Tool 继续使用 `requires_approval` 开关：创建默认 `false`，更新省略保留。MCP 使用下述分层审批；旧客户端仍可提交该布尔值，`true` 转为工具 `always`，`false` 转为工具 `writes`，因此旧布尔开关不能表达 `never`；需免审批时显式设置 `approval_mode=never`，仍受部署、Run 与共享使用约束。一次请求不能同时提交 `requires_approval` 与 `approval_mode`。
@@ -276,14 +270,14 @@ Agent 固定执行版本，下一轮采用当前发布的审批覆盖，无需�
 
 #### MCP 审批、声明与可调用状态
 
-连接 `approval_mode` 默认 `writes`，也支持 `always`、`never`；工具默认 `inherit`，可覆盖为上述三种方式。先解析所有者的工具覆盖或连接默认，再应用实际使用者和部署的收紧约束。`never` 表示所有者使用时无需审批，包括没有幂等键的普通写操作；幂等契约只决定恢复语义。部署、Run 和共享使用的强制约束仍然优先。
+连接 `approval_mode` 默认 `writes`，也支持 `always`、`never`；工具默认 `inherit`，可覆盖为上述三种方式。先解析所有者的工具覆盖或连接默认，再应用实际使用者和部署的收紧约束。`never` 允许所有者直接使用只读工具和已验收幂等契约的写工具。普通写入和未知操作需要审批，可按现有会话放行规则授权。部署、Run 和共享使用的强制约束仍然优先。
 
 | 情况 | 有效结果 |
 | --- | --- |
 | `writes` + 远端只读提示 | 不额外审批，仍受使用者及部署约束 |
 | `writes` + 写操作或未知声明 | 审批后可调用 |
 | `always` + 任意 MCP 工具 | 默认每次审批；所有者可明确授予本会话固定版本例外 |
-| `never` + 所有者使用普通非幂等写 | 可直接调用，结果未知仍不得自动重放 |
+| `never` + 所有者使用普通非幂等写 | 需要审批。结果未知时先核对远端业务状态 |
 | `never` + 已验收幂等写 | 可直接调用，仍受使用者及部署约束 |
 | 他人使用写工具，或使用未获部署信任的只读工具 | 使用者逐次审批。固定执行版本的 HTTPS 端点经管理员登记，且远端明确声明只读时，按基础设置处理。 |
 | 本轮 `require_mcp_approval=true` 或部署 `MCP_FORCE_APPROVAL=true` | 全部 MCP 调用均需审批 |
@@ -301,7 +295,7 @@ Agent 固定执行版本，下一轮采用当前发布的审批覆盖，无需�
 Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策略来源和判断时间。编辑器可单独“刷新发布状态”，刷新保留未保存的输入及原 `expected_version`；远端已发布新版本时提示冲突，避免将旧草稿自动提交到新版。新建尚未保存时显示待发布预检说明。Agent 的直接工具和连接目录提供刷新、加载、失败重试，查询失败保留上次成功目录和已有选择，且标明结果可能过期；初次加载/失败不冒充授权撤销。已选工具状态可展开阅读，旧版绑定明确区分“当前发布版本预检”与“旧版提交时复核”，刷新不会升级关联。
 
 
-只读 MCP 返回 `isError=true` 时，该次调用仍记为失败，原因码为 `remote_error`；平台将有界的远端错误作为不可信工具结果反馈给模型，允许它修正参数后使用新的调用 ID 再调用，或说明当前无法完成。平台不会自动重发相同请求，也不保证模型一定修正成功。反馈中的远端结果最多 8 KiB，超过时省略；成功大结果改用下文的预览与私有结果引用，错误反馈仍有独立上限。远端正文不写入公开调用事件与审计摘要，按正常工具结果进入私有检查点。外部写工具的执行异常仍中止运行；有平台证据证明业务调用尚未发送时记为失败，发送后无法确认结果时记为未知。工具执行异常导致整轮结束时使用 `tool_error`，页面提示检查失败的工具调用；真正的模型供应商异常仍使用 `model_error`。
+只读 MCP 返回协议错误、HTTP 错误或单次超时时，调用记为失败，同一轮模型收到 `status=error`、公开错误码和固定说明。模型可以使用其他已授权的查询能力，或向用户说明缺失资料。外部写请求若有平台证据证明尚未发送，模型也可继续。已发送且结果无法确认的写入记为 `external_result_unknown`，Run 以 `tool_result_unknown` 结束。用户须先核对外部记录再决定是否重试。
 
 #### 对话内放行与撤销
 
@@ -325,7 +319,7 @@ Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策
 
 连接使用 SDK 的 `streamable_http_client` 和显式管理的 `httpx.AsyncClient`。支持 HTTP 和 HTTPS，默认端口分别为 80 和 443，也可显式指定端口。地址禁止内嵌用户名、密码或 fragment。Bearer、API Key 与敏感 Headers 通过独立字段填写。
 
-默认允许公网地址。内网和回环需在 API 与 Worker 的 `MCP_PRIVATE_ENDPOINTS` 中同时登记完整端点 URL 及允许的 IP。发现、执行和回收共用地址复核，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
+默认允许公网地址。内网和回环需在 API 与 Worker 的 `MCP_PRIVATE_ENDPOINTS` 中同时登记完整端点 URL 及允许的 IP。创建或更新连接时，服务端在线程中完成一次 DNS 解析，更新连接会在解析完成后锁定记录并重新核对版本。发现、执行和回收建立新 HTTP 连接时重新解析并复核地址，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
 
 同时支持以下受控 stdio 传输；两种传输共用 SDK `ClientSession` 的初始化协商、工具发现、Schema 复核、审批、读写治理和结果处理。协议版本由所安装 SDK 与服务端协商，不以传输名称推断协议版本。每次连接在 SDK 解析前累计限制接收 1 MiB，拒绝压缩响应及超预算的声明长度；结果解析后仍保留 64 KiB 上限。发现支持有界分页，默认最多 128 个工具、总量 256 KiB，单个名称/描述/Schema 分别限制为 128 B/4 KiB/16 KiB，并拒绝重复工具名和循环游标。
 
@@ -346,9 +340,11 @@ Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策
 
 普通连接配置更新不会改写旧 Tool 快照。需要采用新配置时，通过工具编辑或同步确认发布新版，再在 Agent 详情确认固定 Tool 版本升级。停用或删除连接、轮换/清除凭据、改变鉴权或租户 Headers、撤销凭据共享会立即限制旧快照，并取消受影响的活动运行；无法撤回已经执行的外部操作。`clear_credentials=true` 与提供新凭据互斥；HTTP 空 token、stdio 空环境变量对象表示保留原凭据。stdio 提供非空环境变量对象时，整体替换该连接的环境变量凭据。
 
-#### 旧版 HTTP Tool 兼容边界
+#### 历史直接地址绑定
 
-已有直接保存 URL 的 HTTP Tool 及对应 API 请求继续可用；`POST /api/v1/tools/mcp/discover` 仍注册，但已在 OpenAPI 标记为弃用，仅用于旧 HTTP 配置发现，不支持连接管理与 stdio 发现流程。新接入通过 `POST /api/v1/mcp-connections` 创建连接，再使用 `POST /api/v1/mcp-connections/{id}/discover` 发现工具，或使用 `sync-preview` / `sync` 确认发布；已有 Tool 可选择连接并发布新版。共享连接 Tool 不接受同时填写 `mcp_url` 或直接替换凭据，需在连接管理中操作。
+早期直接保存 URL 的 Tool 已转为独立连接。每个历史 Tool 版本继续使用原 URL、加密凭据、权限判定和执行摘要，Agent 和 Run 继续使用原固定版本。旧 `POST /api/v1/tools/mcp/discover` 已移除。调用方先通过 `POST /api/v1/mcp-connections` 保存连接，再经 `POST /api/v1/mcp-connections/{id}/discover` 发现远端工具，或通过 `sync-preview` 和 `sync` 确认发布。
+
+工作台统一在连接页面编辑 URL、鉴权和共享范围。工具创建提交 `mcp_connection_id` 和 `mcp_tool_name`。工具更新可用 `mcp_connection_id` 更换连接，省略时沿用已有连接。两种操作都固定所选连接的当前版本。提交早期直连字段会收到请求校验错误。
 
 #### HTTP 鉴权与 Headers
 
@@ -451,7 +447,7 @@ stdio 在 SDK 解析前限制每行及累计 stdout 字节，stderr 也有累计
 
 Tool 治理覆盖凭据撤销、执行许可、外部写恢复契约和数据库并发租约。普通外部写按有效审批策略执行一次，声明幂等恢复的版本另需契约验收；部署与结构检查见[数据库与测试](testing.md)，治理约定见 [Tool 治理契约](m5-governance-contract.md)。
 
-- 凭据更新省略 `mcp_bearer_token` 或提交空字符串时保留；非空值替换。`clear_mcp_credentials=true` 清除新版本凭据，与替换互斥。轮换/清除会撤销此前带凭据版本并取消相关 Run。`POST /api/v1/tools/{id}/credentials/revoke` 接收 `expected_version`，无需远端在线即可撤销历史凭据并禁用 Tool；恢复须显式替换或清除后重新发布。撤销共享会阻止旧 Run 继续借用凭据；已发往远端的操作无法撤回。
+- 通过连接 API 轮换、清除凭据或撤销共享。轮换或清除会撤销历史凭据快照并取消相关 Run。单独撤销工具凭据时，使用 `POST /api/v1/tools/{id}/credentials/revoke` 提交 `expected_version`，远端离线时也可禁用该工具。恢复前先替换或清除连接凭据，再发布并启用工具。
 - 普通 MCP 写工具可选 `recovery_policy=manual`，无需伪造幂等字段，按有效审批策略调用一次。声明 `idempotent` 时需有效的顶层字符串 `idempotency_key_field`，并由管理员通过 `POST /api/v1/tools/{id}/write-contract/verify` 提交固定版本及证据引用；新发布版本仍需重新验收，旧版本证据不自动继承。模型 Schema 隐藏幂等键，由正式执行上下文注入。发送前的参数、握手、发现或定义复核失败与发送后结果未知分别记录；未知结果不能自动重试，同一调用 ID 禁止重放，同一 Run 中同一 Tool 与相同参数的未知写记录也不能通过换调用 ID 补做。平台防重不保证远端恰好执行一次。
 - 工具调用（含发现与试运行）共用数据库名额：默认全局/用户/Run 为 16/4/2；准备任务另按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，准备满额保留排队；审批等待不占名额。正常退出、取消和异常会释放，强杀后按有限租约到期回收。
 - 构建在共享文件锁下先预留 512 MiB；默认环境目录预算 8 GiB，磁盘保留 1 GiB，80% 时告警。该机制是应用预算和准入控制，运行中检查也不能代替文件系统硬配额；需要硬磁盘隔离的目标部署须配置专用卷/文件系统配额并验收。缓存必须保留全部历史版本引用。
@@ -460,7 +456,7 @@ Tool 治理覆盖凭据撤销、执行许可、外部写恢复契约和数据库
 
 | 入口 | 权限与行为 |
 | --- | --- |
-| `PUT /api/v1/tools/{tool_id}` | Tool 所有者使用 `expected_version` 发布新版本；支持替换或清除凭据，历史 Agent 仍固定版本，但不能绕过当前撤销及共享规则。 |
+| `PUT /api/v1/tools/{tool_id}` | Tool 所有者使用 `expected_version` 发布新版本。MCP 工具固定当前连接快照，历史 Agent 关联保留旧版且受当前撤销及共享规则约束。 |
 | `POST /api/v1/tools/{tool_id}/credentials/revoke` | 仅 Tool 所有者；提交 `expected_version`，无需连接远端即可撤销历史凭据、禁用 Tool 并取消受影响 Run。 |
 | `POST /api/v1/tools/{tool_id}/write-contract/verify` | 仅管理员；提交 `expected_version` 与 `evidence_reference`，按固定版本验收写恢复契约，仅保存证据引用的 SHA256。 |
 | `uv run python -m app.cli.reconcile_tool_resources` | 服务端运维命令，按部署作用域核对过期容器、代理、网络、目录及终态 Run 的遗留调用，输出清理统计与存储状态。 |
@@ -476,6 +472,9 @@ Tool 治理覆盖凭据撤销、执行许可、外部写恢复契约和数据库
 | `TOOL_PREPARATION_GLOBAL_LIMIT` / `TOOL_PREPARATION_USER_LIMIT` | `2` / `1`，依赖准备并发名额。 |
 | `TOOL_STORAGE_MAX_BYTES` / `TOOL_STORAGE_MIN_FREE_BYTES` | `8589934592` / `1073741824`，应用存储预算及文件系统最低余量。 |
 | `TOOL_RESOURCE_RECONCILE_SECONDS` / `TOOL_RESOURCE_GRACE_SECONDS` | `60` / `300`，周期核对间隔与资源过期宽限。 |
+| `TOOL_ENVIRONMENT_RETENTION_SECONDS` | `604800`，无活动引用的依赖环境默认保留七天。 |
+
+每个临时目录独立核对到期时间和占用锁。依赖缓存保留当前工具版本、未删除 Agent 绑定的版本和在途 Run 固定的版本。其余缓存按最近使用时间和版本更新时间保留。触发存储告警后，符合清理条件的历史缓存按最久未使用顺序提前回收。
 
 API 和全部 worker 必须使用一致的并发配置、时钟、业务数据库及共享环境目录。工具调用满额在 API 返回 HTTP 429，Run 记录 `tool_capacity_exceeded`；依赖准备满额保留 `pending`。远端连接、鉴权、发现及限流失败统一返回脱敏业务错误，不能将远端 429 与本地容量 429 混为同一语义。
 
@@ -559,11 +558,13 @@ AG-UI `resume.payload` 的项目扩展：
 
 常驻 Worker 为每个 Run 持有独立协议会话，隔离键包含实际用户、Run、连接、固定连接版本，以及配置/凭据的 HMAC 指纹。相同连接的不同远端函数可以复用一份状态；不同 Run 或用户不能继承。若同一 Run 的同一连接出现不一致的固定连接版本或凭据，不跨版本继承状态，须统一版本并重新发起任务。页面发现和发布预检仍使用短连接，不进入业务 Run 池。
 
-资源生命周期由 `RunMcpSessions` 统一持有。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行，仍逐次核对远端 Schema/注解、当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
+资源生命周期由 `RunMcpSessions` 统一持有。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行。远端声明支持 `notifications/tools/list_changed` 时，会话内缓存工具目录，收到变更通知后重新拉取并核对 Schema/注解；服务端不支持该通知或通知流离线时，每次调用前重新拉取目录。每次调用仍核对当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
 
-审批释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。人工审批不设截止时间，`GET /api/v1/runs/{run_id}/approval` 的 `expires_at=null` 表示持续等待用户决定。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的审批尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨审批保活的部署应使用常驻模式。
+审批释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。审批默认 24 小时后到期（`AGENT_APPROVAL_TTL_SECONDS`），`GET /api/v1/runs/{run_id}/approval` 的 `expires_at` 给出截止时间，到期后 Run 结束为 `timed_out/approval_expired`；未设截止时间的历史审批返回 `null`。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的审批尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨审批保活的部署应使用常驻模式。
 
-成功、失败、取消、用户/Agent/Tool/连接/凭据撤权、有效资源预算到期和正常进程退出都会触发回收。人工审批等待不会因平台倒计时结束，仍占用协议会话资源配额；通用资源回收保留有健康拥有者的 MCP 容器、临时凭据目录和 HTTP 会话，取消或失主后继续回收。拥有者每 2 秒巡检并续约至 30 秒；Worker 崩溃后，其他健康 Worker 将失主 Run 标为 `failed/mcp_session_lost`，不把它重新排队。HTTP 404、传输断开、会话失效或配置改变也不能悄悄新建状态继续原任务。浏览器页签和登录状态不可由数据库检查点还原；核实此前操作后再发起新 Run。
+成功、失败、取消、用户/Agent/Tool/连接/凭据撤权、有效资源预算到期和正常进程退出都会触发回收。人工审批等待不计入 Run 累计执行时限，仍占用协议会话资源配额；通用资源回收保留有健康拥有者的 MCP 容器、临时凭据目录和 HTTP 会话，取消或失主后继续回收。拥有者每 2 秒巡检并续约至 30 秒；Worker 崩溃后，其他健康 Worker 将失主 Run 标为 `failed/mcp_session_lost`，不把它重新排队。有状态连接遇到 HTTP 404、传输断开、会话失效或配置改变时，不会悄悄新建状态继续原任务。浏览器页签和登录状态不可由数据库检查点还原；核实此前操作后再发起新 Run。
+
+HTTP 连接默认按有状态处理。远端服务不依赖会话状态时，所有者可在连接配置中设置 `stateful=false`（stdio 连接不支持）。无状态连接空闲超时或远端对会话 ID 返回 HTTP 404 后，平台重新握手：只读调用在新会话中重发；已发送且结果未知的写调用不重发，仍按 `external_result_unknown` 处理。单次调用超时只取消这一次请求并把错误交回模型，下次调用沿用原会话。从无状态改回有状态时，旧版本固定的策略随之撤销。
 
 HTTP 会话初始化后、首次业务调用前，将地址、认证、远端会话 ID 和协商协议版本写入加密回收凭单 `yp_run_mcp_resource`。正常退出发送限时 DELETE；确认成功、不存在或服务端不支持 DELETE 后丢弃凭单，其他失败保留给独立回收循环。其他 Worker 使用凭单只发送 DELETE，不初始化、不执行工具；每次最多 8 项，每项最多 3 秒，失败 60 秒后再试，截止后最多再保留 24 小时。初始化返回与凭单落库之间的崩溃窗口、服务端不支持 DELETE、不可达或拒绝旧凭据时，无法保证远端资源立即释放，仍需服务端自己的会话过期策略。平台不把清理请求成功解释为回滚业务。
 
@@ -571,7 +572,7 @@ stdio 正常退出会关闭 stdin、回收管道任务、删除容器和凭据�
 
 针对锁定 SDK 1.30.0，平台在超时/取消时按原请求 ID 直接发送 `notifications/cancelled`：HTTP 限时 POST，stdio 持写锁写入并 `drain`，避免只入本地 SDK 队列就退出。初始化请求不发送取消通知。取消和关闭都是尽力控制动作，不撤回远端已发生的副作用；已发送的外部写仍保留结果未知审计，不因会话关闭而自动重放。
 
-旧 `reject` 保留停止整轮的语义；历史未记录的逐项决定不补造。存在新版审批决定、Run 资源归属或待清理凭单时，迁移会阻止有损回退；须先按迁移要求停止任务、完成资源清理并备份或迁出相关记录。业务库升级与所有 API/Worker 的版本切换须安排在同一发布流程。
+旧 `reject` 保留停止整轮的语义；历史未记录的逐项决定不补造。
 
 <a id="静态工具上下文预算"></a>
 
@@ -623,7 +624,7 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些 MCP 参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。脚本 Tool、Skill 受管脚本、知识库和内置文件工具仍按原方式绑定。
 
-动态模式在有已授权 MCP 工具时提供普通平台工具 `tool_search`。它不是远端 MCP 方法，也不依赖模型厂商的原生工具搜索功能。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
+动态模式在有已授权 MCP 工具时提供平台工具 `tool_search`。模型调用 `tool_search(query, limit=5, offset=0)`，在运行准备阶段生成的固定目录中匹配工具，再按匹配项 ID 复核当前权限。本轮实际调用也会按固定工具 ID 复核，Worker 心跳检查在途调用的撤权状态。
 
 - `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，不提供语义检索承诺。空白查询返回无匹配。
 - `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000。此限制仅控制一次加载组大小，不限制 Agent 可关联的工具总数。返回 `results`、`total_matches`、`next_offset` 和 `loaded_names`。

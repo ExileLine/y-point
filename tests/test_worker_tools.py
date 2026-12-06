@@ -13,8 +13,11 @@ from pathlib import Path
 
 import pytest
 from fastapi import UploadFile
+from langchain_core.tools import tool
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.enums import RecoveryPolicy, RunCallKind, ToolEffect
+from app.models.agent_run import AgentRun
 from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
@@ -24,7 +27,7 @@ from app.services import worker_tools as worker_tools_module
 from app.services.artifact_store import save_upload
 from app.services.run_manager import claim_run, create_run, request_cancel
 from app.services.worker_tools import make_worker_tool_resolver
-from app.services.tool_registry import ToolRegistry, ToolSpec
+from app.services.tool_registry import ToolContext, ToolRegistry, ToolSourceContext, ToolSpec
 
 
 def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,6 +78,43 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 enabled = await create_run(db, 1, model_id=1, enable_text_artifact_tool=True)
                 await claim_run(db, plain.id)
                 await claim_run(db, enabled.id)
+
+            def source_tool(context: ToolContext):
+                """把扩展工具绑定到正式运行上下文。"""
+                @tool
+                async def run_identity() -> str:
+                    """读取当前运行标识。"""
+                    async with context.sessions() as db:
+                        return (await context.require_active(db, enabled=lambda run: run.enable_text_artifact_tool)).id
+
+                return run_identity
+
+            async def source(db, run: AgentRun, context: ToolSourceContext) -> list[ToolSpec]:
+                """扩展工具来源使用同一规格提供提示、执行及审批声明。"""
+                assert context.model_has_tools
+                return [
+                    ToolSpec(
+                        name="run_identity",
+                        factory=source_tool,
+                        enabled=lambda current: current.enable_text_artifact_tool,
+                        requires_approval=True,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                        trace_kind=RunCallKind.TOOL,
+                        prompt="需要时读取本轮标识。",
+                    ),
+                ]
+
+            extension_resolver = make_worker_tool_resolver(sessions, sources=(source,))
+            async with sessions() as db:
+                extension_tools, extension_approvals = await extension_resolver(db, enabled)
+            assert extension_approvals == {
+                "run_identity": True,
+            }
+            assert len(extension_tools) == 1
+            assert extension_tools[0].metadata["prompt"] == "需要时读取本轮标识。"
+            assert await extension_tools[0].ainvoke({}) == enabled.id
+
             resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
                 assert await resolver(db, plain) == ([], {})

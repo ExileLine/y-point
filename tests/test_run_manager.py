@@ -15,6 +15,9 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_config
+from app.core.enums import RunEventType
+
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.run_approval import RunApproval
@@ -24,6 +27,7 @@ from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
     acknowledge_cancel,
+    append_model_deltas,
     append_text_delta,
     append_tool_event,
     claim_run,
@@ -40,6 +44,88 @@ from app.services.run_manager import (
     request_cancel,
     resume_approved_run,
 )
+
+
+def test_stream_cursor_is_transactional_and_uses_current_lease(tmp_path: Path) -> None:
+    """增量提交独立游标，回滚复用序号，取消后旧租约不能追加。"""
+
+    async def exercise() -> None:
+        """从排队推进到取消，核对主行版本及重新连接的事件序号。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stream-cursor.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                run = await create_run(db, 1)
+                run = await claim_run(db, run.id)
+            run_id, token, version = run.id, run.lease_token, run.version
+            batch = [(RunEventType.TEXT_DELTA, "正文"), (RunEventType.REASONING_DELTA, "思考")]
+            async with sessions() as db:
+                await append_model_deltas(db, run_id, token, batch)
+                await db.rollback()
+            async with sessions.begin() as db:
+                await append_model_deltas(db, run_id, token, batch)
+            async with sessions.begin() as db:
+                current = await get_owned_run(db, run_id, 1)
+                assert (current.version, current.event_seq) == (version, 4)
+                events = await replay_events(db, run_id, 1, after=2)
+                assert [(event.sequence, event.content) for event in events] == [(3, "正文"), (4, "思考")]
+                cancelled = await request_cancel(db, run_id, 1)
+                assert cancelled.event_seq == 5
+            async with sessions.begin() as db:
+                with pytest.raises(RunConflictError, match="租约已失效"):
+                    await append_model_deltas(db, run_id, token, batch)
+                assert (await acknowledge_cancel(db, run_id, token)).event_seq == 6
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_default_runtime_limits_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定新运行的预算，并在部署默认值变化后按原始参数核对幂等提交。"""
+
+    async def exercise() -> None:
+        """对照省略值、显式值和旧版本持久化记录。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'runtime-limits.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        config = get_config()
+        monkeypatch.setattr(config, "AGENT_DEFAULT_MAX_MODEL_CALLS", 30)
+        monkeypatch.setattr(config, "AGENT_DEFAULT_MAX_TOOL_CALLS", 50)
+        monkeypatch.setattr(config, "AGENT_DEFAULT_RUN_TIMEOUT_SECONDS", 1800)
+        monkeypatch.setattr(config, "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", 300)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, request_key="defaults")
+                assert (run.max_model_calls, run.max_tool_calls, run.execution_timeout_seconds, run.model_timeout_seconds) == (30, 50, 1800, 300)
+                assert run.max_total_tokens is None and run.max_estimated_cost is None
+                explicit = await create_run(db, 1, request_key="explicit", max_model_calls=2, max_tool_calls=1)
+                assert (explicit.max_model_calls, explicit.max_tool_calls) == (2, 1)
+                old = await create_run(db, 1, request_key="old", model_timeout_seconds=None)
+                old.requested_runtime_limits = None
+                old.max_model_calls = old.max_tool_calls = old.execution_timeout_seconds = None
+
+            monkeypatch.setattr(config, "AGENT_DEFAULT_MAX_MODEL_CALLS", None)
+            monkeypatch.setattr(config, "AGENT_DEFAULT_MAX_TOOL_CALLS", None)
+            monkeypatch.setattr(config, "AGENT_DEFAULT_RUN_TIMEOUT_SECONDS", None)
+            monkeypatch.setattr(config, "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", 60)
+            async with sessions.begin() as db:
+                replay = await create_run(db, 1, request_key="defaults")
+                assert replay.id == run.id and replay.model_timeout_seconds == 300 and replay.execution_timeout_seconds == 1800
+                with pytest.raises(RunConflictError):
+                    await create_run(db, 1, request_key="defaults", max_model_calls=30)
+                with pytest.raises(RunConflictError):
+                    await create_run(db, 1, request_key="explicit")
+                assert (await create_run(db, 1, request_key="old")).id == old.id
+                uncapped = await create_run(db, 1)
+                assert uncapped.max_model_calls is uncapped.max_tool_calls is uncapped.execution_timeout_seconds is None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 async def exercise_run_manager(database_path: Path) -> None:
@@ -68,6 +154,7 @@ async def exercise_run_manager(database_path: Path) -> None:
             claimed = await claim_run(db, run_id)
             token = claimed.lease_token
             assert token and claimed.state == "running"
+            assert claimed.execution_deadline_at is not None
             with pytest.raises(RunConflictError):
                 await claim_run(db, run_id)
             with pytest.raises(RunConflictError):
@@ -90,6 +177,9 @@ async def exercise_run_manager(database_path: Path) -> None:
             )
             paused = await get_owned_run(db, run_id, 1)
             assert paused.state == "waiting_for_approval" and paused.lease_token is None
+            assert paused.execution_deadline_at is None
+            remaining_ms = paused.execution_remaining_ms
+            assert 0 < remaining_ms <= first.execution_timeout_seconds * 1000
             with pytest.raises(RunConflictError):
                 await complete_run(db, run_id, token)
         async with sessions.begin() as db:
@@ -98,6 +188,8 @@ async def exercise_run_manager(database_path: Path) -> None:
             assert (await decide_approval(db, run_id, 1, "approve")).state == "approved"
             resumed = await resume_approved_run(db, run_id)
             assert resumed.thread_id == first.thread_id and resumed.lease_token != token
+            assert resumed.execution_remaining_ms is None
+            assert resumed.execution_deadline_at == resumed.heartbeat_at + timedelta(milliseconds=remaining_ms)
             completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2")
             assert completed.state == "completed" and completed.checkpoint_id == "checkpoint-2"
             assert completed.active_thread_id is None
@@ -272,7 +364,7 @@ def test_active_thread_unique_constraint(tmp_path: Path) -> None:
                 thread_id = first.thread_id
                 first_id = first.id
             async with sessions() as db:
-                db.add(AgentRun(id=str(uuid4()), owner_id=1, thread_id=thread_id, active_thread_id=thread_id, state="queued", version=0, event_seq=1))
+                db.add(AgentRun(id=str(uuid4()), owner_id=1, thread_id=thread_id, active_thread_id=thread_id, state="queued", version=0))
                 with pytest.raises(IntegrityError):
                     await db.commit()
                 await db.rollback()
@@ -342,7 +434,9 @@ def test_concurrent_tool_events(tmp_path: Path) -> None:
 
 
 async def exercise_approval_expiry(database_path: Path) -> None:
-    """验证显式限期的兼容审批到期与运行终态在同一事务中更新。"""
+    """验证默认限期、到期审计、公开事件及运行线程释放。"""
+    from app.models.audit_event import AuditEvent
+
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -364,16 +458,24 @@ async def exercise_approval_expiry(database_path: Path) -> None:
                 ],
             )
             approval_id = approval.id
+            assert (approval.expires_at - approval.create_time).total_seconds() == pytest.approx(86400, abs=2)
             with pytest.raises(RunConflictError):
                 await resume_approved_run(db, run.id)
         async with sessions.begin() as db:
             await db.execute(update(RunApproval).where(RunApproval.id == approval_id).values(expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
+            with pytest.raises(RunConflictError, match="已过期"):
+                await decide_approval(db, run.id, 1, "approve")
             assert await expire_approvals(db) == 1
         async with sessions.begin() as db:
             assert (await db.get(RunApproval, approval_id)).state == "expired"
             timed_out = await get_owned_run(db, run.id, 1)
             assert timed_out.state == "timed_out" and timed_out.failure_code == "approval_expired"
+            assert timed_out.active_thread_id is None
+            assert (await replay_events(db, run.id, 1))[-1].failure_code == "approval_expired"
+            event = await db.scalar(select(AuditEvent).where(AuditEvent.action == "approval.expired"))
+            assert event.target_id == 1 and event.actor_id is None
             assert await expire_approvals(db) == 0
+            assert (await create_run(db, 1, thread_id=run.thread_id)).active_thread_id == run.thread_id
     finally:
         await engine.dispose()
 
@@ -408,6 +510,7 @@ def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.Monke
                             "arguments_hash": "a" * 64,
                         },
                     ],
+                    ttl_seconds=None,
                 )
                 run_id, approval_id = run.id, approval.id
             future = shanghai_now(naive=True) + timedelta(days=365)

@@ -2,5 +2,6 @@
 server {
     listen 8080;
     server_name _;
+    set $yp_hsts '';
     include /opt/y-point/locations.conf;
 }

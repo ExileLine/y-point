@@ -8,6 +8,7 @@
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.config import get_config
 from app.core.enums import RunEventType, SessionApprovalMode, SessionApprovalScope, ToolCallability, ToolKind
 from app.models.agent_run import AgentRun
@@ -17,6 +18,7 @@ from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.mcp_policy import tool_callability
+from app.services.run_event_cursor import reserve_event_sequences
 from app.services.user_tools import model_tool_name, tool_display_name
 
 
@@ -123,12 +125,13 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     )
     if result.rowcount != 1:
         raise RunConflictError("会话放行策略已变化，请刷新后重试")
-    await db.execute(update(AgentRun).where(AgentRun.id == run.id).values(event_seq=AgentRun.event_seq + 1).execution_options(synchronize_session=False))
+    await db.scalar(select(AgentRun.id).where(AgentRun.id == run.id).with_for_update())
+    sequence = await reserve_event_sequences(db, run.id)
     await db.refresh(run)
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq,
+            sequence=sequence,
             protocol_version=1,
             event_type=RunEventType.APPROVAL_POLICY_CHANGED,
             state=run.state,
@@ -163,7 +166,6 @@ def session_policy_output(session: AgentSession) -> dict:
 
 async def revoke_session_grants(db: AsyncSession, session: AgentSession, expected_version: int, tool_id: int | None = None) -> None:
     """按策略版本撤销全部或一个工具，撤销不修改已记录的单次审批结论。"""
-    from app.core.custom_exception import CustomException
 
     remaining = [item for item in (session.approval_policy or {}).get("tools", []) if item["tool_id"] != tool_id] if tool_id else []
     policy = {

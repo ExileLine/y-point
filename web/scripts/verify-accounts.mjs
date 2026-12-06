@@ -39,7 +39,18 @@ try {
         changed = true;
         return send(null);
       }
-      if (path === "/users/audit/events") return send([{ id: 1, action: "user.status_change", actor_id: 1, target_id: 2, create_time: "2026-12-01T09:30:00+08:00" }]);
+      if (path === "/users/audit/events") {
+        assert.equal(searchParams.get("paginated"), "true");
+        const entry = { actor_id: 1, target_id: 2, ip: "127.0.0.1", create_time: "2026-12-01T09:30:00+08:00" };
+        const page = searchParams.get("before_id");
+        const filtered = searchParams.get("request_id");
+        return send({
+          items: page || filtered
+            ? [{ ...entry, id: 1, action: "workflow.publish", resource_type: "workflow", resource_id: "42", request_id: "audit-fixture" }]
+            : [{ ...entry, id: 2, action: "user.status_change" }],
+          next_before_id: page || filtered ? null : 2,
+        });
+      }
       if (path === "/users" && method === "GET") {
         reads++;
         assert.equal(searchParams.get("page_size"), "20");
@@ -73,8 +84,18 @@ try {
     const audit = page.getByRole("tab", { name: "操作审计" });
     await audit.click();
     await page.getByText("user.status_change", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "查看更早记录" }).click();
+    await page.getByText("workflow.publish", { exact: true }).waitFor();
+    await page.getByText("Workflow · 42", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "返回最新" }).click();
+    await page.getByText("user.status_change", { exact: true }).waitFor();
+    const requestId = page.getByLabel("请求 ID", { exact: true });
+    await requestId.fill("audit-fixture");
+    await requestId.press("Enter");
+    await page.getByText("workflow.publish", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "查看更早记录" }).count(), 0);
     await page.getByRole("tab", { name: "用户", exact: true }).click();
-    await page.waitForURL("**/users?page=2");
+    await page.waitForURL(url => url.pathname.endsWith("/users") && url.searchParams.get("page") === "2" && !url.searchParams.has("tab"));
     await member.waitFor();
     await page.goto(`${base}/users`);
     await page.getByText("当前账户", { exact: true }).waitFor();

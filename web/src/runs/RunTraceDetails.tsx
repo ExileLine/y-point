@@ -60,6 +60,7 @@ type ModelCall = {
   sequence: number; model_id: number | null; operation: string | null; started_at: string; finished_at: string | null;
   status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
   elapsed_ms: number | null; total_tokens: number | null; input_tokens: number | null; output_tokens: number | null;
+  first_data_ms: number | null;
   upstream_status_code: number | null; failure_code: string | null;
 };
 type ModelCallPage = { items: ModelCall[]; model_call_count: number; next_after: number | null };
@@ -87,6 +88,7 @@ function ModelCalls({ run }: { run: SessionRun }) {
             <dt>开始</dt><dd>{traceTime(row.started_at)}</dd>
             {row.finished_at && <><dt>结束</dt><dd>{traceTime(row.finished_at)}</dd></>}
             <dt>耗时</dt><dd>{row.elapsed_ms == null ? "未记录" : elapsedLabel(row.elapsed_ms)}</dd>
+            <dt>首份数据</dt><dd>{row.first_data_ms == null ? "未记录" : elapsedLabel(row.first_data_ms)}</dd>
             <dt>Token</dt><dd>输入 {row.input_tokens ?? "—"} / 输出 {row.output_tokens ?? "—"} / 总计 {row.total_tokens ?? "—"}</dd>
             {(row.failure_code || row.upstream_status_code) && <><dt>错误</dt><dd>{[row.failure_code, row.upstream_status_code].filter(Boolean).join(" · ")}</dd></>}
           </dl>

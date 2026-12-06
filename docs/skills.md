@@ -43,7 +43,11 @@ my-skill/
 | `POST /api/v1/skills/{id}/draft/scripts/prepare`、`/test` | `expected_revision`、脚本 `path`、JSON 对象 `arguments`；准备依赖或试运行精确包。 |
 | `GET /api/v1/skills/{id}/versions/{version}/export` | 完整版本 ZIP；`GET /skills/{id}/export` 同样支持当前文件包完整导出。 |
 
-旧 `POST /skills`、`POST /skills/import` 和文字更新/独立模板接口继续兼容旧文字包，原有文字 ZIP 的限制保持不变。旧 Skill 打开工作区时只在草稿中转换资源，历史发布版和 Agent 关联不改写。切换为完整文件包后，文字更新和独立模板发布接口返回 409，提示在工作区编辑，避免覆盖丢失二进制资源；新版 ZIP 请使用完整包接口。
+### 接口兼容
+
+Skill 只通过上表的草稿、编辑和发布接口创建与修改。早期的 `POST /skills`、`POST /skills/import`、`PUT /skills/{id}` 和独立模板写接口已移除。
+
+早期文字版 Skill 已转为文件包，Agent 与 Run 继续引用原版本号。历史 DOCX 沿用原文件 ID，按原文件名或包内完整路径均可找到。原 `y-point.yaml` 以 `legacy-y-point-*.yaml` 参考文件保存，其中的工具和脚本声明需要经草稿编辑、试运行和发布后才生效。
 
 ### 使用模式与产物选择
 
@@ -171,12 +175,11 @@ Skill 正文示例（`func1` 应是已关联且可用的业务工具名称；运
 
 模板支持字段替换、条件和单层数组循环，可保留模板原有的正文、表格、页眉页脚和样式。表格行可使用 docxtpl 的 `{%tr for item in findings %}` / `{%tr endfor %}` 控制行，内容行填入 `{{ item.note }}`；控制标记分别放在独立行。模板最多 2 MiB，拒绝宏、活动/嵌入对象和外部资源；正文、页眉、页脚执行表达式白名单、单层循环和 XML 输出预算检查。字段契约不接受远程引用和任意复杂规则；数组最多 100 项、单个字符串最多 8000 字符，结构化报告数据最多 64 KiB。用户须按实际报告设置更小的字段上限；复杂 Word 排版仍需用自己的真实模板验收。
 
-文档属性、脚注、尾注及其他不受上述 AST/预算检查的部件不支持模板语法，静态内容可以保留；发布时拒绝这些位置的动态标记。独立模板接口在 multipart 解析前限制请求总量 21 MiB，完整包接口为 33 MiB；配额不足返回明确业务 400，并回滚资源和版本。
+文档属性、脚注、尾注及其他不受上述 AST/预算检查的部件可以保留静态内容，发布时会拒绝这些位置的动态标记。文件包接口在 multipart 解析前限制请求总量为 33 MiB。配额不足时返回业务 400，并回滚本次资源写入。
 
 | 操作 | 接口与契约 |
 | --- | --- |
-| 批量发布模板 | `POST /api/v1/skills/{skill_id}/templates`，multipart 字段为 `expected_version`、重复的 DOCX `files` 与 JSON 字符串 `fields_schema`。后者以原始文件名为键、独立 JSON Schema 为值，例如 `{"A_template.docx": {...}, "B_template.docx": {...}}`。先校验整批再原子发布；任一文件或字段无效则整批失败。仅所有者可发布，版本冲突 409。 |
-| 兼容单模板接口 | `POST /api/v1/skills/{skill_id}/template` 继续接受 `expected_version`、单个 JSON Schema `fields_schema` 和 DOCX `file`，保留旧替换语义。版本已有多个模板时返回 409，须改用批量接口，避免误删其他模板。 |
+| 发布模板 | 通过 `POST /api/v1/skills/{skill_id}/draft/files` 把一个或多个 DOCX 上传到 `assets/templates/`，将各自的 JSON Schema 保存到 `assets/schemas/`，再在草稿的 `y-point.yaml` 中关联两条路径。发布以草稿修订号校验整个包。模板或字段契约无效时，已发布版本继续使用原资源。 |
 | 获取模板信息 | 所有者读取 `GET /api/v1/skills/{skill_id}` 的 `report_templates` 列表，每项包含 `template_key`、文件 ID、名称、SHA-256 和独立字段契约；仅有一个模板时仍提供兼容字段 `report_template`。原始模板通过现有文件下载接口授权下载。 |
 | 上传与发送前检查 | 先 `POST /api/v1/artifacts/uploads`，再 `POST /api/v1/agents/{agent_id}/sessions/{session_id}/attachments/check`。检查请求仅接受 `artifact_ids` / `context_artifact_ids` 两个列表，上下文 ID 必须属于消息附件且不重复；核对所有权、有效期、当前会话模型能力、完整文本可读性及总字节预算。成功返回 `valid`、`context_bytes`、`max_context_bytes`，不创建 Run 或调用模型。 |
 | 提交任务 | 携带 `forwardedProps.expected_session_version`，仅以本条新用户消息及 `threadId/runId` 向 `POST /api/v1/agents/{agent_id}/ag-ui` 提交；省略版本或传 `null` 时须先同步完整公开历史再追加新消息。预期模型和附件也放入受限 `forwardedProps`。服务端固定 Skill 版本，模型读取 Skill 后登记模板交付要求；重试保持完整输入和协议身份，不将运行中新增的交付要求作为提交参数。 |

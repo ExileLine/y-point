@@ -76,7 +76,7 @@ try {
       const expected = directory ? `${directory}/new.md` : 'new.md';
       const actual = await page.getByRole('textbox', { name: '新文件路径', exact: true }).inputValue();
       if (actual !== expected) pathFailures.push({ directory, expected, actual });
-      await page.getByRole('button', { name: /^(取消|Cancel)$/ }).click(); checks++;
+      await page.getByRole('button', { name: /^(取\s*消|Cancel)$/ }).click(); checks++;
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
     }
     const treeLayout = await page.locator('.skill-file-tree .ant-tree-node-content-wrapper').evaluateAll(nodes => nodes.flatMap(node => {
@@ -98,7 +98,7 @@ try {
     assert.equal(await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).inputValue(), '保留未保存正文'); checks++;
     conflict = false;
     await page.getByRole('button', { name: '保存草稿', exact: true }).click();
-    await page.getByText('草稿已保存', { exact: true }).waitFor();
+    await page.getByText('草稿 r2', { exact: true }).waitFor();
     assert.deepEqual(saves[1].files, { 'SKILL.md': '保留未保存正文' }); checks++;
     await page.getByRole('button', { name: '新建文件', exact: true }).click();
     await page.getByRole('textbox', { name: '新文件路径', exact: true }).fill('references/new.md');
@@ -108,7 +108,7 @@ try {
     await page.locator('.ant-segmented').getByText('预览', { exact: true }).click();
     await page.getByRole('heading', { name: '新参考资料', exact: true }).waitFor(); checks++;
     await page.getByRole('button', { name: '保存草稿', exact: true }).click();
-    await page.getByText('草稿已保存', { exact: true }).waitFor();
+    await page.getByText('草稿 r4', { exact: true }).waitFor();
     const target = page.getByRole('combobox', { name: '上传目标目录', exact: true });
     await page.locator('.ant-select').filter({ has: target }).click();
     await page.locator('.ant-select-dropdown:visible').getByText('assets/templates/', { exact: true }).click();
@@ -140,7 +140,9 @@ try {
     await page.getByText('v2', { exact: true }).waitFor();
     await page.getByRole('button', { name: '比较正文', exact: true }).first().click();
     await page.getByRole('heading', { name: '当前草稿正文', exact: true }).waitFor(); checks++;
-    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    const comparison = page.getByRole('dialog', { name: /正文比较/ });
+    await comparison.getByRole('button', { name: /^(关\s*闭|Close)$/ }).click();
+    await comparison.waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `移动端宽度 ${width} 无页面横向溢出`); checks++;
     assert.deepEqual(errors, []); assert.deepEqual(unexpected, []); checks += 2;
     console.log(`width ${width}: passed`); await context.close();

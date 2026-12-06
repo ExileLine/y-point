@@ -49,6 +49,7 @@ export type WorkspaceRun = { run_id: string; turn: number; name: string; title: 
 export type WorkspaceRunPage = {
   title: string; turns: WorkspaceRun[]; next_before: number | null;
   resumed_from?: Record<number, number>;
+  round_numbers?: Record<number, number>;
   coordination?: Record<string, { summary?: { sources: { run_id: string; turn: number; name: string }[] };
     followup?: { requester_run_id: string; requester_agent_id: number; target_agent_id: number } }>;
 };

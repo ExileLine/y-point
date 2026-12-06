@@ -36,11 +36,13 @@ from app.core.enums import (
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.mcp_connection import McpConnection
+from app.models.model_catalog import ModelCatalog
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import decide_approval
 from app.services.session_approval import allowed_session_tools
 from app.services.worker_tools import make_worker_tool_resolver
+from tests.mcp_helpers import http_snapshot
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -102,7 +104,7 @@ async def add_tools(sessions, mode=ToolApprovalMode.ALWAYS, owner_id=1):
                     verified=True,
                     mcp_connection_id=1,
                     mcp_connection_version=1,
-                    mcp_url="https://mcp.invalid/mcp",
+                    mcp_config=http_snapshot("https://mcp.invalid/mcp"),
                     mcp_tool_name=f"click_{tool_id}",
                 )
             )
@@ -162,14 +164,14 @@ def local_stream(monkeypatch, calls, lost=False):
         return "操作完成"
 
     monkeypatch.setattr(endpoint, "build_run_stream", stream)
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
 
 
 @pytest.mark.parametrize("lost", [False, True])
-def test_never_manual_write_executes_without_approval_and_keeps_unknown(tmp_path, monkeypatch, lost):
-    """继承 never 的普通写直接执行；响应丢失仍记录未知且不会补做。"""
+def test_never_manual_write_requires_approval_and_keeps_unknown(tmp_path, monkeypatch, lost):
+    """无已验收幂等契约的写操作需审批，响应丢失后保持结果未知。"""
     calls = []
     local_stream(monkeypatch, calls, lost)
 
@@ -179,12 +181,26 @@ def test_never_manual_write_executes_without_approval_and_keeps_unknown(tmp_path
             await add_tools(sessions, ToolApprovalMode.NEVER)
             run_id = await submit(client, headers)
             model = ConversationModel(responses=[call(1, "first"), AIMessage(content="操作已处理")])
+            checkpoint = tmp_path / "checkpoints.db"
+            paused = await execute_text_run(
+                sessions,
+                run_id,
+                model,
+                checkpoint,
+                resolve_tools=make_worker_tool_resolver(sessions),
+                lease_seconds=10,
+                poll_seconds=0.05,
+            )
+            assert paused.state == RunState.WAITING_FOR_APPROVAL and not calls
+            async with sessions.begin() as db:
+                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
             result = await execute_text_run(
                 sessions,
                 run_id,
                 model,
-                tmp_path / "checkpoints.db",
+                checkpoint,
                 resolve_tools=make_worker_tool_resolver(sessions),
+                resume=True,
                 lease_seconds=10,
                 poll_seconds=0.05,
             )
@@ -208,6 +224,8 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
     async def exercise():
         """实际恢复原审批，再验证后续调用、幂等、跨用户和撤销版本。"""
         async with environment(tmp_path) as (sessions, client, headers):
+            async with sessions.begin() as db:
+                (await db.get(ModelCatalog, 1)).context_window = 16_384
             await add_tools(sessions)
             run_id = await submit(client, headers)
             model = ConversationModel(responses=[call(1, "first"), call(1, "second"), call(2, "third"), AIMessage(content="操作已完成")])

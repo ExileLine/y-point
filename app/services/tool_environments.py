@@ -10,9 +10,12 @@ import hashlib
 import json
 import os
 import re
+import stat
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -24,13 +27,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, get_config
 from app.core.enums import ToolEnvironmentFailure, ToolEnvironmentState, ToolLeaseKind
+from app.models.tool_execution import ToolExecutionLease
 from app.models.base import shanghai_now
 from app.models.tool import UserTool, UserToolVersion
 from app.services.tool_resources import (
     BUILD_RESERVATION_BYTES,
+    RESOURCE_MARKER,
     ToolStorageCapacityError,
-    managed_workspace,
+    lock_resource_directory,
+    async_managed_workspace,
     mark_resource_directory,
+    resource_io,
     resource_labels,
 )
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, preparation_owner_has_capacity, release_tool_slot
@@ -38,6 +45,8 @@ from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationE
 
 MAX_ENVIRONMENT_BYTES = 512 * 1024 * 1024
 MAX_ENVIRONMENT_FILES = 20000
+_VERIFIED_ENVIRONMENTS = OrderedDict()
+_VERIFIED_ENVIRONMENTS_LOCK = Lock()
 ENVIRONMENT_FIELDS = (
     "environment_state",
     "environment_spec_hash",
@@ -166,9 +175,43 @@ def _verify_environment(key: str, manifest: list[dict]) -> Path:
     if re.fullmatch(r"[a-f0-9]{64}", key or "") is None or not isinstance(manifest, list):
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
     path = environment_root() / key
-    if path.is_symlink() or not path.is_dir() or _file_manifest(path) != manifest:
-        raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+    with lock_resource_directory(path, shared=True):
+        signature = _environment_signature(path)
+        with _VERIFIED_ENVIRONMENTS_LOCK:
+            cached = _VERIFIED_ENVIRONMENTS.get(path)
+        if cached != (signature, manifest) and _file_manifest(path) != manifest:
+            raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+        marker = path / RESOURCE_MARKER
+        if marker.is_file():
+            os.utime(marker, None, follow_symlinks=False)
+            signature[RESOURCE_MARKER] = _file_revision(marker.lstat())
+        with _VERIFIED_ENVIRONMENTS_LOCK:
+            _VERIFIED_ENVIRONMENTS[path] = (signature, [dict(entry) for entry in manifest])
+            _VERIFIED_ENVIRONMENTS.move_to_end(path)
+            if len(_VERIFIED_ENVIRONMENTS) > 16:
+                _VERIFIED_ENVIRONMENTS.popitem(last=False)
     return path
+
+
+def _file_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """用文件标识、大小及变更时间识别同一路径被替换或改写。"""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _environment_signature(path: Path) -> dict[str, tuple[int, int, int, int, int]]:
+    """核对文件集合和时间戳，未变化时复用已校验的内容摘要。"""
+    revisions = {
+        ".": _file_revision(path.lstat()),
+    }
+    for item in path.rglob("*"):
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+        if stat.S_ISREG(info.st_mode):
+            revisions[item.relative_to(path).as_posix()] = _file_revision(info)
+            if len(revisions) > MAX_ENVIRONMENT_FILES + 1:
+                raise EnvironmentBuildError(ToolEnvironmentFailure.SIZE_LIMIT)
+    return revisions
 
 
 async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
@@ -409,20 +452,56 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         await asyncio.gather(readers, return_exceptions=True)
 
 
+def _prepare_build_files(stage: Path, requirements: list[str]) -> tuple[Path, Path, Path]:
+    """准备禁网安装前的下载目录、安装目录和依赖声明。"""
+    wheels, site = stage / "wheels", stage / "site"
+    for path in (wheels, site):
+        path.mkdir(mode=0o777)
+        path.chmod(0o777)
+    request = stage / "requirements.txt"
+    request.write_text("\n".join(requirements) + "\n", encoding="utf-8")
+    request.chmod(0o644)
+    return wheels, site, request
+
+
+def _lock_wheels(stage: Path, wheels: Path) -> tuple[list[dict], Path]:
+    """在线程中计算已下载 wheel 的摘要并写入安装约束。"""
+    lock = []
+    for wheel in sorted(wheels.iterdir()):
+        if wheel.suffix != ".whl" or wheel.is_symlink():
+            raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+        name, version, _, _ = parse_wheel_filename(wheel.name)
+        with wheel.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        lock.append(
+            {
+                "name": str(name),
+                "version": str(version),
+                "sha256": digest,
+            },
+        )
+    request = stage / "locked.txt"
+    request.write_text("\n".join(f"{item['name']}=={item['version']} --hash=sha256:{item['sha256']}" for item in lock) + "\n", encoding="utf-8")
+    request.chmod(0o644)
+    return lock, request
+
+
+def _publish_environment(site: Path, destination: Path, timeout_seconds: int) -> list[dict]:
+    """只发布已生成完整文件摘要的目录，已有环境继续独立使用。"""
+    mark_resource_directory(site, timeout_seconds)
+    manifest = _file_manifest(site)
+    site.rename(destination)
+    return manifest
+
+
 async def _build_environment(requirements: list[str], image: str, spec_hash: str) -> tuple[str, list[dict], list[dict]]:
     """先获取 wheel，再在禁网容器中按完整哈希锁安装并保存只读缓存。"""
     config = get_config()
     root = environment_root()
-    with managed_workspace(root, "build-", config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, reserve_bytes=BUILD_RESERVATION_BYTES) as directory:
+    timeout = config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS
+    async with async_managed_workspace(root, "build-", timeout, reserve_bytes=BUILD_RESERVATION_BYTES) as directory:
         stage = Path(directory)
-        wheels, site = stage / "wheels", stage / "site"
-        wheels.mkdir(mode=0o777)
-        site.mkdir(mode=0o777)
-        os.chmod(wheels, 0o777)
-        os.chmod(site, 0o777)
-        request = stage / "requirements.txt"
-        request.write_text("\n".join(requirements) + "\n", encoding="utf-8")
-        request.chmod(0o644)
+        wheels, site, request = await resource_io(_prepare_build_files, stage, requirements)
         mounts = ["--mount", f"type=bind,src={request},dst=/requirements.txt,readonly", "--mount", f"type=bind,src={wheels},dst=/wheels"]
         command = [
             "python",
@@ -460,23 +539,7 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
                 await _run_preparer(image, stage, mounts, command, network, f"yp-deps-{uuid4().hex}")
         else:
             await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}")
-        lock = []
-        for wheel in sorted(wheels.iterdir()):
-            if wheel.suffix != ".whl" or wheel.is_symlink():
-                raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
-            name, version, _, _ = parse_wheel_filename(wheel.name)
-            with wheel.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            lock.append(
-                {
-                    "name": str(name),
-                    "version": str(version),
-                    "sha256": digest,
-                },
-            )
-        locked_request = stage / "locked.txt"
-        locked_request.write_text("\n".join(f"{item['name']}=={item['version']} --hash=sha256:{item['sha256']}" for item in lock) + "\n", encoding="utf-8")
-        locked_request.chmod(0o644)
+        lock, locked_request = await resource_io(_lock_wheels, stage, wheels)
         mounts[1] = f"type=bind,src={locked_request},dst=/requirements.txt,readonly"
         mounts.extend(["--mount", f"type=bind,src={site},dst=/site"])
         command = [
@@ -500,12 +563,8 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
             "/requirements.txt",
         ]
         await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}")
-        mark_resource_directory(site, config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS)
-        manifest = await asyncio.to_thread(_file_manifest, site)
         key = hashlib.sha256(f"{spec_hash}:{uuid4().hex}".encode()).hexdigest()
-        destination = root / key
-        # 各构建只发布完整独立目录，已发布版本的运行环境不会被覆盖。
-        site.rename(destination)
+        manifest = await resource_io(_publish_environment, site, root / key, timeout)
         return key, lock, manifest
 
 
@@ -562,7 +621,6 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
             ),
         )
         if claimed.rowcount != 1:
-            from app.models.tool_execution import ToolExecutionLease
             from sqlalchemy import delete
 
             await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.token == slot_token))

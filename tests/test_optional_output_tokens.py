@@ -299,7 +299,16 @@ def test_provider_required_limit_and_input_budget(monkeypatch: pytest.MonkeyPatc
     assert configured.max_tokens == 256
     probe = build_chat_model(catalog, provider)
     assert probe.max_tokens == 1024
-    config = RuntimeRunConfig(run_id="run", owner_id=1, thread_id="thread", model_id=1, tool_names=(), context_window=65536, max_output_tokens=None)
+    config = RuntimeRunConfig(
+        run_id="run",
+        owner_id=1,
+        thread_id="thread",
+        model_id=1,
+        tool_names=(),
+        context_window=65536,
+        recursion_limit=512,
+        attachment_context_max_bytes=20 * 1024 * 1024,
+    )
     assert config.input_budget() == 65536 - 16384 - CONTEXT_OVERHEAD_TOKENS
     assert AgentCreateIn(name="保留默认", default_model_id=1).max_output_tokens == get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS
 
@@ -353,7 +362,16 @@ def test_uncapped_output_still_reserves_complete_request_headroom() -> None:
 
     async def exercise() -> None:
         """构造能装入原始窗口但挤占输出空间的不可压缩单条请求。"""
-        config = RuntimeRunConfig("reserve-run", 1, "reserve-thread", 1, (), context_window=8192)
+        config = RuntimeRunConfig(
+            "reserve-run",
+            1,
+            "reserve-thread",
+            1,
+            (),
+            context_window=8192,
+            recursion_limit=512,
+            attachment_context_max_bytes=20 * 1024 * 1024,
+        )
         model = SkillModel(
             responses=[AIMessage(content="unused")],
             profile={

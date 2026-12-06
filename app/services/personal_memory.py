@@ -14,7 +14,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import MemoryScope, MemoryState, MessageRole, RunState
+from app.core.enums import MemoryScope, MemorySource, MemoryState, MessageRole, RunState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -275,7 +275,7 @@ async def _require_current_version(db: AsyncSession, owner_id: int, memory_id: s
 
 
 async def correct_memory(db: AsyncSession, owner_id: int, memory_id: str, payload: MemoryCorrection) -> MemoryOut:
-    """保存旧版，再在同一事务中发布手工更正。"""
+    """保存旧版，再发布独立于来源会话和提炼有效期的手工更正。"""
     await advance_settings(db, owner_id)
     item = await _require_current_version(db, owner_id, memory_id, payload.expected_version)
     if item.agent_id == payload.agent_id:
@@ -287,6 +287,9 @@ async def correct_memory(db: AsyncSession, owner_id: int, memory_id: str, payloa
     item.memory_text = payload.memory_text
     item.scope = payload.scope
     item.agent_id = payload.agent_id
+    item.source = MemorySource.MANUAL
+    item.source_run_id = None
+    item.expires_at = None
     item.version += 1
     item.embedding = None
     item.embedding_space = None

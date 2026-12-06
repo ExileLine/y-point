@@ -45,7 +45,7 @@ try {
     const waitText = async text => { await page.getByText(text, { exact: true }).first().waitFor(); checks++; };
     const noOverflow = async () => { assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); checks++; };
     const screenshot = async name => page.screenshot({ path: screenshotPath(`y-point-web-${name}-${label}.png`), fullPage: true, animations: 'disabled' });
-    const close = async () => { await page.getByRole('button', { name: 'Close', exact: true }).click(); await page.locator('.ant-drawer-open').waitFor({ state: 'hidden' }); };
+    const close = async () => { await page.getByRole('button', { name: '关闭', exact: true }).click(); await page.locator('.ant-drawer-open').waitFor({ state: 'hidden' }); };
     const select = async (name, option) => { const input = page.getByRole('combobox', { name, exact: true }); await page.locator('.ant-select').filter({ has: input }).click(); await page.locator('.ant-select-dropdown:visible').getByText(option, { exact: true }).click(); };
     await page.goto(`${base}/skills`); await waitText(skill.name); await noOverflow();
     await page.keyboard.press('Tab'); assert.equal(await page.locator('.skip-link').evaluate(el => el === document.activeElement), true); checks++;
@@ -68,7 +68,7 @@ try {
     await page.getByRole('textbox', { name: '搜索 Skill' }).fill('不存在'); await waitText('没有匹配的 Skill，请调整筛选条件');
     await page.getByRole('textbox', { name: '搜索 Skill' }).fill('');
     await select('Skill 归属', '我的 Skill'); await page.getByText('公开知识整理', { exact: true }).waitFor({ state: 'hidden' }); checks++;
-    await page.getByRole('button', { name: '导入 ZIP', exact: true }).click(); await waitText('ZIP 不超过 32 MiB，包含 SKILL.md，可携带 references、scripts 和二进制 assets。导入后先保存为私有草稿。'); await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: '导入 ZIP', exact: true }).click(); await waitText('ZIP 不超过 32 MiB，包含 SKILL.md，可携带 references、scripts 和二进制 assets。导入后先保存为私有草稿。'); await page.getByRole('button', { name: '关闭', exact: true }).click();
     failList = true; await page.getByRole('button', { name: '刷新', exact: true }).click(); await waitText('Skill 服务暂不可用');
     failList = false; await page.getByRole('button', { name: /重\s*试/ }).click(); await page.getByText('Skill 服务暂不可用', { exact: true }).waitFor({ state: 'hidden' }); checks++;
     await page.goto(`${base}/tools`); await waitText(tool.name); await waitText('待试运行'); await waitText('已停用'); await noOverflow(); await screenshot('tools');

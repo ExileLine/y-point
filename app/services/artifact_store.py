@@ -40,6 +40,7 @@ from app.models.tool import UserTool
 from app.services.agent_access import can_access_run_agent
 from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
 from app.services.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
+from app.services.run_event_cursor import reserve_event_sequences
 
 MAX_FILES = 5
 
@@ -75,9 +76,9 @@ class ArtifactValidationError(ValueError):
     """上传文件不符合格式或大小限制。"""
 
 
-def artifact_root() -> Path:
+def artifact_root(storage_dir: str | None = None) -> Path:
     """解析不公开的文件目录并限制目录访问权限。"""
-    configured = Path(get_config().ARTIFACT_STORAGE_DIR).expanduser()
+    configured = Path(storage_dir if storage_dir is not None else get_config().ARTIFACT_STORAGE_DIR).expanduser()
     root = configured if configured.is_absolute() else BASE_DIR / configured
     if root.is_symlink() or root.parent.is_symlink():
         raise ArtifactValidationError("文件存储目录不能是符号链接")
@@ -389,7 +390,7 @@ async def publish_generated_artifact(
             result = await db.execute(
                 update(AgentRun)
                 .where(AgentRun.id == run_id, AgentRun.state == RunState.COMPLETED, AgentRun.version == run.version)
-                .values(version=run.version + 1, event_seq=run.event_seq + 1)
+                .values(version=run.version + 1)
                 .execution_options(synchronize_session=False),
             )
             if result.rowcount != 1:
@@ -397,7 +398,7 @@ async def publish_generated_artifact(
             db.add(
                 AgentRunEvent(
                     run_id=run_id,
-                    sequence=run.event_seq + 1,
+                    sequence=await reserve_event_sequences(db, run_id),
                     protocol_version=1,
                     event_type=RunEventType.ARTIFACT_PUBLISHED,
                     state=RunState.COMPLETED,
@@ -588,7 +589,7 @@ async def stage_generated_artifact(
                         AgentRun.version == run.version,
                         AgentRun.lease_expires_at > shanghai_now(naive=True),
                     )
-                    .values(version=run.version + 1, event_seq=run.event_seq + 1)
+                    .values(version=run.version + 1)
                     .execution_options(synchronize_session=False)
                 )
                 if updated.rowcount != 1:
@@ -596,7 +597,7 @@ async def stage_generated_artifact(
                 db.add(
                     AgentRunEvent(
                         run_id=run_id,
-                        sequence=run.event_seq + 1,
+                        sequence=await reserve_event_sequences(db, run_id),
                         protocol_version=1,
                         event_type=RunEventType.ARTIFACT_PUBLISHED,
                         state=RunState.RUNNING,
@@ -747,3 +748,16 @@ async def prune_artifacts(sessions: async_sessionmaker[AsyncSession], root: Path
                     if orphaned >= limit:
                         return len(expired), orphaned
     return len(expired), orphaned
+
+
+async def cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path) -> None:
+    """逐项尝试清理整批文件，保留上传或提交时的原始错误。"""
+    for item, path in saved:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
+        try:
+            await delete_blob(root, item.storage_key)
+        except Exception as exc:
+            logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)

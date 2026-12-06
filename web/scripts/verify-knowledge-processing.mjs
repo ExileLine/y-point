@@ -59,7 +59,7 @@ try {
     await lookup.click();
     const preview = page.getByRole('dialog', { name: '加工结果 · 报价.xlsx' });
     await preview.getByText('当前展示旧版本，新版本尚未完整发布').waitFor();
-    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.getByRole('button', { name: '关闭', exact: true }).click();
     await preview.waitFor({ state: 'hidden' });
     check(await versions.getByText('v2', { exact: true }).isVisible() && await versions.getByText('v1', { exact: true }).isVisible(), `${width} 并列展示上传版与索引版`);
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width} 版本列无页面横向溢出`);
@@ -80,7 +80,7 @@ try {
     await preview.getByRole('button', { name: '加载更多证据' }).click();
     await preview.getByText('索引 #3 · 已索引文档 v1 · 当前上传 v2', { exact: true }).waitFor();
     check(await preview.locator('.kb-quoted-content').count() === 1 && (await preview.locator('.kb-quoted-content').innerText()).includes('甲公司'), `${width} 切代后丢弃旧游标并从首页预览`);
-    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.getByRole('button', { name: '关闭', exact: true }).click();
     await preview.waitFor({ state: 'hidden' });
     previewIndex = 4;
     knowledge = { ...knowledge, active_index_id: previewIndex };
@@ -95,7 +95,7 @@ try {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await preview.getByRole('alert').filter({ hasText: '知识文档不存在' }).waitFor();
     check(await preview.locator('.kb-quoted-content').count() === 0, `${width} 权限失效清除证据`);
-    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await preview.getByRole('button', { name: '关闭', exact: true }).click();
     await preview.waitFor({ state: 'hidden' });
     await lookup.waitFor();
     check(await versions.getByText('v2', { exact: true }).count() === 1, `${width} 权限失效清除已索引版本缓存`);
@@ -125,7 +125,7 @@ try {
     await settings.getByText('分块与索引预算', { exact: true }).click();
     check(await processingBudget.inputValue() === '' && await embeddingBudget.inputValue() === '', `${width} 不限预算重新打开仍为空`);
     check((await settings.innerText()).includes('模型单次请求限制与费用预算仍生效'), `${width} 说明累计预算和单次模型限制`);
-    await settings.getByRole('button', { name: 'Close', exact: true }).click();
+    await settings.getByRole('button', { name: '关闭', exact: true }).click();
     await page.getByRole('button', { name: '上传文档', exact: true }).click();
     const upload = page.getByRole('dialog', { name: '上传文档', exact: true });
     await upload.locator('input[type=file]').setInputFiles({ name: '采购.csv', mimeType: 'text/csv', buffer: Buffer.from('供应商,单价\n甲,3800\n') });
@@ -140,7 +140,7 @@ try {
     check((await task.innerText()).includes('120'), `${width} 展示加工已报告用量`);
     check((await task.innerText()).includes('USD'), `${width} 加工费用标记币种`);
     check((await task.innerText()).includes('生成知识解释'), `${width} 展示独立加工阶段`);
-    await task.getByRole('button', { name: 'Close', exact: true }).click();
+    await task.getByRole('button', { name: '关闭', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('.ant-drawer-content-wrapper:not(.ant-drawer-content-wrapper-hidden)'));
     await page.getByRole('tab', { name: '检索测试', exact: true }).click();
     await page.getByRole('textbox', { name: '检索问题' }).fill('采购定价依据');

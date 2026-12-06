@@ -16,6 +16,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.mcp_helpers import http_snapshot
+
 from app.main import app  # noqa: F401
 from app.models.admin import Admin
 from app.models.base import Base
@@ -56,7 +58,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
             raise ConnectionError("private upstream connection closed")
         return '{"ticket_id": "T-1"}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
         """创建隔离数据库，经过申请审批、批准和检查点恢复执行。"""
@@ -100,7 +102,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                             approval_mode="always",
                             verified=True,
                             write_contract_verified=recovery == "idempotent",
-                            mcp_url="https://mcp.example.com/mcp",
+                            mcp_config=http_snapshot("https://mcp.example.com/mcp"),
                             mcp_tool_name="create_ticket",
                         ),
                     ],
@@ -164,11 +166,13 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                     assert result.state == "completed", result.failure_code
                     assert invocations[0].state == "completed"
                 elif outcome == "not_sent":
-                    assert result.state == "failed"
+                    assert result.state == "completed"
                     assert invocations[0].state == "failed"
                     assert invocations[0].failure_code != "external_result_unknown"
                 else:
                     assert result.state == "failed"
+                    if outcome != "prior_unknown":
+                        assert result.failure_code == "tool_result_unknown"
                     assert invocations[0].state == "unknown"
                     assert invocations[0].failure_code == "external_result_unknown"
         finally:

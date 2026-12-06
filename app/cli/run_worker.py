@@ -22,6 +22,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
+from app.core.logging import configure_application_logging
 from app.core.worker_logging import WorkerLogCapture
 
 
@@ -39,6 +40,7 @@ def _redirect_output_to_log() -> None:
         if not log_path.is_absolute():
             log_path = BASE_DIR / log_path
         WorkerLogCapture(log_path, config.WORKER_LOG_MAX_BYTES)
+    configure_application_logging(config.LOG_FORMAT, "worker")
     signal.signal(signal.SIGTERM, _exit_on_termination)
 
 
@@ -50,17 +52,21 @@ from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
 from app.models.agent_run import AgentRun
-from app.services.run_dispatcher import dispatch_next_run, dispatch_run, find_next_run
-from app.services.run_executor import ToolResolver
+from app.services.run_dispatcher import QueuedRun, RunQueue, dispatch_next_run, dispatch_run
+from app.services.run_executor import RunExecutionSettings, ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
+from app.services.workspace_retention import prune_deleted_workspace_threads
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
+from app.services.workspace_budget import close_unknown_workspace_model_calls
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 from app.services.worker_tools import make_worker_tool_resolver
+from app.services.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
+from app.services.mcp_tool_provider import McpToolProvider
 from app.services.tool_environments import prepare_next_tool_environment
 from app.services.tool_resources import prune_tool_resources
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
 from app.services.memory_embeddings import process_next_memory_embedding
 from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
 from app.services.personal_memory import prune_inactive_memories
@@ -113,6 +119,7 @@ async def _knowledge_cleanup_loop(idle_seconds: float) -> None:
     while True:
         try:
             await prune_deleted_knowledge_blobs(AsyncSessionLocal)
+            await prune_stale_knowledge_indices(AsyncSessionLocal)
         except Exception as exc:
             logger.error("知识库原文清理失败：{}", type(exc).__name__)
         await asyncio.sleep(idle_seconds)
@@ -132,6 +139,18 @@ async def _memory_cleanup_loop(idle_seconds: float) -> None:
             await asyncio.sleep(60)
 
 
+async def _workspace_cleanup_loop() -> None:
+    """分批清理工作区到期元数据，避免影响 Run 调度。"""
+    while True:
+        try:
+            removed = await prune_deleted_workspace_threads(AsyncSessionLocal)
+            if removed:
+                logger.info("已清理 {} 个已删除主对话的派发和预算记录", removed)
+        except Exception as exc:
+            logger.error("工作区到期清理失败：{}", type(exc).__name__)
+        await asyncio.sleep(60)
+
+
 async def _dispatch_runs(
     checkpoint_path: Path,
     *,
@@ -139,28 +158,48 @@ async def _dispatch_runs(
     mcp_worker_id: str,
     concurrency: int,
     idle_seconds: float,
+    stop_dispatch: asyncio.Event,
+    shutdown_grace_seconds: float,
+    settings: RunExecutionSettings,
 ) -> None:
     """填充本进程的执行槽，任务释放槽位时立即检查持久化队列。"""
-    running: dict[asyncio.Task[AgentRun | None], str] = {}
+    running: dict[asyncio.Task[AgentRun | None], QueuedRun] = {}
     deferred_ids: set[str] = set()
     retry_at = 0.0
+    queue = RunQueue(AsyncSessionLocal)
+    worker_shutdown = asyncio.Event()
     try:
-        while True:
+        while not stop_dispatch.is_set():
             if time.monotonic() >= retry_at:
                 deferred_ids.clear()
                 retry_at = time.monotonic() + idle_seconds
-            exclude_ids = deferred_ids.union(running.values())
+            exclude_ids = deferred_ids.union(candidate.id for candidate in running.values())
             try:
-                for _ in range(concurrency - len(running)):
-                    candidate = await find_next_run(AsyncSessionLocal, include_approved=True, mcp_worker_id=mcp_worker_id, exclude_ids=exclude_ids)
-                    if candidate is None:
+                candidates = await queue.claim_batch(
+                    concurrency - len(running),
+                    include_approved=True,
+                    mcp_worker_id=mcp_worker_id,
+                    exclude_ids=exclude_ids,
+                )
+                for candidate in candidates:
+                    if stop_dispatch.is_set() and candidate.claimed is None:
                         break
-                    run_id, state = candidate
+                    run_id, state = candidate.id, candidate.previous_state
                     task = asyncio.create_task(
-                        dispatch_run(AsyncSessionLocal, checkpoint_path, run_id, state, resolve_tools=resolve_tools, mcp_worker_id=mcp_worker_id),
+                        dispatch_run(
+                            AsyncSessionLocal,
+                            checkpoint_path,
+                            run_id,
+                            state,
+                            resolve_tools=resolve_tools,
+                            mcp_worker_id=mcp_worker_id,
+                            worker_shutdown=worker_shutdown,
+                            claimed_run=candidate.claimed,
+                            settings=settings,
+                            request_id=candidate.request_id,
+                        ),
                     )
-                    running[task] = run_id
-                    exclude_ids.add(run_id)
+                    running[task] = candidate
             except Exception as exc:
                 logger.error("运行队列扫描失败：{}", type(exc).__name__)
 
@@ -169,20 +208,37 @@ async def _dispatch_runs(
                 continue
             done, _ = await asyncio.wait(running, timeout=idle_seconds, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                run_id = running.pop(task)
+                candidate = running.pop(task)
                 try:
                     run = task.result()
                 except (Exception, asyncio.CancelledError) as exc:
-                    logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
+                    logger.bind(run_id=candidate.id, request_id=candidate.request_id).error("运行 {} 调度失败：{}", candidate.id, type(exc).__name__)
                     run = None
                 if run is None:
-                    deferred_ids.add(run_id)
+                    deferred_ids.add(candidate.id)
                 else:
-                    logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+                    _log_run_result(run)
     finally:
-        for task in running:
-            task.cancel()
-        await asyncio.gather(*running, return_exceptions=True)
+        if running:
+            _, pending = await asyncio.wait(running, timeout=shutdown_grace_seconds)
+            worker_shutdown.set()
+            for task in pending:
+                task.cancel()
+            results = await asyncio.gather(*running, return_exceptions=True)
+            for candidate, result in zip(running.values(), results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.bind(run_id=candidate.id, request_id=candidate.request_id).error(
+                        "退出时无法确认运行 {} 结果：{}",
+                        candidate.id,
+                        type(result).__name__,
+                    )
+                elif result is not None:
+                    _log_run_result(result)
+
+
+def _log_run_result(run: AgentRun) -> None:
+    """记录本次执行结束时的状态和提交请求标识。"""
+    logger.bind(run_id=run.id, run_state=run.state, request_id=run.request_id).info("运行 {} 结束，状态 {}", run.id, run.state)
 
 
 async def _publish_answers(root: Path) -> None:
@@ -209,20 +265,22 @@ async def run_worker(
     idle_seconds: float = 2,
     heartbeat_seconds: float = 5,
     artifact_path: Path | None = None,
+    stop_dispatch: asyncio.Event | None = None,
+    config: BaseConfig | None = None,
 ) -> None:
     """回收遗留租约并按进程配置并发执行排队任务。"""
     if idle_seconds <= 0 or not 0 < heartbeat_seconds < WORKER_STALE_SECONDS / 2:
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
-    async with open_async_checkpointer(checkpoint_path) as checkpointer:
+    config = config if config is not None else get_config()
+    settings = RunExecutionSettings.capture(config)
+    async with open_async_checkpointer(checkpoint_path, settings.checkpoint) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
-    from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
-
-    mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()))
-    config = get_config()
+    mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()), settings=McpSessionSettings.capture(config))
+    mcp_provider = McpToolProvider(mcp_pool)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
-    root = artifact_path or artifact_root()
-    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_sessions=mcp_pool)
+    root = artifact_path or artifact_root(config.ARTIFACT_STORAGE_DIR)
+    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_provider=mcp_provider)
     heartbeat_task = None
     resource_task = None
     if worker_id is not None:
@@ -236,17 +294,19 @@ async def run_worker(
     mcp_cleanup_task = None
     dispatch_task = None
     background_tasks: list[asyncio.Task[None]] = []
+    stop_dispatch = stop_dispatch if stop_dispatch is not None else asyncio.Event()
     try:
         last_prune_at = None
         while True:
             try:
-                reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path)
+                reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, checkpoint=settings.checkpoint)
                 if mcp_task is None:
                     mcp_task = asyncio.create_task(mcp_pool.maintain())
                     mcp_cleanup_task = asyncio.create_task(maintain_abandoned_sessions(AsyncSessionLocal))
                 if once:
                     await prepare_next_tool_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
+                    await prune_stale_knowledge_indices(AsyncSessionLocal)
                     await process_next_knowledge_job(AsyncSessionLocal)
                     await process_next_memory_job(AsyncSessionLocal)
                     await process_next_memory_embedding(AsyncSessionLocal)
@@ -257,6 +317,7 @@ async def run_worker(
                     expired = await expire_approvals(db)
                     queue_expired = await expire_queued_runs(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
+                    closed_budgets = await close_unknown_workspace_model_calls(db) if prune_due else 0
                 if prune_due:
                     last_prune_at = time.monotonic()
                 if recovered:
@@ -269,6 +330,8 @@ async def run_worker(
                     logger.info("已关闭 {} 个排队超时运行", queue_expired)
                 if pruned:
                     logger.info("已清理 {} 条过期执行器心跳", pruned)
+                if closed_budgets:
+                    logger.info("已按预留额结束 {} 次工作区模型调用", closed_budgets)
                 if prune_due and not once:
                     try:
                         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -278,10 +341,12 @@ async def run_worker(
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
                 if once:
-                    run = await dispatch_next_run(AsyncSessionLocal, checkpoint_path, resolve_tools=resolve_tools, mcp_worker_id=mcp_pool.worker_id)
+                    run = await dispatch_next_run(
+                        AsyncSessionLocal, checkpoint_path, resolve_tools=resolve_tools, mcp_worker_id=mcp_pool.worker_id, settings=settings,
+                    )
                     await mcp_pool.sweep()
                     if run is not None:
-                        logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+                        _log_run_result(run)
                     await _publish_answers(root)
                     await coordinate_workspace_turn(AsyncSessionLocal)
                     return
@@ -293,12 +358,16 @@ async def run_worker(
                             mcp_worker_id=mcp_pool.worker_id,
                             concurrency=config.WORKER_RUN_CONCURRENCY,
                             idle_seconds=idle_seconds,
+                            stop_dispatch=stop_dispatch,
+                            shutdown_grace_seconds=config.WORKER_SHUTDOWN_GRACE_SECONDS,
+                            settings=settings,
                         ),
                     )
                     background_tasks.extend((
                         asyncio.create_task(_answer_publication_loop(root, idle_seconds)),
                         asyncio.create_task(_knowledge_cleanup_loop(idle_seconds)),
                         asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
+                        asyncio.create_task(_workspace_cleanup_loop()),
                     ))
                     queues = [
                         (coordinate_workspace_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
@@ -320,18 +389,18 @@ async def run_worker(
                     raise
             await asyncio.sleep(idle_seconds)
     finally:
-        if dispatch_task is not None:
-            dispatch_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await dispatch_task
+        stop_dispatch.set()
         for task in background_tasks:
             task.cancel()
+        if dispatch_task is not None:
+            with suppress(asyncio.CancelledError):
+                await dispatch_task
         await asyncio.gather(*background_tasks, return_exceptions=True)
         if mcp_task is not None:
             mcp_task.cancel()
             with suppress(asyncio.CancelledError):
                 await mcp_task
-        await mcp_pool.aclose()
+        await mcp_provider.close()
         if mcp_cleanup_task is not None:
             mcp_cleanup_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -358,19 +427,20 @@ async def run_worker(
                 logger.error("执行器退出状态写入失败：{}", type(exc).__name__)
 
 
-async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, heartbeat_seconds: float) -> None:
+async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, heartbeat_seconds: float, config: BaseConfig) -> None:
     """按需初始化 Redis，并在同一事件循环内释放连接池。"""
-    config = get_config()
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
     assert main_task is not None
     terminating = False
+    stop_dispatch = asyncio.Event()
 
     def request_shutdown() -> None:
         """收到终止信号时，让运行循环先清理执行中的任务。"""
         nonlocal terminating
         if not terminating:
             terminating = True
+            stop_dispatch.set()
             main_task.cancel()
 
     loop.add_signal_handler(signal.SIGTERM, request_shutdown)
@@ -380,7 +450,7 @@ async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, hear
                 await create_redis_connection_pool()
             except (ValueError, RuntimeError) as exc:
                 logger.warning("脚本结果缓存连接初始化失败：{}", type(exc).__name__)
-        await run_worker(checkpoint_path, once=once, idle_seconds=idle_seconds, heartbeat_seconds=heartbeat_seconds)
+        await run_worker(checkpoint_path, once=once, idle_seconds=idle_seconds, heartbeat_seconds=heartbeat_seconds, stop_dispatch=stop_dispatch, config=config)
     except asyncio.CancelledError:
         if terminating:
             raise SystemExit(128 + signal.SIGTERM) from None
@@ -397,18 +467,27 @@ async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, hear
 
 def main() -> None:
     """解析检查点文件位置并启动独立执行进程。"""
+    config = get_config()
     parser = argparse.ArgumentParser(description="运行 M3 持久化文本任务执行器")
     parser.add_argument(
         "--checkpoint-db",
         type=Path,
-        default=get_config().CHECKPOINT_SQLITE_PATH,
+        default=config.CHECKPOINT_SQLITE_PATH,
         help="SQLite 私有检查点文件，默认使用 CHECKPOINT_SQLITE_PATH",
     )
     parser.add_argument("--once", action="store_true", help="只扫描并处理一轮")
     parser.add_argument("--idle-seconds", type=float, default=2, help="无任务时的轮询间隔秒数")
     parser.add_argument("--heartbeat-seconds", type=float, default=5, help="执行器写入存活心跳的间隔秒数")
     args = parser.parse_args()
-    asyncio.run(_serve(args.checkpoint_db, once=args.once, idle_seconds=args.idle_seconds, heartbeat_seconds=args.heartbeat_seconds))
+    asyncio.run(
+        _serve(
+            args.checkpoint_db,
+            once=args.once,
+            idle_seconds=args.idle_seconds,
+            heartbeat_seconds=args.heartbeat_seconds,
+            config=config,
+        ),
+    )
 
 
 if __name__ == "__main__":

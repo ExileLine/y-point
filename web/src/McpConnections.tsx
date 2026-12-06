@@ -10,9 +10,9 @@ import { McpConnectionShares } from "./McpConnectionAccess";
 import { EnabledStatus } from "./components/ResourcePage";
 import "./styles/mcp-connections.css";
 
-type Draft = { item: McpConnection | null; name: string; transport: "streamable_http" | "stdio"; url: string; profile: string;
+type Draft = { item: McpConnection | null; name: string; transport: "streamable_http" | "stdio"; url: string; profile: string; stateful: boolean;
   args: string; env: string; token: string; shared: boolean; enabled: boolean; clear: boolean; authType: "none" | "bearer" | "api_key"; keyHeader: string; headers: string; secrets: string; approvalMode: "writes" | "always" | "never" };
-const blank = (): Draft => ({ item: null, name: "", transport: "streamable_http", url: "", profile: "", args: "[]", env: "{}", token: "", shared: false, enabled: true, clear: false, authType: "bearer", keyHeader: "X-API-Key", headers: "", secrets: "{}", approvalMode: "writes" });
+const blank = (): Draft => ({ item: null, name: "", transport: "streamable_http", url: "", profile: "", stateful: true, args: "[]", env: "{}", token: "", shared: false, enabled: true, clear: false, authType: "bearer", keyHeader: "X-API-Key", headers: "", secrets: "{}", approvalMode: "writes" });
 const errorText = (error: unknown) => error instanceof Error ? error.message : "操作失败";
 
 type Props = {
@@ -45,6 +45,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
       const body: McpConnectionDraft = { name: draft.name.trim(), transport: draft.transport, enabled: draft.enabled, share_credentials: draft.shared, approval_mode: draft.approvalMode };
       if (draft.transport === "streamable_http") {
         body.url = draft.url.trim();
+        body.stateful = draft.stateful;
         body.auth_type = draft.authType;
         if (draft.authType === "api_key") body.api_key_header = draft.keyHeader;
         if (draft.token && draft.authType === "bearer") body.bearer_token = draft.token;
@@ -68,7 +69,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
     finally { setSaving(false); }
   }
   function edit(item: McpConnection) {
-    setSaveError(""); setDraft({ item, name: item.name, transport: item.transport, url: item.url || "", profile: item.stdio_profile || "",
+    setSaveError(""); setDraft({ item, name: item.name, transport: item.transport, url: item.url || "", profile: item.stdio_profile || "", stateful: item.stateful ?? true,
       args: JSON.stringify(item.args, null, 2), env: "{}", token: "", shared: item.share_credentials, enabled: item.enabled, clear: false, authType: item.auth_type || (item.has_credentials ? "bearer" : "none"), keyHeader: item.api_key_header || "X-API-Key", headers: "", secrets: "{}", approvalMode: item.approval_mode || "writes" });
   }
   return <section className="resource-surface mcp-directory" aria-label="MCP 连接管理" aria-busy={loading}>
@@ -110,16 +111,10 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
               action={<Button onClick={onRefreshTools}>重试目录</Button>} />}
             {discovery.tools.map(tool => {
               const published = ownedMcpTools.filter(candidate => candidate.mcp_connection_id === item.id && candidate.mcp_tool_name === tool.name);
-              const legacy = ownedMcpTools.filter(candidate => candidate.mcp_connection_id == null && item.url
-                && candidate.mcp_url === item.url && candidate.mcp_tool_name === tool.name);
               return <div className="mcp-discovered-tool" key={tool.name}>
                 <Space wrap><Typography.Text strong style={{ overflowWrap: "anywhere" }}>{tool.name}</Typography.Text>
                   {published.length > 0 && <Tag color="success">已发布</Tag>}</Space>
                 {tool.description && <Typography.Paragraph style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{tool.description}</Typography.Paragraph>}
-                {legacy.map(candidate => <div key={candidate.id}><Space wrap>
-                  <Typography.Text type="secondary">历史直连工具 · {toolDisplayName(candidate)} · v{candidate.current_version}</Typography.Text>
-                  <Button onClick={() => onOpenTool(candidate)}>查看直连工具</Button>
-                </Space></div>)}
                 {published.map(candidate => <div key={candidate.id}><Space wrap>
                   <Typography.Text>{toolDisplayName(candidate)} · v{candidate.current_version}{candidate.enabled ? "" : " · 已停用"}</Typography.Text>
                   <Button onClick={() => onOpenTool(candidate)}>查看工具</Button>
@@ -142,6 +137,8 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
         {draft.transport === "streamable_http" ? <>
           <label>MCP 地址<Input aria-label="连接 MCP 地址" value={draft.url} placeholder="http://example.com:8080/mcp 或 https://example.com/mcp" onChange={event => update({ url: event.target.value })} /></label>
           <Typography.Text type="secondary">支持 HTTP/HTTPS、公网、内网及本机地址和自定义端口，凭据请填写在下方独立字段中。</Typography.Text>
+          <label className="resource-switch-row">保留服务端会话状态<Switch aria-label="保留服务端会话状态" checked={draft.stateful} onChange={stateful => update({ stateful })} /></label>
+          <Typography.Text type="secondary">浏览器和长事务等依赖会话状态的服务应开启。确认服务无需保留会话状态后可关闭，连接失效时将重新建立会话。</Typography.Text>
           <label>鉴权方式<Select aria-label="MCP 鉴权方式" style={{ width: "100%" }} value={draft.authType} onChange={authType => update({ authType, token: "" })}
             options={[{ value: "none", label: "无主密钥" }, { value: "bearer", label: "Bearer" }, { value: "api_key", label: "API Key" }]} /></label>
           {draft.authType === "api_key" && <label>API Key Header<Input aria-label="API Key Header 名称" value={draft.keyHeader} onChange={event => update({ keyHeader: event.target.value })} /></label>}

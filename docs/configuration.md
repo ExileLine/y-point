@@ -8,13 +8,13 @@
 
 API 与 worker 通过同一套环境配置读取附件容量和单次调用时限。可在 `.env.development.local` 配置本机值，部署时使用环境变量；完整参数见 `.env.example`。配置加载后在进程内缓存，修改后须重启 API 与 worker，前端重新加载页面以读取当前配置。
 
-**对话整轮不设置总倒计时。** 一项正常任务可以多次调用模型、Skill、Tool、MCP 或知识库，只要每次调用在对应时限内完成，就不会因累计运行时间较长被终止。取消、权限复核、租约心跳和明确配置的调用次数/Token/费用预算仍生效；达到图步数上限时以明确的失败原因结束，防止无限循环。人工工具审批不设置等待截止时间；MCP 的协议会话空闲与累计存活预算暂停计算人工审批等待，协议会话数量配额仍生效。
+新 Run 默认共享 30 分钟累计执行预算、30 次模型调用和 50 次工具调用。等待排队和人工审批时暂停累计执行计时，审批本身默认在 24 小时后到期。MCP 协议会话空闲与累计存活预算也暂停计算人工审批等待，协议会话数量配额仍生效。
 
 | 配置项 | 默认值 | 生效范围 |
 | --- | --- | --- |
 | `ARTIFACT_UPLOAD_MAX_BYTES` | `20971520`（20 MiB） | 对话上传单文件字节上限；multipart 请求总限额自动按 5 个文件加 1 MiB 开销计算。 |
 | `ATTACHMENT_CONTEXT_MAX_BYTES` | `20971520`（20 MiB） | 本轮附件提取正文及 JSON 元信息的 UTF-8 字节预算；预检查与 worker 共用。 |
-| `AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS` | 留空 | 新 Agent 默认不设置平台单次模型倒计时；可配置正整数作为创建默认值，普通生成和历史摘要均使用保存值。 |
+| `AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS` | `300` | 新 Agent 和独立 Run 的单次模型时限。普通生成与历史摘要使用保存值，部署变量留空可关闭默认倒计时。 |
 | `AGENT_MAX_MODEL_TIMEOUT_SECONDS` | `3600` | Agent 及供应商管理允许设置的模型或请求超时上限。 |
 | `AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS` | `120` | 新 Agent 默认的单次工具调用时限。 |
 | `AGENT_MAX_TOOL_TIMEOUT_SECONDS` | `3600` | 允许设置的单次工具调用时限上限。 |
@@ -22,6 +22,11 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `AGENT_MAX_OUTPUT_TOKENS` | `65536` | Agent 创建、修改时允许填写的最大整数额度；不约束显式 `null`，也不代表供应商实际输出上限。 |
 | `AGENT_MODEL_CONNECTION_MAX_RETRIES` | `1` | 模型尚未返回数据时，白名单瞬时错误最多额外尝试的次数。范围 0–3，0 停用额外尝试。 |
 | `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | `1` | 指数退避的基准秒数，范围 0–30。供应商等待提示可延长等待，所有尝试共用原单次模型时限。 |
+| `AGENT_APPROVAL_TTL_SECONDS` | `86400` | 新建工具审批的有效期秒数。 |
+| `AGENT_DEFAULT_MAX_MODEL_CALLS` | `30` | Run 的默认模型调用数。留空关闭默认上限。 |
+| `AGENT_DEFAULT_MAX_TOOL_CALLS` | `50` | Run 的默认工具调用数。留空关闭默认上限。 |
+| `AGENT_DEFAULT_RUN_TIMEOUT_SECONDS` | `1800` | Run 的累计执行秒数。排队与等待人工审批期间暂停计时。留空关闭上限。 |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `60` | Worker 收到终止信号后等待在途 Run 完成的秒数。 |
 | `MCP_TOOL_SCHEMA_MODE` | `static` | `static` 全量绑定；`dynamic` 在 Run 固定授权集合内用 `tool_search` 搜索并按需绑定 MCP Schema。不是供应商原生功能开关；其他工具保持原方式，API/Worker 须配置一致。 |
 | `MCP_CONNECT_TIMEOUT_SECONDS` | `10` | MCP HTTP 建连、写入及连接池等待时限。 |
 | `MCP_DISCOVERY_TIMEOUT_SECONDS` | `15` | 页面发现 MCP 工具的一次完整操作，包含建连、握手及分页。 |
@@ -45,7 +50,7 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `SCRIPT_SANDBOX_PIDS_LIMIT` | `64` | 单个脚本容器进程数，16–256。 |
 | `SCRIPT_SANDBOX_TMPFS_MIB` | `8` | `/tmp` 容量 MiB，1–512，也计入容器内存。 |
 | `SCRIPT_SANDBOX_NOFILE_LIMIT` | `256` | 单个脚本进程文件描述符软硬上限，64–65536。 |
-| `RUNTIME_RECURSION_LIMIT` | `9999` | 每次执行或审批恢复的 LangGraph 最大图步数；包括编排和中间件步骤，不等于模型或工具调用次数，也不是秒数。 |
+| `RUNTIME_RECURSION_LIMIT` | `512` | 每次执行或审批恢复的 LangGraph 最大图步数；包括编排和中间件步骤，不等于模型或工具调用次数，也不是秒数。 |
 
 正式调用的有效时限按调用类型确定：
 
@@ -75,7 +80,8 @@ KNOWLEDGE_SEARCH_TIMEOUT_SECONDS=120
 KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS=90
 SCRIPT_EXECUTION_TIMEOUT_SECONDS=180
 SCRIPT_TEST_TIMEOUT_SECONDS=30
-RUNTIME_RECURSION_LIMIT=9999
+AGENT_DEFAULT_RUN_TIMEOUT_SECONDS=3600
+RUNTIME_RECURSION_LIMIT=512
 ```
 
 上述时限、容量、输出整数额度和图步数必须大于零；连接重试次数及重试等待允许为 0。三个 Agent 默认值不能超过各自可设置上限。已经保存的 Agent 参数优先，新 Run 固定为配置快照；修改环境默认值不会改写已有 Agent 或历史 Run。已有 Agent 需在编辑页保存新的模型/工具超时、输出 Token，新提交的 Run 才采用新数值。供应商请求时限在供应商页面单独调整；输出还受实际模型能力和上下文窗口约束，大文件容量不代表模型能容纳同等大小输入。
@@ -84,8 +90,8 @@ RUNTIME_RECURSION_LIMIT=9999
 
 | 参数 | 创建时省略或传 `null` | 填写时的范围与用途 |
 | --- | --- | --- |
-| `max_model_calls` | 默认 `null`，不设置该项上限。 | `1～100`，限制本轮可开始的模型调用次数，包含历史摘要、连接重试与纠正回合。 |
-| `max_tool_calls` | 默认 `null`，不设置该项上限。 | `1～100`，限制本轮工具调用次数，失败调用也计数。 |
+| `max_model_calls` | Run 使用 `AGENT_DEFAULT_MAX_MODEL_CALLS`。 | `1～100`，限制本轮可开始的模型调用次数，包含历史摘要、连接重试与纠正回合。 |
+| `max_tool_calls` | Run 使用 `AGENT_DEFAULT_MAX_TOOL_CALLS`。 | `1～100`，限制本轮工具调用次数，失败调用也计数。 |
 | `max_total_tokens` | 默认 `null`，不设置该项上限。 | `1～10000000`，限制本轮上游报告的累计 Token，包含输入和输出。 |
 
 会话任务在 Agent 创建/编辑接口配置这些预算，提交时保存到 Run 快照；AG-UI 提交使用已授权 Agent 和会话的配置，不接受调用方另行指定预算。Agent 更新时省略字段保留原值，传 `null` 清除该项上限；`0` 不是关闭上限的合法值。这三项没有对应的环境默认数值，默认 `null` 也不会关闭单次调用时限、单次输出上限或图步数限制。模型是否报告完整用量决定累计 Token 的可核算范围；本轮已超额后会停止后续调用，无法保证上游单次请求不会越过剩余额度。
@@ -150,7 +156,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | 生成温度 `temperature` | 默认 `1`，范围 `0～2`，不能为空；`0` 为合法温度。 | 控制随机性，不能增加输出长度或延长时间。供应商可能有额外约束；若支持可调温度，结构化审查可从较低温度试起，以实际质量比较。 |
 | 最大输出 Token `max_output_tokens` | 创建时省略采用 `AGENT_DEFAULT_MAX_OUTPUT_TOKENS=4096`；页面清空或 API 显式 `null` 表示不向供应商指定额度；修改时省略保留原值。 | 整数范围 `1～AGENT_MAX_OUTPUT_TOKENS`，代码上限默认 65536；该上限不是模型实际能力。正文、工具参数和上游报告的思考输出可能共同占额度。`null` 使用供应商默认额度，不能保证无限或自动用满最大输出。Anthropic 要求填写整数。 |
 | 模型思考模式 `thinking_mode` | 默认 `auto`（跟随供应商），不能清空；`auto` 不等于关闭思考。 | `enabled/disabled` 仅支持已实现 `enable_thinking` 扩展的 OpenAI 兼容服务。长思考同时消耗时间和输出额度；关闭思考仍保留工具权限，具体质量和扩展支持需在目标服务验证。 |
-| 单次模型超时 `model_timeout_seconds` | 默认留空；创建时省略采用 `AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS`，显式 `null` 始终清空，修改时省略保留原值。 | 留空不设置平台倒计时，继续使用供应商连接的请求超时及上游限制。填写时为正整数，最大 `AGENT_MAX_MODEL_TIMEOUT_SECONDS`（默认 3600）；每次完整调用分别计时，含思考、正文、工具参数生成和连接重试等待；历史摘要同样使用此值。 |
+| 单次模型超时 `model_timeout_seconds` | 创建时省略采用 `AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS`，显式 `null` 始终清空，修改时省略保留原值。 | 留空不设置平台倒计时，继续使用供应商连接的请求超时及上游限制。填写时为正整数，最大 `AGENT_MAX_MODEL_TIMEOUT_SECONDS`（默认 3600）；每次完整调用分别计时，含思考、正文、工具参数生成和连接重试等待；历史摘要同样使用此值。 |
 | 单次工具超时 `tool_timeout_seconds` | 创建时省略采用 `AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS=120` 秒；不能为空。 | 正整数，最大 `AGENT_MAX_TOOL_TIMEOUT_SECONDS`（默认 3600）；MCP、知识检索、脚本采用该值与对应工程分类时限的较小值。纯 Skill 文档读取没有独立的整个 Skill 倒计时。 |
 | 每轮模型调用上限 `max_model_calls` | 默认 `null`；留空不设置本轮该项上限，填写 `1～100`；`0` 非法。 | 不受 `AGENT_DEFAULT_*` 补值；包括生成、摘要、模型自我纠正及允许的连接重试。整轮长不等于某一次超时，但累计调用仍可能触顶。 |
 | 每轮工具调用上限 `max_tool_calls` | 默认 `null`；留空不设置本轮该项上限，填写 `1～100`；`0` 非法。 | Skill 文件读取、正式工具调用和失败调用都会消耗次数；需要为读取说明、校验、修正和最终渲染预留次数。 |
@@ -172,7 +178,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | `KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS` | 60 秒，正整数。 | 单批嵌入预算还受嵌入供应商 `timeout_seconds` 限制；只调高聊天模型供应商不能解决嵌入超时。 |
 | `SCRIPT_EXECUTION_TIMEOUT_SECONDS` / `SCRIPT_TEST_TIMEOUT_SECONDS` | 正式 30 秒 / 页面试运行 10 秒，均为正整数。 | 正式 Tool 和 Skill 脚本采用 `min(Agent.tool_timeout_seconds, 正式时限)`；试运行独立使用测试时限。依赖环境构建还有独立的 `SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS=180`，不是脚本运行时限。 |
 | `AGENT_MODEL_CONNECTION_MAX_RETRIES` / `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | 额外重试 1 次，退避基准 1 秒。范围分别为 0–3 次、0–30 秒。 | OpenAI/Anthropic SDK 及对应兼容服务在返回模型数据前，只有白名单故障允许重试。退避基准为 0 时仍遵循供应商等待提示。 |
-| `RUNTIME_RECURSION_LIMIT` | 9999，正整数。 | 单次执行/审批恢复的图步数，包含中间件及编排，不等于调用次数。通常先排查重复循环，再决定是否提高。旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 已不生效。 |
+| `RUNTIME_RECURSION_LIMIT` | 512，正整数。 | 单次执行/审批恢复的图步数，包含中间件及编排，不等于调用次数。通常先排查重复循环，再决定是否提高。旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 已不生效。 |
 | `ARTIFACT_UPLOAD_MAX_BYTES` / `ATTACHMENT_CONTEXT_MAX_BYTES` | 各 20971520 字节（20 MiB），正整数。 | 分别限制对话上传单文件和本轮正文/元信息总字节；满足容量检查仍可能超过模型 Token 窗口。窗口不足时按章节/批次审查并汇总，摘要后需要细节可分段回读已授权历史。 |
 | `TOOL_CALL_GLOBAL_LIMIT` / `TOOL_CALL_USER_LIMIT` / `TOOL_CALL_RUN_LIMIT` | 16 / 4 / 2，均至少 1。 | 限制同时执行的工具数量，和 `max_tool_calls` 的累计次数不同。容量不足时应检查并发、资源和租约，单纯延长超时不能增加容量。 |
 | 文件存储与配额 | 所有者默认最多 1 GiB、1000 个文件，保留期 30 天；生成单文件等还有各自上限。 | 参考“文件存储”“开发环境文件盘点与手动清理”。长任务完成文字审查后仍需有容量生成/发布文件；开发测试应定期盘点，不要把渲染或配额错误统称模型超时。 |
@@ -233,11 +239,21 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 
 ## 工作区整轮模型额度
 
-新轮次默认最多预留 48 次模型请求，由 `WORKSPACE_CHAT_MAX_MODEL_CALLS` 控制。路由分批、子 Run、补证及汇总共用此额度，连接重试也占一个名额。Workflow 的步骤共用同一轮额度。审批恢复或 Worker 重启会沿用已保存的额度。预算耗尽时保留已完成的成员交付。
+新轮次默认最多预留 48 次模型请求，由 `WORKSPACE_CHAT_MAX_MODEL_CALLS` 控制。路由分批、子 Run、补证及汇总共用此额度，连接重试也占一个名额。Workflow 可通过 `WORKFLOW_MAX_MODEL_CALLS` 配置单独的整轮上限，省略时沿用工作区上限。审批恢复或 Worker 重启会沿用已保存的额度。预算耗尽时保留已完成的成员交付。
 
-可用 `WORKSPACE_CHAT_MAX_RESERVED_TOKENS` 和 `WORKSPACE_CHAT_MAX_RESERVED_COST` 启用保守预留。每次调用分别按模型目录窗口预留输入与输出，按目录的同币种输入、输出价格估价。成本币种由 `WORKSPACE_CHAT_BUDGET_CURRENCY` 指定。请求未完成时仍保留额度。额度数值以预留为准，实际用量和账单另行查看。部署改动应用于新轮次。
+`WORKSPACE_CHAT_MAX_ROUTING_CALLS` 可为新轮次额外设置路由调用上限。初筛、分工选择以及修正无效输出的请求均占用路由额度，同时计入整轮请求数。例：整轮上限为 48，路由上限为 8，路由最多占 8 次。该值随轮次预算保存，省略时仅使用整轮上限。
+
+`WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID` 可在超过 24 位可用候选的自动匹配中试用混合召回。设置为已验证的嵌入模型 ID 后，系统用候选名称、别名、描述、可见 Skill 与自有工具摘要进行关键词及向量排序，并交给文本模型选择最多 8 位入围候选。初次索引生成及每次请求的查询嵌入均计入路由额度。索引在进程内复用，候选摘要变更只重新计算对应条目。缺少超过 128 条候选向量时，系统优先为关键词命中的候选生成最多 128 条向量，并复用已缓存向量。嵌入不可用、耗时超过 12 秒或冷目录没有关键词命中时沿用分批路由。省略设置时沿用分批路由。
+
+`WORKSPACE_CHAT_PARALLEL_LIMIT` 控制同一协作轮次同时占用的执行槽，默认 2。处于执行中或正在取消的任务占槽，等待审批时释放。SQLite 开发环境的调度上限为尽力限制。
+
+可用 `WORKSPACE_CHAT_MAX_RESERVED_TOKENS` 和 `WORKSPACE_CHAT_MAX_RESERVED_COST` 限制整轮已结算和在途额度。请求前按完整输入估算和配置的输出上限预留，输出上限缺省时使用模型目录窗口。供应商报告用量后按实际 Token 结算，成本继续按预留时固定的同币种价格估算。费用币种由 `WORKSPACE_CHAT_BUDGET_CURRENCY` 指定。例中输入估计为 200 Token，输出上限为 100 Token，先预留 300 Token。供应商报告实际使用 200 Token 后，另外 100 Token 可供本轮后续请求使用。未取得用量的调用在租约失效或独立请求到期后按预留额保守结算。部署改动应用于新轮次。
 
 `WORKSPACE_CHAT_DISPATCH_ENABLED` 默认开启，可暂停工作区的新任务派发和 Workflow 新执行。历史读取和在途任务继续按当前权限处理。详见 [Workflow](workflows.md)。
+
+## 删除主对话后的保留期
+
+删除主对话后，主对话和子会话立即从工作区隐藏。`WORKSPACE_DELETED_THREAD_RETENTION_DAYS` 默认 30 天，从删除事务的更新时间起算。超过保留期后，Worker 每分钟最多清理 100 个主对话的派发记录、整轮额度和调用结算明细。主对话删除标记、Run、消息和导出文件继续按各自的保留与授权规则处理。普通模型 Run 保留原轮次归属，以便已生成文件继续复核来源权限。
 
 ## MCP 审批部署约束
 

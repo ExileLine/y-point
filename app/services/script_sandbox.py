@@ -6,16 +6,28 @@
 """通过 Docker 运行仅接收 JSON 输入的用户脚本。"""
 
 import asyncio
+import errno
+import hashlib
 import json
 import os
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from app.core.enums import RunCallFailure, ScriptLanguage
-from app.services.tool_resources import managed_workspace, resource_labels
-from app.core.config import get_config
+from app.services.tool_resources import (
+    RESOURCE_MARKER,
+    ToolStorageCapacityError,
+    async_managed_workspace,
+    dependency_root,
+    lock_resource_directory,
+    mark_resource_directory,
+    resource_io,
+    resource_labels,
+)
+from app.core.config import BaseConfig, get_config
 
 MAX_OUTPUT_BYTES = 64 * 1024
 SANDBOX_ROOT = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
@@ -29,6 +41,29 @@ class ScriptEnvironment:
 
     image: str
     site: Path | None = None
+
+
+@dataclass(frozen=True)
+class ScriptSandboxLimits:
+    """固定一次运行使用的容器资源限制。"""
+
+    pids: int
+    memory_mib: int
+    cpus: float
+    tmpfs_mib: int
+    nofile: int
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ScriptSandboxLimits":
+        """从执行准备配置读取容器资源限制。"""
+        source = config if config is not None else get_config()
+        return cls(
+            pids=source.SCRIPT_SANDBOX_PIDS_LIMIT,
+            memory_mib=source.SCRIPT_SANDBOX_MEMORY_MIB,
+            cpus=source.SCRIPT_SANDBOX_CPUS,
+            tmpfs_mib=source.SCRIPT_SANDBOX_TMPFS_MIB,
+            nofile=source.SCRIPT_SANDBOX_NOFILE_LIMIT,
+        )
 
 
 class SandboxExecutionError(ValueError):
@@ -96,6 +131,97 @@ async def _was_oom_killed(name: str) -> bool:
             await process.wait()
 
 
+def _stage_script(directory: str, filename: str, source: str) -> str:
+    """写入普通脚本并返回只读文件挂载。"""
+    script = Path(directory) / filename
+    script.write_text(source, encoding="utf-8")
+    script.chmod(0o644)
+    return f"type=bind,src={script},dst=/app/{filename},readonly"
+
+
+def _package_identity(source: str, package_files: dict[str, bytes], entrypoint: str | None) -> tuple[str, str, int]:
+    """校验入口、路径及大小，并计算与 Skill 发布清单一致的内容指纹。"""
+    from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, check_entries, package_digest, package_path
+
+    filename = package_path(entrypoint)
+    if not filename.startswith("scripts/") or package_files.get(filename) != source.encode("utf-8"):
+        raise ValueError("包内脚本入口与固定版本不一致")
+    size = sum(map(len, package_files.values()))
+    if len(package_files) > MAX_PACKAGE_FILES or size > MAX_PACKAGE_BYTES:
+        raise ValueError("脚本资源包超过限制")
+    entries = {}
+    for path, raw in package_files.items():
+        if package_path(path) != path:
+            raise ValueError("脚本资源包路径未规范化")
+        entries[path] = {
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    check_entries(entries)
+    return filename, package_digest(entries), size
+
+
+def _write_package(directory: Path, package_files: dict[str, bytes]) -> None:
+    """一次写入完整包目录，容器仅挂载该目录。"""
+    directory.mkdir(mode=0o755)
+    for path, raw in package_files.items():
+        target = directory / path
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        target.write_bytes(raw)
+        target.chmod(0o444)
+
+
+def _publish_package(staging: Path, destination: Path, files: dict[str, bytes], timeout_seconds: int) -> None:
+    """原子发布已经完整落盘的包，允许另一进程先完成同一内容。"""
+    staging.mkdir(mode=0o700)
+    _write_package(staging / "files", files)
+    mark_resource_directory(staging, timeout_seconds)
+    try:
+        staging.rename(destination)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+
+
+@asynccontextmanager
+async def _script_mount(filename: str, source: str, package_files: dict[str, bytes] | None, entrypoint: str | None, timeout_seconds: int):
+    """复用按内容寻址的只读包，运行期间持有共享回收锁。"""
+    if package_files is None:
+        async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
+            yield filename, await resource_io(_stage_script, directory, filename, source)
+        return
+
+    filename, digest, size = await resource_io(_package_identity, source, package_files, entrypoint)
+    root = dependency_root()
+    cached = root / f"package-{digest}"
+    for attempt in range(2):
+        lease = lock_resource_directory(cached, shared=True)
+        try:
+            try:
+                await resource_io(lease.__enter__)
+            except (FileNotFoundError, BlockingIOError):
+                pass
+            else:
+                await resource_io(os.utime, cached / RESOURCE_MARKER, None)
+                yield filename, f"type=bind,src={cached / 'files'},dst=/app,readonly"
+                return
+        finally:
+            await resource_io(lease.__exit__, None, None, None)
+        if attempt:
+            break
+        try:
+            async with async_managed_workspace(root, "package-stage-", timeout_seconds, reserve_bytes=size + 4096) as directory:
+                await resource_io(_publish_package, Path(directory) / "cache", cached, package_files, timeout_seconds)
+        except ToolStorageCapacityError:
+            break
+
+    # 缓存容量受限或目录正在被回收时，用临时目录继续执行。
+    async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
+        files = Path(directory) / "files"
+        await resource_io(_write_package, files, package_files)
+        yield filename, f"type=bind,src={files},dst=/app,readonly"
+
+
 async def run_script(
     language: str,
     source: str,
@@ -105,38 +231,18 @@ async def run_script(
     environment: ScriptEnvironment | None = None,
     package_files: dict[str, bytes] | None = None,
     entrypoint: str | None = None,
+    limits: ScriptSandboxLimits | None = None,
 ) -> str:
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
-    config = get_config()
+    limits = limits if limits is not None else ScriptSandboxLimits.capture()
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
-    SANDBOX_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
     container_name = f"yp-tool-{uuid4().hex}"
-    with managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
-        mount = f"type=bind,src={Path(directory) / filename},dst=/app/{filename},readonly"
-        if package_files is not None:
-            from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, package_path
-
-            filename = package_path(entrypoint)
-            if not filename.startswith("scripts/") or package_files.get(filename) != source.encode("utf-8"):
-                raise ValueError("包内脚本入口与固定版本不一致")
-            if len(package_files) > MAX_PACKAGE_FILES or sum(map(len, package_files.values())) > MAX_PACKAGE_BYTES:
-                raise ValueError("脚本资源包超过限制")
-            os.chmod(directory, 0o755)
-            for path, raw in package_files.items():
-                target = Path(directory) / package_path(path)
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-                target.write_bytes(raw)
-                os.chmod(target, 0o644)
-            mount = f"type=bind,src={directory},dst=/app,readonly"
-        else:
-            script = Path(directory) / filename
-            script.write_text(source, encoding="utf-8")
-            os.chmod(script, 0o644)
+    async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds) as (filename, mount):
         interpreter = [ScriptLanguage.PYTHON, "-B", f"/app/{filename}"] if language == ScriptLanguage.PYTHON else [ScriptLanguage.BASH, f"/app/{filename}"]
         dependency_mounts = []
         if environment is not None and environment.site is not None:
@@ -172,14 +278,14 @@ async def run_script(
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            f"--pids-limit={config.SCRIPT_SANDBOX_PIDS_LIMIT}",
-            f"--memory={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
-            f"--memory-swap={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
-            f"--cpus={config.SCRIPT_SANDBOX_CPUS}",
+            f"--pids-limit={limits.pids}",
+            f"--memory={limits.memory_mib}m",
+            f"--memory-swap={limits.memory_mib}m",
+            f"--cpus={limits.cpus}",
             "--user=65534:65534",
-            f"--tmpfs=/tmp:rw,nosuid,nodev,size={config.SCRIPT_SANDBOX_TMPFS_MIB}m",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,size={limits.tmpfs_mib}m",
             "--ulimit",
-            f"nofile={config.SCRIPT_SANDBOX_NOFILE_LIMIT}:{config.SCRIPT_SANDBOX_NOFILE_LIMIT}",
+            f"nofile={limits.nofile}:{limits.nofile}",
             "--mount",
             mount,
             "--workdir=/app",

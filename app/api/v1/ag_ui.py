@@ -11,8 +11,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agent_sessions import _session, create_session_run, load_session_message_details
-from app.api.v1.runs import _owned_run, build_run_stream
+from app.services.session_runs import create_session_run, require_agent_session
+from app.api.v1.runs import build_run_stream
+from app.services.run_access import require_readable_run
 from app.core.custom_exception import CustomException
 from app.core.enums import SessionApprovalScope, AgUiConflictReason, ApprovalState, MessageRole, SessionSubmissionReason
 from app.core.response import api_response
@@ -26,30 +27,17 @@ from app.models.run_approval import RunApproval
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection
 from app.services.session_models import inherited_messages
-from app.services.ag_ui_history import public_history, public_message_id_exists
+from app.services.ag_ui_history import load_session_message_details, protocol_conflict, public_history, public_message_id_exists
 from app.services.run_manager import RunConflictError, decide_approval
 from app.services.session_approval import session_policy_output
+from app.services.agent_access import can_use_agent
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
-
-
-def protocol_conflict(message: str, *, reason: AgUiConflictReason | SessionSubmissionReason = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
-    """在 SSE 开始前返回稳定原因码，客户端无需匹配文案。"""
-    return CustomException(
-        status_code=409,
-        custom_code=10005,
-        detail=message,
-        data={
-            "reason": reason,
-        },
-    )
 
 
 @router.get("/capabilities", summary="读取 AG-UI 支持范围")
 async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """准确声明当前标准子集与版本化恢复扩展，不授予客户端工具执行权限。"""
-    from app.services.agent_access import can_use_agent
-
     if not await can_use_agent(db, agent_id, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     data = AgentCapabilities.model_validate(
@@ -103,7 +91,7 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
 @router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
 async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """让通用协议客户端使用准确的服务器公开历史与会话版本。"""
-    session = await _session(db, agent_id, session_id, actor.id)
+    session = await require_agent_session(db, agent_id, session_id, actor.id)
     prefix = await inherited_messages(db, session.id, actor.id) if session.source_run_id else []
     response = api_response(
         data={
@@ -147,7 +135,7 @@ async def submit_agent_input(
         raise protocol_conflict("当前只支持 AG-UI 1.0")
     if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
         raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
-    session = await _session(db, agent_id, body.thread_id, actor.id)
+    session = await require_agent_session(db, agent_id, body.thread_id, actor.id)
     if session.workspace_thread_id and not workspace and not body.resume:
         raise protocol_conflict("请从所属工作区主对话提交新轮次")
     if body.resume:
@@ -223,7 +211,7 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     approval = await db.get(RunApproval, entry.interrupt_id)
     if approval is None or approval.owner_id != actor.id:
         raise CustomException(status_code=404, custom_code=10002, detail="审批不存在")
-    run = await _owned_run(db, approval.run_id, actor.id)
+    run = await require_readable_run(db, approval.run_id, actor.id)
     if run.agent_id != agent_id or run.session_id != body.thread_id:
         raise protocol_conflict("中断不属于当前会话")
     supplied = [message.model_dump(mode="json", by_alias=True, exclude_none=True) for message in body.messages]

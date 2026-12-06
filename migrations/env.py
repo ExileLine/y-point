@@ -33,6 +33,8 @@ def include_schema_object(_object, name, type_, _reflected, _compare_to) -> bool
         return False
     if type_ == "table" and name.startswith("yp_knowledge_fts"):
         return False
+    if type_ == "index" and name == "ix_yp_agent_run_queued_created_id":
+        return context.get_context().dialect.name == "postgresql"
     return not (type_ == "index" and name == "ix_yp_knowledge_native_terms")
 
 

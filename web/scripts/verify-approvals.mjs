@@ -9,7 +9,8 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 async function fixture(page, options = {}) {
   const now = new Date().toISOString();
   let run = { id: "run-approval", session_id: "session-a", agent_id: 11, state: options.live ? "running" : "waiting_for_approval", failure_code: null, create_time: now, update_time: now };
-  let approval = { id: "approval-1", run_id: run.id, state: options.expired ? "expired" : "pending", actions: [{ name: "user_tool_22_mcp_docs_query", arguments_hash: "a".repeat(64), action_id: "action-one", preview: { order_id: "order-7", quantity: 2 }, resource_name: null }], expires_at: options.expired || options.deadline ? new Date(Date.now() + 3600000).toISOString() : null, decided_at: null };
+  const expiresAt = options.expiresIn ? Date.now() + options.expiresIn : options.expired ? Date.now() - 1000 : options.deadline ? Date.now() + 3600000 : null;
+  let approval = { id: "approval-1", run_id: run.id, state: options.expired ? "expired" : "pending", actions: [{ name: "user_tool_22_mcp_docs_query", arguments_hash: "a".repeat(64), action_id: "action-one", preview: { order_id: "order-7", quantity: 2 }, resource_name: null }], expires_at: expiresAt === null ? null : new Date(expiresAt).toISOString(), decided_at: null };
   if (options.mixed) approval.actions.push({ name: "delete_orders", arguments_hash: "b".repeat(64), action_id: "action-two", preview: { order_id: "order-8" } });
   let policy = { mode: "ask", version: 1, tools: [], allow_all_available: true, force_approval: false };
   if (options.scopes) approval.allowed_scopes = options.scopes;
@@ -201,10 +202,17 @@ try {
     await forced.close();
     console.log(`${width}: session tool/all scopes, policy refresh, versioned revoke and constrained controls passed`);
   }
-  for (const options of [{ expired: true }, { conflict: true }, { loadFailure: true }]) {
+  for (const options of [{ expired: true }, { expiresIn: 10_000 }, { conflict: true }, { loadFailure: true }]) {
     const page = await browser.newPage();
+    if (options.expiresIn) await page.clock.install();
     const state = await fixture(page, options);
-    if (options.expired) {
+    if (options.expiresIn) {
+      await page.getByText(/剩余 1 分钟/).waitFor();
+      await page.clock.fastForward(options.expiresIn);
+      await page.getByText("审批已过期，请重新发起请求", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "同意执行", exact: true }).count(), 0);
+      assert.equal(state.calls.filter(call => call.path.endsWith("/ag-ui")).length, 0);
+    } else if (options.expired) {
       await page.getByText("审批已过期，请重新发起请求", { exact: true }).waitFor();
       assert.equal(await page.getByRole("button", { name: "同意执行", exact: true }).count(), 0);
     } else if (options.conflict) {

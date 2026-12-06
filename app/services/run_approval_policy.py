@@ -14,8 +14,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
-from app.core.enums import ApprovalState, ToolKind
+from app.core.enums import ApprovalState, ToolEffect, ToolKind
 from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.user_tools import model_tool_name
@@ -43,7 +42,15 @@ def approval_preview(arguments: dict) -> dict:
     return preview
 
 
-async def bind_actions(db: AsyncSession, run_id: str, checkpoint_id: str, actions: list[dict]) -> list[dict]:
+async def bind_actions(
+    db: AsyncSession,
+    run_id: str,
+    checkpoint_id: str,
+    actions: list[dict],
+    *,
+    signing_key: bytes,
+    saved_actions: list[dict] | None = None,
+) -> list[dict]:
     """在参数 HMAC 之外绑定本轮固定 Tool 版本和远端身份。"""
     rows = (
         await db.execute(
@@ -66,11 +73,16 @@ async def bind_actions(db: AsyncSession, run_id: str, checkpoint_id: str, action
             if tool.kind == ToolKind.MCP:
                 item["connection_id"] = version.mcp_connection_id
                 item["remote_name"] = version.mcp_tool_name
-                item["remote_scope"] = hashlib.sha256(json.dumps(version.mcp_config or version.mcp_url, sort_keys=True).encode()).hexdigest()
+                config = version.mcp_config
+                if version.legacy_mcp_binding and saved_actions and index < len(saved_actions) and saved_actions[index].get("connection_id") is None:
+                    # 已保存的审批仍需以迁移前的定义重算签名，执行授权使用当前连接。
+                    item["connection_id"] = None
+                    config = version.legacy_mcp_binding["config"] or version.mcp_url
+                item["remote_scope"] = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         identity = json.dumps(
             [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id"}}], sort_keys=True
         )
-        item["action_id"] = hmac.new(get_config().SECRET_KEY.encode(), identity.encode(), hashlib.sha256).hexdigest()
+        item["action_id"] = hmac.new(signing_key, identity.encode(), hashlib.sha256).hexdigest()
         bound.append(item)
     return bound
 
@@ -101,12 +113,15 @@ def _is_denied(name: str, denied: list[dict], versions: dict) -> bool:
     if not denied or candidate is None:
         return False
     tool, version = candidate
-    if version.effect == "write":
+    if version.effect == ToolEffect.WRITE:
         return True
-    scope = hashlib.sha256(json.dumps(version.mcp_config or version.mcp_url, sort_keys=True).encode()).hexdigest()
+    configs = [version.mcp_config]
+    if version.legacy_mcp_binding:
+        configs.append(version.legacy_mcp_binding["config"] or version.mcp_url)
+    scopes = {hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest() for config in configs}
     return tool.kind == ToolKind.MCP and any(
         action.get("remote_name") == version.mcp_tool_name
-        and (action.get("remote_scope") == scope or action.get("connection_id") is not None and action["connection_id"] == version.mcp_connection_id)
+        and (action.get("remote_scope") in scopes or action.get("connection_id") is not None and action["connection_id"] == version.mcp_connection_id)
         for action in denied
     )
 
@@ -117,12 +132,20 @@ async def denied_tool_names(db: AsyncSession, run_id: str, names) -> set[str]:
     return {name for name in names if _is_denied(name, denied, versions)}
 
 
-async def denied_in_run(db: AsyncSession, run_id: str, name: str, call_id: str | None = None, arguments: dict | None = None) -> bool:
+async def denied_in_run(
+    db: AsyncSession,
+    run_id: str,
+    name: str,
+    call_id: str | None = None,
+    arguments: dict | None = None,
+    *,
+    signing_key: bytes,
+) -> bool:
     """执行前重查拒绝记录；本批精确批准的原调用除外，不能换 ID 或参数。"""
     approvals, denied, versions = await _denial_context(db, run_id)
     if call_id is not None and arguments is not None:
         encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        digest = hmac.new(get_config().SECRET_KEY.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+        digest = hmac.new(signing_key, encoded.encode(), hashlib.sha256).hexdigest()
         if any(
             action.get("call_id") == call_id and action["name"] == name and action["arguments_hash"] == digest and decision == "approve"
             for approval in approvals

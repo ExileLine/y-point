@@ -8,6 +8,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import perf_counter
 from uuid import uuid4
@@ -20,7 +21,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.enums import ToolLeaseKind
 from app.models.base import shanghai_now
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
@@ -31,6 +32,29 @@ CURRENT_TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", defaul
 
 class ToolCapacityError(ValueError):
     """并发名额已满；调用立即拒绝，准备任务保留排队状态。"""
+
+
+@dataclass(frozen=True)
+class ToolAdmissionLimits:
+    """固定一次执行准备时读取的工具并发上限。"""
+
+    call_global: int
+    call_user: int
+    call_run: int
+    preparation_global: int
+    preparation_user: int
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ToolAdmissionLimits":
+        """为 Worker 捕获完整上限，独立接口可从当前配置获取。"""
+        source = config if config is not None else get_config()
+        return cls(
+            call_global=source.TOOL_CALL_GLOBAL_LIMIT,
+            call_user=source.TOOL_CALL_USER_LIMIT,
+            call_run=source.TOOL_CALL_RUN_LIMIT,
+            preparation_global=source.TOOL_PREPARATION_GLOBAL_LIMIT,
+            preparation_user=source.TOOL_PREPARATION_USER_LIMIT,
+        )
 
 
 def preparation_owner_has_capacity(owner_id: InstrumentedAttribute[int], now: datetime) -> ColumnElement[bool]:
@@ -61,20 +85,28 @@ async def lock_tool_capacity(db: AsyncSession) -> None:
     await db.execute(update(ToolExecutionGate).where(ToolExecutionGate.id == 1).values(revision=ToolExecutionGate.revision + 1))
 
 
-async def acquire_tool_slot(db: AsyncSession, owner_id: int, run_id: str | None, kind: ToolLeaseKind, timeout_seconds: int) -> str:
+async def acquire_tool_slot(
+    db: AsyncSession,
+    owner_id: int,
+    run_id: str | None,
+    kind: ToolLeaseKind,
+    timeout_seconds: int,
+    *,
+    settings: ToolAdmissionLimits | None = None,
+) -> str:
     """原子核对各级上限并占用名额，调用方必须提交当前事务。"""
     await lock_tool_capacity(db)
     now = shanghai_now(naive=True)
     await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.expires_at <= now))
-    config = get_config()
+    settings = settings if settings is not None else ToolAdmissionLimits.capture()
     if kind == ToolLeaseKind.CALL:
-        limits = [(None, config.TOOL_CALL_GLOBAL_LIMIT), (ToolExecutionLease.owner_id == owner_id, config.TOOL_CALL_USER_LIMIT)]
+        limits = [(None, settings.call_global), (ToolExecutionLease.owner_id == owner_id, settings.call_user)]
         if run_id is not None:
-            limits.append((ToolExecutionLease.run_id == run_id, config.TOOL_CALL_RUN_LIMIT))
+            limits.append((ToolExecutionLease.run_id == run_id, settings.call_run))
     else:
         limits = [
-            (None, config.TOOL_PREPARATION_GLOBAL_LIMIT),
-            (ToolExecutionLease.owner_id == owner_id, config.TOOL_PREPARATION_USER_LIMIT),
+            (None, settings.preparation_global),
+            (ToolExecutionLease.owner_id == owner_id, settings.preparation_user),
         ]
     for condition, limit in limits:
         query = select(ToolExecutionLease.id).where(ToolExecutionLease.kind == kind)
@@ -105,13 +137,21 @@ async def release_tool_slot(sessions: async_sessionmaker[AsyncSession], token: s
 
 
 @asynccontextmanager
-async def tool_execution_slot(sessions: async_sessionmaker[AsyncSession], owner_id: int, run_id: str | None, kind: ToolLeaseKind, timeout_seconds: int):
+async def tool_execution_slot(
+    sessions: async_sessionmaker[AsyncSession],
+    owner_id: int,
+    run_id: str | None,
+    kind: ToolLeaseKind,
+    timeout_seconds: int,
+    *,
+    settings: ToolAdmissionLimits | None = None,
+):
     """在成功、异常及取消路径释放名额，强杀后依靠持久化到期时间回收。"""
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
     try:
         async with sessions.begin() as db:
-            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds)
+            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds, settings=settings)
     except ToolCapacityError:
         logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
         raise

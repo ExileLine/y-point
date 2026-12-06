@@ -8,12 +8,13 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, Index, Integer, Numeric, String, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, Boolean, Index, Integer, Numeric, String, Text, UniqueConstraint, func, select, text
+from sqlalchemy.orm import Mapped, column_property, mapped_column
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
 from app.models.base import CustomBaseModel, ShanghaiDateTime
+from app.models.run_event_cursor import RunEventCursor
 
 
 class AgentRun(CustomBaseModel):
@@ -23,6 +24,9 @@ class AgentRun(CustomBaseModel):
         UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
         Index("uq_yp_agent_run_workspace_predecessor", "workspace_predecessor_id", unique=True),
         Index("ix_yp_agent_run_created_id", "create_time", "id"),
+        Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
+        Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
+        Index("ix_yp_agent_run_queued_created_id", "create_time", "id", postgresql_where=text("state = 'queued'")).ddl_if(dialect="postgresql"),
         {
             "comment": "智能体运行任务表",
         },
@@ -37,6 +41,10 @@ class AgentRun(CustomBaseModel):
     workspace_step: Mapped[int | None] = mapped_column(Integer, comment="工作区串行执行步骤序号")
     workspace_predecessor_id: Mapped[str | None] = mapped_column(String(36), comment="需要成功完成的前序工作区运行 ID")
     workspace_source_ids: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), comment="工作区授权交付资料的来源运行 ID")
+    workspace_fallback_thread_id: Mapped[str | None] = mapped_column(String(36), comment="派发回收后保留的普通模型主对话 ID")
+    workspace_fallback_turn: Mapped[int | None] = mapped_column(Integer, comment="派发回收后保留的普通模型轮次")
+    workspace_legacy_reconciliation: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), comment="从历史六列原答迁移的对账记录")
+    workspace_ledger: Mapped[str | None] = mapped_column(String(128), comment="工作区任务派发时绑定的台账")
     agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
     prompt_version: Mapped[int | None] = mapped_column(Integer, comment="提交时系统指令版本")
@@ -72,6 +80,10 @@ class AgentRun(CustomBaseModel):
     )
     max_queue_wait_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="排队等待最长秒数")
     queue_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True, comment="排队等待截止时间")
+    execution_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时累计执行时限秒数，空值表示不限")
+    execution_deadline_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="当前执行阶段的截止时间")
+    execution_remaining_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="暂停审批时剩余的执行毫秒数")
+    requested_runtime_limits: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="提交时显式设置的模型时限及调用次数上限")
     enable_text_artifact_tool: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -102,10 +114,13 @@ class AgentRun(CustomBaseModel):
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="检查点线程 ID")
     active_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="未结束运行占用的检查点线程 ID")
     request_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="用户提交幂等键")
+    request_id: Mapped[str | None] = mapped_column(String(64), comment="首次提交运行的 HTTP 请求关联标识")
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 AG-UI 请求指定的首轮协议运行 ID")
     state: Mapped[str] = mapped_column(String(32), nullable=False, comment="运行状态")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
-    event_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="最新事件序号")
+    event_seq: Mapped[int] = column_property(
+        func.coalesce(select(RunEventCursor.sequence).where(RunEventCursor.run_id == id).correlate_except(RunEventCursor).scalar_subquery(), 0),
+    )
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
     mcp_worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="持有本轮 MCP 会话的 Worker 启动身份")

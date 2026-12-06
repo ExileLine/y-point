@@ -137,7 +137,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             assert invalid.status_code == 400
             with monkeypatch.context() as patcher:
                 attempted = []
-                original_delete = artifact_api.delete_blob
+                original_delete = artifact_store.delete_blob
 
                 async def flaky_delete(storage_root: Path, key: str) -> None:
                     """模拟首个文件清理失败，后续文件仍可继续清理。"""
@@ -146,7 +146,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                         raise OSError("object store unavailable")
                     await original_delete(storage_root, key)
 
-                patcher.setattr(artifact_api, "delete_blob", flaky_delete)
+                patcher.setattr(artifact_store, "delete_blob", flaky_delete)
                 rolled_back = await client.post(
                     "/api/v1/artifacts/uploads",
                     headers=alice,

@@ -8,9 +8,31 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ToolKind, Visibility
+from app.core.custom_exception import CustomException
+from app.core.enums import ToolBlockReason, ToolKind, Visibility
 from app.models.mcp_connection import McpConnection, McpConnectionShare
 from app.models.tool import UserTool, UserToolVersion
+
+
+def connection_valid(version: UserToolVersion | None, connection: McpConnection | None, *, owner_id: int | None = None) -> ToolBlockReason | None:
+    """统一判断当前连接状态及固定版本是否仍有效，返回稳定的阻断原因。"""
+    if (
+        connection is None
+        or connection.is_deleted != 0
+        or connection.status != 1
+        or (owner_id is not None and connection.owner_id != owner_id)
+        or (version is not None and version.mcp_connection_id != connection.id)
+    ):
+        return ToolBlockReason.CONNECTION_UNAVAILABLE
+    if not connection.enabled:
+        return ToolBlockReason.CONNECTION_DISABLED
+    if version is not None:
+        generation = version.mcp_connection_version or 0
+        if generation <= (connection.config_revoked_through or 0) or (
+            version.encrypted_credentials and generation <= (connection.credentials_revoked_through or 0)
+        ):
+            return ToolBlockReason.CREDENTIALS_REVOKED
+    return None
 
 
 async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:
@@ -58,7 +80,7 @@ async def tool_share(db: AsyncSession, tool: UserTool, version: UserToolVersion 
     if tool.kind != ToolKind.MCP or version is None or version.mcp_connection_id is None:
         return None
     connection = await db.get(McpConnection, version.mcp_connection_id)
-    if connection is None or connection.is_deleted != 0 or connection.status != 1 or connection.owner_id != tool.owner_id:
+    if connection_valid(version, connection, owner_id=tool.owner_id) is not None:
         return None
     share = await connection_share(db, connection.id, actor_id)
     return share if share and tool.id in share.tool_ids else None
@@ -84,15 +106,14 @@ async def can_borrow_credentials(db: AsyncSession, tool: UserTool, version: User
     if version.mcp_connection_id is None:
         return True
     connection = await db.get(McpConnection, version.mcp_connection_id)
-    return bool(connection and connection.share_credentials)
+    return connection_valid(version, connection, owner_id=tool.owner_id) is None and connection.share_credentials
 
 
 async def require_group_access(db: AsyncSession, connection_id: int, tool_id: int, actor_id: int) -> None:
     """连接来源必须仍获明确授权；共享 Agent 不转授连接或工具子集。"""
-    from app.core.custom_exception import CustomException
 
     connection = await db.get(McpConnection, connection_id)
-    if connection is not None and connection.is_deleted == 0 and connection.status == 1 and connection.enabled:
+    if connection_valid(None, connection) is None:
         if connection.owner_id == actor_id:
             return
         share = await connection_share(db, connection_id, actor_id)

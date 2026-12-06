@@ -43,6 +43,7 @@ class SkillVersion(CustomBaseModel):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="包内容 SHA256")
     files: Mapped[dict] = mapped_column(JSON, nullable=False, comment="UTF-8 文件路径与内容映射")
     manifest: Mapped[list] = mapped_column(JSON, nullable=False, comment="文件清单")
+    legacy_package: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="旧文字包迁移前的版本数据，用于回退")
 
 
 class AgentSkill(CustomBaseModel):

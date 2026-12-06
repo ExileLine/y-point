@@ -6,11 +6,12 @@
 """统一计算 MCP 审批与元数据可调用状态，不将执行许可等同于可安全恢复。"""
 
 import re
+from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.enums import (
     RecoveryPolicy,
     McpApprovalConstraint,
@@ -28,6 +29,20 @@ from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.services.mcp_access import can_access_tool, can_borrow_credentials, connection_valid
+
+
+@dataclass(frozen=True)
+class McpApprovalSettings:
+    """固定运行所使用的部署审批要求。"""
+
+    force_approval: bool
+    trusted_read_endpoints: frozenset[str]
+
+    @classmethod
+    def capture(cls, config: BaseConfig) -> "McpApprovalSettings":
+        """复制配置中的可信只读地址，避免运行期间引用可变配置。"""
+        return cls(config.MCP_FORCE_APPROVAL, frozenset(config.MCP_TRUSTED_READ_ENDPOINTS))
 
 
 def approval_policy(
@@ -38,6 +53,7 @@ def approval_policy(
     connection: McpConnection | None = None,
     policy_version: UserToolVersion | None = None,
     require_all: bool = False,
+    settings: McpApprovalSettings | None = None,
 ) -> dict:
     """所有者覆盖后再应用使用者与部署约束；动作性质始终取固定执行版本。"""
     policy_version = policy_version or version
@@ -62,13 +78,16 @@ def approval_policy(
         mode, source = ToolApprovalMode.ALWAYS, "invalid_policy"
     readonly = version.effect == ToolEffect.READ
     endpoint = (version.mcp_config or {}).get("url") if version.mcp_config else version.mcp_url
+    settings = settings if settings is not None else McpApprovalSettings.capture(get_config())
     trusted_remote_read = (
         version.effect_source == ToolEffectSource.REMOTE_READ
         and endpoint is not None
         and endpoint.startswith("https://")
-        and endpoint in get_config().MCP_TRUSTED_READ_ENDPOINTS
+        and endpoint in settings.trusted_read_endpoints
     )
     required = mode == ToolApprovalMode.ALWAYS or mode == ToolApprovalMode.WRITES and not readonly
+    if not readonly and not (version.recovery_policy == RecoveryPolicy.IDEMPOTENT and version.write_contract_verified and version.idempotency_key_field):
+        required = True
     constraints = []
     if actor_id != tool.owner_id and not readonly:
         required = True
@@ -79,7 +98,7 @@ def approval_policy(
     if require_all:
         required = True
         constraints.append(McpApprovalConstraint.CALLER)
-    if get_config().MCP_FORCE_APPROVAL:
+    if settings.force_approval:
         required = True
         constraints.append(McpApprovalConstraint.DEPLOYMENT)
     return {
@@ -102,6 +121,7 @@ async def tool_callability(
     *,
     policy_version: UserToolVersion | None = None,
     require_all: bool = False,
+    settings: McpApprovalSettings | None = None,
 ) -> dict:
     """预检当前授权和配置，不探测远端在线状态，也不返回私有连接配置。"""
 
@@ -114,8 +134,6 @@ async def tool_callability(
             "action": action,
             "policy": None,
         }
-
-    from app.services.mcp_access import can_access_tool, can_borrow_credentials
 
     if tool.is_deleted != 0 or tool.status != 1 or not await can_access_tool(db, tool, version, actor_id):
         return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权使用此工具", "请所有者授权或选择其他工具")
@@ -133,19 +151,18 @@ async def tool_callability(
         )
     if policy_version is None:
         return blocked(ToolBlockReason.VERSION_UNAVAILABLE, "当前发布策略不可用", "请所有者检查发布版本")
-    if not await can_borrow_credentials(db, tool, version, actor_id):
-        return blocked(ToolBlockReason.CREDENTIALS_NOT_SHARED, "所有者未授权使用连接凭据", "请所有者授权凭据借用")
     connection = None
     if tool.kind == ToolKind.MCP and version.mcp_connection_id is not None:
         connection = await db.get(McpConnection, version.mcp_connection_id)
-        if connection is None or connection.is_deleted != 0 or connection.status != 1 or connection.owner_id != tool.owner_id:
+        reason = connection_valid(version, connection, owner_id=tool.owner_id)
+        if reason == ToolBlockReason.CONNECTION_UNAVAILABLE:
             return blocked(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接授权已失效", "请所有者检查连接并重新发布")
-        if not connection.enabled:
+        if reason == ToolBlockReason.CONNECTION_DISABLED:
             return blocked(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
-        if (version.mcp_connection_version or 0) <= (connection.config_revoked_through or 0):
-            return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接数据范围配置已撤销", "按当前连接重新发布工具")
-        if version.encrypted_credentials and (version.mcp_connection_version or 0) <= connection.credentials_revoked_through:
-            return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接凭据已轮换，此版本已撤销", "使用新凭据重新发布工具")
+        if reason == ToolBlockReason.CREDENTIALS_REVOKED:
+            return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接配置或凭据已撤销", "按当前连接重新发布工具")
+    if not await can_borrow_credentials(db, tool, version, actor_id):
+        return blocked(ToolBlockReason.CREDENTIALS_NOT_SHARED, "所有者未授权使用连接凭据", "请所有者授权凭据借用")
     if tool.kind == ToolKind.MCP and version.effect != ToolEffect.READ and version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
         if not version.idempotency_key_field or not version.write_contract_verified:
             return blocked(ToolBlockReason.IDEMPOTENCY_UNVERIFIED, "声明的幂等恢复契约尚未验收", "完成契约验收，或改用 manual 恢复策略")
@@ -153,7 +170,7 @@ async def tool_callability(
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本，再更新 Agent 绑定")
     if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")
-    policy = approval_policy(tool, version, actor_id, connection=connection, policy_version=policy_version, require_all=require_all)
+    policy = approval_policy(tool, version, actor_id, connection=connection, policy_version=policy_version, require_all=require_all, settings=settings)
     return {
         "status": ToolCallability.APPROVAL_REQUIRED if policy["requires_approval"] else ToolCallability.DIRECT,
         "reason": None,
@@ -205,7 +222,6 @@ def prepare_mcp_effect(fields: dict, remote: dict, owner_id: int, previous: User
     import hashlib
     import json
 
-    from app.models.base import shanghai_now
 
     fields["input_schema"] = remote["input_schema"]
     fields["mcp_annotations"] = dict(remote.get("annotations") or {})

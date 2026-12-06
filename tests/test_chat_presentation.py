@@ -16,7 +16,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from langchain_core.messages import AIMessageChunk
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import ModelThinkingMode, RunModelFailureReason, RunCallKind, RunEventType, RunState, ToolKind, Visibility
@@ -29,6 +29,73 @@ from app.services.run_calls import load_run_calls
 from app.services.run_executor import _stream_model_text
 from app.services.run_manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
 from app.services.run_presentation import load_run_presentation
+
+
+@pytest.mark.parametrize("wait_for_commit", [False, True])
+def test_stream_batches_text_and_flushes_while_source_is_idle(tmp_path: Path, wait_for_commit: bool) -> None:
+    """验证 10 KiB 增量的事务数，以及供应商停顿时的定时提交。"""
+
+    async def exercise() -> None:
+        """用实际 SQLite 提交计数验证分片回放。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        flushed = asyncio.Event()
+        commits = 0
+        first_batch = "你好🙂" * 1024
+
+        def count_commit(connection) -> None:
+            """在模型开始事件之后捕获首次增量提交。"""
+            nonlocal commits
+            commits += 1
+            if commits >= 2:
+                flushed.set()
+
+        class Runtime:
+            async def events(self, invocation):
+                """模拟碎片密集的流以及首片后的供应商停顿。"""
+                for index in range(1024):
+                    yield (
+                        "messages",
+                        (
+                            AIMessageChunk(id="batch", content="你好🙂"),
+                            {
+                                "langgraph_node": "model",
+                            },
+                        ),
+                    )
+                    if index == 0 and wait_for_commit:
+                        await asyncio.wait_for(flushed.wait(), timeout=5)
+                yield (
+                    "updates",
+                    {
+                        "model": {},
+                    },
+                )
+
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, input_text="批量输出")
+                run = await claim_run(db, run.id)
+            event.listen(engine.sync_engine, "commit", count_commit)
+            await _stream_model_text(Runtime(), {}, sessions, run.id, run.lease_token)
+            assert commits <= (9 if wait_for_commit else 8)
+            async with sessions() as db:
+                events = await replay_events(db, run.id, 1)
+            model_events = [entry for entry in events if entry.event_type in (RunEventType.MODEL_STARTED, RunEventType.TEXT_DELTA, RunEventType.MODEL_FINISHED)]
+            assert model_events[0].event_type == RunEventType.MODEL_STARTED
+            assert model_events[-1].event_type == RunEventType.MODEL_FINISHED
+            deltas = model_events[1:-1]
+            assert "".join(entry.content for entry in deltas) == first_batch
+            assert all(0 < len(entry.content.encode()) <= 2048 for entry in deltas)
+            assert [entry.sequence for entry in model_events] == list(range(model_events[0].sequence, model_events[-1].sequence + 1))
+            if wait_for_commit:
+                assert deltas[0].content == "你好🙂"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("enabled", [True, False])

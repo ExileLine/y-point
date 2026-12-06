@@ -1,11 +1,17 @@
 import { request } from "../api";
 
 export type Step = { agent_id: number; task: string };
-export type Draft = { name: string; steps: Step[] };
+export type DeliveryContract = "general" | "reconciliation";
+export type Draft = { name: string; steps: Step[]; delivery_contract: DeliveryContract };
 export type WorkflowSummary = {
   id: number; name: string; version: number; published_version: number | null; step_count: number; updated_at: string;
 };
-export type WorkflowDetail = WorkflowSummary & { steps: Step[]; published: (Draft & { version: number }) | null };
+export type WorkflowDetail = WorkflowSummary & {
+  steps: Step[];
+  delivery_contract: DeliveryContract;
+  published: (Omit<Draft, "delivery_contract"> & { delivery_contract?: DeliveryContract; version: number }) | null;
+  budget_warning?: string | null;
+};
 export type WorkflowPage = { items: WorkflowSummary[]; next_before: number | null };
 export type WorkflowAgent = { id: number; name: string };
 

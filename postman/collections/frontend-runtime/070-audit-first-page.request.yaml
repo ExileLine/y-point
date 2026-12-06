@@ -1,0 +1,17 @@
+$kind: http-request
+name: Read the first audit page for a request
+order: 7000
+method: GET
+url: '{{baseUrl}}/users/audit/events?paginated=true&limit=1&request_id={{auditRequestId}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      const page = pm.response.json().data;
+      pm.test("The first matching event includes its cursor and request ID", () => {
+        pm.response.to.have.status(200);
+        pm.expect(page.items).to.have.lengthOf(1);
+        pm.expect(page.next_before_id).to.equal(page.items[0].id);
+        pm.expect(page.items[0].request_id).to.equal(pm.variables.get("auditRequestId"));
+      });
+      if (page && page.next_before_id) pm.collectionVariables.set("auditBeforeId", page.next_before_id);

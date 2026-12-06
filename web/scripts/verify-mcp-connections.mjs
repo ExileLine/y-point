@@ -26,6 +26,7 @@ try {
       if (path === '/api/v1/mcp-connections' && method === 'GET') return send(connections);
       const output = (body, previous) => ({ id: previous?.id || connections.length + 1, name: body.name, transport: body.transport,
         version: (previous?.version || 0) + 1, enabled: body.enabled, share_credentials: body.share_credentials,
+        stateful: body.stateful ?? previous?.stateful ?? true,
         has_credentials: Boolean(body.bearer_token || Object.keys(body.env || {}).length || previous?.has_credentials),
         url: body.url || null, stdio_profile: body.stdio_profile || null, args: body.args || [], credentials_revoked_through: 0 });
       if (path === '/api/v1/mcp-connections' && method === 'POST') {
@@ -71,7 +72,7 @@ try {
     const scriptDraft = page.getByRole('dialog', { name: '新建脚本工具', exact: true });
     await scriptDraft.getByRole('combobox', { name: '脚本语言', exact: true }).waitFor(); checks++;
     assert.equal(await scriptDraft.getByRole('combobox', { name: 'Tool MCP 连接' }).count(), 0); checks++;
-    await scriptDraft.getByRole('button', { name: 'Close', exact: true }).click();
+    await scriptDraft.getByRole('button', { name: '关闭', exact: true }).click();
     await page.getByRole('tab', { name: 'MCP 连接', exact: true }).click();
     await page.waitForURL('**/mcp-connections');
     await page.getByRole('heading', { name: 'MCP 连接', exact: true }).waitFor();
@@ -93,6 +94,7 @@ try {
     await editor().waitFor({ state: 'hidden' });
     assert.equal(saved.at(-1).body.bearer_token, 'fixture-private-token'); checks++;
     assert.equal(saved.at(-1).body.url, 'http://mcp.example.com:8080/mcp'); checks++;
+    assert.equal(saved.at(-1).body.stateful, true); checks++;
     assert.equal(tools.length, 0, '保存连接不会把连接误当作函数加入目录'); checks++;
     assert.equal(await manager.getByText('fixture-private-token', { exact: true }).count(), 0); checks++;
     await manager.getByRole('button', { name: '测试连接并发现工具', exact: true }).click();
@@ -102,6 +104,7 @@ try {
     await manager.getByRole('button', { name: '编辑连接', exact: true }).click();
     await editor().getByLabel('连接名称', { exact: true }).click();
     assert.equal(await editor().getByLabel('连接 Bearer 凭据', { exact: true }).inputValue(), ''); checks++;
+    await editor().getByRole('switch', { name: '保留服务端会话状态' }).click();
     await editor().getByRole('switch', { name: '共享 MCP 连接凭据', exact: true }).click();
     conflict = true;
     await editor().getByRole('button', { name: '保存连接', exact: true }).click();
@@ -111,6 +114,10 @@ try {
     await editor().waitFor({ state: 'hidden' });
     assert.equal(saved.at(-1).body.bearer_token, undefined); checks++;
     assert.equal(saved.at(-1).body.share_credentials, true); checks++;
+    assert.equal(saved.at(-1).body.stateful, false); checks++;
+    await manager.getByRole('button', { name: '编辑连接', exact: true }).click();
+    assert.equal(await editor().getByRole('switch', { name: '保留服务端会话状态' }).getAttribute('aria-checked'), 'false'); checks++;
+    await editor().getByRole('button', { name: '关闭', exact: true }).click();
     await manager.getByRole('button', { name: '新建 MCP 连接', exact: true }).click();
     await editor().getByLabel('连接名称', { exact: true }).fill('本地资料服务');
     await editor().locator('.ant-select').filter({ has: page.getByRole('combobox', { name: 'MCP 传输方式', exact: true }) }).click();
@@ -122,6 +129,7 @@ try {
     await editor().getByRole('button', { name: '保存连接', exact: true }).click();
     await editor().waitFor({ state: 'hidden' });
     assert.equal(saved.at(-1).body.transport, 'stdio'); checks++;
+    assert.equal(saved.at(-1).body.stateful, undefined); checks++;
     assert.deepEqual(saved.at(-1).body.env, { API_KEY: 'fixture-env-key' }); checks++;
     assert.equal(saved.at(-1).body.command, undefined); checks++;
     assert.equal(saved.at(-1).body.image, undefined); checks++;
@@ -131,7 +139,7 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); checks++;
     await page.waitForFunction(() => !document.querySelector(".ant-message-notice"));
     await page.screenshot({ path: screenshotPath(`y-point-mcp-stdio-${layout}.png`), animations: 'disabled' });
-    await editor().getByRole('button', { name: 'Close', exact: true }).click();
+    await editor().getByRole('button', { name: '关闭', exact: true }).click();
     const local = manager.getByRole('article', { name: '本地资料服务', exact: true });
     await page.reload();
     await local.getByText('stdio', { exact: true }).waitFor();
@@ -205,12 +213,10 @@ try {
     assert.equal(saved.at(-1).body.mcp_tool_name, 'lookup'); checks++;
 
     remoteFunctions = ['lookup', 'search'];
-    tools.push({ ...tools[1], id: 3, name: 'legacy_lookup', model_name: 'user_tool_3_legacy_lookup', display_name: '旧版直连查询',
-      mcp_connection_id: null, mcp_url: connections[0].url });
     await page.getByRole('tab', { name: 'MCP 连接', exact: true }).click();
     await manager.getByRole('button', { name: '刷新连接', exact: true }).click();
     await remote.getByRole('button', { name: '测试连接并发现工具', exact: true }).click();
-    await remote.getByRole('button', { name: '查看直连工具', exact: true }).waitFor(); checks++;
+    await remote.getByRole('button', { name: '查看工具', exact: true }).waitFor(); checks++;
     await remote.getByRole('button', { name: '发布为工具', exact: true }).click();
     await imported.getByText('MCP 连接：共享资料服务，远端函数：search', { exact: true }).waitFor(); checks++;
     // 模拟另一个窗口在当前发布草稿打开期间已发布此函数。
@@ -219,7 +225,7 @@ try {
     await imported.getByRole('button', { name: '确认发布', exact: true }).click();
     await imported.getByText('远端函数已发布为「已有资料检索」，请关闭表单并查看已有工具。', { exact: true }).waitFor(); checks++;
     assert.equal(saved.length, previousSaves, '确认发布应先核对已发布工具'); checks++;
-    await imported.getByRole('button', { name: 'Close', exact: true }).click();
+    await imported.getByRole('button', { name: '关闭', exact: true }).click();
     await remote.getByText('已有资料检索 · v2', { exact: true }).waitFor(); checks++;
     assert.equal(await remote.getByRole('button', { name: '发布为工具', exact: true }).count(), 0); checks++;
 

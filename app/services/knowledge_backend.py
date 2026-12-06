@@ -12,8 +12,9 @@ import unicodedata
 from sqlalchemy import bindparam, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import KnowledgeVectorBackend
+from app.core.enums import KnowledgeFailure, KnowledgeVectorBackend
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
+from app.services.knowledge_parser import KnowledgeProcessingError
 
 
 def knowledge_tokens(content: str) -> list[str]:
@@ -29,19 +30,6 @@ def knowledge_tokens(content: str) -> list[str]:
         for piece in bounded:
             tokens.add("t" + piece.encode().hex())
     return sorted(tokens)
-
-
-def create_native_keyword_index(connection) -> None:
-    """创建对应方言的全文设施，向量扩展不影响数据库初始化。"""
-    dialect = connection.dialect.name
-    if dialect == "sqlite":
-        connection.exec_driver_sql("CREATE VIRTUAL TABLE IF NOT EXISTS yp_knowledge_fts USING fts5(terms, index_id UNINDEXED, chunk_id UNINDEXED)")
-    elif dialect == "postgresql":
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_yp_knowledge_native_terms ON yp_knowledge_chunk USING gin (to_tsvector('simple', search_terms))",
-        )
-    elif dialect == "mysql":
-        connection.exec_driver_sql("CREATE FULLTEXT INDEX ix_yp_knowledge_native_terms ON yp_knowledge_chunk (search_terms)")
 
 
 async def write_keyword_rows(db: AsyncSession, chunks: list[KnowledgeChunk]) -> None:
@@ -61,7 +49,7 @@ async def write_keyword_rows(db: AsyncSession, chunks: list[KnowledgeChunk]) -> 
 
 
 async def remove_keyword_rows(db: AsyncSession, index_id: int) -> None:
-    """清除未发布代的关键词和片段，历史发布代不在此处自动淘汰。"""
+    """清除指定代的关键词和片段。"""
     if db.bind.dialect.name == "sqlite":
         await db.execute(
             text("DELETE FROM yp_knowledge_fts WHERE index_id = :index_id"),
@@ -70,6 +58,21 @@ async def remove_keyword_rows(db: AsyncSession, index_id: int) -> None:
             },
         )
     await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.index_id == index_id))
+
+
+async def remove_keyword_chunks(db: AsyncSession, chunk_ids: list[int]) -> None:
+    """同事务批量清除片段与 SQLite 全文映射。"""
+    if not chunk_ids:
+        return
+    if db.bind.dialect.name == "sqlite":
+        statement = text("DELETE FROM yp_knowledge_fts WHERE chunk_id IN :ids").bindparams(bindparam("ids", expanding=True))
+        await db.execute(
+            statement,
+            {
+                "ids": chunk_ids,
+            },
+        )
+    await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.id.in_(chunk_ids)))
 
 
 async def keyword_candidates(db: AsyncSession, index_ids: list[int], query: str, limit: int) -> list[tuple[int, float]]:
@@ -126,7 +129,7 @@ async def vector_candidates(
         return []
     if backend == KnowledgeVectorBackend.PGVECTOR:
         if db.bind.dialect.name != "postgresql" or not await db.scalar(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")):
-            raise ValueError("所选向量后端不可用，请配置 pgvector 或使用 exact")
+            raise KnowledgeProcessingError(KnowledgeFailure.VECTOR_BACKEND_UNAVAILABLE)
         statement = text(
             "SELECT c.id, 1 - (CAST(CAST(c.embedding AS text) AS vector) <=> CAST(:vector AS vector)) AS score "
             "FROM yp_knowledge_chunk c JOIN yp_knowledge_document d ON d.id = c.document_id "
@@ -155,11 +158,11 @@ async def vector_candidates(
         )
     ).all()
     if len(rows) > 16000:
-        raise ValueError("精确向量检索超过候选预算，请缩小范围或切换后端")
+        raise KnowledgeProcessingError(KnowledgeFailure.VECTOR_CANDIDATE_LIMIT)
     ranked = []
     for identifier, embedding in rows:
         if len(embedding) != len(vector):
-            raise ValueError("索引维度与查询不一致")
+            raise KnowledgeProcessingError(KnowledgeFailure.VECTOR_DIMENSION_MISMATCH)
         score = sum(left * right for left, right in zip(embedding, vector, strict=True))
         if math.isfinite(score) and score >= threshold:
             ranked.append((identifier, score))

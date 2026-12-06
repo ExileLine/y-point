@@ -94,6 +94,9 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         } }]}>
           <Select mode="tags" maxCount={8} placeholder="输入别名后按回车" />
         </Form.Item>
+        <Form.Item name="workspace_ledger" label="负责台账" extra="财务对账时用于核对本成员交付的原值来源。">
+          <Input maxLength={128} placeholder="例如销售台账" />
+        </Form.Item>
         <Form.Item name="welcome_message" label="欢迎语"><Input.TextArea rows={3} maxLength={2048} /></Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
     </StudioSectionPanel>

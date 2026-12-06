@@ -49,7 +49,7 @@ async function fixture(page, role = "user") {
   const requests = [], unexpected = [], errors = [];
   let revoked = false;
   let live = approval;
-  let streamReads = 0;
+  const streamReads = [];
   await page.addInitScript(() => sessionStorage.setItem("yp.access_token", "fixture"));
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", message => {
@@ -83,16 +83,25 @@ async function fixture(page, role = "user") {
       return send(paging(rows, 21, page));
     }
     if (path.endsWith("/sessions/" + session.id + "/models")) return send([]);
-    if (path === "/workspace/threads") return send([{ id: "workspace-thread", title: "订单复核工作区" }]);
+    if (path === "/workspace/threads") {
+      const items = [{ id: "workspace-thread", title: "订单复核工作区" }];
+      return send(searchParams.get("keyset") === "true" ? { items, next_before: null } : items);
+    }
     if (path === "/workspace/models" || path === "/artifacts") return send([]);
-    if (path === "/workspace/threads/workspace-thread") return send({
-      id: "workspace-thread", title: "订单复核工作区", turns: [
-        { run_id: ordinary.id, name: "模型直答", title: "订单摘要", turn: 4, agent_id: null, session_id: null, state: "completed" },
-        { run_id: terminal.id, name: agent.name, title: "校对账单", turn: 4, agent_id: 11, session_id: session.id, state: "completed" },
-      ], model_id: null, version: 4, archived: false, coordination: {}, resumed_from: {}, active_turn: null, continuable_turns: [],
-      cursor: "work-4", before_turn: Number(searchParams.get("before_turn")) || null, page_turns: [4],
-      next_before: searchParams.has("before_turn") ? null : 4,
-    });
+    const workspacePath = "/workspace/threads/workspace-thread";
+    if (path === workspacePath || path === workspacePath + "/stream") {
+      const snapshot = {
+        id: "workspace-thread", title: "订单复核工作区", turns: [
+          { run_id: ordinary.id, name: "模型直答", title: "订单摘要", turn: 4, agent_id: null, session_id: null, state: "completed" },
+          { run_id: terminal.id, name: agent.name, title: "校对账单", turn: 4, agent_id: 11, session_id: session.id, state: "completed" },
+        ], model_id: null, version: 4, archived: false, coordination: {}, resumed_from: {}, active_turn: null, continuable_turns: [],
+        round_numbers: { 4: 2 },
+        cursor: "4".repeat(64), before_turn: Number(searchParams.get("before_turn")) || null, page_turns: [4],
+        next_before: searchParams.has("before_turn") ? null : 4,
+      };
+      if (path === workspacePath) return send(snapshot);
+      return route.fulfill({ contentType: "text/event-stream", body: `event: workspace.snapshot\ndata: ${JSON.stringify(snapshot)}\n\n` });
+    }
     const [, id, suffix] = /^\/runs\/([^/]+)(.*)$/.exec(path) ?? [];
     const run = id === terminal.id ? terminal : id === ordinary.id ? ordinary : id === approval.id ? live : null;
     if (id && (!run || revoked)) return send(null, 404);
@@ -100,9 +109,9 @@ async function fixture(page, role = "user") {
     if (suffix === "/model-calls") {
       const next = searchParams.get("after") === "4";
       return send({ model_call_count: 2, next_after: next ? null : 4, items: next
-        ? [{ sequence: 7, model_id: 4, started_at: now, status: "failed", upstream_status_code: 503, operation: "summary" }]
+        ? [{ sequence: 7, model_id: 4, started_at: now, status: "failed", upstream_status_code: 503, operation: "summary", first_data_ms: null }]
         : [{ sequence: 4, model_id: 4, started_at: now, finished_at: ended, status: "succeeded",
-          elapsed_ms: 1250, input_tokens: 70, output_tokens: null, total_tokens: null, operation: "chat" }] });
+          elapsed_ms: 1250, first_data_ms: 180, input_tokens: 70, output_tokens: null, total_tokens: null, operation: "chat" }] });
     }
     if (suffix === "/calls") return send(id === ordinary.id ? [] : [call, failed]);
     if (suffix === "/messages") return send(runMessages);
@@ -118,7 +127,7 @@ async function fixture(page, role = "user") {
     }
     if (suffix === "/stream-ticket") return send({ expires_in: 300 });
     if (suffix === "/stream") {
-      streamReads++;
+      streamReads.push(performance.now());
       const after = Number(searchParams.get("after"));
       return route.fulfill({ contentType: "text/event-stream", body: agUiSse(id, frames(run), after) });
     }
@@ -126,13 +135,15 @@ async function fixture(page, role = "user") {
     return send(null, 404);
   });
   return { requests, unexpected, errors, revoke: () => { revoked = true; },
-    complete: () => { live = { ...terminal, id: approval.id }; }, streamReads: () => streamReads };
+    complete: () => { live = { ...terminal, id: approval.id }; }, streamReads };
 }
 
 const overflow = page => page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
 
 try {
-  for (const [width, height, theme] of [[1440, 900, "light"], [1024, 768, "light"], [390, 664, "dark"]]) {
+  for (const [width, height, theme] of [
+    [1440, 900, "light"], [1280, 800, "light"], [768, 1024, "light"], [375, 812, "light"], [390, 664, "dark"],
+  ]) {
     const page = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce" });
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.addInitScript(mode => localStorage.setItem("yp.theme", mode), theme);
@@ -243,8 +254,10 @@ try {
   assert.equal(adminFixture.requests.some(row => row.path === "/models/4/calls"), false);
   await admin.getByRole("button", { name: "查看模型调用记录" }).click();
   await admin.getByText("输入 70 / 输出 — / 总计 —").waitFor();
+  await admin.locator('dt:has-text("首份数据") + dd', { hasText: "180 毫秒" }).waitFor();
   await admin.getByRole("button", { name: "下一页", exact: true }).click();
   await admin.getByText("503", { exact: true }).waitFor();
+  await admin.locator('dt:has-text("首份数据") + dd', { hasText: "未记录" }).waitFor();
   await admin.getByRole("button", { name: "上一页", exact: true }).click();
   await admin.getByText("输入 70 / 输出 — / 总计 —").waitFor();
   assert.equal(adminFixture.requests.some(row => row.path === "/models/4/calls"), false);
@@ -261,17 +274,19 @@ try {
   const workspace = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const workspaceFixture = await fixture(workspace);
   await workspace.goto(base + "/history?thread=workspace-thread");
+  await workspace.getByText("第 2 轮 · 模型直答", { exact: true }).waitFor();
   await workspace.getByRole("link", { name: /model-direct/ }).click();
   await workspace.getByText("普通模型对话", { exact: true }).waitFor();
   await workspace.getByText("无独立会话", { exact: true }).waitFor();
   const relation = workspace.getByRole("region", { name: "工作区轮次" });
+  await relation.getByText("订单复核工作区 · 第 2 轮", { exact: true }).waitFor();
   await relation.getByRole("link", { name: agent.name }).waitFor();
   await workspace.getByRole("button", { name: "运行摘要", exact: true }).click();
   await workspace.waitForURL(url => url.searchParams.get("node") === "run" && url.searchParams.get("thread") === "workspace-thread" && url.searchParams.get("turn") === "4");
   await relation.getByRole("link", { name: "返回工作区轮次" }).click();
   await workspace.waitForURL("**/chat/workspace-thread?turn=4&run=model-direct");
   await workspace.locator("#workspace-run-model-direct").getByRole("link", { name: "查看执行追踪" }).waitFor();
-  assert.ok(workspaceFixture.requests.some(row => row.path === "/workspace/threads/workspace-thread" && row.search.includes("before_turn=5")));
+  assert.ok(workspaceFixture.requests.some(row => row.path === "/workspace/threads/workspace-thread/stream" && row.search.includes("before_turn=5")));
   await workspace.close();
 
   const live = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -280,14 +295,20 @@ try {
   await live.goto(base + "/runs/" + approval.id);
   await live.getByRole("region", { name: "运行标识" }).getByText("等待审批", { exact: true }).waitFor();
   await initialStream;
+  while (liveFixture.streamReads.length < 3) {
+    await live.waitForRequest(request => new URL(request.url()).pathname.endsWith("/pending-check/stream"));
+  }
+  const [first, second, third] = liveFixture.streamReads;
+  assert.ok(second - first >= 700, "first reconnection observes its jitter floor");
+  assert.ok(third - second >= 1450, "repeated drops increase the delay");
+  console.log(`Run stream retried after ${Math.round(second - first)} ms and ${Math.round(third - second)} ms`);
   liveFixture.complete();
   await live.getByRole("region", { name: "运行标识" }).getByText("已完成", { exact: true }).waitFor();
   await live.getByRole("region", { name: "事件时间线" }).getByRole("button", { name: /协议尝试结束/ }).waitFor();
-  assert.ok(liveFixture.streamReads() > 0);
   assert.equal(liveFixture.requests.some(row => row.method === "POST" && !row.path.endsWith("/stream-ticket")), false);
   assert.deepEqual(liveFixture.errors, []);
   await live.close();
-  console.log("执行历史与 Trace 浏览器验收通过。覆盖三种视口、分页与回跳、事件链接复制及恢复、脱敏、审批恢复、模型权限、工作区关联及撤权。");
+  console.log("执行历史与 Trace 浏览器验收通过。覆盖五种视口、分页与回跳、事件链接复制及恢复、脱敏、审批恢复、首份数据、模型权限、工作区关联及撤权。");
 } finally {
   await browser.close();
 }

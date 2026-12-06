@@ -6,6 +6,7 @@
 """验证 MCP 分层审批、只读证据和安全可调用状态的统一契约。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from contextlib import asynccontextmanager
 import json
 from datetime import datetime
@@ -17,7 +18,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
+from tests.mcp_helpers import http_snapshot, save_http_connection
+
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
@@ -26,7 +28,7 @@ from app.models.base import Base
 from app.models.mcp_connection import McpConnection
 from app.models.tool import UserTool, UserToolVersion
 from app.services import mcp_tools
-from app.services.mcp_policy import approval_policy
+from app.services.mcp_policy import McpApprovalSettings, approval_policy
 from app.services.tool_delivery import ToolNotSentError
 
 
@@ -37,7 +39,7 @@ from app.services.tool_delivery import ToolNotSentError
         ("read", "remote_read", "always", "inherit", 1, False, False, True),
         ("read", "remote_read", "always", "writes", 1, False, False, False),
         ("read", "remote_read", "never", "always", 1, False, False, True),
-        ("write", "remote_write", "never", "never", 1, False, False, False),
+        ("write", "remote_write", "never", "never", 1, False, False, True),
         ("write", "unknown", "writes", "inherit", 1, False, False, True),
         ("write", "remote_write", "writes", "inherit", 1, True, False, True),
         ("write", "remote_write", "always", "never", 1, True, False, False),
@@ -47,14 +49,13 @@ from app.services.tool_delivery import ToolNotSentError
         ("read", "owner_read", "never", "never", 2, False, False, True),
         ("read", "remote_read", "writes", "inherit", 2, False, False, True),
         ("read", None, "writes", "inherit", 2, False, False, True),
-        ("write", "unknown", "never", "inherit", 1, False, False, False),
+        ("write", "unknown", "never", "inherit", 1, False, False, True),
         ("write", "unknown", "never", "inherit", 2, False, False, True),
         ("write", "remote_write", "never", "never", 1, False, True, True),
     ],
 )
-def test_mcp_policy_decision_table(monkeypatch, effect, source, connection_mode, override, actor_id, verified, require_all, expected) -> None:
+def test_mcp_policy_decision_table(effect, source, connection_mode, override, actor_id, verified, require_all, expected) -> None:
     """覆盖所有者审批配置、共享使用与 Run 收紧，幂等恢复不覆盖审批方式。"""
-    monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     tool = UserTool(id=1, owner_id=1, kind="mcp")
     version = UserToolVersion(
         version=1,
@@ -67,27 +68,25 @@ def test_mcp_policy_decision_table(monkeypatch, effect, source, connection_mode,
         write_contract_verified=verified,
     )
     connection = McpConnection(version=2, approval_mode=connection_mode)
-    decision = approval_policy(tool, version, actor_id, connection=connection, require_all=require_all)
+    normal = McpApprovalSettings(False, frozenset())
+    decision = approval_policy(tool, version, actor_id, connection=connection, require_all=require_all, settings=normal)
     assert decision["requires_approval"] is expected
     assert decision["source"] == ("connection" if override == "inherit" else "tool")
-    monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", True)
-    forced = approval_policy(tool, version, actor_id, connection=connection)
+    forced = approval_policy(tool, version, actor_id, connection=connection, settings=McpApprovalSettings(True, frozenset()))
     assert forced["requires_approval"] is True and "deployment_requires_approval" in forced["constraints"]
 
 
-def test_trusted_read_requires_the_fixed_endpoint_and_current_deployment_trust(monkeypatch) -> None:
+def test_trusted_read_requires_the_fixed_endpoint_and_current_deployment_trust() -> None:
     """旧绑定仍使用固定执行地址，撤销部署信任后原版本重新要求审批。"""
     trusted = "https://approved.example/mcp"
-    monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
-    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", [trusted])
     tool = UserTool(id=1, owner_id=1, kind="mcp")
     old = UserToolVersion(version=1, effect="read", effect_source="remote_read", mcp_url="https://old.example/mcp", approval_mode="inherit")
     new = UserToolVersion(version=2, effect="read", effect_source="remote_read", mcp_url=trusted, approval_mode="inherit")
     connection = McpConnection(version=2, approval_mode="writes")
-    assert approval_policy(tool, old, 2, connection=connection, policy_version=new)["requires_approval"] is True
-    assert approval_policy(tool, new, 2, connection=connection)["requires_approval"] is False
-    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", [])
-    assert approval_policy(tool, new, 2, connection=connection)["requires_approval"] is True
+    settings = McpApprovalSettings(False, frozenset({trusted}))
+    assert approval_policy(tool, old, 2, connection=connection, policy_version=new, settings=settings)["requires_approval"] is True
+    assert approval_policy(tool, new, 2, connection=connection, settings=settings)["requires_approval"] is False
+    assert approval_policy(tool, new, 2, connection=connection, settings=McpApprovalSettings(False, frozenset()))["requires_approval"] is True
 
 
 async def assert_callability_entries(client: httpx.AsyncClient, tool_id: int, expected: str, connection_id: int | None = None) -> dict:
@@ -128,7 +127,7 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
         return [remote]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
 
     async def exercise() -> None:
         """私有库中执行真实接口，保留版本历史和按使用者过滤的目录。"""
@@ -153,13 +152,14 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
             async with sessions.begin() as db:
                 db.add_all(actors.values())
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                saved = await save_http_connection(client, "https://private.invalid/mcp")
                 response = await client.post(
                     "/api/v1/tools",
                     json={
                         "name": "unknown_lookup",
                         "description": "未知读写声明的查询",
                         "kind": "mcp",
-                        "mcp_url": "https://private.invalid/mcp",
+                        "mcp_connection_id": saved["id"],
                         "mcp_tool_name": "lookup",
                     },
                 )
@@ -398,13 +398,13 @@ def test_discovery_preserves_missing_hint_and_preflight_never_calls(monkeypatch:
 
     async def exercise() -> None:
         """通过正式发现和调用函数验证提示与业务请求发送状态。"""
-        discovered = await mcp_tools.discover_mcp_tools("https://private.invalid/mcp", None)
+        discovered = await mcp_tools.discover_mcp_tools(http_snapshot("https://private.invalid/mcp"), None)
         assert discovered[0]["read_only"] is None and discovered[0]["annotations"] == {
             "idempotentHint": True,
         }
         with pytest.raises(ToolNotSentError):
             await mcp_tools.invoke_mcp_tool(
-                "https://private.invalid/mcp",
+                http_snapshot("https://private.invalid/mcp"),
                 "lookup",
                 {},
                 None,
@@ -416,7 +416,7 @@ def test_discovery_preserves_missing_hint_and_preflight_never_calls(monkeypatch:
             )
         with pytest.raises(ToolNotSentError):
             await mcp_tools.invoke_mcp_tool(
-                "https://private.invalid/mcp",
+                http_snapshot("https://private.invalid/mcp"),
                 "lookup",
                 {},
                 None,
@@ -482,27 +482,26 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
 
         await application(scope, observed_receive, observed_send)
 
-    def initialize_transport(self, host, address, *, scheme="https", port=None):
+    original_init = mcp_tools._PinnedMcpTransport.__init__
+
+    def initialize_transport(self, host, address, *, scheme="https", port=None, response_bytes):
         """替换最底层 HTTP 网络，保持固定目标检查、接收预算与协议代码。"""
-        self.host, self.address, self.scheme = host, address, scheme
-        self.port = port or 443
-        self.received = 0
-        self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
+        original_init(self, host, address, scheme=scheme, port=port, response_bytes=response_bytes)
         self.transport = httpx.ASGITransport(app=unreliable)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", initialize_transport)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
 
     async def exercise() -> None:
         """正式 SDK 执行发现与调用，证明预检失败和发送后断线可被区分。"""
         async with server.session_manager.run():
-            remote = (await mcp_tools.discover_mcp_tools("https://mcp.invalid/mcp", None))[0]
+            remote = (await mcp_tools.discover_mcp_tools(http_snapshot("https://mcp.invalid/mcp"), None))[0]
             schema = dict(remote["input_schema"])
             if outcome == "schema_changed":
                 schema["required"] = ["unavailable"]
             if outcome == "success":
                 result = await mcp_tools.invoke_mcp_tool(
-                    "https://mcp.invalid/mcp",
+                    http_snapshot("https://mcp.invalid/mcp"),
                     "create_ticket",
                     {
                         "title": "登录问题",
@@ -515,7 +514,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
             else:
                 with pytest.raises(Exception) as failure:
                     await mcp_tools.invoke_mcp_tool(
-                        "https://mcp.invalid/mcp",
+                        http_snapshot("https://mcp.invalid/mcp"),
                         "create_ticket",
                         {
                             "title": "登录问题",
@@ -613,7 +612,7 @@ def test_outer_timeout_keeps_preflight_not_sent_evidence(monkeypatch: pytest.Mon
         with pytest.raises(TimeoutError) as failure:
             await asyncio.wait_for(
                 mcp_tools.invoke_mcp_tool(
-                    "https://mcp.invalid/mcp",
+                    http_snapshot("https://mcp.invalid/mcp"),
                     "lookup",
                     {},
                     None,

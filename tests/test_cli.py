@@ -12,6 +12,24 @@ from ypoint_cli.main import main
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_dev_secret_is_private_and_stable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """首次启动生成的密钥只写入本地覆盖文件，重复启动复用。"""
+    from dotenv import dotenv_values
+    from ypoint_cli.dev import ensure_dev_secret
+
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    local = tmp_path / ".env.development.local"
+    ensure_dev_secret(tmp_path)
+    assert local.stat().st_mode & 0o077 == 0
+    original = local.read_bytes()
+    assert len(dotenv_values(local)["SECRET_KEY"]) >= 32
+    ensure_dev_secret(tmp_path)
+    assert local.read_bytes() == original
+    local.write_text("RUN_PORT=7777\n")
+    ensure_dev_secret(tmp_path)
+    assert dotenv_values(local)["RUN_PORT"] == "7777"
+
+
 @pytest.mark.parametrize("command", [[], ["dev"], ["deploy"], ["init"], ["compose"], ["sandbox-images"], ["verify-deployment"]])
 def test_help_requires_only_standard_library(command: list[str], tmp_path: Path) -> None:
     """关闭 site-packages 后所有帮助仍可用，且不查找仓库或生成配置。"""

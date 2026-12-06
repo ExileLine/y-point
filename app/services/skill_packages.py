@@ -13,12 +13,14 @@ import re
 import stat
 import unicodedata
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from uuid import uuid4
 
 import yaml
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -29,8 +31,9 @@ from app.models.base import shanghai_now
 from app.models.skill_package import SkillDraft, SkillScript, SkillVersionFile
 from app.models.skill_template import SkillTemplate
 from app.models.tool import UserToolVersion
-from app.services.artifact_store import artifact_root, enforce_owner_quota, scan_file, validate_file
+from app.services.artifact_store import ArtifactValidationError, artifact_root, enforce_owner_quota, scan_file, validate_file
 from app.services.private_blob_store import delete_blob, read_blob, store_blob, using_s3
+from app.services.skill_access import require_owned_skill, selected_skills
 from app.services.skill_reports import MAX_SKILL_TEMPLATES, validate_docx_template, validate_fields_schema
 from app.services.skills import validate_package
 
@@ -120,13 +123,14 @@ async def read_resource(db: AsyncSession, owner_id: int, entry: dict) -> bytes:
     return data
 
 
-async def store_resource(db: AsyncSession, owner_id: int, path: str, data: bytes, saved: list) -> dict:
+async def store_resource(db: AsyncSession, owner_id: int, path: str, data: bytes, saved: list, *, legacy_text: bool = False) -> dict:
     """将文本或二进制正文写入既有私有存储，失败清理由调用事务负责。"""
     path = package_path(path)
     suffix = PurePosixPath(path).suffix.lower()
+    is_text = legacy_text or suffix in TEXT_SUFFIXES
     if len(data) > MAX_RESOURCE_BYTES:
         raise ValueError("Skill 单文件最多 10 MiB")
-    if suffix in TEXT_SUFFIXES:
+    if is_text:
         if len(data) > MAX_TEXT_BYTES or b"\x00" in data:
             raise ValueError("文本文件最多 128 KiB，且不能含空字符")
         data.decode("utf-8")
@@ -151,7 +155,7 @@ async def store_resource(db: AsyncSession, owner_id: int, path: str, data: bytes
     saved.append((artifact, target))
     with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
         stream.write(data)
-    if suffix in TEXT_SUFFIXES:
+    if is_text:
         artifact.media_type = "text/markdown" if suffix == ".md" else "text/plain"
     else:
         artifact.media_type = validate_file(target, artifact.filename)
@@ -164,7 +168,7 @@ async def store_resource(db: AsyncSession, owner_id: int, path: str, data: bytes
         "sha256": artifact.sha256,
         "bytes": len(data),
         "media_type": artifact.media_type,
-        "is_text": suffix in TEXT_SUFFIXES,
+        "is_text": is_text,
         "kind": file_kind(path),
     }
 
@@ -180,49 +184,18 @@ async def cleanup_resources(saved: list) -> None:
             pass
 
 
-async def version_entries(db: AsyncSession, skill: Skill, number: int, saved: list) -> dict:
-    """读取已发布文件清单；旧文字包和独立模板只在新草稿中迁移资源引用。"""
+async def version_entries(db: AsyncSession, skill: Skill, number: int) -> dict:
+    """读取固定发布版的资源引用，供新草稿复用。"""
     version = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill.id, SkillVersion.version == number))
     if version is None:
         if number == 0:
             return {}
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 版本不存在")
-    resources = [entry for entry in version.manifest if entry.get("package_file")]
-    if resources:
-        return {entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file"}} for entry in resources}
-    result = {}
-    for path, text in version.files.items():
-        result[path] = await store_resource(db, skill.owner_id, path, text.encode(), saved)
-    template_map = {}
-    for entry in version.manifest:
-        if entry.get("report_template"):
-            path = f"assets/templates/{entry['filename']}"
-            result[path] = {
-                "artifact_id": entry["artifact_id"],
-                "sha256": entry["sha256"],
-                "bytes": entry["bytes"],
-                "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "is_text": False,
-                "kind": SkillFileKind.TEMPLATE,
-            }
-            schema_path = f"assets/schemas/{PurePosixPath(entry['filename']).stem}.schema.json"
-            result[schema_path] = await store_resource(
-                db,
-                skill.owner_id,
-                schema_path,
-                json.dumps(entry["fields_schema"], ensure_ascii=False, indent=2).encode(),
-                saved,
-            )
-            template_map[path] = schema_path
-    if template_map:
-        config = {
-            "templates": template_map,
-            "scripts": {},
-            "required_tools": [],
-        }
-        result[CONFIG_PATH] = await store_resource(db, skill.owner_id, CONFIG_PATH, yaml.safe_dump(config, allow_unicode=True).encode(), saved)
-    check_entries(result)
-    return result
+    return {
+        entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file"}}
+        for entry in version.manifest
+        if entry.get("package_file")
+    }
 
 
 async def draft_texts(db: AsyncSession, skill: Skill, files: dict) -> dict[str, str]:
@@ -269,7 +242,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
     config = {}
     try:
         check_entries(draft.files)
-        # 旧文字包校验仅用于核心元信息，完整文件预算由包校验负责。
         name, _, _, _ = validate_package(
             {
                 "SKILL.md": texts.get("SKILL.md", ""),
@@ -402,7 +374,10 @@ def unpack_package(data: bytes) -> dict[str, bytes]:
             path = package_path(item.filename.removeprefix(prefix))
             if path in result or item.file_size > MAX_RESOURCE_BYTES:
                 raise ValueError("ZIP 包含重复路径或超大文件")
-            result[path] = archive.read(item)
+            raw = archive.read(item)
+            if len(raw) != item.file_size:
+                raise ValueError("ZIP 文件长度不符")
+            result[path] = raw
     check_entries(
         {
             path: {
@@ -449,3 +424,56 @@ async def replace_draft(db: AsyncSession, draft: SkillDraft, files: dict, expect
             if resource is not None:
                 # 未发布的被替换草稿资源进入既有过期清理，历史发布资源继续保留。
                 resource.expires_at = shanghai_now(naive=True)
+
+
+@asynccontextmanager
+async def resource_transaction(db: AsyncSession, owner_id: int):
+    """统一处理草稿资源配额、事务与失败后的本地或对象存储清理。"""
+    saved = []
+    try:
+        yield saved
+        await check_quota(db, owner_id, saved)
+        db.add_all([item for item, _ in saved])
+        await db.commit()
+    except BaseException as exc:
+        await db.rollback()
+        await cleanup_resources(saved)
+        if isinstance(exc, (ValueError, yaml.YAMLError, zipfile.BadZipFile, ArtifactValidationError)):
+            raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+        if isinstance(exc, IntegrityError):
+            raise CustomException(status_code=409, custom_code=10005, detail="文件包名称或草稿版本冲突，请刷新") from None
+        raise
+
+
+async def require_skill_draft(db: AsyncSession, skill_id: int, owner_id: int, revision: int | None = None) -> tuple[Skill, SkillDraft]:
+    """读取所有者工作区并在处理正文前检查预期修订号。"""
+    item = await require_owned_skill(db, skill_id, owner_id)
+    draft = await db.scalar(select(SkillDraft).where(SkillDraft.skill_id == skill_id))
+    if draft is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="草稿不存在，请先创建工作区草稿")
+    if revision is not None and draft.revision != revision:
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 草稿已变化，请刷新后比较修改")
+    return item, draft
+
+
+async def export_skill_version(db: AsyncSession, skill_id: int, viewer_id: int, version: int | None = None) -> tuple[bytes, str]:
+    """导出可访问的发布版本，返回 ZIP 正文及下载文件名。"""
+    owner = await db.scalar(select(Skill.owner_id).where(Skill.id == skill_id))
+    item = await require_owned_skill(db, skill_id, viewer_id) if owner == viewer_id else (await selected_skills(db, [skill_id], viewer_id))[0]
+    if version is not None and item.owner_id != viewer_id and version != item.current_version:
+        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    selected_version = item.current_version if version is None else version
+    fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill_id, SkillVersion.version == selected_version))
+    if fixed is None:
+        if version is None:
+            raise CustomException(status_code=409, custom_code=10005, detail="请先在工作区发布 Skill")
+        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    entries = [entry for entry in fixed.manifest if entry.get("package_file")]
+    output = io.BytesIO()
+    try:
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for entry in entries:
+                archive.writestr(f"{item.name}/{entry['path']}", await read_resource(db, item.owner_id, entry))
+    except ValueError as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    return output.getvalue(), f"{item.name}-v{selected_version}.zip"

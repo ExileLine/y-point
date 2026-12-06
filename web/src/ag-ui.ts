@@ -1,7 +1,8 @@
+import "./ag-ui-schema-config";
 import type { Event } from "@ag-ui/core";
 import { EventSchema } from "@ag-ui/core/schemas";
 import { createParser } from "eventsource-parser";
-import { ApiError, getAgUiSnapshot, issueRunStreamTicket, runStreamUrl, type AgUiStream, type SessionRun } from "./api";
+import { ApiError, getAgUiSnapshot, issueRunStreamTicket, openWorkspaceStream, runStreamUrl, type AgUiStream, type SessionRun } from "./api";
 
 export type CallActivity = {
   version: number; toolCallId: string; name: string; kind: "skill" | "knowledge" | "memory" | "mcp" | "tool";
@@ -19,6 +20,57 @@ export type ProcessState = {
   usedAutomaticMemory?: boolean;
 };
 export type AgUiFrame = { sequence: number; event: Event };
+export type WorkspaceRunUpdate = {
+  run_id: string;
+  frames: AgUiFrame[];
+  run: SessionRun | null;
+  resource_sequence: number;
+  approval_revision: string | null;
+};
+export type WorkspaceRunObservation = {
+  process: ProcessState;
+  run?: SessionRun;
+  resourceSequence: number;
+  approvalRevision: string | null;
+};
+
+export async function readWorkspaceStream<T>(
+  path: string,
+  cursor: string | undefined,
+  signal: AbortSignal,
+  callbacks: { onOpen: () => void; onSnapshot: (snapshot: T) => void; onRun: (update: WorkspaceRunUpdate) => void },
+) {
+  const body = await openWorkspaceStream(path, cursor, signal);
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const parser = createParser({
+    onEvent: frame => {
+      if (signal.aborted) return;
+      if (frame.event === "workspace.closed") {
+        const status = Number(frame.data);
+        throw new ApiError(status === 404 ? "主对话不存在" : "登录状态已失效", status);
+      }
+      if (frame.event === "workspace.snapshot") callbacks.onSnapshot(JSON.parse(frame.data));
+      if (frame.event === "workspace.run") {
+        const update: WorkspaceRunUpdate = JSON.parse(frame.data);
+        update.frames = update.frames.map(({ sequence, event }) => ({ sequence, event: EventSchema.parse(event) }));
+        callbacks.onRun(update);
+      }
+    },
+  });
+  try {
+    if (!signal.aborted) callbacks.onOpen();
+    while (!signal.aborted) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      parser.feed(decoder.decode(chunk.value, { stream: true }));
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export const emptyProcess = (): ProcessState => ({
   cursor: 0, entries: [], protocolRunId: null, status: "queued", answerId: null, previewId: null,
 });
@@ -91,6 +143,8 @@ export function observeProcess(runId: string, callbacks: {
   let stream: EventSource | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: number | undefined;
+  let retryAttempt = 0;
+  let openedAt: number | undefined;
   const controller = new AbortController();
   const apply = (frame: AgUiFrame, replay = false) => {
     if (!active || frame.sequence <= cursor) return;
@@ -111,9 +165,14 @@ export function observeProcess(runId: string, callbacks: {
     stream?.close();
     stream = null;
     if (active) {
+      if (openedAt !== undefined && performance.now() - openedAt >= 10_000) retryAttempt = 0;
+      openedAt = undefined;
+      const ceiling = Math.min(30_000, 1500 * 2 ** retryAttempt);
+      const delay = ceiling * (0.5 + Math.random() * 0.5);
+      retryAttempt = Math.min(retryAttempt + 1, 5);
       callbacks.onConnection?.(true);
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => void connect(), 1500);
+      timer = window.setTimeout(() => void connect(), delay);
     }
   };
   async function connect() {
@@ -132,11 +191,18 @@ export function observeProcess(runId: string, callbacks: {
       await issueRunStreamTicket(runId);
       if (!active) return;
       stream = new EventSource(runStreamUrl(runId, cursor));
-      stream.onopen = () => { if (active) callbacks.onConnection?.(false); };
+      stream.onopen = () => {
+        if (!active) return;
+        openedAt = performance.now();
+        callbacks.onConnection?.(false);
+      };
       stream.onmessage = message => {
         if (!active) return;
         try {
-          apply(readFrame(message.lastEventId, message.data));
+          const frame = readFrame(message.lastEventId, message.data);
+          const progressed = frame.sequence > cursor;
+          apply(frame);
+          if (progressed) retryAttempt = 0;
         } catch { retry(); }
       };
       stream.addEventListener("y-point.run-state", message => {

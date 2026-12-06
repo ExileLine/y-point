@@ -8,6 +8,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.models.agent_config import AgentConfig
 from app.models.agent_share import AgentShare
 
@@ -27,3 +28,11 @@ async def can_use_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
 async def can_access_run_agent(db: AsyncSession, agent_id: int | None, user_id: int) -> bool:
     """按运行所引用的智能体复核当前用户使用权限。"""
     return agent_id is None or await can_use_agent(db, agent_id, user_id)
+
+
+async def require_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
+    """只读取当前用户仍有效的 Agent，跨用户访问与不存在统一返回 404。"""
+    agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.owner_id == owner_id, AgentConfig.is_deleted == 0))
+    if agent is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    return agent

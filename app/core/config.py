@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from loguru import logger
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -99,19 +99,19 @@ class BaseConfig(BaseSettings):
     DOCS_SUMMARY: str = "I hope every day is fulfilling, and everything follows best practices."
     DOCS_VERSION: str = "1.0.0"
     DOCS_OPENAPI_URL: str = "/api/v1/openapi.json"
-    DOCS_ENABLE: bool = True
+    DOCS_ENABLE: bool = False
 
     APP_NAME: str = "yangyuexiong"
     ENV: str = "development"
     DB_BACKEND: str = "sqlite"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: str = ""
-    DEBUG: bool = True
+    DEBUG: bool = False
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
 
     # 跨域配置：如果 allow_credentials=True，则 allow_origins 不能设置为 ["*"]，必须明确指定允许的域名。
-    ALLOW_ORIGINS: list[str] = ["*"]
+    ALLOW_ORIGINS: list[str] = []
     ALLOW_CREDENTIALS: bool = False
     ALLOW_METHODS: list[str] = ["*"]
     ALLOW_HEADERS: list[str] = ["*"]
@@ -134,9 +134,6 @@ class BaseConfig(BaseSettings):
     REDIS_PWD: str = ""
     REDIS_DB: int = 0
     DECODE_RESPONSES: bool = True
-    CELERY_BROKER_URL: Optional[str] = None
-    CELERY_RESULT_BACKEND: Optional[str] = None
-    CELERY_TASK_QUEUE: str = "y_point_task_queue"
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
@@ -144,7 +141,7 @@ class BaseConfig(BaseSettings):
     CHECKPOINT_BACKEND: str = "sqlite"
     CHECKPOINT_POSTGRES_DSN: str = ""
     CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
-    RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
+    RUNTIME_RECURSION_LIMIT: int = Field(default=512, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[512])
 
     # 产物配置参数
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
@@ -173,10 +170,11 @@ class BaseConfig(BaseSettings):
     WORKER_MEMORY_EMBEDDING_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时执行的记忆向量补建任务上限", examples=[1, 2])
     WORKER_KNOWLEDGE_INDEX_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时执行的知识索引任务上限", examples=[1, 2])
     WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
+    WORKER_SHUTDOWN_GRACE_SECONDS: float = Field(default=60, ge=0, description="终止信号后等待在途 Run 完成的秒数", examples=[60, 0])
 
     # AGENT配置参数
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
-        default=None, gt=0, description="新建 Agent 或独立 Run 的默认单次模型超时秒数，空值不设置平台倒计时", examples=[300, None]
+        default=300, gt=0, description="新建 Agent 或独立 Run 的默认单次模型超时秒数，空值不设置平台倒计时", examples=[300, None]
     )
     AGENT_MAX_MODEL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0, description="允许设置的单次模型或供应商请求超时秒数上限", examples=[3600])
     AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="新建 Agent 或独立 Run 的默认单次工具超时秒数", examples=[120])
@@ -191,6 +189,10 @@ class BaseConfig(BaseSettings):
         description="模型短暂故障的指数退避基准秒数，计入原单次模型时限",
         examples=[1],
     )
+    AGENT_APPROVAL_TTL_SECONDS: int = Field(default=86400, gt=0, le=31_536_000, description="新建工具审批的有效期秒数", examples=[86400])
+    AGENT_DEFAULT_MAX_MODEL_CALLS: int | None = Field(default=30, ge=1, le=100, description="未设置时每个 Run 的模型调用次数上限", examples=[30, None])
+    AGENT_DEFAULT_MAX_TOOL_CALLS: int | None = Field(default=50, ge=1, le=100, description="未设置时每个 Run 的工具调用次数上限", examples=[50, None])
+    AGENT_DEFAULT_RUN_TIMEOUT_SECONDS: int | None = Field(default=1800, ge=1, le=86400, description="每个 Run 的累计执行秒数上限", examples=[1800, None])
 
     # SCRIPT配置参数
     SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
@@ -300,6 +302,7 @@ class BaseConfig(BaseSettings):
     TOOL_STORAGE_MIN_FREE_BYTES: int = Field(default=1024**3, ge=0, description="准备前必须保留的文件系统可用字节", examples=[1073741824])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
+    TOOL_ENVIRONMENT_RETENTION_SECONDS: int = Field(default=7 * 86400, ge=0, description="无活动引用的依赖缓存保留秒数", examples=[604800])
     TOOL_REUSE_PROBE_TARGET: str = Field(
         default="",
         pattern=r"^(?:[1-9][0-9]*:[1-9][0-9]*)?$",
@@ -326,14 +329,33 @@ class BaseConfig(BaseSettings):
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
     WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
     WORKSPACE_CHAT_MAX_MODEL_CALLS: int = Field(default=48, ge=1, le=1024, description="工作区单轮全部模型调用次数上限", examples=[48])
-    WORKSPACE_CHAT_MAX_RESERVED_TOKENS: int | None = Field(default=None, gt=0, description="工作区单轮按模型窗口预留的总 Token 上限", examples=[1000000])
+    WORKSPACE_CHAT_MAX_RESERVED_TOKENS: int | None = Field(default=None, gt=0, description="工作区单轮已结算与在途预留的总 Token 上限", examples=[1000000])
     WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
     WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])
+    WORKSPACE_CHAT_PARALLEL_LIMIT: int = Field(default=2, ge=1, le=64, description="工作区协作轮次同时占用的运行槽上限", examples=[2])
+    WORKSPACE_CHAT_MAX_ROUTING_CALLS: int | None = Field(default=None, ge=1, le=1024, description="工作区单轮路由模型调用子上限", examples=[8])
+    WORKSPACE_DELETED_THREAD_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650, description="删除主对话后保留派发和预算记录的天数", examples=[30])
+    WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID: int | None = Field(default=None, gt=0, description="显式启用混合路由的已验证嵌入模型 ID", examples=[None, 12])
 
-    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
+    # Workflow 配置参数
+    WORKFLOW_MAX_MODEL_CALLS: int | None = Field(default=None, ge=1, le=1024, description="Workflow 单轮模型调用次数上限，省略沿用工作区额度", examples=[120])
+
+    # 应用日志配置参数
+    LOG_FORMAT: Literal["text", "json"] = Field(default="text", description="API 和 Worker 应用日志格式", examples=["json"])
+
+    # 模型调用用户额度配置参数
+    MODEL_CALL_USER_DAILY_MAX_TOKENS: int | None = Field(default=None, gt=0, description="每位用户按上海自然日累计的执行模型 Token 上限", examples=[500000])
+
+    @field_validator(
+        "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS",
+        "AGENT_DEFAULT_MAX_MODEL_CALLS",
+        "AGENT_DEFAULT_MAX_TOOL_CALLS",
+        "AGENT_DEFAULT_RUN_TIMEOUT_SECONDS",
+        mode="before",
+    )
     @classmethod
-    def normalize_optional_model_timeout(cls, value):
-        """环境变量留空时不设置平台单次模型倒计时。"""
+    def normalize_optional_runtime_limit(cls, value):
+        """环境变量留空时关闭对应平台默认上限。"""
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
@@ -386,22 +408,6 @@ class BaseConfig(BaseSettings):
         """构建包含解码选项的 Redis 连接地址。"""
         auth = f":{self.REDIS_PWD}@" if self.REDIS_PWD else ""
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}?decode_responses={self.DECODE_RESPONSES}"
-
-    @property
-    def redis_transport_url(self) -> str:
-        """构建供任务传输层使用的 Redis 连接地址。"""
-        auth = f":{self.REDIS_PWD}@" if self.REDIS_PWD else ""
-        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
-
-    @property
-    def celery_broker_url(self) -> str:
-        """返回显式配置或基于 Redis 的任务代理地址。"""
-        return self.CELERY_BROKER_URL or self.redis_transport_url
-
-    @property
-    def celery_result_backend(self) -> str:
-        """返回显式配置或基于 Redis 的任务结果存储地址。"""
-        return self.CELERY_RESULT_BACKEND or self.redis_transport_url
 
     @property
     def mysql_url(self) -> str:

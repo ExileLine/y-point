@@ -101,7 +101,7 @@ try {
     assert.equal(saved.at(-1).approval_mode, "writes");
     await edit(1);
     await drawer.getByText("写入和未知操作需审批", { exact: true }).waitFor();
-    await drawer.getByRole("button", { name: "Close", exact: true }).click();
+    await drawer.getByRole("button", { name: "关闭", exact: true }).click();
     await drawer.waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "新建脚本工具", exact: true }).click();
     assert.equal(await toggle.getAttribute("aria-checked"), "false", "新脚本工具默认关闭单工具审批");

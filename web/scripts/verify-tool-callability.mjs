@@ -118,7 +118,7 @@ try {
     await editor.locator(".ant-drawer-body").evaluate(node => { node.scrollTop = 0; });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: screenshotPath(`tool-callability-${width}.png`), animations: "disabled" });
-    await editor.getByRole("button", { name: "Close", exact: true }).click();
+    await editor.getByRole("button", { name: "关闭", exact: true }).click();
     await editor.waitFor({ state: "hidden" });
     // 关闭详情后，新草稿不能被迟到响应覆盖或重新打开旧工具。
     holdDetail = true;
@@ -126,7 +126,7 @@ try {
     await page.getByRole("button", { name: "编辑", exact: true }).click();
     await held;
     await editor.getByText("正在加载工具详情与状态…", { exact: true }).waitFor();
-    await editor.getByRole("button", { name: "Close", exact: true }).click();
+    await editor.getByRole("button", { name: "关闭", exact: true }).click();
     await page.getByRole("button", { name: "新建脚本工具", exact: true }).click();
     const fresh = page.getByRole("dialog", { name: "新建脚本工具", exact: true });
     await fresh.locator("#tool-name").fill("新建草稿");
@@ -134,7 +134,7 @@ try {
     releaseDetail(); await late;
     assert.equal(await fresh.locator("#tool-name").inputValue(), "新建草稿");
     assert.equal(await editor.count(), 0);
-    await fresh.getByRole("button", { name: "Close", exact: true }).click();
+    await fresh.getByRole("button", { name: "关闭", exact: true }).click();
     // Agent 初次查询失败与重试、已有数据刷新失败、固定旧版本与撤权修复。
     failTools = true; failConnections = true;
     await page.goto(`${base}/agents`);

@@ -24,13 +24,43 @@ from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
 from app.services import script_sandbox, tool_environments
+from app.services.tool_resources import lock_resource_directory
 from app.services.run_call_failures import tool_exception_failure
-from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, run_script
+from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, ScriptSandboxLimits, run_script
 from ypoint_cli import deploy
 
 CURRENT = "sha256:" + "a" * 64
 OLD = "sha256:" + "b" * 64
 UNUSED = "sha256:" + "c" * 64
+
+
+def test_script_packages_reuse_locked_content_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同内容并发调用共用目录，修改资源后使用新挂载，使用期间不能回收。"""
+    monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path))
+    source = "print(42)"
+    files = {
+        "scripts/demo.py": source.encode(),
+        "references/input.txt": b"before",
+    }
+
+    async def exercise():
+        """同时打开两个执行挂载并核对内容版本和使用锁。"""
+        async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30) as (_, first):
+            async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30) as (_, second):
+                assert first == second and first.endswith(",dst=/app,readonly")
+                parents = list(tmp_path.glob("package-*"))
+                assert len(parents) == 1 and (parents[0] / "files/references/input.txt").read_bytes() == b"before"
+                with pytest.raises(BlockingIOError), lock_resource_directory(parents[0]):
+                    pytest.fail("正在使用的包目录不应获得回收锁")
+        versions = {
+            **files,
+            "references/input.txt": b"after",
+        }
+        async with script_sandbox._script_mount("main.py", source, versions, "scripts/demo.py", 30) as (_, third):
+            assert third != first
+            assert len(list(tmp_path.glob("package-*"))) == 2
+
+    asyncio.run(exercise())
 
 
 def reference_snapshot(**changes) -> str:
@@ -328,9 +358,7 @@ def test_actual_container_permissions_resources_and_cleanup(actual_sandbox_image
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(script_sandbox.asyncio, "create_subprocess_exec", record)
-    config = get_config()
-    monkeypatch.setattr(config, "SCRIPT_SANDBOX_NOFILE_LIMIT", 128)
-    monkeypatch.setattr(config, "SCRIPT_SANDBOX_MEMORY_MIB", 96)
+    limits = ScriptSandboxLimits(pids=128, memory_mib=96, cpus=0.5, tmpfs_mib=32, nofile=128)
     source = """import json, os, resource
 try:
     open('/blocked-by-readonly', 'w').close()
@@ -342,7 +370,7 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
                  'nofile': resource.getrlimit(resource.RLIMIT_NOFILE),
                  'privileges': 'NoNewPrivs:\\t1' in open('/proc/self/status').read()}))
 """
-    result = json.loads(asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, environment=ScriptEnvironment(actual_sandbox_image))))
+    result = json.loads(asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, environment=ScriptEnvironment(actual_sandbox_image), limits=limits)))
     assert result == {
         "uid": 65534,
         "readonly": True,
@@ -352,6 +380,7 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
     }
     run = next(command for command in calls if command[:2] == ("docker", "run"))
     assert "--memory=96m" in run and "--memory-swap=96m" in run
+    assert "--pids-limit=128" in run and "--cpus=0.5" in run and "--tmpfs=/tmp:rw,nosuid,nodev,size=32m" in run
     name = run[run.index("--name") + 1]
     assert subprocess.run(["docker", "inspect", name], capture_output=True, timeout=10).returncode != 0
 

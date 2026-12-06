@@ -278,7 +278,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             capabilities=["text", "tools"],
                             verified_capabilities=["text", "tools"],
                             capabilities_verified=True,
-                            context_window=8192,
+                            context_window=16384,
                             input_price=Decimal("1.5"),
                             output_price=Decimal("2"),
                             creator_id=1,

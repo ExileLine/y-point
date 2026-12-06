@@ -78,6 +78,7 @@ class UserToolVersion(CustomBaseModel):
     mcp_connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属 MCP 连接 ID")
     mcp_connection_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="固定的 MCP 连接版本")
     mcp_config: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="固定且不含凭据的 MCP 连接配置")
+    legacy_mcp_binding: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="旧 MCP 地址绑定的迁移回退数据")
     mcp_url: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="MCP Streamable HTTP 地址")
     mcp_tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="远端 MCP 工具名")
     encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密的 MCP 连接凭据")

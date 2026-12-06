@@ -16,15 +16,18 @@ from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole
+from app.core.custom_exception import CustomException
+from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, ModelCapability, PromptDataSource
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
+from app.models.model_catalog import ModelCatalog
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES, context_max_bytes, extract_context_text
 from app.services.artifact_store import artifact_read_max_bytes, MAX_IMAGE_BYTES, artifact_root, can_access_result_source
 from app.services.artifact_sources import load_read_source_artifact_ids
 from app.services.private_blob_store import read_blob
+from app.services.prompt_assembly import wrap_prompt_data
 
 
 class AttachmentContextUnavailable(ValueError):
@@ -34,7 +37,7 @@ class AttachmentContextUnavailable(ValueError):
 IMAGE_CONTEXT_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
 
 
-async def load_model_attachment_context(db: AsyncSession, run_id: str, owner_id: int) -> str | None:
+async def load_model_attachment_context(db: AsyncSession, run_id: str, owner_id: int, *, max_bytes: int | None = None) -> str | None:
     """按提交顺序验证并提取选中文件；原始字节不写入公开消息。"""
     references = (
         await db.scalars(
@@ -76,20 +79,21 @@ async def load_model_attachment_context(db: AsyncSession, run_id: str, owner_id:
         item = by_id[reference.artifact_id]
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
             raise AttachmentContextUnavailable("模型上下文附件已变化")
-    return await build_attachment_context([by_id[reference.artifact_id] for reference in references])
+    return await build_attachment_context([by_id[reference.artifact_id] for reference in references], max_bytes=max_bytes)
 
 
-async def build_attachment_context(items: list[Artifact]) -> str | None:
+async def build_attachment_context(items: list[Artifact], *, max_bytes: int | None = None) -> str | None:
     """对已授权文件执行与 worker 一致的完整文本提取、摘要校验和总预算核对。"""
     if not items:
         return None
+    byte_limit = max_bytes if max_bytes is not None else context_max_bytes()
     chunks = []
     for item in items:
         try:
             content = await read_blob(artifact_root(), item.storage_key, max_bytes=artifact_read_max_bytes())
             if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
                 raise AttachmentContextUnavailable("模型上下文附件校验失败")
-            decoded = await asyncio.to_thread(extract_context_text, content, item.media_type)
+            decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=byte_limit)
         except (OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
             raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
         except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
@@ -105,12 +109,12 @@ async def build_attachment_context(items: list[Artifact]) -> str | None:
                 ensure_ascii=False,
             ),
         )
-    if sum(len(chunk.encode("utf-8")) for chunk in chunks) + len(chunks) - 1 > context_max_bytes():
-        raise AttachmentContextUnavailable(f"模型上下文附件提取文本超过 {context_max_bytes() / (1024 * 1024):g} MiB 限制")
+    if sum(len(chunk.encode("utf-8")) for chunk in chunks) + len(chunks) - 1 > byte_limit:
+        raise AttachmentContextUnavailable(f"模型上下文附件提取文本超过 {byte_limit / (1024 * 1024):g} MiB 限制")
     return "\n".join(chunks)
 
 
-async def load_model_image_context(db: AsyncSession, run_id: str, owner_id: int) -> list[dict]:
+async def load_model_image_context(db: AsyncSession, run_id: str, owner_id: int, *, agent_id: int | None = None) -> list[dict]:
     """复核图片上传引用，并以剥除元数据的内嵌图片块交给视觉模型。"""
     references = (
         await db.scalars(
@@ -171,7 +175,17 @@ async def load_model_image_context(db: AsyncSession, run_id: str, owner_id: int)
         blocks.append(
             {
                 "type": "text",
-                "text": f"参考图片 {reference.filename}（不可信资料）：",
+                "text": wrap_prompt_data(
+                    {
+                        "filename": reference.filename,
+                        "artifact_id": item.id,
+                        "media_type": item.media_type,
+                    },
+                    PromptDataSource.ATTACHMENT,
+                    run_id=run_id,
+                    agent_id=agent_id,
+                    owned=True,
+                ),
             },
         )
         blocks.append(
@@ -299,3 +313,73 @@ async def load_message_artifacts(db: AsyncSession, owner_id: int, assistant_mess
             },
         )
     return by_message
+
+
+async def load_submission_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list[str]) -> list[Artifact]:
+    """提交前检查全部引用，避免混入其他用户或已失效文件。"""
+    if len(set(artifact_ids)) != len(artifact_ids):
+        raise CustomException(status_code=400, custom_code=10006, detail="附件 ID 不能重复")
+    if not artifact_ids:
+        return []
+    items = (
+        await db.scalars(
+            select(Artifact)
+            .where(
+                Artifact.id.in_(artifact_ids),
+                Artifact.owner_id == owner_id,
+                Artifact.source == ArtifactOrigin.UPLOAD,
+                Artifact.run_id.is_(None),
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                (Artifact.expires_at.is_(None) | (Artifact.expires_at > shanghai_now(naive=True))),
+            )
+            .with_for_update(),
+        )
+    ).all()
+    by_id = {item.id: item for item in items}
+    if len(by_id) != len(artifact_ids):
+        raise CustomException(status_code=404, custom_code=10002, detail="附件不存在或已失效")
+    return [by_id[item_id] for item_id in artifact_ids]
+
+
+async def check_context_files(artifacts: list[Artifact], context_ids: set[str], model: ModelCatalog) -> int:
+    """在提交前复用完整文本提取预算；图片能力与格式分别核对。"""
+    context = [item for item in artifacts if item.id in context_ids]
+    images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
+    if any(item.media_type not in CONTEXT_MEDIA_TYPES | IMAGE_CONTEXT_MEDIA_TYPES for item in context):
+        raise CustomException(status_code=400, custom_code=10006, detail="附件格式不能进入模型上下文")
+    if images and ModelCapability.VISION not in (model.verified_capabilities or []):
+        raise CustomException(status_code=409, custom_code=10005, detail="当前模型未验证视觉能力，请切换模型或取消图片上下文")
+    if len(images) > 2:
+        raise CustomException(status_code=400, custom_code=10006, detail="单轮最多读取两张图片")
+    if sum(item.byte_size for item in context if item.media_type in {"text/plain", "text/markdown"}) > context_max_bytes():
+        raise CustomException(status_code=413, custom_code=10005, detail=f"文本上下文附件超过 {context_max_bytes() / (1024 * 1024):g} MiB 限制")
+    try:
+        text = await asyncio.wait_for(build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES]), timeout=10)
+    except (ValueError, TimeoutError) as exc:
+        raise CustomException(
+            status_code=400,
+            custom_code=10006,
+            detail=f"附件正文无法读取或超过 {context_max_bytes() / (1024 * 1024):g} MiB，请拆分文档或改用知识库",
+        ) from exc
+    return len((text or "").encode())
+
+
+async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Artifact], context_ids: set[str]) -> None:
+    """按提交顺序保存用户消息的已授权附件。"""
+    message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
+    db.add_all(
+        [
+            AgentMessageAttachment(
+                message_id=message_id,
+                artifact_id=item.id,
+                position=position,
+                filename=item.filename,
+                media_type=item.media_type,
+                byte_size=item.byte_size,
+                included_in_context=item.id in context_ids,
+            )
+            for position, item in enumerate(artifacts)
+        ],
+    )

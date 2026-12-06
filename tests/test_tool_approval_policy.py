@@ -1,12 +1,15 @@
 """验证用户工具可选择审批，并在版本更新时保留设置。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from pathlib import Path
 
 import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests.mcp_helpers import http_snapshot, save_http_connection
 
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -33,7 +36,7 @@ def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch:
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def exercise() -> None:
         """通过真实 HTTP 接口创建及更新工具，并检查数据库中的历史版本。"""
@@ -60,9 +63,10 @@ def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch:
                     "kind": kind,
                 }
                 if kind == "mcp":
+                    saved = await save_http_connection(client, "https://mcp.example.com/mcp")
                     draft.update(
                         {
-                            "mcp_url": "https://mcp.example.com/mcp",
+                            "mcp_connection_id": saved["id"],
                             "mcp_tool_name": "lookup",
                         },
                     )
@@ -193,7 +197,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
 
     async def invoke(url, name, arguments, token, timeout, expected_schema, **kwargs):
         """核对开关不会升级原 Agent 固定的连接或执行定义。"""
-        assert url == "https://mcp.example.com/mcp"
+        assert url == http_snapshot("https://mcp.example.com/mcp")
         assert name == "lookup" and arguments == {} and expected_schema == schema
         invoked.append(name)
         return '{"ok": true}'
@@ -209,8 +213,8 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
         """复现页面保存工具后直接返回原 Agent 继续对话的调用链。"""
@@ -254,7 +258,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                             recovery_policy="safe",
                             requires_approval=True,
                             verified=True,
-                            mcp_url="https://mcp.example.com/mcp",
+                            mcp_config=http_snapshot("https://mcp.example.com/mcp"),
                             mcp_tool_name="lookup",
                             share_credentials=False,
                             status=1,
@@ -298,10 +302,13 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
             assert waiting.state == "waiting_for_approval"
             assert invoked == []
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                saved = await save_http_connection(client, "https://new-mcp.example.com/mcp", name="新版连接")
+                original = await save_http_connection(client, "https://mcp.example.com/mcp")
                 response = await client.put(
                     "/api/v1/tools/3",
                     json={
                         "expected_version": 1,
+                        "mcp_connection_id": original["id"],
                         "requires_approval": False,
                     },
                 )
@@ -326,7 +333,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                     json={
                         "expected_version": 2,
                         "requires_approval": False,
-                        "mcp_url": "https://new-mcp.example.com/mcp",
+                        "mcp_connection_id": saved["id"],
                     },
                 )
                 assert response.status_code == 200, response.text

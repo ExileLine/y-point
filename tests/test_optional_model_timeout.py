@@ -30,9 +30,9 @@ from tests.ag_ui_helpers import submit_agent_run
 
 
 def test_optional_model_timeout_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """未配置和空环境变量均不设置平台倒计时，显式正数仍校验部署上限。"""
+    """省略配置采用平台默认值，环境变量留空可关闭，显式正数校验部署上限。"""
     monkeypatch.delenv("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", raising=False)
-    assert BaseConfig(_env_file=None).AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS is None
+    assert BaseConfig(_env_file=None).AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS == 300
     monkeypatch.setenv("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "")
     assert BaseConfig(_env_file=None).AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS is None
     assert BaseConfig(_env_file=None, AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS=60).AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS == 60
@@ -139,8 +139,13 @@ def test_worker_respects_nullable_timeout_snapshot(tmp_path: Path, monkeypatch: 
                 db.add(Admin(id=1, username="timeout-worker", password="unused"))
                 run = await create_run(db, 1, input_text="测试等待", model_timeout_seconds=1 if outcome == "platform_timeout" else None)
             monkeypatch.setattr(get_config(), "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", 0.001)
-            result = await execute_text_run(sessions, run.id, TimeoutProbeModel(outcome=outcome, responses=[AIMessage(content="完成")]), tmp_path / "checkpoints.db", timeout_seconds=5)
-            expected = {"success": ("completed", None), "platform_timeout": ("timed_out", "model_execution_timeout"), "provider_timeout": ("timed_out", "provider_timeout")}
+            model = TimeoutProbeModel(outcome=outcome, responses=[AIMessage(content="完成")])
+            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", timeout_seconds=5)
+            expected = {
+                "success": ("completed", None),
+                "platform_timeout": ("timed_out", "model_execution_timeout"),
+                "provider_timeout": ("timed_out", "provider_timeout"),
+            }
             assert (result.state, result.failure_code) == expected[outcome]
         finally:
             await engine.dispose()
@@ -159,8 +164,16 @@ def test_optional_model_timeout_migration(tmp_path: Path) -> None:
 
     migrate("upgrade", "059")
     with sqlite3.connect(database) as db:
-        db.execute("INSERT INTO yp_agent_config (id,owner_id,name,system_prompt,default_model_id,temperature,max_output_tokens,model_timeout_seconds,tool_timeout_seconds,enabled,version,create_time,update_time,create_timestamp,update_timestamp,is_deleted,status) VALUES (1,1,'保留历史','',1,1,4096,60,30,1,1,'2026-11-19','2026-11-19',1,1,0,1)")
-        db.execute("INSERT INTO yp_agent_run (id,owner_id,thread_id,state,version,event_seq,model_timeout_seconds,tool_timeout_seconds,create_time,update_time,create_timestamp,update_timestamp,is_deleted,status) VALUES ('run',1,'thread','completed',1,0,75,30,'2026-11-19','2026-11-19',1,1,0,1)")
+        db.execute(
+            "INSERT INTO yp_agent_config (id,owner_id,name,system_prompt,default_model_id,temperature,max_output_tokens,"
+            "model_timeout_seconds,tool_timeout_seconds,enabled,version,create_time,update_time,create_timestamp,update_timestamp,"
+            "is_deleted,status) VALUES (1,1,'保留历史','',1,1,4096,60,30,1,1,'2026-11-19','2026-11-19',1,1,0,1)",
+        )
+        db.execute(
+            "INSERT INTO yp_agent_run (id,owner_id,thread_id,state,version,event_seq,model_timeout_seconds,tool_timeout_seconds,"
+            "create_time,update_time,create_timestamp,update_timestamp,is_deleted,status)"
+            " VALUES ('run',1,'thread','completed',1,0,75,30,'2026-11-19','2026-11-19',1,1,0,1)",
+        )
     migrate("upgrade", "head")
     with sqlite3.connect(database) as db:
         for name, expected in (("yp_agent_config", 60), ("yp_agent_run", 75)):

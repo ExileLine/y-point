@@ -14,22 +14,23 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from app.core.config import BASE_DIR, get_config
 from app.core.enums import RunState, ToolInvocationState
+from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
-from app.models.tool import ToolInvocation, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
+ENDED_RUN_STATES = (RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT)
 
 
 class ToolStorageCapacityError(ValueError):
@@ -78,7 +79,10 @@ def storage_status() -> dict:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     occupied = 0
     for child in root.iterdir():
-        size = _directory_bytes(child) if child.is_dir() and not child.is_symlink() else child.lstat().st_size
+        try:
+            size = _directory_bytes(child) if child.is_dir() and not child.is_symlink() else child.lstat().st_size
+        except FileNotFoundError:
+            continue
         reserved = 0
         marker = child / RESOURCE_MARKER
         if child.is_dir() and not child.is_symlink() and marker.is_file():
@@ -113,25 +117,66 @@ def mark_resource_directory(directory: Path, timeout_seconds: int, *, reserve_by
 
 
 @contextmanager
+def lock_resource_directory(directory: Path, *, shared: bool = False):
+    """锁住单个目录，回收任务遇到正在使用的目录时立即跳过。"""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
     """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = dependency_root() / ".capacity.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = None
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if reserve_bytes:
-            status = storage_status()
-            if status["accounted_bytes"] + reserve_bytes > status["budget_bytes"] or (status["free_bytes"] - reserve_bytes < status["min_free_bytes"]):
-                logger.warning("工具依赖存储预算或剩余容量不足，拒绝新的准备任务")
-                raise ToolStorageCapacityError("依赖存储容量不足，请联系维护者清理未引用资源或扩容")
-        directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-        mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
-    try:
+    with ExitStack() as resources:
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if reserve_bytes:
+                status = storage_status()
+                if status["accounted_bytes"] + reserve_bytes > status["budget_bytes"] or (
+                    status["free_bytes"] - reserve_bytes < status["min_free_bytes"]
+                ):
+                    logger.warning("工具依赖存储预算或剩余容量不足，拒绝新的准备任务")
+                    raise ToolStorageCapacityError("依赖存储容量不足，请联系维护者清理未引用资源或扩容")
+            directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+            resources.enter_context(lock_resource_directory(directory))
+            resources.callback(shutil.rmtree, directory)
+            mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
         yield str(directory)
+
+
+async def resource_io(action, *args):
+    """在线程执行资源操作，取消后等操作结束再让调用方释放目录和文件锁。"""
+    task = asyncio.create_task(asyncio.to_thread(action, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+@asynccontextmanager
+async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+    """在线程中分配、锁定和删除临时目录，脚本期间保留原有容量预留。"""
+    workspace = managed_workspace(root, prefix, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
+    try:
+        directory = await resource_io(workspace.__enter__)
+        yield directory
     finally:
-        shutil.rmtree(directory)
+        await resource_io(workspace.__exit__, None, None, None)
 
 
 async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
@@ -152,7 +197,7 @@ async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
             await process.wait()
 
 
-def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cutoff: float, active_mcp_runs: set[str]) -> int:
+def _prune_directories(referenced: set[str], historical: dict[str, int], scope: str, cutoff: float, active_mcp_runs: set[str]) -> int:
     """在线程中持共享文件锁删除过期目录，避免磁盘扫描和锁等待阻塞 worker 心跳。"""
     removed = 0
     root = dependency_root()
@@ -160,30 +205,57 @@ def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cut
     sandbox_root = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
     if not sandbox_root.is_absolute():
         sandbox_root = BASE_DIR / sandbox_root
+    candidates = []
+    config = get_config()
     with (root / ".capacity.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        for parent in (root, sandbox_root):
+        for parent in dict.fromkeys((root, sandbox_root)):
             if not parent.is_dir():
                 continue
             for path in parent.iterdir():
-                if not path.is_dir() or path.is_symlink() or path.name in referenced:
+                if path.is_symlink() or not path.is_dir() or path.name in referenced:
                     continue
                 marker = path / RESOURCE_MARKER
-                if not marker.is_file():
+                if marker.is_symlink() or not marker.is_file():
                     continue
                 try:
-                    metadata = json.loads(marker.read_text())
-                    expired = metadata["scope"] == scope and metadata["deadline"] < cutoff and metadata.get("mcp_run_id") not in active_mcp_runs
+                    with lock_resource_directory(path):
+                        metadata = json.loads(marker.read_text())
+                        if metadata["scope"] != scope or metadata["deadline"] >= cutoff or metadata.get("mcp_run_id") in active_mcp_runs:
+                            continue
+                        if path.name in historical or re.fullmatch(r"package-[0-9a-f]{64}", path.name):
+                            candidates.append((max(marker.stat().st_mtime, historical.get(path.name, 0)), path))
+                        else:
+                            shutil.rmtree(path)
+                            removed += 1
                 except (ValueError, KeyError, OSError, TypeError):
                     continue
-                if expired and not active_lease:
-                    shutil.rmtree(path)
-                    removed += 1
+        status = None
+        for last_used, path in sorted(candidates):
+            try:
+                with lock_resource_directory(path):
+                    marker = path / RESOURCE_MARKER
+                    if marker.stat().st_mtime > last_used or last_used >= cutoff:
+                        continue
+                    expired = last_used < time.time() - config.TOOL_ENVIRONMENT_RETENTION_SECONDS
+                    if status is None:
+                        status = storage_status()
+                    under_pressure = (
+                        status["accounted_bytes"] >= 0.8 * status["budget_bytes"]
+                        or shutil.disk_usage(root).free < status["min_free_bytes"]
+                    )
+                    if expired or under_pressure:
+                        size = _directory_bytes(path)
+                        shutil.rmtree(path)
+                        removed += 1
+                        status["accounted_bytes"] -= size
+            except OSError:
+                continue
     return removed
 
 
 async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> dict:
-    """仅回收本部署已过期资源，保留所有历史版本引用的环境。"""
+    """回收本部署过期资源，保留当前版本和 Agent 或在途 Run 固定的环境。"""
     config = get_config()
     cutoff = time.time() - config.TOOL_RESOURCE_GRACE_SECONDS
     scope = resource_scope()
@@ -194,15 +266,49 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
         "unknown_invocations": 0,
     }
     async with sessions.begin() as db:
-        referenced = set((await db.scalars(select(UserToolVersion.environment_key).where(UserToolVersion.environment_key.is_not(None)))).all())
-        ended_runs = select(AgentRun.id).where(AgentRun.state.in_([RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT]))
+        agent_version = (
+            select(AgentTool.id)
+            .join(AgentConfig, AgentConfig.id == AgentTool.agent_id)
+            .where(
+                AgentTool.tool_id == UserToolVersion.tool_id,
+                AgentTool.tool_version == UserToolVersion.version,
+                AgentTool.is_deleted == 0,
+                AgentConfig.is_deleted == 0,
+            )
+            .exists()
+        )
+        run_version = (
+            select(RunTool.id)
+            .join(AgentRun, AgentRun.id == RunTool.run_id)
+            .where(
+                RunTool.tool_id == UserToolVersion.tool_id,
+                RunTool.tool_version == UserToolVersion.version,
+                AgentRun.state.not_in(ENDED_RUN_STATES),
+            )
+            .exists()
+        )
+        preserved = or_(
+            and_(UserTool.is_deleted == 0, or_(UserTool.current_version == UserToolVersion.version, agent_version)),
+            run_version,
+        )
+        referenced, historical = set(), {}
+        environments = await db.stream(
+            select(UserToolVersion.environment_key, UserToolVersion.update_timestamp, UserTool.update_timestamp, preserved)
+            .outerjoin(UserTool, UserTool.id == UserToolVersion.tool_id)
+            .where(UserToolVersion.environment_key.is_not(None)),
+        )
+        async for key, version_updated, tool_updated, keep in environments:
+            if keep:
+                referenced.add(key)
+            else:
+                historical[key] = max(historical.get(key, 0), version_updated or 0, tool_updated or 0)
+        ended_runs = select(AgentRun.id).where(AgentRun.state.in_(ENDED_RUN_STATES))
         result = await db.execute(
             update(ToolInvocation)
             .where(ToolInvocation.state == ToolInvocationState.RUNNING, ToolInvocation.run_id.in_(ended_runs))
             .values(state=ToolInvocationState.UNKNOWN, failure_code="worker_interrupted"),
         )
         removed["unknown_invocations"] = result.rowcount
-        building = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
         active_mcp_runs = set(
             (
                 await db.scalars(
@@ -214,6 +320,7 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
                 )
             ).all(),
         )
+    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, historical, scope, cutoff, active_mcp_runs)
     filters = ["--filter", "label=y-point.managed=tool", "--filter", f"label=y-point.scope={scope}"]
     for category, listing in (("containers", ("ps", "-aq")), ("networks", ("network", "ls", "-q"))):
         identifiers = (await _docker_metadata(*listing, *filters)).decode().split()
@@ -237,7 +344,6 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
             command = ("rm", "-f", identifier) if category == "containers" else ("network", "rm", identifier)
             if await _docker_metadata(*command, missing_ok=True):
                 removed[category] += 1
-    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs)
     status = await asyncio.to_thread(storage_status)
     if status["warning"]:
         logger.warning(

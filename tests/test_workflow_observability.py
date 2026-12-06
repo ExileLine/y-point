@@ -12,15 +12,16 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from app.core.config import get_config
-from app.core.enums import PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState, UpstreamRetryOperation, UserRole
+from app.core.enums import AuditResourceType, PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState, UpstreamRetryOperation, UserRole
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
+from app.models.audit_event import AuditEvent
 from app.models.base import shanghai_now
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceTurnBudget
-from app.services.run_manager import append_model_attempt, claim_run, complete_run, reserve_model_call
+from app.services.run_manager import append_model_attempt, claim_run, complete_run, create_run, reserve_model_call
 from app.services.workspace_handoff import workspace_handoff_text
 from tests.test_ag_ui import environment
 
@@ -40,6 +41,9 @@ async def login(client, username):
 
 def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypatch):
     """验证发布快照、并发派发去重、顺序交付以及共享撤销。"""
+    from app.services.workspace_coordination import RECONCILIATION_INSTRUCTION, workspace_prompt_context
+
+    monkeypatch.setattr(get_config(), "WORKFLOW_MAX_MODEL_CALLS", 24)
 
     async def exercise():
         """以两个测试账号验证共享步骤、版本冲突和权限回收。"""
@@ -48,9 +52,12 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
                 db.add(AgentConfig(id=2, owner_id=2, name="共享复核助手", default_model_id=1))
                 db.add(AgentShare(agent_id=2, user_id=1))
             other = await login(client, "ag-ui-other")
+            owner["X-Request-ID"] = "workflow-audit-1"
+            owner["X-Forwarded-For"] = "203.0.113.8"
             root = "/api/v1/workflows"
             workflow = {
                 "name": "两步流程",
+                "delivery_contract": "reconciliation",
                 "steps": [
                     {
                         "agent_id": 1,
@@ -73,14 +80,19 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
             }
             published = await client.post(path + "/publish", headers=owner, json=version)
             assert published.status_code == 200, published.text
+            assert "25 次模型调用" in published.json()["data"]["budget_warning"]
+            assert "每轮上限为 24 次" in published.json()["data"]["budget_warning"]
             changed = {
                 "name": "下一版",
+                "delivery_contract": "general",
                 "steps": list(reversed(workflow["steps"])),
                 **version,
             }
             edited = await client.put(path, headers=owner, json=changed)
             assert edited.status_code == 200, edited.text
             assert edited.json()["data"]["published"]["steps"] == workflow["steps"]
+            assert edited.json()["data"]["delivery_contract"] == "general"
+            assert edited.json()["data"]["published"]["delivery_contract"] == "reconciliation"
             assert (await client.put(path, headers=owner, json=changed)).status_code == 409
             assert (await client.post(path + "/publish", headers=owner, json=version)).status_code == 409
             body = {
@@ -94,12 +106,22 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
             assert result == responses[1].json()["data"]
             thread = result["thread_id"]
             async with sessions.begin() as db:
+                events = (await db.scalars(
+                    select(AuditEvent)
+                    .where(AuditEvent.resource_type == AuditResourceType.WORKFLOW, AuditEvent.resource_id == str(record["id"]))
+                    .order_by(AuditEvent.id),
+                )).all()
+                assert [event.action for event in events] == ["workflow.create", "workflow.publish", "workflow.update", "workflow.execute"]
+                assert all(event.actor_id == 1 and event.request_id == "workflow-audit-1" and event.ip == "127.0.0.1" for event in events)
                 dispatch = await db.get(WorkspaceDispatch, (thread, 1))
                 assert dispatch.routing["workflow"]["steps"] == workflow["steps"]
-                assert await db.get(WorkspaceTurnBudget, (thread, 1)) is not None
+                assert dispatch.routing["delivery_contract"] == "reconciliation" and dispatch.coordination == "pending"
+                assert (await db.get(WorkspaceTurnBudget, (thread, 1))).max_calls == 24
                 children = select(AgentSession.id).where(AgentSession.workspace_thread_id == thread)
                 runs = (await db.scalars(select(AgentRun).where(AgentRun.session_id.in_(children)).order_by(AgentRun.workspace_step))).all()
                 first, second = runs
+                user_text, guidance, data = await workspace_prompt_context(db, first, body["input"])
+                assert user_text == body["input"] and RECONCILIATION_INSTRUCTION in guidance and "取数" in data
                 assert [first.agent_id, second.agent_id] == [1, 2]
                 assert second.workspace_predecessor_id == first.id
                 started = await claim_run(db, first.id)
@@ -159,9 +181,7 @@ def test_platform_window_and_model_attempt_pagination_are_scoped(tmp_path):
                     for run_id, user, state, age, tokens in history
                 ]
                 db.add_all(runs)
-                trace = AgentRun(id="attempts", owner_id=1, thread_id="attempts", agent_id=1, model_id=1, state=RunState.QUEUED)
-                db.add(trace)
-                await db.flush()
+                trace = await create_run(db, 1, agent_id=1, model_id=1)
                 claimed = await claim_run(db, trace.id)
                 for status in (RunModelAttemptStatus.FAILED, RunModelAttemptStatus.SUCCEEDED, None):
                     token = claimed.lease_token
@@ -173,8 +193,12 @@ def test_platform_window_and_model_attempt_pagination_are_scoped(tmp_path):
                         "status": status,
                         "elapsed_ms": 22,
                         "total_tokens": 5,
+                        "cache_read_tokens": 3,
+                        "first_token_ms": 12,
                     }
                     seq = await append_model_attempt(db, trace.id, token, RunEventType.MODEL_ATTEMPT_STARTED, trace=start_trace if status is not None else None)
+                    if status == RunModelAttemptStatus.SUCCEEDED:
+                        await append_model_attempt(db, trace.id, token, RunEventType.MODEL_ATTEMPT_RESPONDING, seq, trace=dict(first_data_ms=6))
                     await append_model_attempt(
                         db,
                         trace.id,
@@ -221,6 +245,7 @@ def test_platform_window_and_model_attempt_pagination_are_scoped(tmp_path):
             data = first.json()["data"]
             assert data["model_call_count"] == 3
             assert data["items"][0]["status"] == RunModelAttemptStatus.FAILED
+            assert data["items"][0]["first_data_ms"] is None
             after = data["next_after"]
             second_params = {
                 "after": after,
@@ -229,7 +254,12 @@ def test_platform_window_and_model_attempt_pagination_are_scoped(tmp_path):
             data = second.json()["data"]
             assert [item["status"] for item in data["items"]] == [RunModelAttemptStatus.SUCCEEDED, RunModelAttemptStatus.UNKNOWN]
             assert data["items"][1]["elapsed_ms"] is None
+            assert data["items"][1]["first_data_ms"] is None
+            assert data["items"][1]["cache_read_tokens"] is None
             assert data["items"][0]["elapsed_ms"] == 22
+            assert data["items"][0]["cache_read_tokens"] == 3
+            assert data["items"][0]["first_token_ms"] == 12
+            assert data["items"][0]["first_data_ms"] == 6
             assert data["next_after"] is None
             assert "必须保密" not in second.text
 

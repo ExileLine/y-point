@@ -1,0 +1,10 @@
+[importlinter]
+root_package = app
+
+[importlinter:contract:app-layers]
+name = API、服务和基础层遵守依赖方向
+type = layers
+layers =
+    app.api
+    app.services
+    app.models : app.core

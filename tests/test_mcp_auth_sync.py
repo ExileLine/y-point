@@ -6,6 +6,7 @@
 """验证 MCP 鉴权、同步发布、Agent 显式升级与旧运行隔离。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 import copy
 from pathlib import Path
 
@@ -227,14 +228,15 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
             observed.append(scope["method"])
         await application(scope, receive, send)
 
-    def transport(self, host, address, *, scheme="https", port=None):
+    original_init = mcp_tools._PinnedMcpTransport.__init__
+
+    def transport(self, host, address, *, scheme="https", port=None, response_bytes):
         """仅替换网络，保留固定目标检查、请求头组装及真实 SDK。"""
-        self.host, self.address, self.scheme, self.port = host, address, scheme, port or 443
-        self.received, self.max_bytes = 0, get_config().MCP_RESPONSE_MAX_BYTES
+        original_init(self, host, address, scheme=scheme, port=port, response_bytes=response_bytes)
         self.transport = httpx.ASGITransport(app=observe)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", transport)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     data = {
         "auth_type": mode,
         "api_key_header": "X-Custom-Key",
@@ -277,7 +279,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeypatch) -> None:
     """实际接口贯穿差异、部分发布、重试、Agent 选择升级、租户撤销与旧快照。"""
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     definitions = [remote("search"), remote("unknown", read=None)]
     discoveries = []
 

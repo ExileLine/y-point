@@ -6,6 +6,7 @@
 """用隔离 Docker 网络验证最终 Web 镜像的真实 TLS、SSE 与请求标识传递。"""
 
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -23,6 +24,17 @@ import pytest
 def test_real_nginx_streams_sse_and_overwrites_untrusted_request_id(tmp_path: Path, https: bool) -> None:
     """HTTP 无证书与 HTTPS 均及时转发事件及 Cookie，并覆盖外来请求 ID。"""
     tls = tmp_path.resolve()
+
+    def assert_security_headers(headers) -> None:
+        """验证各入口的公共头以及 TLS 专用的 HSTS。"""
+        assert headers.get_all("X-Content-Type-Options") == ["nosniff"]
+        assert headers.get_all("Referrer-Policy") == ["same-origin"]
+        policies = headers.get_all("Content-Security-Policy-Report-Only")
+        assert len(policies or []) == 1
+        assert "frame-ancestors 'none'" in policies[0]
+        assert "Content-Security-Policy" not in headers
+        assert headers.get_all("Strict-Transport-Security") == (["max-age=31536000"] if https else None)
+
     if https:
         if shutil.which("openssl") is None:
             pytest.skip("HTTPS 验证需要 OpenSSL")
@@ -136,7 +148,7 @@ while True:
             "--publish",
             f"127.0.0.1::{8443 if https else 8080}",
             "--log-driver=local",
-            "y-point-web:local",
+            os.getenv("YPOINT_TEST_WEB_IMAGE", "y-point-web:local"),
         )
         port = docker("port", web, f"{8443 if https else 8080}/tcp").strip().rsplit(":", 1)[1]
         context = ssl.create_default_context(cafile=str(tls / "tls.crt")) if https else None
@@ -146,14 +158,23 @@ while True:
             try:
                 with urlopen(f"{base_url}/healthz", context=context, timeout=2) as response:
                     assert response.status == 200
+                    assert_security_headers(response.headers)
                 break
             except (URLError, OSError):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.2)
-        with urlopen(f"{base_url}/agents/1/sessions", context=context, timeout=5) as response:
-            assert response.status == 200
-            assert b'<div id="root">' in response.read()
+        for path in ("/", "/agents/1/sessions"):
+            with urlopen(f"{base_url}{path}", context=context, timeout=5) as response:
+                assert response.status == 200
+                assert_security_headers(response.headers)
+                html = response.read().decode()
+                assert '<div id="root">' in html
+        asset = re.search(r'\bsrc="(/assets/[^\"]+\.js)"', html)
+        assert asset is not None
+        with urlopen(f"{base_url}{asset[1]}", context=context, timeout=5) as response:
+            assert_security_headers(response.headers)
+            assert "immutable" in response.headers["Cache-Control"]
         request = Request(
             f"{base_url}/api/v1/runs/proxy-probe/stream",
             headers={
@@ -162,6 +183,7 @@ while True:
             },
         )
         with urlopen(request, context=context, timeout=5) as response:
+            assert_security_headers(response.headers)
             assert response.headers["Content-Type"].startswith("text/event-stream")
             identifier = response.headers["X-Request-ID"]
             assert identifier != "untrusted-client-id"

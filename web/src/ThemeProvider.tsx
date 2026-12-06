@@ -1,5 +1,6 @@
 import { App as AntApp, ConfigProvider, theme } from "antd";
 import type { ThemeConfig } from "antd";
+import zhCN from "antd/locale/zh_CN";
 import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 
 import { useMediaMatch } from "./hooks/useMediaMatch";
@@ -151,7 +152,7 @@ export default function ThemeProvider({ children }: { children: ReactNode }) {
 
   return (
     <ThemePreferenceContext.Provider value={{ preference, setPreference }}>
-      <ConfigProvider theme={config}>
+      <ConfigProvider theme={config} locale={zhCN}>
         <AntApp component={false}>{children}</AntApp>
       </ConfigProvider>
     </ThemePreferenceContext.Provider>

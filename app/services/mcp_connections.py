@@ -12,8 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import McpTransport, RunState, Visibility
+from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.tool import RunTool, UserToolVersion
+from app.services.mcp_access import connection_valid
+from app.services.outbound_http import resolve_http_endpoint
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
 
@@ -42,14 +45,34 @@ def stdio_profiles() -> dict[str, dict]:
     return profiles
 
 
+async def validate_mcp_url(url: str) -> str:
+    """调用共享出站策略，按管理员登记校验 MCP 的实际连接地址。"""
+    return await resolve_http_endpoint(url, get_config().MCP_PRIVATE_ENDPOINTS, label="MCP")
+
+
+def _connection_http_url(data: dict) -> str:
+    """提取 HTTP 地址并拒绝同时提交的 stdio 字段。"""
+    if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
+        raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
+    return data["url"]
+
+
+async def validate_connection_endpoint(data: dict) -> None:
+    """在连接事务锁定记录前完成一次 HTTP 出站解析。"""
+    if data["transport"] == McpTransport.STREAMABLE_HTTP:
+        await validate_mcp_url(_connection_http_url(data))
+
+
 def connection_config(data: dict, previous: McpConnection | None = None) -> dict:
-    """校验互斥字段，发布不含凭据的完整传输快照。"""
-    from app.services.user_tools import validate_mcp_url
+    """根据已经检查的出站地址及本地字段构造不含凭据的传输快照。"""
 
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
-            raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
-        validate_mcp_url(data["url"])
+        url = _connection_http_url(data)
+        old_config = dict(previous.config) if previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP else {}
+        stateful = data.get("stateful", old_config.get("stateful", True))
+        session_config = {}
+        if not stateful:
+            session_config["stateful"] = False
         if (
             previous
             and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
@@ -58,17 +81,20 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
         ):
             return {
                 "transport": McpTransport.STREAMABLE_HTTP,
-                "url": data["url"],
+                "url": url,
+                **session_config,
             }
-        old_config = dict(previous.config) if previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP else {}
         if old_config and "auth_type" not in old_config:
             old_key, _ = decrypt_credentials(previous.encrypted_credentials)
             old_config["auth_type"] = "bearer" if old_key else "none"
         return {
             "transport": McpTransport.STREAMABLE_HTTP,
-            "url": data["url"],
+            "url": url,
+            **session_config,
             **auth_config(data, old_config),
         }
+    if data.get("stateful") is False:
+        raise ValueError("只有 HTTP 连接可配置为无状态")
     if any(data.get(key) for key in ("url", "bearer_token", "api_key", "auth_type", "api_key_header", "headers", "sensitive_headers")):
         raise ValueError("stdio 连接不能填写 HTTP 地址、鉴权或 Headers")
     profile = stdio_profiles().get(data.get("stdio_profile"))
@@ -92,10 +118,9 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
     }
 
 
-def credentials_for(data: dict, previous: McpConnection | None = None) -> str | None:
+def credentials_for(data: dict, config: dict, previous: McpConnection | None = None) -> str | None:
     """凭据只加密写入；同传输的空值保留，显式清除或替换会触发撤销。"""
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        config = connection_config(data, previous)
         same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
         return http_credentials(data, config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
     if data.get("clear_credentials"):
@@ -120,6 +145,7 @@ def connection_output(item: McpConnection) -> dict:
         "enabled": item.enabled,
         "approval_mode": item.approval_mode,
         "transport": item.config["transport"],
+        "stateful": item.config.get("stateful", True),
         "auth_type": item.config.get("auth_type", "bearer" if http and token else "none"),
         "api_key_header": item.config.get("api_key_header"),
         "header_names": sorted((item.config.get("headers") or {}).keys()),
@@ -138,17 +164,31 @@ def connection_output(item: McpConnection) -> dict:
 async def owned_connection(db: AsyncSession, connection_id: int, owner_id: int, *, lock: bool = False) -> McpConnection:
     """连接管理和发布仅接受自己的连接，跨用户按不存在处理。"""
     query = select(McpConnection).where(McpConnection.id == connection_id, McpConnection.owner_id == owner_id, McpConnection.is_deleted == 0)
-    item = await db.scalar(query.with_for_update() if lock else query)
+    item = await db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
     if item is None:
         raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
     return item
 
 
-async def bind_connection(db: AsyncSession, fields: dict, owner_id: int) -> None:
+async def bind_connection(
+    db: AsyncSession,
+    fields: dict,
+    owner_id: int,
+    *,
+    previous: UserToolVersion | None = None,
+    credentials_revoked_through: int = 0,
+) -> None:
     """发布时固定共享连接的配置及凭据，后续普通配置更新不改变旧版工具。"""
     item = await owned_connection(db, fields["mcp_connection_id"], owner_id)
-    if not item.enabled:
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
+    if connection_valid(None, item, owner_id=owner_id) is not None:
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用或不可用")
+    if (
+        previous is not None
+        and previous.version <= credentials_revoked_through
+        and previous.encrypted_credentials
+        and previous.encrypted_credentials == item.encrypted_credentials
+    ):
+        raise CustomException(status_code=409, custom_code=10005, detail="工具凭据已撤销，请在连接管理中替换或清除凭据后发布")
     if fields.get("visibility") == Visibility.PUBLIC and item.encrypted_credentials and not item.share_credentials:
         raise CustomException(status_code=409, custom_code=10005, detail="公开工具前须允许共享连接凭据")
     fields.update(
@@ -163,29 +203,8 @@ async def bind_connection(db: AsyncSession, fields: dict, owner_id: int) -> None
     )
 
 
-async def require_connection(db: AsyncSession, tool: UserTool, version: UserToolVersion, actor_id: int) -> None:
-    """旧版执行快照仍受当前连接停用、删除、密钥撤销和共享策略限制。"""
-    if version.mcp_connection_id is None:
-        return
-    from app.services.mcp_access import can_borrow_credentials
-
-    item = await db.get(McpConnection, version.mcp_connection_id)
-    if (
-        item is None
-        or item.is_deleted != 0
-        or not item.enabled
-        or item.owner_id != tool.owner_id
-        or (version.mcp_connection_version or 0) <= (item.config_revoked_through or 0)
-        or version.encrypted_credentials
-        and (version.mcp_connection_version or 0) <= item.credentials_revoked_through
-        or not await can_borrow_credentials(db, tool, version, actor_id)
-    ):
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接授权或凭据版本已失效")
-
-
 async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False) -> None:
     """连接策略收紧时取消所有相关活动运行，包括等待审批的运行。"""
-    from app.models.agent_run import AgentRun
     from app.services.run_manager import request_cancel
 
     matching_runs = (

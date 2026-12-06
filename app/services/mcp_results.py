@@ -9,10 +9,12 @@ import json
 import re
 
 from app.core.config import get_config
-from app.core.enums import ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums import McpTransport, ToolKind, ToolResultDelivery, ToolResultScope
 from app.services.mcp_auth import assemble_headers
+from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
-from app.services.tool_results import deliver_large_result, dump_result
+from app.services.tool_registry import ToolContext
+from app.services.tool_results import bounded_preview, deliver_large_result, dump_result
 
 
 def redact_result(value, *, secrets=(), depth=0):
@@ -45,18 +47,21 @@ def redact_result(value, *, secrets=(), depth=0):
     return value
 
 
-async def deliver_mcp_result(response: dict, context, *, tool_name: str, config, credentials) -> str:
+def redact_mcp_response(response: dict, config: dict, credentials: str | None) -> dict:
+    """按连接格式提取需要从结果中移除的凭据信息。"""
+    key, sensitive_headers = decrypt_credentials(credentials)
+    secrets = [key, *sensitive_headers.values()]
+    if config.get("transport") != McpTransport.STDIO:
+        secrets.extend(assemble_headers(config, credentials, require_key=False).values())
+    return redact_result(response, secrets=secrets)
+
+
+async def deliver_mcp_result(response: dict, context: ToolContext | None, *, tool_name: str, config: dict, credentials: str | None) -> str:
     """只接收成功响应；保存失败返回成功证据和交付限制，不重做远端写操作。"""
-    limit = get_config().MCP_RESULT_PREVIEW_BYTES
+    limit = context.result_limits.mcp_preview_bytes if context is not None else get_config().MCP_RESULT_PREVIEW_BYTES
     try:
         raw_bytes = len(dump_result(response).encode())
-        from app.services.provider_credentials import decrypt_credentials
-
-        key, sensitive_headers = decrypt_credentials(credentials)
-        secrets = [key, *sensitive_headers.values()]
-        if not isinstance(config, dict) or config.get("transport") != "stdio":
-            secrets += list(assemble_headers(config if isinstance(config, dict) else {}, credentials, require_key=False).values())
-        payload = redact_result(response, secrets=secrets)
+        payload = redact_mcp_response(response, config, credentials)
         text = dump_result(payload)
     except Exception:
         return dump_result(
@@ -68,6 +73,16 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
         )
     if raw_bytes <= limit and len(text.encode()) <= limit:
         return text
+    if context is None:
+        return dump_result(
+            {
+                "operation_succeeded": True,
+                "delivery": ToolResultDelivery.UNAVAILABLE,
+                "preview_complete": False,
+                "preview": bounded_preview(payload, limit),
+                "notice": "远端已返回成功；当前入口未配置私有结果留存，完整结果不可用。不要重复写操作。",
+            },
+        )
     metadata = {
         "tool_kind": ToolKind.MCP,
         "tool_name": tool_name,

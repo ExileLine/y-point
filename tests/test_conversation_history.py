@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.admin import Admin
 from app.models.base import Base
-from app.services.run_executor import AuthorizedToolsMiddleware
+from app.services.mcp_policy import McpApprovalSettings
+from app.services.tool_registry import ToolContext
+from app.services.run_executor import AuthorizedToolsMiddleware, RunContext
 from app.services.run_manager import claim_run, create_run
 
 
@@ -43,7 +45,15 @@ def test_history_long_line_is_paged_without_losing_source(tmp_path: Path) -> Non
                 db.add(Admin(id=1, username="history-pages-owner", password="unused", role="user"))
                 run = await create_run(db, 1, max_tool_calls=30)
                 run = await claim_run(db, run.id)
-            middleware = AuthorizedToolsMiddleware(set(), sessions, run.id, run.lease_token, 30, None, None, None, None)
+            middleware = AuthorizedToolsMiddleware(
+                RunContext(
+                    execution=ToolContext(sessions, run.id, run.owner_id, run.lease_token),
+                    approval_signing_key=b"test-signing-key",
+                    mcp_approval=lambda: McpApprovalSettings(False, frozenset()),
+                    tool_timeout_seconds=30,
+                    tool_parallelism=1,
+                ),
+            )
             offset = 0
             recovered = []
             handler = AsyncMock(return_value=ToolMessage(content=source, tool_call_id="history-page", name="read_file"))

@@ -12,9 +12,21 @@
 uv run python -m app.cli.create_admin admin --mail admin@example.com
 ```
 
+### 操作审计
+
+管理员在「用户与审计」中可以按资源类型或请求 ID 查找记录，并继续查看更早的事件。事件包含操作人、业务资源、请求 ID 与来源 IP。来源 IP 取自应用接收的客户端地址，历史记录与后台任务的可空字段允许为空。
+
+`GET /api/v1/users/audit/events?paginated=true&limit=50` 返回 `data.items` 和 `data.next_before_id`。下一页沿用原筛选并传入 `before_id`，游标为空表示已经到达最后一页。支持精确匹配 `action`、`actor_id`、`resource_type`、`resource_id`、`request_id`。省略 `paginated` 时，`data` 为事件数组。
+
+Workflow 创建、编辑、发布和执行分别记录 `workflow.create`、`workflow.update`、`workflow.publish`、`workflow.execute`。重复提交同一执行请求时只记录首次成功派发。刷新令牌重用导致会话撤销、审批到期、停止工作区轮次也会记录资源标识。
+
 `POST /api/v1/auth/login` 使用用户名或邮箱及密码，返回访问令牌和轮换式刷新令牌。访问令牌有效期 7 天，刷新令牌有效期 30 天；服务端仅保存刷新令牌的 SHA-256 摘要。`POST /api/v1/auth/refresh`、`POST /api/v1/auth/logout`、`GET/PUT /api/v1/auth/me`、`POST /api/v1/auth/password` 管理会话与个人资料。每次 Bearer 请求都会核对用户状态、令牌版本和登录会话。普通用户只能访问自己的资源或被指定共享的 Agent；管理员可通过 `/api/v1/users` 管理用户，并读取 `/api/v1/users/audit/events`。成功响应统一包含 `code`、`message` 和可选的 `data`，业务错误保留相应 HTTP 状态与错误码。
 
 Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分钟，只保存在页面内存。30 天的浏览器会话凭证通过 HttpOnly、SameSite=Strict Cookie 保存，HTTPS 部署同时启用 Secure。各标签页通过 `POST /api/v1/auth/browser/refresh` 使用同一凭证恢复各自的访问令牌。`POST /api/v1/auth/browser/logout` 撤销登录会话及关联 SSE 票据。浏览器入口校验 Origin，反向代理须保留公开 Host 和端口。旧版 Web 的令牌迁移需要用户重新登录。
+
+登录失败按「登录标识和来源 IP」以及「来源 IP」计数。来源达到限制时返回 HTTP 429，其他来源仍可使用正确凭据登录。同一浏览器的标签页收到登录通知后会用共享 Cookie 恢复会话，收到退出通知时返回登录页。
+
+API 和浏览器使用同一套会话轮换规则。成功轮换后，旧令牌在 10 秒窗口内收到 HTTP 409，两种响应通道都只向持有当前凭证的客户端签发访问令牌。Web 自动读取浏览器已更新的 Cookie 后重试。程序化调用使用已经收到的最新刷新令牌重试，收到 401 时重新登录。窗口内再次使用当前凭证可以取得访问令牌，同一代刷新令牌继续有效。失效凭证触发会话撤销时写入 `auth.refresh_reuse`。已有会话在下一次刷新时进入轮换流程。
 
 管理员通过 `/api/v1/providers` 管理供应商连接，通过 `/api/v1/models` 管理模型。`GET /api/v1/providers/kinds` 返回各类型的配置字段；支持 `openai_compatible`、`openai`、`anthropic`、`ollama`、`azure_openai`、`gemini` 和 `bedrock`。Ollama 可使用 `http://127.0.0.1:11434/v1`。模型记录外部 ID、能力、上下文窗口以及每百万 Token 的输入/输出价格；人工填写或导入的能力不等于已验证能力。
 

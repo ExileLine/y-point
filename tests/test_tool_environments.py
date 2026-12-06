@@ -534,6 +534,33 @@ def test_ready_environment_rejects_missing_pinned_image(tmp_path: Path, monkeypa
     assert inspected == [("image", "inspect", version.environment_image)]
 
 
+def test_environment_verification_reuses_hashes_until_file_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """命中时复用摘要，文件原路径同长度改写后重新校验。"""
+    monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path))
+    key = "b" * 64
+    site = tmp_path / key
+    site.mkdir()
+    module = site / "demo.py"
+    module.write_text("VALUE = 42\n")
+    original = tool_environments._file_manifest
+    manifest = original(site)
+    hashed = []
+
+    def measured(path):
+        """记录真正扫描内容生成摘要的次数。"""
+        hashed.append(path)
+        return original(path)
+
+    monkeypatch.setattr(tool_environments, "_file_manifest", measured)
+    assert tool_environments._verify_environment(key, manifest) == site
+    assert tool_environments._verify_environment(key, manifest) == site
+    assert hashed == [site]
+    module.write_text("VALUE = 43\n")
+    with pytest.raises(tool_environments.EnvironmentBuildError):
+        tool_environments._verify_environment(key, manifest)
+    assert hashed == [site, site]
+
+
 @pytest.mark.parametrize(
     ("operation", "errors", "expected_code", "expected_detail"),
     [

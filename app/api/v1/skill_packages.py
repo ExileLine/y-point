@@ -7,22 +7,20 @@
 
 import asyncio
 import hashlib
-import io
 import json
 import zipfile
-from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 import yaml
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from jsonschema import Draft202012Validator, ValidationError
 
-from app.api.v1.skills import _owned, _output
+from app.services.skill_access import require_owned_skill, selected_skills, skill_output
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
@@ -31,67 +29,38 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.skill import Skill, SkillVersion
-from app.models.skill_package import SkillDraft, SkillScript, SkillVersionFile
-from app.models.skill_template import SkillTemplate
+from app.models.skill_package import SkillDraft, SkillScript
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
-from app.services.artifact_store import ArtifactValidationError
 from app.services.identity import audit
 from app.services.script_sandbox import run_script
 from app.services.skill_packages import (
     MAX_PACKAGE_BYTES,
     MAX_RESOURCE_BYTES,
     check_entries,
-    check_quota,
-    cleanup_resources,
     draft_texts,
     execution_config,
+    export_skill_version,
     package_digest,
     package_path,
     read_resource,
     replace_draft,
+    require_skill_draft,
+    resource_transaction,
     script_fields,
     store_resource,
     unpack_package,
     validate_draft,
     version_entries,
+    file_kind,
 )
-from app.services.skill_reports import validate_fields_schema
-from app.services.skills import selected_skills, validate_package
+from app.services.skill_publish import publish_skill_draft
+from app.services.skills import validate_package
 from app.services.tool_environments import pin_script_image, initial_environment_fields, environment_output, require_script_environment
 from app.services.tool_execution import tool_execution_slot, ToolCapacityError
+from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
 
 router = APIRouter(prefix="/skills", tags=["skill-packages"])
-
-
-@asynccontextmanager
-async def resource_transaction(db: AsyncSession, owner_id: int):
-    """统一处理草稿资源配额、事务与失败后的本地或对象存储清理。"""
-    saved = []
-    try:
-        yield saved
-        await check_quota(db, owner_id, saved)
-        db.add_all([item for item, _ in saved])
-        await db.commit()
-    except BaseException as exc:
-        await db.rollback()
-        await cleanup_resources(saved)
-        if isinstance(exc, (ValueError, yaml.YAMLError, zipfile.BadZipFile, ArtifactValidationError)):
-            raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-        if isinstance(exc, IntegrityError):
-            raise CustomException(status_code=409, custom_code=10005, detail="文件包名称或草稿版本冲突，请刷新") from None
-        raise
-
-
-async def _draft(db: AsyncSession, skill_id: int, owner_id: int, revision: int | None = None) -> tuple[Skill, SkillDraft]:
-    """读取所有者工作区并在处理正文前检查预期修订号。"""
-    item = await _owned(db, skill_id, owner_id)
-    draft = await db.scalar(select(SkillDraft).where(SkillDraft.skill_id == skill_id))
-    if draft is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="草稿不存在，请先创建工作区草稿")
-    if revision is not None and draft.revision != revision:
-        raise CustomException(status_code=409, custom_code=10005, detail="Skill 草稿已变化，请刷新后比较修改")
-    return item, draft
 
 
 def draft_output(draft: SkillDraft) -> dict:
@@ -168,7 +137,7 @@ async def create_package(body: SkillPackageCreateIn, actor: Admin = Depends(get_
         )
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    return api_response(http_code=201, code=201, data=_output(item), datetime_format=False)
+    return api_response(http_code=201, code=201, data=skill_output(item), datetime_format=False)
 
 
 @router.post("/packages/import", summary="将含二进制资源的完整 ZIP 导入新 Skill 草稿")
@@ -185,7 +154,7 @@ async def import_package(
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     finally:
         await file.close()
-    return api_response(http_code=201, code=201, data=_output(item), datetime_format=False)
+    return api_response(http_code=201, code=201, data=skill_output(item), datetime_format=False)
 
 
 @router.get("/{skill_id}/workspace", summary="读取 Skill 文件工作区及发布版本目录")
@@ -194,7 +163,7 @@ async def workspace(skill_id: int, actor: Admin = Depends(get_current_admin), db
     item = (
         (await selected_skills(db, [skill_id], actor.id))[0]
         if await db.scalar(select(Skill.owner_id).where(Skill.id == skill_id)) != actor.id
-        else await _owned(db, skill_id, actor.id)
+        else await require_owned_skill(db, skill_id, actor.id)
     )
     versions = list(await db.scalars(select(SkillVersion).where(SkillVersion.skill_id == skill_id).order_by(SkillVersion.version.desc())))
     if item.owner_id != actor.id:
@@ -203,7 +172,7 @@ async def workspace(skill_id: int, actor: Admin = Depends(get_current_admin), db
     current = next((version for version in versions if version.version == item.current_version), None)
     return api_response(
         data={
-            "skill": _output(item, current),
+            "skill": skill_output(item, current),
             "draft": draft_output(draft) if draft else None,
             "versions": [
                 {
@@ -223,14 +192,14 @@ async def workspace(skill_id: int, actor: Admin = Depends(get_current_admin), db
 @router.post("/{skill_id}/draft", summary="从已发布版本创建或恢复 Skill 草稿")
 async def start_draft(skill_id: int, body: SkillDraftStartIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """普通打开复用草稿；显式恢复历史必须携带当前草稿修订号。"""
-    item = await _owned(db, skill_id, actor.id)
+    item = await require_owned_skill(db, skill_id, actor.id)
     draft = await db.scalar(select(SkillDraft).where(SkillDraft.skill_id == skill_id))
     if draft is not None and body.from_version is None:
         return api_response(data=draft_output(draft), datetime_format=False)
     if draft is not None and draft.revision != body.expected_revision:
         raise CustomException(status_code=409, custom_code=10005, detail="恢复版本前须确认当前草稿修订号")
-    async with resource_transaction(db, actor.id) as saved:
-        files = await version_entries(db, item, body.from_version or item.current_version, saved)
+    async with resource_transaction(db, actor.id):
+        files = await version_entries(db, item, body.from_version or item.current_version)
         if draft is None:
             draft = SkillDraft(
                 skill_id=skill_id,
@@ -254,7 +223,7 @@ async def start_draft(skill_id: int, body: SkillDraftStartIn, actor: Admin = Dep
 @router.put("/{skill_id}/draft", summary="保存 Skill 文本设置、重命名或删除草稿文件")
 async def save_draft(skill_id: int, body: SkillDraftUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只修改工作区，以修订号保护整批编辑，不改变已发布版本。"""
-    item, draft = await _draft(db, skill_id, actor.id, body.expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, body.expected_revision)
     async with resource_transaction(db, actor.id) as saved:
         files = dict(draft.files)
         for path in body.delete_paths:
@@ -266,8 +235,6 @@ async def save_draft(skill_id: int, body: SkillDraftUpdateIn, actor: Admin = Dep
             if PurePosixPath(old).suffix.lower() != PurePosixPath(new).suffix.lower():
                 raise ValueError("重命名须保留文件扩展名，修改文件类型请重新上传")
             files[new] = dict(files.pop(old))
-            from app.services.skill_packages import file_kind
-
             files[new]["kind"] = file_kind(new)
         for path, text in body.files.items():
             path = package_path(path)
@@ -295,7 +262,7 @@ async def upload_files(
     db: AsyncSession = Depends(get_db_session),
 ):
     """先限制实际文件读取，再一次性替换草稿并保留失败前的完整内容。"""
-    item, draft = await _draft(db, skill_id, actor.id, expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, expected_revision)
     try:
         async with resource_transaction(db, actor.id) as saved:
             names = json.loads(paths) or [file.filename for file in files]
@@ -324,7 +291,7 @@ async def replace_package(
     db: AsyncSession = Depends(get_db_session),
 ):
     """先校验单根 ZIP 再替换草稿，已发布内容不受影响。"""
-    item, draft = await _draft(db, skill_id, actor.id, expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, expected_revision)
     try:
         async with resource_transaction(db, actor.id) as saved:
             resources = unpack_package(await file.read(MAX_PACKAGE_BYTES + 1))
@@ -349,19 +316,17 @@ async def get_file(
     try:
         path = package_path(path)
         if version is None:
-            item, draft = await _draft(db, skill_id, actor.id)
+            item, draft = await require_skill_draft(db, skill_id, actor.id)
             entries = draft.files
         else:
             owner = await db.scalar(select(Skill.owner_id).where(Skill.id == skill_id))
-            item = await _owned(db, skill_id, actor.id) if owner == actor.id else (await selected_skills(db, [skill_id], actor.id))[0]
+            item = await require_owned_skill(db, skill_id, actor.id) if owner == actor.id else (await selected_skills(db, [skill_id], actor.id))[0]
             if item.owner_id != actor.id and version != item.current_version:
                 raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
             fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill_id, SkillVersion.version == version))
             if fixed is None:
                 raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
             entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
-            if not entries and path in fixed.files:
-                return Response(fixed.files[path], media_type="text/plain")
         if path not in entries:
             raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
         entry = entries[path]
@@ -380,7 +345,7 @@ async def get_file(
 @router.post("/{skill_id}/draft/validate", summary="校验完整 Skill 草稿并定位发布阻断")
 async def check_draft(skill_id: int, body: SkillDraftRevisionIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """校验结构、资源引用、模板及脚本验证状态，不修改已发布内容。"""
-    item, draft = await _draft(db, skill_id, actor.id, body.expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, body.expected_revision)
     try:
         report = await validate_draft(db, item, draft)
     except ValueError as exc:
@@ -390,104 +355,20 @@ async def check_draft(skill_id: int, body: SkillDraftRevisionIn, actor: Admin = 
 
 @router.post("/{skill_id}/draft/publish", summary="原子发布经过校验的完整 Skill 文件包")
 async def publish_draft(skill_id: int, body: SkillDraftRevisionIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """固定正文、模板和脚本绑定；同时检查草稿修订号与当前发布版本。"""
-    item, draft = await _draft(db, skill_id, actor.id, body.expected_revision)
-    async with resource_transaction(db, actor.id):
-        report = await validate_draft(db, item, draft)
-        if not report["valid"]:
-            raise CustomException(status_code=409, custom_code=10005, detail="发布校验未通过：" + "；".join(report["errors"]))
-        texts = await draft_texts(db, item, draft.files)
-        name, description, _, _ = validate_package(
-            {
-                "SKILL.md": texts["SKILL.md"],
-            },
-        )
-        next_version = draft.base_version + 1
-        result = await db.execute(
-            update(Skill)
-            .where(Skill.id == skill_id, Skill.current_version == draft.base_version, Skill.is_deleted == 0)
-            .values(**draft.settings, name=name, description=description, current_version=next_version)
-            .execution_options(synchronize_session=False),
-        )
-        if result.rowcount != 1:
-            raise CustomException(status_code=409, custom_code=10005, detail="已发布版本发生变化，请基于最新版创建草稿")
-        # 草稿 CAS 与发布版本 CAS 位于同一事务；过期发布不会留下半个版本。
-        await replace_draft(db, draft, draft.files, body.expected_revision)
-        draft.base_version = next_version
-        manifest = [dict(entry, path=path, package_file=True) for path, entry in sorted(draft.files.items())]
-        for path, entry in draft.files.items():
-            db.add(SkillVersionFile(skill_id=skill_id, skill_version=next_version, path=path, artifact_id=entry["artifact_id"], sha256=entry["sha256"]))
-        for path, schema_path in report["config"].get("templates", {}).items():
-            entry = draft.files[path]
-            schema = validate_fields_schema(json.loads(texts[schema_path]))
-            manifest.append(
-                {
-                    "path": path,
-                    "filename": PurePosixPath(path).name,
-                    "bytes": entry["bytes"],
-                    "sha256": entry["sha256"],
-                    "report_template": True,
-                    "template_key": path.casefold(),
-                    "artifact_id": entry["artifact_id"],
-                    "fields_schema": schema,
-                },
-            )
-            db.add(
-                SkillTemplate(
-                    skill_id=skill_id,
-                    skill_version=next_version,
-                    template_key=path.casefold(),
-                    artifact_id=entry["artifact_id"],
-                    fields_schema=schema,
-                ),
-            )
-        bindings = list(await db.scalars(select(SkillScript).where(SkillScript.skill_id == skill_id, SkillScript.package_hash == report["content_hash"])))
-        for binding in bindings:
-            tool = await db.get(UserTool, binding.tool_id)
-            tool.visibility, tool.enabled = draft.settings["visibility"], True
-        db.add(
-            SkillVersion(
-                skill_id=skill_id,
-                version=next_version,
-                files=texts,
-                manifest=manifest,
-                content_hash=report["content_hash"],
-                status=1,
-                is_deleted=0,
-            ),
-        )
-        audit(db, "skill.package_published", actor_id=actor.id, target_id=skill_id)
-    await db.refresh(item)
-    return api_response(http_code=201, code=201, data=_output(item), datetime_format=False)
+    """发布与预期修订号匹配的 Skill 草稿。"""
+    data = await publish_skill_draft(db, skill_id, actor.id, body.expected_revision)
+    return api_response(http_code=201, code=201, data=data, datetime_format=False)
 
 
 @router.get("/{skill_id}/versions/{version}/export", summary="导出包含二进制资源的完整 Skill 发布版本")
 async def export_package(skill_id: int, version: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """按固定清单输出单根 ZIP，不包含凭据或服务器执行缓存。"""
-    owner = await db.scalar(select(Skill.owner_id).where(Skill.id == skill_id))
-    item = await _owned(db, skill_id, actor.id) if owner == actor.id else (await selected_skills(db, [skill_id], actor.id))[0]
-    if item.owner_id != actor.id and version != item.current_version:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
-    fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill_id, SkillVersion.version == version))
-    if fixed is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
-    output = io.BytesIO()
-    try:
-        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-            entries = [entry for entry in fixed.manifest if entry.get("package_file")]
-            if entries:
-                for entry in entries:
-                    archive.writestr(f"{item.name}/{entry['path']}", await read_resource(db, item.owner_id, entry))
-            else:
-                for path, content in fixed.files.items():
-                    archive.writestr(f"{item.name}/{path}", content)
-    except ValueError as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    content, filename = await export_skill_version(db, skill_id, actor.id, version)
     return Response(
-        output.getvalue(),
+        content,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{item.name}-v{version}.zip"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
         },
     )
 
@@ -541,7 +422,7 @@ async def _script_binding(db: AsyncSession, item: Skill, draft: SkillDraft, path
 @router.post("/{skill_id}/draft/scripts/prepare", summary="准备当前 Skill 草稿脚本的固定依赖环境")
 async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """把包内脚本接入已有 worker 依赖准备队列，不执行用户代码。"""
-    item, draft = await _draft(db, skill_id, actor.id, body.expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, body.expected_revision)
     try:
         binding, version = await _script_binding(db, item, draft, body.path)
         if version.environment_state == ToolEnvironmentState.FAILED:
@@ -566,7 +447,7 @@ async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = 
 @router.post("/{skill_id}/draft/scripts/test", summary="在隔离沙箱中试运行当前 Skill 草稿脚本")
 async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只读挂载精确包资源，参数验证、并发名额和执行上限沿用 Tool 治理。"""
-    item, draft = await _draft(db, skill_id, actor.id, body.expected_revision)
+    item, draft = await require_skill_draft(db, skill_id, actor.id, body.expected_revision)
     try:
         binding, version = await _script_binding(db, item, draft, body.path)
         Draft202012Validator(version.input_schema).validate(body.arguments)
@@ -620,8 +501,6 @@ async def preview_file(
     db: AsyncSession = Depends(get_db_session),
 ):
     """复用同一文件授权和完整性检查，以隔离内容预览呈现模板和参考文档。"""
-    from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
-
     response = await get_file(skill_id, path, version, False, actor, db)
     media_type = response.media_type
     if media_type not in PREVIEW_MEDIA_TYPES:

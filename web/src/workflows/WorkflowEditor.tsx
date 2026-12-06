@@ -61,6 +61,7 @@ export default function WorkflowEditor({ initial }: { initial: WorkflowDetail | 
   const [action, setAction] = useState<"save" | "publish" | "load" | null>(null);
   const [error, setError] = useState("");
   const [runOpen, setRunOpen] = useState(false);
+  const runButton = useRef<HTMLButtonElement>(null);
   const submitting = useRef(false);
   const agents = useResourceQuery(listWorkflowAgents, []);
   const names = new Map(agents.data.map(agent => [agent.id, agent.name]));
@@ -80,7 +81,7 @@ export default function WorkflowEditor({ initial }: { initial: WorkflowDetail | 
     try {
       const record = await operation();
       setSaved(record);
-      form.setFieldsValue({ name: record.name, steps: record.steps });
+      form.setFieldsValue({ name: record.name, steps: record.steps, delivery_contract: record.delivery_contract });
       setDirty(false);
       if (!saved) navigate("/workflows/" + record.id, { replace: true, state });
       if (kind !== "load") message.success({ key: "workflow-update", content: kind === "save" ? "草稿已保存" : `已发布 v${record.published_version}` });
@@ -110,12 +111,18 @@ export default function WorkflowEditor({ initial }: { initial: WorkflowDetail | 
     {error && <Alert showIcon type="error" message={error} action={saved && <Button size="small" loading={action === "load"} onClick={reload}>重新读取</Button>} />}
     <div className="workflow-layout">
       <Form<Draft> className="workflow-form" form={form} layout="vertical" disabled={action !== null}
-        initialValues={{ name: saved?.name, steps: saved?.steps ?? [{}] }}
+        initialValues={{ name: saved?.name, steps: saved?.steps ?? [{}], delivery_contract: saved?.delivery_contract ?? "general" }}
         onValuesChange={() => setDirty(true)}
         onFinish={draft => commit("save", () => saveWorkflow(draft, saved))}
         scrollToFirstError={{ focus: true }}>
         <Form.Item name="name" label="Workflow 名称" rules={[{ required: true, whitespace: true, message: "请输入名称" }]}>
           <Input maxLength={128} />
+        </Form.Item>
+        <Form.Item name="delivery_contract" label="交付契约">
+          <Select options={[
+            { value: "general", label: "通用交付" },
+            { value: "reconciliation", label: "财务对账" },
+          ]} />
         </Form.Item>
         <h2>执行步骤</h2>
         {agents.error && <LoadError error={agents.error} retry={agents.refresh} />}
@@ -158,15 +165,19 @@ export default function WorkflowEditor({ initial }: { initial: WorkflowDetail | 
         {dirty && <p className="trace-muted">保存本次编辑后可发布。</p>}
         {saved?.published && saved.version !== saved.published.version &&
           <p className="trace-muted">运行使用发布版本 v{saved.published.version}。</p>}
+        {saved?.budget_warning && <Alert type="warning" showIcon message={saved.budget_warning} />}
         <div className="workflow-actions">
           <Button loading={action === "publish"} disabled={action !== null || !saved || dirty || saved.published_version === saved.version}
             onClick={() => saved && void commit("publish", () => publishWorkflow(saved.id, saved.version))}>发布草稿</Button>
-          <Button type="primary" icon={<Play size={15} />} disabled={!saved?.published || action !== null} onClick={() => setRunOpen(true)}>
+          <Button ref={runButton} type="primary" icon={<Play size={15} />} disabled={!saved?.published || action !== null} onClick={() => setRunOpen(true)}>
             运行发布版
           </Button>
         </div>
       </aside>
     </div>
-    {runOpen && saved?.published && <RunWorkflow workflow={{ ...saved, published: saved.published }} names={names} onClose={() => setRunOpen(false)} />}
+    {runOpen && saved?.published && <RunWorkflow workflow={{ ...saved, published: saved.published }} names={names} onClose={() => {
+      setRunOpen(false);
+      requestAnimationFrame(() => runButton.current?.focus());
+    }} />}
   </>;
 }

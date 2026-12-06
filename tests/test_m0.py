@@ -67,9 +67,23 @@ def test_development_local_secret_overrides_example(tmp_path: Path, monkeypatch)
     (tmp_path / ".env.development.local").write_text("SECRET_KEY=local-testing-secret-with-more-than-32-bytes\n", encoding="utf-8")
     monkeypatch.setattr(config, "BASE_DIR", tmp_path)
     monkeypatch.delenv("ENV_FILE", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
     files = config.resolve_env_files("development")
     settings = config.BaseConfig(_env_file=[str(path) for path in files])
     assert settings.SECRET_KEY == "local-testing-secret-with-more-than-32-bytes"
+
+
+@pytest.mark.parametrize("setting", ["DEBUG", "DOCS_ENABLE"])
+def test_production_rejects_development_features(setting: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认关闭调试、文档和跨域来源，生产启动会拒绝调试和文档开关。"""
+    from app.core import lifespan
+
+    defaults = config.BaseConfig(_env_file=None)
+    assert not defaults.DEBUG and not defaults.DOCS_ENABLE and defaults.ALLOW_ORIGINS == []
+    production = config.BaseConfig(ENV="production", SECRET_KEY="test-production-secret-32-characters", **{setting: True})
+    monkeypatch.setattr(lifespan, "project_config", production)
+    with pytest.raises(RuntimeError, match="生产环境必须关闭"):
+        asyncio.run(lifespan.startup_event(FastAPI()))
 
 
 @pytest.mark.parametrize("debug", [False, True])
@@ -96,6 +110,21 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
                 request_id = f"chat-log-test-{index}"
                 response = await client.post(path, headers={"x-request-id": request_id}, json={"message": marker})
                 assert response.headers["x-request-id"] == response.json()["run_id"] == request_id
+            for invalid in (b"", b"x" * 65, b"bad id", b"bad\xff"):
+                response = await client.post(
+                    "/api/v1/workspace/threads/test/dispatch",
+                    headers=[(b"x-request-id", invalid), (b"x-log-uuid", b"legacy-7")],
+                    json={"message": marker},
+                )
+                assert response.headers["x-request-id"] == response.json()["run_id"] == "legacy-7"
+            response = await client.post(
+                "/api/v1/workspace/threads/test/dispatch",
+                headers={"x-request-id": "bad id", "x-log-uuid": "also invalid"},
+                json={"message": marker},
+            )
+            generated = response.headers["x-request-id"]
+            assert generated == response.json()["run_id"]
+            assert generated.isascii() and generated.isalnum() and 1 <= len(generated) <= 64
 
     logs = []
     sink = logger.add(logs.append, format="{message}")
@@ -104,4 +133,5 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
     finally:
         logger.remove(sink)
     assert all(f"rid=chat-log-test-{index}" in "".join(logs) for index in range(3))
+    assert all(invalid not in "".join(logs) for invalid in ("bad id", "also invalid", "badÿ", "x" * 65))
     assert marker not in "".join(logs)

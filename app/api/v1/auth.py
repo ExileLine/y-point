@@ -14,12 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import ACCESS_TOKEN_SECONDS, BROWSER_ACCESS_TOKEN_SECONDS, REFRESH_DAYS
-from app.core.security import get_current_admin, make_access_token, new_refresh_token, unauthorized, utc_now
+from app.core.security import get_current_admin, make_access_token, utc_now
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.auth_session import AuthSession
 from app.schemas.auth import LoginIn, PasswordChangeIn, ProfileUpdateIn, RefreshIn, TokenOut, UserOut
 from app.services.identity import (
+    REFRESH_ROTATION_GRACE,
     audit,
     check_login_limit,
     check_user_password,
@@ -28,6 +29,7 @@ from app.services.identity import (
     ensure_unique_identity,
     find_login_user,
     record_login_failure,
+    rotate_session,
     revoke_sessions,
     set_user_password,
 )
@@ -62,8 +64,21 @@ def browser_token_response(admin: Admin, session_id: str):
     return response
 
 
+def set_browser_refresh_cookie(response, request: Request, refresh_token: str, max_age: int) -> None:
+    """用同一组 Cookie 属性写入登录或刷新结果。"""
+    response.set_cookie(
+        BROWSER_REFRESH_COOKIE,
+        refresh_token,
+        max_age=max_age,
+        path=BROWSER_COOKIE_PATH,
+        secure=request.url.scheme == "https",
+        httponly=True,
+        samesite="strict",
+    )
+
+
 async def browser_session(db: AsyncSession, request: Request) -> AuthSession | None:
-    """通过 HttpOnly Cookie 复核当前浏览器的有效会话。"""
+    """为登录替换或退出确认当前会话，接受窗口内正在轮换的 Cookie。"""
     session_id, sep, secret = request.cookies.get(BROWSER_REFRESH_COOKIE, "").partition(".")
     if not sep or not session_id or len(session_id) != 36 or not secret:
         return None
@@ -71,7 +86,16 @@ async def browser_session(db: AsyncSession, request: Request) -> AuthSession | N
     if session is None or session.revoked_at is not None or session.expires_at <= utc_now():
         return None
     digest = hashlib.sha256(secret.encode()).hexdigest()
-    return session if compare_digest(session.refresh_hash, digest) else None
+    if compare_digest(session.refresh_hash, digest):
+        return session
+    if (
+        session.rotated_at is not None
+        and session.previous_refresh_hash
+        and utc_now() - session.rotated_at < REFRESH_ROTATION_GRACE
+        and compare_digest(session.previous_refresh_hash, digest)
+    ):
+        return session
+    return None
 
 
 @router.post("/login", summary="用户登录")
@@ -84,7 +108,7 @@ async def login(body: LoginIn, request: Request, db: AsyncSession = Depends(get_
     client_ip = request.client.host if request.client else "unknown"
     await check_login_limit(db, identifier, client_ip)
     admin = await find_login_user(db, identifier)
-    if not admin or admin.status != 1 or not check_user_password(admin, body.password):
+    if not check_user_password(admin, body.password) or not admin or admin.status != 1:
         await record_login_failure(db, identifier, client_ip)
         raise CustomException(status_code=401, custom_code=401, detail="用户名或密码错误")
     await clear_login_limit(db, identifier, client_ip)
@@ -96,15 +120,7 @@ async def login(body: LoginIn, request: Request, db: AsyncSession = Depends(get_
     await db.commit()
     if browser:
         response = browser_token_response(admin, session.id)
-        response.set_cookie(
-            BROWSER_REFRESH_COOKIE,
-            refresh_token,
-            max_age=REFRESH_DAYS * 86400,
-            path=BROWSER_COOKIE_PATH,
-            secure=request.url.scheme == "https",
-            httponly=True,
-            samesite="strict",
-        )
+        set_browser_refresh_cookie(response, request, refresh_token, REFRESH_DAYS * 86400)
         return response
     data = TokenOut(access_token=make_access_token(admin, session.id), refresh_token=refresh_token, expires_in=ACCESS_TOKEN_SECONDS)
     return api_response(data=data.model_dump())
@@ -112,15 +128,13 @@ async def login(body: LoginIn, request: Request, db: AsyncSession = Depends(get_
 
 @router.post("/browser/refresh", summary="恢复浏览器登录会话")
 async def refresh_browser(request: Request, db: AsyncSession = Depends(get_db_session)):
-    """用长期会话 Cookie 签发短期访问令牌，并允许多个标签页并发恢复。"""
+    """轮换长期会话 Cookie 并签发短期访问令牌。"""
     require_browser_origin(request)
-    session = await browser_session(db, request)
-    if session is None:
-        raise unauthorized()
-    admin = await db.get(Admin, session.admin_id)
-    if admin is None or admin.status != 1 or admin.is_deleted != 0:
-        raise unauthorized()
-    return browser_token_response(admin, session.id)
+    admin, session, rotated = await rotate_session(db, request.cookies.get(BROWSER_REFRESH_COOKIE, ""))
+    response = browser_token_response(admin, session.id)
+    if rotated is not None:
+        set_browser_refresh_cookie(response, request, rotated, max(0, int((session.expires_at - utc_now()).total_seconds())))
+    return response
 
 
 @router.post("/browser/logout", summary="撤销浏览器登录会话")
@@ -140,33 +154,12 @@ async def logout_browser(request: Request, db: AsyncSession = Depends(get_db_ses
 @router.post("/refresh", summary="刷新登录令牌")
 async def refresh(body: RefreshIn, db: AsyncSession = Depends(get_db_session)):
     """原子轮换刷新令牌并签发新的访问令牌。"""
-    session_id, sep, secret = body.refresh_token.partition(".")
-    if not sep or not session_id or not secret:
-        raise unauthorized()
-    session = await db.get(AuthSession, session_id)
-    if not session or session.revoked_at or session.expires_at <= utc_now():
-        raise unauthorized()
-    admin = await db.get(Admin, session.admin_id)
-    if not admin or admin.status != 1 or admin.is_deleted != 0:
-        raise unauthorized()
-    presented_hash = hashlib.sha256(secret.encode()).hexdigest()
-    new_secret, new_hash = new_refresh_token()
-    result = await db.execute(
-        update(AuthSession)
-        .where(
-            AuthSession.id == session_id,
-            AuthSession.refresh_hash == presented_hash,
-            AuthSession.revoked_at.is_(None),
-            AuthSession.expires_at > utc_now(),
-        )
-        .values(refresh_hash=new_hash),
+    admin, session, rotated = await rotate_session(db, body.refresh_token)
+    data = TokenOut(
+        access_token=make_access_token(admin, session.id),
+        refresh_token=rotated if rotated is not None else body.refresh_token,
+        expires_in=ACCESS_TOKEN_SECONDS,
     )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise unauthorized()
-    audit(db, "auth.refresh", actor_id=admin.id, target_id=admin.id)
-    await db.commit()
-    data = TokenOut(access_token=make_access_token(admin, session_id), refresh_token=f"{session_id}.{new_secret}", expires_in=ACCESS_TOKEN_SECONDS)
     return api_response(data=data.model_dump())
 
 

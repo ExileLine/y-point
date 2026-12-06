@@ -620,7 +620,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
 def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path, monkeypatch) -> None:
     """唯一协议入口在创建事务冲突后返回原运行，不重复保存用户消息或递增会话版本。"""
     from sqlalchemy.exc import IntegrityError
-    from app.api.v1 import agent_sessions as sessions_api
+    from app.services import session_runs
     from tests.ag_ui_helpers import submit_agent_run
 
     async def exercise() -> None:
@@ -640,7 +640,7 @@ def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path
             assert (await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)).status_code == 200
             thread = (await client.get("/api/v1/agents/1/ag-ui/threads/session", headers=headers)).json()["data"]
             user_message = next(message for message in thread["messages"] if message["role"] == "user")
-            original = sessions_api._matching_retry
+            original = session_runs._matching_retry
             calls = 0
 
             async def lookup(*args, **kwargs):
@@ -653,8 +653,8 @@ def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path
                 """在事务已更新会话版本之后模拟唯一约束冲突。"""
                 raise IntegrityError("INSERT", {}, Exception("concurrent request"))
 
-            monkeypatch.setattr(sessions_api, "_matching_retry", lookup)
-            monkeypatch.setattr(sessions_api, "create_run", collision)
+            monkeypatch.setattr(session_runs, "_matching_retry", lookup)
+            monkeypatch.setattr(session_runs, "create_run", collision)
             response = await client.post(
                 "/api/v1/agents/1/ag-ui",
                 headers=headers,

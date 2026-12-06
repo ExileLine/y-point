@@ -6,6 +6,8 @@
 """验证 M5.1 凭据、接收预算、跨进程并发、存储预留及故障回收。"""
 
 import asyncio
+from dataclasses import replace
+from unittest.mock import AsyncMock
 import json
 import os
 import subprocess
@@ -23,8 +25,11 @@ from loguru import logger
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.mcp_helpers import http_snapshot, save_http_connection
+
 from app.core.config import get_config
-from app.core.enums import RecoveryPolicy, ToolEffect, ToolKind, ToolLeaseKind, UserRole, Visibility
+from app.services.call_timeouts import McpTransportLimits
+from app.core.enums import RecoveryPolicy, RunState, ToolEffect, ToolKind, ToolLeaseKind, UserRole, Visibility
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -33,6 +38,7 @@ from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
+from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
 from app.services.run_manager import claim_run, create_approval_request, create_run, decide_approval
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
@@ -103,7 +109,6 @@ async def _http_platform(sessions):
 @pytest.mark.parametrize("scheme", ["http", "https"])
 def test_mcp_transport_limits_before_sdk_parsing(monkeypatch, scheme) -> None:
     """声明长度、压缩编码及分块超限均关闭原始流，后续请求共享预算。"""
-    monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8)
 
     class Stream(httpx.AsyncByteStream):
         """提供可观测的分块字节流。"""
@@ -145,14 +150,14 @@ def test_mcp_transport_limits_before_sdk_parsing(monkeypatch, scheme) -> None:
                 """构造恶意上游响应。"""
                 return httpx.Response(200, headers=headers, stream=stream)
 
-            transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme)
+            transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme, response_bytes=8)
             await transport.transport.aclose()
             transport.transport = httpx.MockTransport(respond)
             async with httpx.AsyncClient(transport=transport) as client:
                 with pytest.raises(ValueError):
                     await client.get(f"{scheme}://mcp.example.com/mcp")
             assert stream.closed
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme)
+        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme, response_bytes=8)
         await transport.transport.aclose()
         transport.transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Stream([b"12345"])))
         async with httpx.AsyncClient(transport=transport) as client:
@@ -163,9 +168,9 @@ def test_mcp_transport_limits_before_sdk_parsing(monkeypatch, scheme) -> None:
     asyncio.run(exercise())
 
 
-def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
+def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
     """发现数量、描述、Schema、结果总量和循环游标分别受到限制。"""
-    config = get_config()
+    limits = replace(McpTransportLimits.capture(), discovery_tools=1)
 
     def tool(name="lookup", description="查找", schema=None):
         """构造协议已解析但仍需业务限额校验的工具。"""
@@ -192,10 +197,9 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 
     async def exercise():
         """用相互独立的超限输入核对每个边界。"""
-        monkeypatch.setattr(config, "MCP_DISCOVERY_MAX_TOOLS", 1)
         page = SimpleNamespace(tools=[tool("a"), tool("b")], nextCursor=None)
         with pytest.raises(ValueError, match="数量"):
-            await _discover_session(Session([page]))
+            await _discover_session(Session([page]), limits=limits)
         for candidate in (
             tool(description="中" * 1400),
             tool(
@@ -206,14 +210,12 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
             ),
         ):
             with pytest.raises(ValueError, match="超限"):
-                await _discover_session(Session([SimpleNamespace(tools=[candidate], nextCursor=None)]))
-        monkeypatch.setattr(config, "MCP_DISCOVERY_MAX_BYTES", 32)
+                await _discover_session(Session([SimpleNamespace(tools=[candidate], nextCursor=None)]), limits=limits)
         with pytest.raises(ValueError, match="总字节"):
-            await _discover_session(Session([SimpleNamespace(tools=[tool()], nextCursor=None)]))
-        monkeypatch.setattr(config, "MCP_DISCOVERY_MAX_BYTES", 4096)
+            await _discover_session(Session([SimpleNamespace(tools=[tool()], nextCursor=None)]), limits=replace(limits, discovery_bytes=32))
         page = SimpleNamespace(tools=[], nextCursor="same")
         with pytest.raises(ValueError, match="游标重复"):
-            await _discover_session(Session([page, page]))
+            await _discover_session(Session([page, page]), limits=limits)
 
     asyncio.run(exercise())
 
@@ -221,11 +223,11 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
     """轮换及清除撤销历史凭据，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
-        tokens.append(token)
+        tokens.append(decrypt_credentials(token)[0])
         return [
             {
                 "name": "lookup",
@@ -242,28 +244,59 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
         """通过 HTTP 管理凭据，再用固定 Run 版本核对撤销语义。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, other = headers
+            url = "https://mcp.example.com/mcp"
+            saved = await save_http_connection(client, url, headers=owner, bearer_token="first-private-secret")
+            path = f"/api/v1/mcp-connections/{saved['id']}"
+            connection_draft = {
+                "name": saved["name"],
+                "transport": saved["transport"],
+                "url": url,
+                "enabled": True,
+                "share_credentials": True,
+            }
             payload = {
                 "name": "credential_lookup",
                 "description": "查询信息",
                 "kind": "mcp",
                 "visibility": "public",
-                "mcp_url": "https://mcp.example.com/mcp",
+                "mcp_connection_id": saved["id"],
                 "mcp_tool_name": "lookup",
-                "mcp_bearer_token": "first-private-secret",
             }
-            assert (await client.post("/api/v1/tools", headers=owner, json=payload)).status_code == 400
-            created = await client.post(
+            legacy = await client.post(
                 "/api/v1/tools",
                 headers=owner,
                 json={
                     **payload,
-                    "share_credentials": True,
+                    "mcp_url": url,
+                    "mcp_bearer_token": "legacy-secret",
                 },
             )
+            assert legacy.status_code == 400 and tokens == []
+            assert "legacy-secret" not in legacy.text
+            assert (await client.post("/api/v1/tools", headers=owner, json=payload)).status_code == 409
+            response = await client.put(
+                path,
+                headers=owner,
+                json={
+                    **connection_draft,
+                    "expected_version": 1,
+                },
+            )
+            assert response.status_code == 200, response.text
+            created = await client.post("/api/v1/tools", headers=owner, json=payload)
             assert created.status_code == 201, created.text
             data = created.json()["data"]
             tool_id = data["id"]
             assert data["effect"] == "read" and "first-private-secret" not in created.text
+            legacy_update = await client.put(
+                f"/api/v1/tools/{tool_id}",
+                headers=owner,
+                json={
+                    "expected_version": 1,
+                    "clear_mcp_credentials": True,
+                },
+            )
+            assert legacy_update.status_code == 400 and tokens == ["first-private-secret"]
             async with sessions.begin() as db:
                 run = await create_run(db, 2, input_text="use lookup")
                 db.add(RunTool(run_id=run.id, tool_id=tool_id, tool_version=1, content_hash=data["content_hash"]))
@@ -277,59 +310,68 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
                 )
             ).status_code == 404
             rotated = await client.put(
-                f"/api/v1/tools/{tool_id}",
+                path,
                 headers=owner,
                 json={
-                    "expected_version": 1,
-                    "mcp_bearer_token": "second-private-secret",
+                    **connection_draft,
+                    "expected_version": 2,
+                    "bearer_token": "second-private-secret",
                 },
             )
             assert rotated.status_code == 200, rotated.text
-            assert rotated.json()["data"]["credentials_revoked_through"] == 1
+            assert rotated.json()["data"]["credentials_revoked_through"] == 2
             async with sessions() as db:
                 assert (await db.get(AgentRun, run.id)).state == "cancelled"
                 with pytest.raises(Exception, match="授权或版本"):
                     await load_run_tools(db, run.id, 2)
             conflict = await client.put(
-                f"/api/v1/tools/{tool_id}",
+                path,
                 headers=owner,
                 json={
-                    "expected_version": 2,
-                    "mcp_bearer_token": "other",
-                    "clear_mcp_credentials": True,
+                    **connection_draft,
+                    "expected_version": 3,
+                    "bearer_token": "other",
+                    "clear_credentials": True,
                 },
             )
             assert conflict.status_code == 400
             cleared = await client.put(
+                path,
+                headers=owner,
+                json={
+                    **connection_draft,
+                    "expected_version": 3,
+                    "clear_credentials": True,
+                },
+            )
+            assert cleared.status_code == 200, cleared.text
+            published = await client.put(
+                f"/api/v1/tools/{tool_id}",
+                headers=owner,
+                json={
+                    "expected_version": 1,
+                },
+            )
+            assert published.status_code == 200, published.text
+            assert published.json()["data"]["has_credentials"] is False and tokens[-1] is None
+            restored = await client.put(
+                path,
+                headers=owner,
+                json={
+                    **connection_draft,
+                    "expected_version": 4,
+                    "bearer_token": "third-private-secret",
+                },
+            )
+            assert restored.status_code == 200, restored.text
+            rebound = await client.put(
                 f"/api/v1/tools/{tool_id}",
                 headers=owner,
                 json={
                     "expected_version": 2,
-                    "clear_mcp_credentials": True,
                 },
             )
-            assert cleared.status_code == 200, cleared.text
-            assert cleared.json()["data"]["has_credentials"] is False and tokens[-1] is None
-            assert (
-                await client.put(
-                    f"/api/v1/tools/{tool_id}",
-                    headers=owner,
-                    json={
-                        "expected_version": 3,
-                        "mcp_bearer_token": "third-private-secret",
-                    },
-                )
-            ).status_code == 400
-            restored = await client.put(
-                f"/api/v1/tools/{tool_id}",
-                headers=owner,
-                json={
-                    "expected_version": 3,
-                    "mcp_bearer_token": "third-private-secret",
-                    "share_credentials": True,
-                },
-            )
-            assert restored.status_code == 200, restored.text
+            assert rebound.status_code == 200 and tokens[-1] == "third-private-secret"
 
             async def unavailable(*args):
                 """远端离线时禁止重新发现。"""
@@ -340,17 +382,17 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
                 f"/api/v1/tools/{tool_id}/credentials/revoke",
                 headers=owner,
                 json={
-                    "expected_version": 4,
+                    "expected_version": 3,
                 },
             )
             assert revoked.status_code == 200, revoked.text
-            assert revoked.json()["data"]["credentials_revoked_through"] == 4
+            assert revoked.json()["data"]["credentials_revoked_through"] == 3
             assert (
                 await client.put(
                     f"/api/v1/tools/{tool_id}",
                     headers=owner,
                     json={
-                        "expected_version": 4,
+                        "expected_version": 3,
                         "enabled": True,
                     },
                 )
@@ -579,6 +621,76 @@ def test_expired_docker_resources_and_workspaces_are_reconciled(tmp_path, monkey
         subprocess.run(["docker", "network", "rm", network, other], capture_output=True)
 
 
+def test_resource_retention_and_lru_with_active_workspace(tmp_path, monkeypatch) -> None:
+    """活跃目录与固定 Run 保护各自资源，回收独立处理过期目录与磁盘告警。"""
+    config = get_config()
+    root = tmp_path / "resources"
+    monkeypatch.setattr(config, "SCRIPT_DEPENDENCY_STORAGE_DIR", str(root))
+    monkeypatch.setattr(config, "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path / "sandbox"))
+    monkeypatch.setattr(config, "TOOL_STORAGE_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr(config, "TOOL_ENVIRONMENT_RETENTION_SECONDS", 3600)
+
+    async def empty_docker(*args, **kwargs):
+        """隔离真实容器清理测试，专测共享工作目录和数据库引用。"""
+        return b""
+
+    monkeypatch.setattr("app.services.tool_resources._docker_metadata", empty_docker)
+    now = int(time.time())
+    keys = [letter * 64 for letter in "abcde"]
+    root.mkdir()
+    for key, age in zip([*keys, "build-crashed"], [7200, 1800, 900, 7200, 7200, 7200], strict=True):
+        path = root / key
+        path.mkdir()
+        mark_resource_directory(path, -7200)
+        os.utime(path / ".yp-resource.json", (now - age, now - age))
+        (path / "cache.bin").write_bytes(b"x" * 2048)
+
+    async def exercise():
+        """创建旧版本、当前版本和固定的在途引用，验证 LRU 的删除顺序。"""
+        async with _database(tmp_path) as sessions:
+            async with sessions.begin() as db:
+                db.add(
+                    UserTool(id=1, owner_id=1, name="cache", kind=ToolKind.SCRIPT, description="缓存", visibility=Visibility.PRIVATE, current_version=5),
+                )
+                for number, key in enumerate(keys, 1):
+                    db.add(
+                        UserToolVersion(
+                            tool_id=1, version=number, content_hash=key, input_schema={}, effect=ToolEffect.READ,
+                            requires_approval=False, environment_key=key, update_timestamp=now - 7200,
+                        ),
+                    )
+                run = await create_run(db, 1, input_text="保持固定版本", request_key="keep-version")
+                db.add(RunTool(run_id=run.id, tool_id=1, tool_version=4, content_hash=keys[3]))
+            async with sessions.begin() as db:
+                await db.execute(update(UserTool).where(UserTool.id == 1).values(update_timestamp=now - 7200))
+            with managed_workspace(root, "build-active-", -7200) as active:
+                async with sessions.begin() as db:
+                    await acquire_tool_slot(db, 1, None, ToolLeaseKind.PREPARATION, 300)
+                assert (await prune_tool_resources(sessions))["directories"] == 2
+                assert Path(active).exists() and not (root / keys[0]).exists() and not (root / "build-crashed").exists()
+                assert all((root / key).exists() for key in keys[1:])
+
+                monkeypatch.setattr(config, "TOOL_STORAGE_MAX_BYTES", 9000)
+                assert (await prune_tool_resources(sessions))["directories"] == 1
+                assert not (root / keys[1]).exists()
+                assert all((root / key).exists() for key in keys[2:])
+
+                async with sessions.begin() as db:
+                    await db.execute(update(AgentRun).where(AgentRun.id == run.id).values(state=RunState.COMPLETED))
+                assert (await prune_tool_resources(sessions))["directories"] == 1
+                assert not (root / keys[3]).exists() and (root / keys[4]).exists()
+
+                async with sessions.begin() as db:
+                    await db.execute(update(UserTool).where(UserTool.id == 1).values(is_deleted=1, update_timestamp=now))
+                assert (await prune_tool_resources(sessions))["directories"] == 0
+                async with sessions.begin() as db:
+                    await db.execute(update(UserTool).where(UserTool.id == 1).values(update_timestamp=now - 7200))
+                assert (await prune_tool_resources(sessions))["directories"] == 1
+                assert not (root / keys[4]).exists()
+
+    asyncio.run(exercise())
+
+
 class GovernanceModel(FakeMessagesListChatModel):
     """通过真实运行图验证审批与外部写结果不明时的处理。"""
 
@@ -600,7 +712,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
             raise TimeoutError("remote result lost")
         return '{"created": true}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", remote)
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", remote)
 
     async def exercise():
         """依次提交、审批、执行和恢复，核对实际调用次数及审计状态。"""
@@ -642,7 +754,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
                         write_contract_verified=True,
                         requires_approval=True,
                         verified=True,
-                        mcp_url="https://mcp.example.com/mcp",
+                        mcp_config=http_snapshot("https://mcp.example.com/mcp"),
                         mcp_tool_name="create_record",
                         share_credentials=False,
                         status=1,
@@ -666,7 +778,9 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
                 async with sessions.begin() as db:
                     await decide_approval(db, run.id, 1, "approve")
                 result = await execute_text_run(sessions, run.id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions), resume=True)
-            assert result.state == ("timed_out" if remote_fails else "failed"), result.failure_code
+            assert result.state == "failed", result.failure_code
+            if remote_fails:
+                assert result.failure_code == "tool_result_unknown"
             assert len(calls) == 1, result.failure_code
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
@@ -679,7 +793,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
 
 def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """提供真实 API 所需的只读工具发现信息。"""
@@ -699,6 +813,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
         """分别构造等待审批及运行中任务，再经 HTTP 撤销凭据。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
+            saved = await save_http_connection(client, "https://mcp.example.com/mcp", headers=owner, bearer_token="do-not-leak")
             response = await client.post(
                 "/api/v1/tools",
                 headers=owner,
@@ -706,9 +821,8 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
                     "name": "revoke_lookup",
                     "description": "查询",
                     "kind": "mcp",
-                    "mcp_url": "https://mcp.example.com/mcp",
+                    "mcp_connection_id": saved["id"],
                     "mcp_tool_name": "lookup",
-                    "mcp_bearer_token": "do-not-leak",
                 },
             )
             assert response.status_code == 201, response.text
@@ -750,7 +864,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
 
 def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_path, monkeypatch) -> None:
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """发现具有明确字符串幂等键的外部写工具。"""
@@ -775,6 +889,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
         """通过真实权限入口验收恢复契约并核对新版本重新验证。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, administrator = headers
+            saved = await save_http_connection(client, "https://mcp.example.com/mcp", headers=owner)
             response = await client.post(
                 "/api/v1/tools",
                 headers=owner,
@@ -782,7 +897,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
                     "name": "verified_write",
                     "description": "幂等写入",
                     "kind": "mcp",
-                    "mcp_url": "https://mcp.example.com/mcp",
+                    "mcp_connection_id": saved["id"],
                     "mcp_tool_name": "create_record",
                     "effect": "write",
                     "recovery_policy": "idempotent",
@@ -831,19 +946,17 @@ def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path
         contacted.append(True)
         return []
 
-    monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
+    monkeypatch.setattr("app.api.v1.mcp_connections.discover_mcp_tools", discover)
 
     async def exercise():
         """占满实际用户名额后通过 HTTP 发起发现请求。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
+            from app.models.mcp_connection import McpConnection
+
+            async with sessions.begin() as db:
+                db.add(McpConnection(id=7, owner_id=1, name="限流测试", config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}))
             async with tool_execution_slot(sessions, 1, None, ToolLeaseKind.CALL, 10):
-                response = await client.post(
-                    "/api/v1/tools/mcp/discover",
-                    headers=headers[0],
-                    json={
-                        "url": "https://mcp.example.com/mcp",
-                    },
-                )
+                response = await client.post("/api/v1/mcp-connections/7/discover", headers=headers[0])
                 assert response.status_code == 429, response.text
                 assert contacted == []
 
@@ -969,17 +1082,15 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         else:
             await application(scope, receive, send)
 
-    def initialize_transport(self, host, address, *, scheme="https", port=None):
+    original_init = _PinnedMcpTransport.__init__
+
+    def initialize_transport(self, host, address, *, scheme="https", port=None, response_bytes):
         """只将最底层网络换为进程内 HTTP，上层限额及 SDK 协议保持正式实现。"""
-        self.host = host
-        self.scheme = scheme
-        self.port = port or (80 if scheme == "http" else 443)
-        self.address = address
-        self.received = 0
-        self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
+        original_init(self, host, address, scheme=scheme, port=port, response_bytes=response_bytes)
         self.transport = httpx.ASGITransport(app=authenticated)
 
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():
@@ -988,39 +1099,47 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         async with server.session_manager.run(), _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, _ = headers
 
-            async def discover(token):
-                """通过正式业务接口执行鉴权发现。"""
-                return await client.post(
-                    "/api/v1/tools/mcp/discover",
-                    headers=owner,
-                    json={
-                        "url": endpoint,
-                        "bearer_token": token,
-                    },
-                )
+            connection_data = {
+                "name": "鉴权发现",
+                "transport": "streamable_http",
+                "url": endpoint,
+                "auth_type": "bearer",
+                "bearer_token": accepted_token,
+            }
+            created = await client.post("/api/v1/mcp-connections", headers=owner, json=connection_data)
+            assert created.status_code == 201, created.text
+            connection_path = f"/api/v1/mcp-connections/{created.json()['data']['id']}"
 
-            response = await discover(accepted_token)
+            async def discover():
+                """使用已保存连接的固定凭据执行发现。"""
+                return await client.post(connection_path + "/discover", headers=owner)
+
+            response = await discover()
             assert response.status_code == 200, response.text
             remote = response.json()["data"][0]
             assert remote["name"] == "double" and remote["read_only"] is True
             result = await mcp_tools.invoke_mcp_tool(
-                endpoint,
+                http_snapshot(endpoint),
                 "double",
                 {
                     "value": 21,
                 },
-                accepted_token,
+                encrypt_credentials(accepted_token, {}),
                 5,
                 remote["input_schema"],
                 expected_read_only=True,
             )
             assert "42" in result
             accepted_token = "m51-new-test-token"
-            failed = await discover("m51-old-test-token")
+            failed = await discover()
             assert failed.status_code == 409 and "test-token" not in failed.text
-            assert (await discover(accepted_token)).status_code == 200
+            rotated = await client.put(
+                connection_path, headers=owner, json={**connection_data, "expected_version": 1, "bearer_token": accepted_token},
+            )
+            assert rotated.status_code == 200, rotated.text
+            assert (await discover()).status_code == 200
             limited = True
-            failed = await discover(accepted_token)
+            failed = await discover()
             assert failed.status_code == 409 and "test-token" not in failed.text
             async with sessions() as db:
                 assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0

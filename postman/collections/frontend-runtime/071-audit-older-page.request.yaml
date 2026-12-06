@@ -1,0 +1,16 @@
+$kind: http-request
+name: Read the next audit page for the same request
+order: 7100
+method: GET
+url: '{{baseUrl}}/users/audit/events?paginated=true&limit=1&request_id={{auditRequestId}}&before_id={{auditBeforeId}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      const page = pm.response.json().data;
+      pm.test("The same filter resumes before the previous event", () => {
+        pm.response.to.have.status(200);
+        pm.expect(page.items).to.have.lengthOf(1);
+        pm.expect(page.items[0].id).to.be.below(Number(pm.variables.get("auditBeforeId")));
+        pm.expect(page.items[0].request_id).to.equal(pm.variables.get("auditRequestId"));
+      });

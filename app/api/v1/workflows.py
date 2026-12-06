@@ -15,9 +15,10 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.workspace_chat import require_workspace_dispatch
+from app.services.workspace_threads import require_workspace_dispatch
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import WorkspaceExecution, WorkspaceMode
+from app.core.enums import AuditResourceType, WorkspaceCoordination, WorkspaceDeliveryContract, WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -26,10 +27,11 @@ from app.models.agent_config import AgentConfig
 from app.models.workflow import Workflow
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
+from app.services.identity import audit
 from app.services.run_manager import RunConflictError
 from app.services.session_models import validate_session_model
 from app.services.workspace_budget import initialize_workspace_budget
-from app.services.workspace_coordination import create_workspace_run
+from app.services.workspace_coordination import MAX_MEMBER_MODEL_CALLS, create_workspace_run
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 
@@ -45,6 +47,11 @@ class WorkflowDraftIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=128, description="工作流草稿名称", examples=["两步对账"])
+    delivery_contract: WorkspaceDeliveryContract = Field(
+        default=WorkspaceDeliveryContract.GENERAL,
+        description="工作流交付契约",
+        examples=["reconciliation"],
+    )
     steps: list[WorkflowStepIn] = Field(
         min_length=1,
         max_length=20,
@@ -105,10 +112,21 @@ def _summary(workflow: Workflow) -> dict[str, object]:
 
 def _detail(workflow: Workflow) -> dict[str, object]:
     """在摘要上补充草稿步骤和当前发布快照。"""
+    budget_warning = None
+    if workflow.published:
+        config = get_config()
+        limit = config.WORKFLOW_MAX_MODEL_CALLS or config.WORKSPACE_CHAT_MAX_MODEL_CALLS
+        step_count = len(workflow.published["steps"])
+        summary_calls = int(workflow.published.get("delivery_contract") == WorkspaceDeliveryContract.RECONCILIATION)
+        upper_bound = step_count * MAX_MEMBER_MODEL_CALLS + summary_calls
+        if upper_bound > limit:
+            budget_warning = f"发布版本最多可能使用 {upper_bound} 次模型调用，当前每轮上限为 {limit} 次。额度用尽时会保留已完成的步骤。"
     return {
         **_summary(workflow),
         "steps": workflow.steps,
+        "delivery_contract": workflow.delivery_contract,
         "published": workflow.published,
+        "budget_warning": budget_warning,
     }
 
 
@@ -134,13 +152,14 @@ async def _available_agents(db: AsyncSession, owner_id: int, steps: list[dict], 
     return agents
 
 
-async def _update(db: AsyncSession, workflow: Workflow, expected_version: int, **changes: object) -> None:
+async def _update(db: AsyncSession, workflow: Workflow, expected_version: int, *, action: str, **changes: object) -> None:
     """按预期版本原子更新工作流，并刷新提交后的记录。"""
     scope = (Workflow.id == workflow.id, Workflow.owner_id == workflow.owner_id, Workflow.version == expected_version)
     statement = update(Workflow).where(*scope).values(**changes).execution_options(synchronize_session=False)
     claimed = await db.execute(statement)
     if claimed.rowcount != 1:
         raise _conflict("Workflow 草稿已更新，请重新打开后操作")
+    audit(db, action, actor_id=workflow.owner_id, resource_type=AuditResourceType.WORKFLOW, resource_id=str(workflow.id))
     await db.commit()
     await db.refresh(workflow)
 
@@ -176,6 +195,8 @@ async def create_workflow(body: WorkflowDraftIn, actor: Admin = Depends(get_curr
     await _available_agents(db, actor.id, data["steps"])
     workflow = Workflow(owner_id=actor.id, **data)
     db.add(workflow)
+    await db.flush()
+    audit(db, "workflow.create", actor_id=actor.id, resource_type=AuditResourceType.WORKFLOW, resource_id=str(workflow.id))
     await db.commit()
     await db.refresh(workflow)
     return _response(_detail(workflow), created=True)
@@ -190,9 +211,9 @@ async def update_workflow(
 ) -> JSONResponse:
     """校验草稿预期版本及步骤权限，保存修改并推进草稿版本。"""
     workflow = await _owned_workflow(db, workflow_id, actor.id)
-    data = body.model_dump(exclude={"expected_version"})
+    data = body.model_dump(exclude={"expected_version"}, exclude_unset=True)
     await _available_agents(db, actor.id, data["steps"])
-    await _update(db, workflow, body.expected_version, version=body.expected_version + 1, **data)
+    await _update(db, workflow, body.expected_version, action="workflow.update", version=body.expected_version + 1, **data)
     return _response(_detail(workflow))
 
 
@@ -212,8 +233,9 @@ async def publish_workflow(
         "version": workflow.version,
         "name": workflow.name,
         "steps": workflow.steps,
+        "delivery_contract": workflow.delivery_contract,
     }
-    await _update(db, workflow, body.expected_version, published=snapshot)
+    await _update(db, workflow, body.expected_version, action="workflow.publish", published=snapshot)
     return _response(_detail(workflow))
 
 
@@ -252,11 +274,13 @@ async def execute_workflow(
     if snapshot is None or snapshot["version"] != body.published_version:
         raise _conflict("Workflow 发布版本已更新，请刷新后运行")
     steps = snapshot["steps"]
+    contract = WorkspaceDeliveryContract(snapshot.get("delivery_contract", WorkspaceDeliveryContract.GENERAL))
     try:
         db.add(WorkspaceThread(id=thread_id, owner_id=owner_id, title=snapshot["name"], title_pending=False, version=2))
         routing = {
             "policy_version": 3,
             "execution": WorkspaceExecution.SEQUENTIAL,
+            "delivery_contract": contract,
             "workflow_id": workflow_id,
             "workflow": snapshot,
         }
@@ -268,15 +292,17 @@ async def execute_workflow(
             mode=WorkspaceMode.COLLABORATE,
             message=body.input,
             routing=routing,
+            coordination=WorkspaceCoordination.PENDING if contract == WorkspaceDeliveryContract.RECONCILIATION else None,
         )
         db.add(dispatch)
         await db.flush()
-        await initialize_workspace_budget(db, thread_id, 1)
+        await initialize_workspace_budget(db, thread_id, 1, workflow=True)
         agents = await _available_agents(db, owner_id, steps, runnable=True)
+        assignments = [dict(step, workspace_ledger=agents[step["agent_id"]].workspace_ledger) for step in steps]
+        dispatch.routing = dict(routing, assignments=assignments)
         predecessor_id = None
-        for position, step in enumerate(steps, 1):
+        for position, step in enumerate(assignments, 1):
             task = step["task"]
-            instruction = "请完成本阶段任务，如有前序交付可作为资料。" if position < len(steps) else "请完成本阶段任务并交付最终结果。"
             run = await create_workspace_run(
                 db,
                 thread_id,
@@ -284,12 +310,14 @@ async def execute_workflow(
                 actor,
                 agents[step["agent_id"]],
                 task,
-                f"第 {position} 步任务：\n{task}\n{instruction}\n\n用户原始需求：\n{body.input}",
+                body.input,
+                workspace_ledger=step["workspace_ledger"],
                 bounded=True,
             )
             run.workspace_step = position
             run.workspace_predecessor_id = predecessor_id
             predecessor_id = run.id
+        audit(db, "workflow.execute", actor_id=owner_id, resource_type=AuditResourceType.WORKFLOW, resource_id=str(workflow_id))
         await db.commit()
     except (IntegrityError, RunConflictError):
         await db.rollback()

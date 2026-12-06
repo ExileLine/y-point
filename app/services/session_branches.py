@@ -5,6 +5,7 @@
 
 """从业务历史与指定终态检查点共同确认的纯文本前缀创建分支。"""
 
+from pathlib import Path
 from uuid import uuid4
 
 from deepagents import create_deep_agent
@@ -12,7 +13,6 @@ from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import MessageRole, RunEventType, RunState
 from app.models.agent_message_attachment import AgentMessageAttachment
@@ -23,9 +23,10 @@ from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeRetrieval
 from app.models.run_approval import RunApproval
+from app.models.run_event_cursor import RunEventCursor
 from app.models.tool import ToolInvocation
 from app.services.run_reconciler import CheckpointReadModel
-from app.services.runtime_checkpoint import open_async_checkpointer
+from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
 from app.services.session_models import MAX_HANDOFF_CHARACTERS, MAX_HANDOFF_TURNS, inherited_messages
 
 
@@ -34,11 +35,9 @@ def branch_conflict(detail: str) -> CustomException:
     return CustomException(status_code=409, custom_code=10005, detail=detail)
 
 
-async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
+async def verify_checkpoint(run: AgentRun, history: list[dict], path: Path, settings: CheckpointSettings) -> None:
     """指定线程及检查点读取终态，逐条比对公开问答，拒绝不完整或含工具的历史。"""
-    config = get_config()
-    path = config.CHECKPOINT_SQLITE_PATH
-    if config.CHECKPOINT_BACKEND.lower() == "sqlite" and not path.is_file():
+    if settings.backend == "sqlite" and not path.is_file():
         raise branch_conflict("来源检查点文件不可用")
     key = {
         "configurable": {
@@ -47,7 +46,7 @@ async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
         },
     }
     try:
-        async with open_async_checkpointer(path) as saver:
+        async with open_async_checkpointer(path, settings) as saver:
             graph = create_deep_agent(model=CheckpointReadModel(), tools=[], checkpointer=saver)
             snapshot = await graph.aget_state(key)
     except Exception as exc:
@@ -69,7 +68,14 @@ async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
             raise branch_conflict("检查点消息与可见的纯文本轮次不一致")
 
 
-async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun) -> list[dict]:
+async def branch_history(
+    db: AsyncSession,
+    session: AgentSession,
+    run: AgentRun,
+    *,
+    checkpoint_path: Path,
+    checkpoint: CheckpointSettings,
+) -> list[dict]:
     """按用户消息的服务器顺序固定边界，检查前缀内每轮的文本、审计和外部操作。"""
     cutoff = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     if cutoff is None or not run.checkpoint_id or run.state != RunState.COMPLETED:
@@ -115,19 +121,20 @@ async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun)
         if await db.scalar(statement.limit(1)) is not None:
             raise branch_conflict("来源历史含工具、审批、知识或文件操作，请选择更早的纯文本回复")
     terminal_delivery = (
-        (AgentRunEvent.sequence == AgentRun.event_seq)
+        (AgentRunEvent.sequence == RunEventCursor.sequence)
         & (AgentRunEvent.state == RunState.COMPLETED)
         & (AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED)
     )
     audited = await db.scalars(
         select(AgentRun.id)
         .join(AgentRunEvent, AgentRunEvent.run_id == AgentRun.id)
+        .join(RunEventCursor, RunEventCursor.run_id == AgentRun.id)
         .where(AgentRun.id.in_(ids))
-        .group_by(AgentRun.id, AgentRun.event_seq)
+        .group_by(AgentRun.id, RunEventCursor.sequence)
         .having(
             func.min(AgentRunEvent.sequence) == 1,
-            func.max(AgentRunEvent.sequence) == AgentRun.event_seq,
-            func.count(AgentRunEvent.id) == AgentRun.event_seq,
+            func.max(AgentRunEvent.sequence) == RunEventCursor.sequence,
+            func.count(AgentRunEvent.id) == RunEventCursor.sequence,
             func.count(case((terminal_delivery, 1))) == 1,
             func.count(case((AgentRunEvent.event_type.not_in(plain_events), 1))) == 0,
         ),
@@ -149,5 +156,5 @@ async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun)
                 "content": row.content,
             },
         )
-    await verify_checkpoint(run, history)
+    await verify_checkpoint(run, history, checkpoint_path, checkpoint)
     return history

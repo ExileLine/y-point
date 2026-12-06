@@ -50,6 +50,7 @@
 ## 前端实现参考
 
 - [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)、[知识库页面](web-knowledge-page.md)。
+- [前端设计规范](../FRONTEND_GUIDELINES.md)：Token、布局、组件、状态反馈、样式与验收的统一约定。
 - [设计简报](web-design-brief.md)、[布局规范](web-layout-spec.md)、[组件约定](web-component-guidelines.md)。
 
 ## 设计与调研

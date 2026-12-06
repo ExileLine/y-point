@@ -175,6 +175,7 @@ services:
   worker:
     <<: *server
     command: [ python, -m, app.cli.run_worker ]
+    stop_grace_period: 120s
     restart: unless-stopped
     depends_on:
       migrate:

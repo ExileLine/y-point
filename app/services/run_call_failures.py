@@ -39,8 +39,8 @@ FAILURE_MESSAGES = {
 }
 
 
-class ToolExecutionError(Exception):
-    """标识工具执行终止，避免被归为模型供应商失败且不保留远端异常正文。"""
+class ToolResultUnknownError(Exception):
+    """外部写入结果无法确认，必须结束运行并交由用户核对。"""
 
 
 def call_failure_message(code: str | None) -> str:

@@ -5,7 +5,6 @@
 
 """当前用户的私有 Agent 配置管理。"""
 
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import delete, func, select, update
@@ -16,29 +15,27 @@ from app.core.config import get_config
 from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.services.artifact_store import MAX_FILES
-from app.core.enums import ModelCapability, ModelThinkingMode
+from app.core.enums import ModelCapability, McpOperationKind
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.mcp_connection import AgentMcpTool
-from app.services.agent_mcp import connection_bindings, connection_selection_output, validate_binding_versions, validate_connection_selection
+from app.services.agent_mcp import connection_bindings, connection_selection_output, validate_binding_versions, validate_connection_selection, binding_conflict
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_share import AgentShare
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
 from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareIn, AgentShareOut, AgentUpdateIn, SharedAgentOut
-from app.services.agent_access import can_use_agent
+from app.services.session_models import check_cost_pricing, require_available_text_model
+from app.services.agent_access import can_use_agent, require_owned_agent
 from app.services.identity import audit
-from app.services.model_availability import model_availability_notice
-from app.services.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.run_manager import TERMINAL_STATES, request_cancel
-from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.skills import agent_skill_rows, selected_skills
+from app.services.skill_access import selected_skills
+from app.services.skills import agent_skill_rows
 from app.services.skill_package_runtime import check_agent_dependencies
 from app.services.user_tools import agent_tool_rows, selected_tools
 from app.services.prompt_history import prompt_record
@@ -46,6 +43,7 @@ from app.services.prompt_history import prompt_record
 
 from app.models.knowledge import AgentKnowledgeBase
 from app.services.knowledge import agent_knowledge_ids, selected_knowledge_bases
+from app.services.mcp_sync import agent_upgrade_preview, apply_agent_upgrades, replay_operation
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
@@ -103,44 +101,12 @@ def _shared_data(agent: AgentConfig) -> dict:
     )
 
 
-async def _available_text_model(db: AsyncSession, model_id: int, max_output_tokens: int | None, thinking_mode: str = ModelThinkingMode.AUTO) -> ModelCatalog:
-    """确认默认模型及供应商可用，且模型已经通过文本能力验证。"""
-    model = await db.get(ModelCatalog, model_id, with_for_update=True)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
-    if model is None or model.is_deleted != 0 or model.status != 1 or provider is None or provider.is_deleted != 0 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="默认模型或供应商不可用")
-    notice = model_availability_notice(model)
-    if notice:
-        raise CustomException(status_code=409, custom_code=10005, detail=notice, data={"reason": model.availability_failure})
-    thinking_request_options(provider.kind, thinking_mode)
-    validate_output_token_setting(provider.kind, max_output_tokens)
-    if ModelCapability.TEXT not in (model.verified_capabilities or []):
-        raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过文本能力验证")
-    if model.context_window is not None and model.context_window - (max_output_tokens or 0) < CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS:
-        raise CustomException(status_code=409, custom_code=10005, detail="模型上下文窗口无法容纳输出上限和最低输入空间")
-    return model
-
-
-def _check_cost_pricing(model: ModelCatalog, max_estimated_cost: Decimal | None) -> None:
-    """启用估算成本预算时要求当前模型有完整价格。"""
-    if max_estimated_cost is not None and (model.input_price is None or model.output_price is None):
-        raise CustomException(status_code=409, custom_code=10005, detail="估算成本预算要求模型配置输入和输出价格")
-
-
-async def _owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
-    """只读取当前用户仍有效的 Agent，跨用户访问与不存在统一返回 404。"""
-    agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.owner_id == owner_id, AgentConfig.is_deleted == 0))
-    if agent is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    return agent
-
-
 @router.post("", summary="创建私有智能体")
 async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """验证默认模型后保存当前用户的私有 Agent 配置。"""
-    model = await _available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
-    _check_cost_pricing(model, body.max_estimated_cost)
-    skills = await selected_skills(db, body.skill_ids, actor.id)
+    model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
+    check_cost_pricing(model, body.max_estimated_cost)
+    skills = await selected_skills(db, body.skill_ids, actor.id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor.id)
     grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor.id)
     validate_binding_versions({tool.id: tool.current_version for tool in tools}, grouped)
@@ -235,14 +201,14 @@ async def search_share_targets(
 @router.get("/{agent_id}", summary="查询我的智能体详情")
 async def get_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """读取当前用户的指定 Agent 配置。"""
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     return api_response(data=await _agent_data(db, agent), datetime_format=False)
 
 
 @router.get("/{agent_id}/shares", summary="查询智能体指定用户授权")
 async def list_agent_shares(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """向智能体所有者列出显式获授权的用户。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     rows = (
         (await db.execute(select(Admin).join(AgentShare, AgentShare.user_id == Admin.id).where(AgentShare.agent_id == agent_id).order_by(Admin.id)))
         .scalars()
@@ -254,7 +220,7 @@ async def list_agent_shares(agent_id: int, actor: Admin = Depends(get_current_ad
 @router.post("/{agent_id}/shares", summary="授权指定用户使用智能体")
 async def grant_agent_share(agent_id: int, body: AgentShareIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """校验所有权和目标用户状态，幂等授予智能体使用权限并记录审计。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     locked_agent = await db.scalar(
         select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.owner_id == actor.id, AgentConfig.is_deleted == 0).with_for_update(),
     )
@@ -279,7 +245,7 @@ async def grant_agent_share(agent_id: int, body: AgentShareIn, actor: Admin = De
 @router.delete("/{agent_id}/shares/{user_id}", summary="撤销指定用户的智能体授权")
 async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """撤销指定用户的智能体使用权限，并请求取消其未结束运行。"""
-    await _owned_agent(db, agent_id, actor.id)
+    await require_owned_agent(db, agent_id, actor.id)
     await db.scalar(select(AgentConfig.id).where(AgentConfig.id == agent_id).with_for_update())
     removed = await db.execute(delete(AgentShare).where(AgentShare.agent_id == agent_id, AgentShare.user_id == user_id))
     if removed.rowcount == 0:
@@ -297,14 +263,14 @@ async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends
 @router.put("/{agent_id}", summary="修改我的智能体")
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
     requested_knowledge_ids = changes.pop("knowledge_base_ids", None)
     knowledge = await selected_knowledge_bases(db, requested_knowledge_ids, actor.id) if requested_knowledge_ids is not None else None
     if requested_knowledge_ids is None and "knowledge_base_ids" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="知识库列表不能为空")
     requested_skill_ids = changes.pop("skill_ids", None)
-    selected = await selected_skills(db, requested_skill_ids, actor.id) if requested_skill_ids is not None else None
+    selected = await selected_skills(db, requested_skill_ids, actor.id, lock=True) if requested_skill_ids is not None else None
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
@@ -329,21 +295,19 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
     if any(changes.get(name) is None for name in required & changes.keys()):
         raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
     if {"default_model_id", "max_output_tokens", "thinking_mode", "max_estimated_cost"} & changes.keys() or changes.get("enabled") is True:
-        model = await _available_text_model(
+        model = await require_available_text_model(
             db,
             changes.get("default_model_id", agent.default_model_id),
             changes.get("max_output_tokens", agent.max_output_tokens),
             changes.get("thinking_mode", agent.thinking_mode),
         )
-        _check_cost_pricing(model, changes.get("max_estimated_cost", agent.max_estimated_cost))
+        check_cost_pricing(model, changes.get("max_estimated_cost", agent.max_estimated_cost))
     pinned_direct = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id, direct_only=True)}
     pinned_all = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id)}
     direct_versions = (
         {item.id: pinned_all.get(item.id, item.current_version) for item in selected_user_tools} if selected_user_tools is not None else pinned_direct
     )
     if grouped is not None:
-        from app.services.agent_mcp import binding_conflict
-
         for row in grouped:
             if row["tool_id"] in pinned_all and pinned_all[row["tool_id"]] != row["tool_version"]:
                 raise binding_conflict(row["tool_id"])
@@ -408,7 +372,7 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
 @router.delete("/{agent_id}", summary="删除我的智能体")
 async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """逻辑删除当前用户的 Agent，保留配置记录供后续运行引用。"""
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     result = await db.execute(
         update(AgentConfig)
         .where(AgentConfig.id == agent_id, AgentConfig.owner_id == actor.id, AgentConfig.is_deleted == 0, AgentConfig.version == agent.version)
@@ -440,9 +404,7 @@ async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin),
 @router.get("/{agent_id}/tool-upgrades", summary="预览 Agent 工具版本升级")
 async def preview_tool_upgrades(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """仅所有者可预览，展示已授权工具的 Schema 与审批变化。"""
-    from app.services.mcp_sync import agent_upgrade_preview
-
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     return api_response(data=await agent_upgrade_preview(db, agent), is_pop=False)
 
 
@@ -451,10 +413,7 @@ async def confirm_tool_upgrades(
     agent_id: int, body: "AgentToolUpgradeIn", actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
 ):
     """使用 Agent 期望版本和幂等回执，旧 Run 仍保留原工具版本。"""
-    from app.core.enums import McpOperationKind
-    from app.services.mcp_sync import apply_agent_upgrades, replay_operation
-
-    agent = await _owned_agent(db, agent_id, actor.id)
+    agent = await require_owned_agent(db, agent_id, actor.id)
     replay = await replay_operation(db, actor.id, McpOperationKind.AGENT_UPGRADE, agent_id, body)
     if replay is not None:
         return api_response(data=replay, is_pop=False)

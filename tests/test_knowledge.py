@@ -19,7 +19,7 @@ from docx import Document
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from pypdf import PdfWriter
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.config import get_config
 from app.core.enums import (
@@ -39,7 +39,9 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import shanghai_now
 from app.models.knowledge import (
+    KnowledgeBase,
     KnowledgeChunk,
+    KnowledgeDocument,
     KnowledgeDocumentVersion,
     KnowledgeIndex,
     KnowledgeJob,
@@ -51,16 +53,85 @@ from app.models.provider_connection import ProviderConnection
 from app.models.tool_execution import ToolExecutionLease
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services import knowledge as knowledge_service, knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult, embed_texts, normalize_vectors
+from app.services.embedding_adapter import MAX_EMBEDDING_INPUT_BYTES, EmbeddingResult, embed_texts, normalize_vectors
 from app.services.knowledge import read_knowledge_citation, search_knowledge
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.services.knowledge_backend import write_keyword_rows
+from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
 from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import claim_run, fail_run
+from app.services.run_manager import claim_run, create_run, fail_run, request_cancel
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_m51_governance import _database, _http_platform
 
 EVALUATION = json.loads((Path(__file__).parent / "fixtures" / "m6_retrieval.json").read_text())
+
+
+def test_prune_stale_knowledge_indices(tmp_path: Path) -> None:
+    """保留活动代、两代历史和暂停前固定的索引，并在退役后提供明确提示。"""
+
+    async def exercise() -> None:
+        """覆盖回收、最后一条引用释放及新旧客户端读取。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, (owner, other)):
+            async with sessions.begin() as db:
+                db.add(KnowledgeBase(id=1, owner_id=1, name="历史索引", active_index_id=6))
+                db.add(KnowledgeDocument(id=1, knowledge_base_id=1, filename="notes.txt"))
+                db.add(
+                    KnowledgeDocumentVersion(
+                        id=1,
+                        document_id=1,
+                        version=1,
+                        artifact_id="fixture",
+                        filename="notes.txt",
+                        sha256="a" * 64,
+                        byte_size=4,
+                        media_type="text/plain",
+                    ),
+                )
+                chunks = []
+                for generation in range(1, 7):
+                    db.add(
+                        KnowledgeIndex(
+                            id=generation,
+                            knowledge_base_id=1,
+                            revision=generation,
+                            state=KnowledgeIndexState.READY,
+                            configuration={},
+                            document_versions=[1],
+                        ),
+                    )
+                    chunks.append(
+                        KnowledgeChunk(
+                            id=generation,
+                            index_id=generation,
+                            document_id=1,
+                            document_version_id=1,
+                            position=0,
+                            content="notes",
+                            search_terms="t6e6f746573",
+                            start_offset=0,
+                            end_offset=5,
+                        ),
+                    )
+                db.add_all(chunks)
+                await db.flush()
+                await write_keyword_rows(db, chunks)
+                run = await create_run(db, 1, input_text="查找旧代")
+                db.add(RunKnowledgeBase(run_id=run.id, knowledge_base_id=1, index_id=1))
+            assert await prune_stale_knowledge_indices(sessions) == (2, 2)
+            async with sessions.begin() as db:
+                assert list(await db.scalars(select(KnowledgeChunk.index_id).order_by(KnowledgeChunk.index_id))) == [1, 4, 5, 6]
+                await request_cancel(db, run.id, 1)
+            assert await prune_stale_knowledge_indices(sessions) == (1, 1)
+            assert await prune_stale_knowledge_indices(sessions) == (0, 0)
+            async with sessions() as db:
+                assert list(await db.scalars(text("SELECT index_id FROM yp_knowledge_fts ORDER BY index_id"))) == [4, 5, 6]
+            retired = "/api/v1/knowledge-bases/1/citations/1"
+            response = await client.get(retired, headers=owner, params=dict(index_id=1))
+            assert response.status_code == 410 and response.json()["data"]["reason"] == "index_retired"
+            assert (await client.get(retired, headers=owner)).status_code == 404
+            assert (await client.get(retired, headers=other, params=dict(index_id=1))).status_code == 404
+
+    asyncio.run(exercise())
 
 
 async def _create_kb(client, headers, **configuration):
@@ -421,6 +492,11 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             result = await _search(client, alice, kb["id"], "差旅报销期限", rerank="coverage")
             assert len(result["hits"]) == 1
             old_index = result["hits"][0]["index_id"]
+            with monkeypatch.context() as backend:
+                backend.setattr(get_config(), "KNOWLEDGE_VECTOR_BACKEND", "pgvector")
+                response = await client.post(f"/api/v1/knowledge-bases/{kb['id']}/search", headers=alice, json=dict(query="差旅报销期限"))
+                assert response.status_code == 409
+                assert "vector_backend_unavailable" in response.json()["message"]
             assert (
                 await client.post(
                     f"/api/v1/knowledge-bases/{kb['id']}/shares",
@@ -445,6 +521,8 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             continue_embedding.set()
             assert (await pending)["no_answer"]
             monkeypatch.setattr(knowledge_service, "embed_texts", fake_embedding)
+            async with sessions.begin() as db:
+                (await db.get(ModelCatalog, 2)).external_id = "other-space"
             changed = await client.put(
                 f"/api/v1/knowledge-bases/{kb['id']}",
                 headers=alice,
@@ -460,10 +538,7 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             await _drain(sessions)
             state = (await client.get(f"/api/v1/knowledge-bases/jobs/{changed.json()['data']['job_id']}", headers=alice)).json()["data"]
             assert state["failure_code"] == KnowledgeFailure.BUDGET_EXCEEDED
-            assert (await _search(client, alice, kb["id"], "报销"))["hits"][0]["index_id"] == old_index
-            async with sessions.begin() as db:
-                model = await db.get(ModelCatalog, 2)
-                model.external_id = "other-space"
+            assert (await _search(client, alice, kb["id"], "报销", keyword_only=True))["hits"][0]["index_id"] == old_index
             failed = await client.post(
                 f"/api/v1/knowledge-bases/{kb['id']}/search",
                 headers=alice,
@@ -475,6 +550,62 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             assert not (await _search(client, alice, kb["id"], "报销", keyword_only=True))["no_answer"]
 
     asyncio.run(exercise())
+
+
+def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """部分文档变化只消耗新增嵌入并保留原文。"""
+    monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
+    sent = []
+
+    async def embed(_model, _provider, values, *, dimensions):
+        """记录每次上游请求的内容并返回受控单位向量。"""
+        assert dimensions == 2
+        assert all(0 < len(value.encode()) <= MAX_EMBEDDING_INPUT_BYTES for value in values)
+        sent.extend(values)
+        return EmbeddingResult([[1.0, 0.0] for _ in values], len(values), None)
+
+    monkeypatch.setattr(knowledge_jobs, "embed_texts", embed)
+
+    async def exercise() -> None:
+        """用真实上传、索引、预算与检索路径完成多代构建。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, (owner, _)):
+            await _seed_models(sessions)
+            kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2)
+            original = "仓库同一条记录提醒：" + "货" * 1900 + "尾部证据"
+            first = await _upload(client, owner, kb, "shipping.csv", f"物料\n{original}\n".encode())
+            await _drain(sessions)
+            first_job = (await client.get(f"/api/v1/knowledge-bases/jobs/{first['job_id']}", headers=owner)).json()["data"]
+            assert first_job["state"] == "completed", first_job
+            assert len(sent) == 1 and "尾部证据" in sent[0]
+            async with sessions() as db:
+                saved = await db.scalar(select(KnowledgeChunk).where(KnowledgeChunk.index_id == first_job["index_id"]))
+                assert original in saved.content and saved.embedding == [1.0, 0.0]
+            sent.clear()
+            second = await _upload(client, owner, kb, "notes.txt", "供应商人工确认送货日期。".encode())
+            await _drain(sessions)
+            second_job = (await client.get(f"/api/v1/knowledge-bases/jobs/{second['job_id']}", headers=owner)).json()["data"]
+            assert second_job["state"] == "completed" and second_job["progress"][-1]["embedding_reused_chunks"] == 1
+            assert len(sent) == 1 and "供应商" in sent[0]
+            assert second_job["embedding_tokens"] == 1 and second_job["reserved_tokens"] == len(sent[0].encode())
+
+    asyncio.run(exercise())
+
+
+def test_long_retrieval_explanation_preserves_source() -> None:
+    """只截断传给嵌入供应商的解释，保留用于引用的原文及完整解释。"""
+    original = "仓" * 2600
+    full = original + "\n检索解释：" + "库" * 300
+    chunk = KnowledgeChunk(content=original, retrieval_text=full)
+    parts, truncated = knowledge_jobs._embedding_input_parts(chunk)
+    assert truncated and len(parts) == 1 and parts[0].startswith(original)
+    assert len(parts[0].encode()) <= MAX_EMBEDDING_INPUT_BYTES
+    assert chunk.content == original and chunk.retrieval_text == full
+
+    long_original = "仓" * 2900 + "尾部证据"
+    parts, truncated = knowledge_jobs._embedding_input_parts(KnowledgeChunk(content=long_original))
+    assert not truncated and len(parts) == 2
+    assert all(len(part.encode()) <= MAX_EMBEDDING_INPUT_BYTES for part in parts)
+    assert "".join(parts) == long_original
 
 
 class KnowledgeModel(FakeMessagesListChatModel):
@@ -634,7 +765,9 @@ def test_knowledge_no_hit_timeout_does_not_poison_following_turn(tmp_path, monke
         async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
             """确认工具正常返回无命中后挂起模型，由正式执行器取消。"""
             if isinstance(messages[-1], ToolMessage):
-                result = json.loads(messages[-1].content)
+                envelope = json.loads(messages[-1].content.splitlines()[1])
+                assert envelope["source"] == "knowledge"
+                result = envelope["content"]
                 assert result["no_answer"] is True and not result["hits"]
                 observations.append("no_hit_then_timeout")
                 await asyncio.Event().wait()

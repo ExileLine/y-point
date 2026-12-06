@@ -8,11 +8,14 @@
 import asyncio
 import json
 from pathlib import Path
+import socket
 import sys
+from threading import Event, get_ident
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
@@ -26,7 +29,8 @@ from app.models.base import Base
 from app.models.mcp_connection import McpConnection
 from app.models.tool import UserTool, UserToolVersion, RunTool
 from app.services import mcp_stdio, mcp_tools
-from app.services.mcp_connections import connection_config, require_connection
+from app.services.mcp_connections import connection_config
+from app.services.mcp_policy import tool_callability
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.run_manager import create_run
 from app.services.user_tools import load_run_tools
@@ -48,6 +52,82 @@ SCHEMA = {
 SERVER = Path(__file__).parent / "fixtures" / "mcp_stdio_server.py"
 
 
+def test_http_connection_dns_runs_once_before_version_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟慢 DNS 和并发更新，验证每次发布只解析一次并重新核对版本。"""
+
+    async def exercise() -> None:
+        """在 DNS 线程等待时提交另一项 DB 更新，并验证旧版本发布被拒绝。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dns.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        entered = asyncio.Event()
+        release = Event()
+        release.set()
+        calls = []
+
+        def resolve(host, port, *, type):
+            """记录 DNS 调用线程，并模拟一个可以由测试释放的慢查询。"""
+            calls.append((host, port, get_ident()))
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                raise OSError("DNS 测试未收到释放信号")
+            return [(socket.AF_INET, type, 6, "", ("1.1.1.1", port))]
+
+        async def session_override():
+            """为 HTTP 请求提供隔离业务会话。"""
+            async with sessions() as db:
+                yield db
+
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        app.dependency_overrides[get_current_admin] = lambda: Admin(id=1, username="dns-owner", password="unused")
+        app.dependency_overrides[get_db_session] = session_override
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                draft = {
+                    "name": "dns-probe",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com:8443/mcp",
+                    "bearer_token": "test-secret",
+                }
+                created = await client.post("/api/v1/mcp-connections", json=draft)
+                assert created.status_code == 201, created.text
+                assert created.json()["data"]["stateful"] is True
+                connection_id = created.json()["data"]["id"]
+                endpoint = f"/api/v1/mcp-connections/{connection_id}"
+                changed = await client.put(endpoint, json={**draft, "expected_version": 1})
+                assert changed.status_code == 200, changed.text
+                assert len(calls) == 2
+                entered.clear()
+                release.clear()
+                pending = asyncio.create_task(client.put(endpoint, json={**draft, "expected_version": 2}))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    async with sessions.begin() as db:
+                        await db.execute(update(McpConnection).where(McpConnection.id == connection_id).values(version=3))
+                finally:
+                    release.set()
+                stale = await pending
+                assert stale.status_code == 409, stale.text
+                assert len(calls) == 3
+                stateless = await client.put(endpoint, json={**draft, "expected_version": 3, "stateful": False})
+                assert stateless.status_code == 200 and stateless.json()["data"]["stateful"] is False
+                renamed = await client.put(endpoint, json={**draft, "expected_version": 4, "name": "stateless"})
+                assert renamed.status_code == 200 and renamed.json()["data"]["stateful"] is False
+                stateful = await client.put(endpoint, json={**draft, "expected_version": 5, "stateful": True})
+                assert stateful.status_code == 200 and stateful.json()["data"]["stateful"] is True
+                assert stateful.json()["data"]["config_revoked_through"] == 5
+                assert len(calls) == 6 and all((host, port) == ("mcp.example.com", 8443) and tid != loop_thread for host, port, tid in calls)
+        finally:
+            app.dependency_overrides.pop(get_current_admin, None)
+            app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("transport,scheme", [("streamable_http", "https"), ("streamable_http", "http"), ("stdio", None)])
 def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str, scheme: str | None) -> None:
     """两个工具复用连接；普通更新固定旧版，权限和凭据收紧影响已有运行。"""
@@ -58,7 +138,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
     received = []
 
     async def discover(target, secret):
@@ -230,9 +310,8 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
                 async with sessions() as db:
                     tool = await db.get(UserTool, tool_ids[0])
                     version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == 1))
-                    await require_connection(db, tool, version, 1)
-                    with pytest.raises(CustomException):
-                        await require_connection(db, tool, version, 2)
+                    assert (await tool_callability(db, tool, version, 1))["status"] != "blocked"
+                    assert (await tool_callability(db, tool, version, 2))["status"] == "blocked"
                 # 轮换凭据撤销旧快照并取消已排队运行。
                 rotated = (
                     {
@@ -505,7 +584,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
         )
         return "工具执行成功"
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):

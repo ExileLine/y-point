@@ -6,7 +6,7 @@
 
 ## 本地运行
 
-使用 Python 3.12。`uv` 从锁文件安装依赖；默认读取 `.env.development`，可用不提交到 Git 的 `.env.development.local` 覆盖本机配置。`.env.example` 是配置项说明，不是可直接启动的环境文件。开发环境默认使用项目根目录的 SQLite `y_point.db`，也可通过 `DB_BACKEND` 选择 MySQL 或 PostgreSQL。
+使用 Python 3.12。`uv` 从锁文件安装依赖。默认读取 `.env.development`，可用本机的 `.env.development.local` 覆盖配置。`.env.example` 提供配置项说明。开发环境默认使用项目根目录的 SQLite `y_point.db`，也可通过 `DB_BACKEND` 选择 PostgreSQL 或 MySQL。多 Worker 调度和数据库通知的生产验收使用 PostgreSQL。参见[数据库支持范围](deployment.md#数据库支持范围)。
 
 开发需要 Python 3.12、uv、Node.js 和 npm；推荐 Node.js 24，与当前前端 Docker 构建版本一致。开发启动器使用 POSIX 文件锁与进程接口，建议在 Linux/macOS 环境运行。项目根目录先安装依赖：
 
@@ -15,16 +15,14 @@ uv sync --locked --group dev
 npm --prefix web ci
 ```
 
-首次开发时创建仅本机使用的密钥配置；下面的命令以独占方式创建文件，已有 `.env.development.local` 时会拒绝覆盖，请改为检查并补齐原文件中的配置：
+首次开发时可先配置本机供应商凭据加密及 Redis；下面的命令以独占方式创建文件，已有 `.env.development.local` 时请检查并补齐原文件中的配置：
 
 ```bash
 uv run python - <<'PY'
-import secrets
 from pathlib import Path
 from cryptography.fernet import Fernet
 
 with Path(".env.development.local").open("x", encoding="utf-8") as config:
-    config.write(f"SECRET_KEY={secrets.token_urlsafe(48)}\n")
     config.write(f"CREDENTIAL_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n")
     config.write("REDIS_ENABLED=False\n")
 Path(".env.development.local").chmod(0o600)
@@ -42,6 +40,8 @@ uv run yp dev
 更新代码后可用 `uv run alembic heads` 和 `uv run alembic current` 核对源码与本地数据库版本。有待应用的迁移时先执行 `uv run alembic upgrade head`，再启动新版 API 和 Worker。迁移与回归入口见 [数据库迁移与测试](testing.md)。
 
 `yp` 由 `pyproject.toml` 的 `[project.scripts]` 注册，`uv sync --locked` 会安装依赖与项目，并在 `.venv/bin` 生成命令。`uv run yp dev` 使用项目虚拟环境，无需手动激活；若已执行 `source .venv/bin/activate`，可直接运行 `yp dev`，也可用模块入口 `python3 -m ypoint_cli dev`。`make dev` 是 `uv run yp dev` 的快捷入口，以上方式选择一种即可，都会管理同一组开发服务。模块入口启动开发服务同样需要上述 uv、应用依赖和前端环境。
+
+首次运行 `yp dev` 时，启动器会将随机签名密钥保存到被 Git 忽略的 `.env.development.local`，并在后续启动时复用。已有本机密钥或进程环境中的 `SECRET_KEY` 优先。首次切换到本机生成的密钥后需要重新登录。
 
 部署入口也遵循相同规则，例如 `uv run yp deploy --sandbox --http` 与激活环境后的 `yp deploy --sandbox --http` 等价。开发启动、Docker 部署和检查命令的完整对照见 [统一命令行与项目配置](cli.md#安装与入口)。
 

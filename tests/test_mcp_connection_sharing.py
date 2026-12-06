@@ -6,6 +6,7 @@
 """通过实际 HTTP 接口和隔离事务验证连接共享、选择、版本固定与撤权。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 import copy
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import RunState
+from app.core.enums import RunState, ToolBlockReason
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -25,11 +26,13 @@ from app.main import app
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base
-from app.models.mcp_connection import AgentMcpTool
+from app.models.mcp_connection import AgentMcpTool, McpConnection
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
-from app.models.tool import AgentTool, RunTool
+from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
+from app.services.mcp_access import tool_share
+from app.services.mcp_policy import tool_callability
 from app.services.session_models import requires_tools
 from app.services.run_manager import create_run
 from app.services.user_tools import load_run_tools, snapshot_run_tools
@@ -50,7 +53,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
             },
         },
     )
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     definitions = [
         {
             "name": f"search_{index}",
@@ -461,6 +464,21 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                     await snapshot_run_tools(db, run.id, rid, 2)
                     assert len(await load_run_tools(db, run.id, 2)) == 10
                     recipient_run_id = run.id
+                    connection = await db.get(McpConnection, cid)
+                    tool = await db.get(UserTool, tid)
+                    version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tid, UserToolVersion.version == 1))
+                    for attribute, changed_value, reason in (
+                        ("enabled", False, ToolBlockReason.CONNECTION_DISABLED),
+                        ("status", 0, ToolBlockReason.CONNECTION_UNAVAILABLE),
+                        ("config_revoked_through", version.mcp_connection_version, ToolBlockReason.CREDENTIALS_REVOKED),
+                    ):
+                        previous = getattr(connection, attribute)
+                        setattr(connection, attribute, changed_value)
+                        assert (await tool_callability(db, tool, version, 1))["reason"] == reason
+                        assert await tool_share(db, tool, version, 2) is None
+                        with pytest.raises(CustomException):
+                            await load_run_tools(db, run.id, 2)
+                        setattr(connection, attribute, previous)
                     waiting = await create_run(db, 2, agent_id=aid, input_text="approval")
                     await snapshot_run_tools(db, waiting.id, aid, 2)
                     waiting.state = RunState.WAITING_FOR_APPROVAL

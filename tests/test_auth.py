@@ -8,6 +8,7 @@ import hashlib
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,7 +25,10 @@ from app.core.security import ACCESS_TOKEN_SECONDS
 from app.db.session import get_db_session
 from app.main import app
 from app.models import Admin, AuthAttempt
+from app.models.auth_session import AuthSession
+from app.models.audit_event import AuditEvent
 from app.models.base import Base
+from app.services import identity
 from app.schemas.auth import (
     AuditOut,
     LoginIn,
@@ -155,7 +159,7 @@ async def exercise_auth(database: Path | URL) -> None:
                         "refresh_token": alice_tokens["refresh_token"],
                     },
                 )
-            ).status_code == 401
+            ).status_code == 409
 
             assert (
                 await client.post(
@@ -286,6 +290,16 @@ async def exercise_auth(database: Path | URL) -> None:
             events = await client.get("/api/v1/users/audit/events", headers=root_headers)
             assert events.status_code == 200
             assert any(event["action"] == "auth.password_changed" for event in response_data(events))
+            filters = dict(paginated=True, limit=1, actor_id=1)
+            path = "/api/v1/users/audit/events"
+            page = response_data(await client.get(path, headers=root_headers, params=filters))
+            assert len(page["items"]) == 1 and page["items"][0]["actor_id"] == 1
+            assert page["next_before_id"] == page["items"][0]["id"]
+            assert page["items"][0]["ip"] == "127.0.0.1"
+            second = response_data(await client.get(path, headers=root_headers, params=dict(filters, before_id=page["next_before_id"])))
+            assert len(second["items"]) == 1 and second["items"][0]["id"] < page["next_before_id"]
+            matching = response_data(await client.get(path, headers=root_headers, params=dict(filters, request_id=page["items"][0]["request_id"])))
+            assert matching == dict(items=page["items"], next_before_id=None)
 
             assert (await client.post("/api/v1/auth/logout", headers=root_headers)).status_code == 200
             assert (await client.get("/api/v1/auth/me", headers=root_headers)).status_code == 401
@@ -308,6 +322,8 @@ async def exercise_login_limit(database: Path | URL) -> None:
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+    async with sessions.begin() as db:
+        db.add(Admin(username="login-test", password=hash_password("correct-password"), status=1))
 
     async def test_session():
         """为限流测试提供临时数据库会话。"""
@@ -321,7 +337,7 @@ async def exercise_login_limit(database: Path | URL) -> None:
                 response = await client.post(
                     "/api/v1/auth/login",
                     json={
-                        "identifier": "unknown",
+                        "identifier": "login-test",
                         "password": "wrong",
                     },
                 )
@@ -330,11 +346,15 @@ async def exercise_login_limit(database: Path | URL) -> None:
                 await client.post(
                     "/api/v1/auth/login",
                     json={
-                        "identifier": "unknown",
+                        "identifier": "login-test",
                         "password": "wrong",
                     },
                 )
             ).status_code == 429
+        other_ip = httpx.ASGITransport(app=app, client=("192.0.2.2", 1234))
+        async with httpx.AsyncClient(transport=other_ip, base_url="http://test") as client:
+            response = await client.post("/api/v1/auth/login", json=dict(identifier="login-test", password="correct-password"))
+            assert response.status_code == 200
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
@@ -366,7 +386,7 @@ async def exercise_concurrent_login_limit(database: URL) -> None:
 
             async def assert_counts() -> None:
                 """检查账号和来源地址的失败次数都没有丢失。"""
-                account_id = hashlib.sha256(b"account:parallel-unknown").hexdigest()
+                account_id = hashlib.sha256(b"account-ip:127.0.0.1:parallel-unknown").hexdigest()
                 address_id = hashlib.sha256(b"ip:127.0.0.1").hexdigest()
                 async with sessions() as db:
                     rows = (await db.scalars(select(AuthAttempt).where(AuthAttempt.id.in_([account_id, address_id])))).all()
@@ -396,7 +416,23 @@ def test_auth_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(exercise_auth(tmp_path / "auth.db"))
 
 
-def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path) -> None:
+def test_login_checks_password_for_missing_and_existing_users(monkeypatch: pytest.MonkeyPatch) -> None:
+    """不存在和密码错误的正常账号都执行一次密码校验。"""
+    calls = []
+
+    def verify(password: str, stored_hash: str) -> bool:
+        """统计每次 bcrypt 校验的输入来源。"""
+        calls.append(stored_hash)
+        return False
+
+    monkeypatch.setattr(identity, "verify_password", verify)
+    assert not identity.check_user_password(None, "wrong")
+    assert not identity.check_user_password(Admin(password="stored-hash"), "wrong")
+    assert calls == [identity.DUMMY_PASSWORD_HASH, "stored-hash"]
+
+
+@pytest.mark.parametrize("expired_rotation", [False, True])
+def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path, expired_rotation: bool) -> None:
     """验证 HTTPS Cookie 属性、跨源拒绝、并发恢复、令牌期限及已签发票据的撤销。"""
     from app.core.security import BROWSER_ACCESS_TOKEN_SECONDS
     from app.services.run_manager import create_run
@@ -423,17 +459,34 @@ def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_pat
                 refresh_path = auth + "/browser/refresh"
                 assert (await client.post(refresh_path)).status_code == 403
                 assert (await client.post(refresh_path, headers=dict(headers, **{"Sec-Fetch-Site": "same-site"}))).status_code == 403
+                initial_cookie = client.cookies.get("yp_browser_refresh")
                 recovered = await asyncio.gather(*(client.post(refresh_path, headers=headers) for _ in range(3)))
-                assert all(response.status_code == 200 and response_data(response)["session_id"] == claims["sid"] for response in recovered)
+                assert all(response.status_code in {200, 409} for response in recovered)
+                updated = [response for response in recovered if "set-cookie" in response.headers]
+                assert len(updated) == 1 and response_data(updated[0])["session_id"] == claims["sid"]
+                assert client.cookies.get("yp_browser_refresh") != initial_cookie
+                retried = await client.post(refresh_path, headers=headers)
+                assert response_data(retried)["session_id"] == claims["sid"]
                 token = {"Authorization": f"Bearer {data['access_token']}"}
                 assert (await client.get("/api/v1/users", headers=token)).status_code == 403
                 async with sessions.begin() as db:
                     run = await create_run(db, int(claims["sub"]), input_text="浏览器续流")
                 stream = f"/api/v1/runs/{run.id}"
                 assert (await client.post(stream + "/stream-ticket", headers=token)).status_code == 200
-                renewed_token = {"Authorization": f"Bearer {response_data(recovered[0])['access_token']}"}
+                renewed_token = {"Authorization": f"Bearer {response_data(retried)['access_token']}"}
                 assert (await client.post(stream + "/stream-ticket", headers=renewed_token)).status_code == 200
-                assert (await client.post(auth + "/browser/logout", headers=headers)).status_code == 200
+                if expired_rotation:
+                    async with sessions.begin() as db:
+                        session = await db.get(AuthSession, claims["sid"])
+                        session.rotated_at -= timedelta(seconds=11)
+                    prior = await client.post(refresh_path, headers=dict(headers, Cookie=f"yp_browser_refresh={initial_cookie}"))
+                    assert prior.status_code == 401
+                    async with sessions() as db:
+                        fingerprint = hashlib.sha256(claims["sid"].encode()).hexdigest()
+                        event = await db.scalar(select(AuditEvent).where(AuditEvent.action == "auth.refresh_reuse", AuditEvent.subject_hash == fingerprint))
+                        assert event.target_id == int(claims["sub"])
+                else:
+                    assert (await client.post(auth + "/browser/logout", headers=headers)).status_code == 200
                 assert (await client.get(auth + "/me", headers=token)).status_code == 401
                 assert (await client.get(stream + "/stream")).status_code == 401
                 assert (await client.post(refresh_path, headers=headers)).status_code == 401

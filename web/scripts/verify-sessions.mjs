@@ -196,7 +196,8 @@ try {
     await input.fill("暂存的调试问题");
     await toggle.click();
     await panel.getByText("发送消息后，这里会显示本轮执行。").waitFor();
-    await panel.getByRole("button", { name: width >= 1180 ? "关闭本轮执行" : "Close" }).click();
+    const closePanel = panel.getByRole("button", { name: width >= 1180 ? "关闭本轮执行" : "关闭", exact: true });
+    await closePanel.click();
     assert.equal(await input.inputValue(), "暂存的调试问题");
     assert.equal(calls.some(call => call.path.includes("/runs/run-old/ag-ui/snapshot")), false);
     await page.getByRole("button", { name: "发送", exact: true }).click();
@@ -217,7 +218,7 @@ try {
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
     await page.screenshot({ path: screenshotPath(`playground-inspector-${width}.png`), animations: "disabled" });
-    await panel.getByRole("button", { name: width >= 1180 ? "关闭本轮执行" : "Close" }).click();
+    await closePanel.click();
     if (width < 768) await page.getByRole("button", { name: "返回会话列表" }).click();
     await page.locator(".sessions-list-open").getByText("第二个会话", { exact: true }).click();
     await page.waitForURL("**/agents/11/sessions/session-b");

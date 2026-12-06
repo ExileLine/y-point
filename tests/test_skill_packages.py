@@ -28,7 +28,7 @@ from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services import skill_packages as packages
+from app.services import skill_packages as packages, skill_publish
 from app.services.artifact_store import ArtifactValidationError
 from app.services.skill_package_runtime import managed_script_resources, snapshot_skill_scripts
 from app.services.skill_reports import template_for_version
@@ -172,7 +172,7 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
                     "enabled": False,
                 },
             )
-            assert legacy.status_code == 409
+            assert legacy.status_code == 405
             before = {path.name for path in root.iterdir()}
             invalid = await client.put(
                 prefix + "/draft",
@@ -195,14 +195,10 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
                 },
             )
             assert response.status_code == 200
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 6,
-                    },
-                )
-            ).status_code == 201
+            async with sessions() as db:
+                published = await skill_publish.publish_skill_draft(db, identifier, 1, 6)
+                assert published["current_version"] == 2
+                assert published["visibility"] == "public"
 
             async def other():
                 """切换至没有草稿权限的用户。"""
@@ -422,8 +418,6 @@ def test_skill_upload_limit_precedes_multipart_parsing() -> None:
     async def exercise():
         """直接驱动 ASGI 接收流验证每类上传的实际限额。"""
         for path, limit in (
-            ("/api/v1/skills/1/templates", 21),
-            ("/api/v1/skills/1/template", 21),
             ("/api/v1/skills/packages/import", 33),
             ("/api/v1/skills/1/draft/files", 33),
         ):
@@ -471,86 +465,6 @@ def test_skill_upload_limit_precedes_multipart_parsing() -> None:
                 await ArtifactUploadLimitMiddleware(downstream)(scope, receive, send)
                 assert events[0]["status"] == 413
                 assert invoked is not declared
-
-    asyncio.run(exercise())
-
-
-def test_legacy_resources_convert_only_in_draft_and_quota_failures_are_business_errors(tmp_path, monkeypatch) -> None:
-    """旧模板转到逻辑目录时历史版本不变，独立模板路由的配额失败也返回 400。"""
-    from app.api.v1 import skill_templates
-
-    async def exercise():
-        """检验旧接口与新工作区之间的兼容性及模板上传清理。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, root):
-            monkeypatch.setattr(skill_templates, "artifact_root", lambda: root)
-            from app.services import skill_reports
-
-            monkeypatch.setattr(skill_reports, "artifact_root", lambda: root)
-            created = await client.post(
-                "/api/v1/skills",
-                json={
-                    "files": {
-                        "SKILL.md": skill_text("legacy"),
-                    },
-                    "visibility": "private",
-                },
-            )
-            identifier = created.json()["data"]["id"]
-            prefix = f"/api/v1/skills/{identifier}"
-
-            async def quota(*args, **kwargs):
-                """拒绝模板配额且保留原始错误。"""
-                raise ArtifactValidationError("文件数量或存储容量超过用户配额")
-
-            with monkeypatch.context() as patch:
-                patch.setattr(skill_templates, "enforce_owner_quota", quota)
-                response = await client.post(
-                    prefix + "/templates",
-                    data={
-                        "expected_version": "1",
-                        "fields_schema": json.dumps(
-                            {
-                                "old.docx": SCHEMA,
-                            },
-                        ),
-                    },
-                    files=[("files", ("old.docx", template_bytes()))],
-                )
-                assert response.status_code == 400, response.text
-                assert not list(root.iterdir())
-            response = await client.post(
-                prefix + "/templates",
-                data={
-                    "expected_version": "1",
-                    "fields_schema": json.dumps(
-                        {
-                            "old.docx": SCHEMA,
-                        },
-                    ),
-                },
-                files=[("files", ("old.docx", template_bytes()))],
-            )
-            assert response.status_code == 201, response.text
-            draft = await client.post(prefix + "/draft", json={})
-            assert draft.status_code == 200, draft.text
-            assert "assets/templates/old.docx" in {entry["path"] for entry in draft.json()["data"]["files"]}
-            checked = await client.post(
-                prefix + "/draft/validate",
-                json={
-                    "expected_revision": 1,
-                },
-            )
-            assert checked.json()["data"]["valid"], checked.text
-            preview = await client.get(
-                prefix + "/files/preview",
-                params={
-                    "path": "assets/templates/old.docx",
-                },
-            )
-            assert preview.status_code == 200 and preview.json()["data"]["kind"] == "html", preview.text
-            async with sessions() as db:
-                legacy = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier, SkillVersion.version == 2))
-                assert not any(entry.get("package_file") for entry in legacy.manifest)
 
     asyncio.run(exercise())
 

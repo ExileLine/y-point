@@ -84,7 +84,8 @@ def test_embedding_fault_retry_queue(tmp_path, monkeypatch, outcome):
             async with sessions.begin() as db:
                 provider = await db.get(ProviderConnection, 1)
                 provider.base_url = f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}/v1"
-            kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2, embedding_token_budget=16 if outcome == "budget" else None)
+            # 八字节的新片段可发送一次，第二次仍受持久预算限制。旧片段复用向量。
+            kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2, embedding_token_budget=12 if outcome == "budget" else None)
             old = await _upload(client, owner, kb, "旧.txt", b"old")
             await _drain(sessions)
             uploaded = await _upload(client, owner, kb, "新.txt", b"new text")

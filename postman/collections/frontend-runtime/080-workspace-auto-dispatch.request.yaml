@@ -1,0 +1,25 @@
+$kind: http-request
+name: Dispatch a sales task in automatic mode
+order: 8000
+method: POST
+url: '{{baseUrl}}/workspace/threads/{{workspaceThreadId}}/dispatch'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |
+    {
+      "mode": "auto",
+      "expected_version": {{workspaceVersion}},
+      "request_id": "{{workspaceRequestId}}",
+      "message": "把各地区销售明细整理成 Excel 月报。"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("An authorized automatic dispatch creates the requested turn", () => {
+        pm.response.to.have.status(201);
+        pm.expect(pm.response.json().data.turn).to.equal(Number(pm.variables.get("workspaceVersion")));
+      });

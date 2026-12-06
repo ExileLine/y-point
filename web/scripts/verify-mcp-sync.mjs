@@ -76,7 +76,7 @@ try {
     await manager.getByRole("button", { name: "检查更新", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
     assert.equal(await sync.getByRole("checkbox", { name: /创建工单|旧工具|不变工具/ }).count(), 0);
-    await sync.getByRole("button", { name: "Close", exact: true }).click();
+    await sync.getByRole("button", { name: "关闭", exact: true }).click();
     await sync.waitFor({ state: "hidden" });
     await manager.getByRole("button", { name: "同步差异", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();

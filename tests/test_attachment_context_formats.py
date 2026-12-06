@@ -15,7 +15,6 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
@@ -117,7 +116,7 @@ def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypat
     asyncio.run(exercise())
 
 
-def test_unreadable_or_oversized_document_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unreadable_or_oversized_document_is_rejected() -> None:
     """验证不可读或超出上下文大小限制的文档被拒绝。"""
     with pytest.raises(ValueError):
         extract_context_text(b"%PDF-1.4\n%%EOF", "application/pdf")
@@ -127,10 +126,9 @@ def test_unreadable_or_oversized_document_is_rejected(monkeypatch: pytest.Monkey
     page.save()
     with pytest.raises(ValueError, match="文本"):
         extract_context_text(blank.getvalue(), "application/pdf")
-    monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
     large = render_document_artifact("large.docx", "x" * 1025)
     with pytest.raises(ValueError, match="上限"):
-        extract_context_text(large, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        extract_context_text(large, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", max_bytes=1024)
 
 
 def test_attachment_text_accepts_twenty_mib_and_rejects_overflow() -> None:

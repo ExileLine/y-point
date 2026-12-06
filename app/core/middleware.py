@@ -4,7 +4,9 @@
 # @File    : middleware.py
 
 import json
+import re
 import time
+from ipaddress import ip_address
 from typing import Iterable, Optional, Union
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
@@ -13,7 +15,10 @@ from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import get_config
+from app.core.logging import current_client_ip, current_request_id
 from app.core.response import api_response
+
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 
 
 SENSITIVE_FIELDS = {
@@ -78,8 +83,7 @@ class ArtifactUploadLimitMiddleware:
         if knowledge_upload:
             request_limit = 11 * 1024 * 1024
         if skill_upload:
-            single_template = path.endswith(("/template", "/templates"))
-            request_limit = (21 if single_template else 33) * 1024 * 1024
+            request_limit = 33 * 1024 * 1024
         if self.max_bytes is not None:
             request_limit = min(self.max_bytes, request_limit)
         if content_length and content_length.isdecimal() and int(content_length) > request_limit:
@@ -133,7 +137,7 @@ def _mask_fields(value, sensitive_headers: set):
 
 def _decode_headers(raw_headers) -> dict:
     """将 ASGI 字节请求头转换为字符串字典。"""
-    return {k.decode().lower(): v.decode() for k, v in raw_headers}
+    return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
 
 
 def _mask_headers(headers: dict, sensitive_headers: set, mask: bool) -> dict:
@@ -265,6 +269,9 @@ class RequestLoggingMiddleware:
         method = scope.get("method", "")
         query_string = scope.get("query_string", b"").decode(errors="replace")
         client = scope.get("client")
+        for header in ("x-request-id", "x-log-uuid"):
+            if header in headers and not REQUEST_ID_PATTERN.fullmatch(headers[header]):
+                del headers[header]
         request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or shortuuid.uuid()
         scope.setdefault("state", {})["request_id"] = request_id
 
@@ -296,17 +303,32 @@ class RequestLoggingMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_wrapper)
+            address = str(ip_address(client[0].split("%", 1)[0])) if client else None
+        except ValueError:
+            address = None
+        ip_token = current_client_ip.set(address)
+        token = current_request_id.set(request_id)
+        try:
+            with logger.contextualize(request_id=request_id):
+                await self.app(scope, receive, send_wrapper)
         except Exception:
-            logger.exception("请求处理异常")
+            logger.bind(request_id=request_id).exception("请求处理异常")
             raise
         finally:
+            current_request_id.reset(token)
+            current_client_ip.reset(ip_token)
             elapsed_ms = (time.perf_counter() - start) * 1000
             query_params = parse_qsl(query_string, keep_blank_values=True)
             masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
             full_path = f"{path}?{masked_query}" if query_string else path
             ip = _get_client_ip(headers, client)
-            logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
+            logger.bind(
+                request_id=request_id,
+                http_method=method,
+                http_path=path,
+                http_status=status_code,
+                duration_ms=round(elapsed_ms, 2),
+            ).info("{} {} {} {:.2f}ms ip={} rid={}", method, full_path, status_code, elapsed_ms, ip, request_id)
             if self.log_headers and not private_body:
                 logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
             if self.log_body and body:

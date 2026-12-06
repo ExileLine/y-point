@@ -32,6 +32,7 @@ from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_worker_heartbeat import RunWorkerHeartbeat
+from app.services.runtime_checkpoint import CheckpointSettings
 from app.services.run_diagnostics import read_run_diagnostics
 from app.services.run_manager import claim_run, create_run, replay_events
 from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
@@ -46,7 +47,7 @@ def test_worker_does_not_recover_leases_when_checkpoint_store_is_unavailable(tmp
             pass
 
     @asynccontextmanager
-    async def open_checkpointer(_path: Path):
+    async def open_checkpointer(_path: Path, _settings: CheckpointSettings):
         """提供监视器测试所需的受控检查点上下文。"""
         yield Checkpointer()
 

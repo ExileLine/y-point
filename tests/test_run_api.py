@@ -2,6 +2,7 @@
 """验证唯一 AG-UI 对话入口之外的运行资源、观察授权和游标约束。"""
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,6 +11,7 @@ import jwt
 import pytest
 from sqlalchemy import update
 
+from app.api.v1 import runs as runs_api
 from app.api.v1.runs import stream_events
 from app.core.config import get_config
 from app.core.security import STREAM_COOKIE_NAME
@@ -210,5 +212,36 @@ def test_stream_cursor_validation_and_token_revocation(tmp_path: Path) -> None:
                 async for _ in stream.body_iterator:
                     pass
                 assert (await client.get(url, headers=headers)).status_code == 401
+
+    asyncio.run(exercise())
+
+
+def test_idle_active_stream_sends_heartbeats_until_connection_limit(tmp_path: Path, monkeypatch) -> None:
+    """验证非终态连续空闲超过 60 秒仍保持观察，连接到达整点上限时关闭。"""
+
+    async def exercise() -> None:
+        """单独推进 SSE 的单调时钟，使用真实登录与 Run 回放。"""
+        clock = [0]
+        monkeypatch.setattr(runs_api, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        async with environment(tmp_path) as (sessions, client, headers):
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, input_text="等待供应商")
+                await claim_run(db, run.id)
+            claims = jwt.decode(headers["Authorization"].split()[1], options=dict(verify_signature=False))
+            request = SimpleNamespace(
+                state=SimpleNamespace(auth_session_id=claims["sid"], auth_token_version=claims["ver"], auth_token_expires_at=claims["exp"]),
+                is_disconnected=AsyncMock(return_value=False),
+            )
+            async with sessions() as db:
+                stream = await stream_events(run.id, request, after=0, last_event_id=None, actor=SimpleNamespace(id=1), db=db)
+                assert f"id: {run.id}:1" in await anext(stream.body_iterator)
+                clock[0] = 61
+                while (await asyncio.wait_for(anext(stream.body_iterator), timeout=2)) != ": heartbeat\n\n":
+                    pass
+                clock[0] = 75
+                assert await anext(stream.body_iterator) == ": heartbeat\n\n"
+                clock[0] = 3600
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream.body_iterator)
 
     asyncio.run(exercise())

@@ -88,8 +88,8 @@ try {
     await preview.getByRole('button', { name: '查看 PDF 原页 · 第 1 页' }).click();
     await original.getByRole('alert').filter({ hasText: '知识引用不存在' }).waitFor();
     check(await original.locator('img').count() === 0, `${width} 权限失败清除原页`);
-    await original.getByRole('button', { name: 'Close', exact: true }).click();
-    await preview.getByRole('button', { name: 'Close', exact: true }).click();
+    await original.getByRole('button', { name: '关闭', exact: true }).click();
+    await preview.getByRole('button', { name: '关闭', exact: true }).click();
     await page.getByRole('button', { name: '上传文档', exact: true }).click();
     const upload = page.getByRole('dialog', { name: '上传文档', exact: true });
     await upload.locator('input[type=file]').setInputFiles({ name: '更新.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nfixture') });

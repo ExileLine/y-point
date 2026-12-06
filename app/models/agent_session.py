@@ -5,7 +5,7 @@
 
 """私有 Agent 的对话会话、当前模型及执行线程。"""
 
-from sqlalchemy import Boolean, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
@@ -15,6 +15,7 @@ class AgentSession(CustomBaseModel):
     __table_name__ = "agent_session"
     __table_args__ = (
         UniqueConstraint("thread_id", name="uq_yp_agent_session_thread_id"),
+        Index("ix_yp_agent_session_workspace_turn", "workspace_thread_id", "workspace_turn"),
         {
             "comment": "智能体私有对话会话表",
         },

@@ -77,7 +77,7 @@ try {
       check(!await page.evaluate(() => Boolean(window.untrustedExecuted)), `${width} 原始文本不执行 HTML`);
       check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width} ${item.format} 长来源无横向溢出`);
       await page.screenshot({ path: `${screenshots}/web-knowledge-format-${item.format}-${width}.png`, animations: 'disabled' });
-      await preview.getByRole('button', { name: 'Close', exact: true }).click();
+      await preview.getByRole('button', { name: '关闭', exact: true }).click();
       await preview.waitFor({ state: 'hidden' });
     }
     for (const extension of ['html', 'htm', 'json', 'yaml', 'yml', 'pptx']) {

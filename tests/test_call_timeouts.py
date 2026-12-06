@@ -6,6 +6,7 @@
 """验证分类调用时限、MCP 完整生命周期及知识检索请求的取消。"""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -16,13 +17,15 @@ import pytest
 from mcp import McpError
 from mcp.types import ErrorData
 
+from tests.mcp_helpers import http_snapshot
+
 from app.api.v1 import knowledge as knowledge_api
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolKind
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services import knowledge_tool, mcp_tools
-from app.services.call_timeouts import effective_tool_timeout
+from app.services.call_timeouts import ToolTimeouts
 from app.services.embedding_adapter import embed_texts
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.models.model_catalog import ModelCatalog
@@ -30,26 +33,22 @@ from app.models.provider_connection import ProviderConnection
 from app.core.enums import KnowledgeFailure, ProviderKind
 
 
-def test_category_timeouts_use_agent_and_deployment_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_category_timeouts_use_agent_and_deployment_limits() -> None:
     """分类时限与 Agent 时限取较小值，MCP 不再被脚本的 30 秒预算截断。"""
-    config = get_config()
-    monkeypatch.setattr(config, "MCP_CALL_TIMEOUT_SECONDS", 300)
-    monkeypatch.setattr(config, "SCRIPT_EXECUTION_TIMEOUT_SECONDS", 90)
-    monkeypatch.setattr(config, "KNOWLEDGE_SEARCH_TIMEOUT_SECONDS", 80)
-    assert effective_tool_timeout(600, kind=ToolKind.MCP) == 300
-    assert effective_tool_timeout(120, kind=ToolKind.MCP) == 120
-    assert effective_tool_timeout(600, kind=ToolKind.SCRIPT) == 90
-    assert effective_tool_timeout(45, kind=ToolKind.SCRIPT) == 45
-    assert effective_tool_timeout(600, tool_name="search_knowledge_base") == 80
-    assert effective_tool_timeout(40, tool_name="search_knowledge_base") == 40
-    assert effective_tool_timeout(600, tool_name="read_file") == 600
+    timeouts = ToolTimeouts(mcp_seconds=300, script_seconds=90, knowledge_seconds=80)
+    assert timeouts.effective(600, kind=ToolKind.MCP) == 300
+    assert timeouts.effective(120, kind=ToolKind.MCP) == 120
+    assert timeouts.effective(600, kind=ToolKind.SCRIPT) == 90
+    assert timeouts.effective(45, kind=ToolKind.SCRIPT) == 45
+    assert timeouts.effective(600, knowledge=True) == 80
+    assert timeouts.effective(40, knowledge=True) == 40
+    assert timeouts.effective(600) == 600
 
 
 @pytest.mark.parametrize("mode", ["success", "initialize", "discover", "invoke", "combined"])
 def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """连接、初始化、结构复核和远端调用共享一次预算，任何阶段卡住都会关闭连接。"""
-    config = get_config()
-    monkeypatch.setattr(config, "MCP_CALL_TIMEOUT_SECONDS", 0.12)
+    timeout = 0.12
     phases = []
     session_closed = []
     connection_closed = []
@@ -64,7 +63,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
         await asyncio.sleep(0.05 if mode == "combined" else 0.3 if mode == name else 0)
 
     @asynccontextmanager
-    async def connection(url, token, read_timeout):
+    async def connection(url, token, read_timeout, **kwargs):
         """模拟 MCP 传输生命周期，仅验证正式客户端入口的计时和资源清理。"""
         timeouts.append(read_timeout)
         try:
@@ -75,9 +74,10 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
     class Session:
         """保留 SDK 接口和请求超时参数的本地替身。"""
 
-        def __init__(self, read, write, *, read_timeout_seconds):
+        def __init__(self, read, write, *, read_timeout_seconds, message_handler):
             """确认握手和分页请求也配置了会话默认超时。"""
             assert read_timeout_seconds == timedelta(seconds=0.12)
+            assert callable(message_handler)
 
         async def __aenter__(self):
             """进入会话。"""
@@ -103,7 +103,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
                 },
             )
 
-    async def discover(session):
+    async def discover(session, *, limits):
         """模拟正式调用前的工具结构复核。"""
         await phase("discover")
         return [
@@ -121,10 +121,11 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
     async def exercise() -> None:
         """从实际 MCP 调用服务入口验证成功及各阶段超时。"""
         if mode == "success":
-            assert '"isError": false' in await mcp_tools.invoke_mcp_tool("https://mcp.example/mcp", "review", {}, None, 300, schema)
+            result = await mcp_tools.invoke_mcp_tool(http_snapshot("https://mcp.example/mcp"), "review", {}, None, timeout, schema)
+            assert json.loads(result)["isError"] is False
         else:
             with pytest.raises(TimeoutError):
-                await mcp_tools.invoke_mcp_tool("https://mcp.example/mcp", "review", {}, None, 300, schema)
+                await mcp_tools.invoke_mcp_tool(http_snapshot("https://mcp.example/mcp"), "review", {}, None, timeout, schema)
         assert timeouts == [0.12] and connection_closed == [True] and session_closed == [True]
         if mode == "initialize":
             assert phases == ["initialize"]
@@ -140,7 +141,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     closed = []
 
     @asynccontextmanager
-    async def stalled_connection(url, token, read_timeout):
+    async def stalled_connection(url, token, read_timeout, **kwargs):
         """模拟建连阶段停滞，不启动真实网络请求。"""
         assert read_timeout == 0.03
         try:
@@ -154,7 +155,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     async def exercise() -> None:
         """验证总时限及 SDK 标准超时均进入同一可操作类别。"""
         with pytest.raises(TimeoutError):
-            await mcp_tools.discover_mcp_tools("https://mcp.example/mcp")
+            await mcp_tools.discover_mcp_tools(http_snapshot("https://mcp.example/mcp"))
         assert closed == [True]
         for error in (
             httpx.ReadTimeout("private-detail"),
@@ -223,6 +224,7 @@ def test_knowledge_api_and_agent_use_configured_timeout(monkeypatch: pytest.Monk
             sessions=Sessions,
             run_id="run-id",
             owner_id=1,
+            timeouts=ToolTimeouts(mcp_seconds=120, script_seconds=30, knowledge_seconds=0.03),
             require_active=AsyncMock(return_value=SimpleNamespace(tool_timeout_seconds=1)),
         )
         search = knowledge_tool.knowledge_search_tool(context)

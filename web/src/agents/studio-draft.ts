@@ -3,7 +3,7 @@ import type { RuntimeLimits } from "../runtime-limits";
 
 export const studioSections = {
   basic: { label: "基本信息", description: "设置 Agent 的身份、欢迎语与工作区匹配方式。", fields: {
-    name: "名称", description: "描述", workspace_aliases: "工作区别名", welcome_message: "欢迎语", enabled: "启用状态",
+    name: "名称", description: "描述", workspace_aliases: "工作区别名", workspace_ledger: "负责台账", welcome_message: "欢迎语", enabled: "启用状态",
   } },
   model: { label: "模型", description: "配置新会话使用的默认模型与生成参数。", fields: {
     default_model_id: "默认模型", temperature: "生成温度", max_output_tokens: "最大输出 Token", thinking_mode: "思考模式",
@@ -38,6 +38,7 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     name: agent?.name ?? "",
     description: agent?.description ?? null,
     workspace_aliases: agent?.workspace_aliases ?? [],
+    workspace_ledger: agent?.workspace_ledger ?? null,
     system_prompt: agent?.system_prompt ?? "",
     welcome_message: agent?.welcome_message ?? null,
     default_model_id: agent?.default_model_id,
@@ -66,6 +67,7 @@ export function normalizeDraft(draft: AgentDraft): AgentDraft {
     description: draft.description || null,
     welcome_message: draft.welcome_message || null,
     workspace_aliases: [...new Set((draft.workspace_aliases ?? []).map(alias => alias.trim()).filter(Boolean))],
+    workspace_ledger: draft.workspace_ledger?.trim() || null,
     max_output_tokens: draft.max_output_tokens ?? null,
     model_timeout_seconds: draft.model_timeout_seconds ?? null,
     max_model_calls: draft.max_model_calls ?? null,

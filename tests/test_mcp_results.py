@@ -6,6 +6,7 @@
 """通过私有存储、正式 API 和真实 MCP 协议验证大结果交付。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import hashlib
@@ -20,6 +21,8 @@ from mcp.types import ToolAnnotations
 import pytest
 from sqlalchemy import select
 import uvicorn
+
+from tests.mcp_helpers import http_snapshot
 
 from app.core.config import get_config
 from app.core.security import get_current_admin
@@ -85,7 +88,7 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
             context = ToolContext(sessions, run.id, 1, run.lease_token)
             marker = CURRENT_TOOL_CALL_ID.set("confirmed-large-call")
             try:
-                result = json.loads(await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=None))
+                result = json.loads(await deliver_mcp_result(response(), context, tool_name="query", config=http_snapshot("http://unused"), credentials=None))
                 assert result["operation_succeeded"] is True
                 assert result["preview_complete"] is False
                 assert len(json.dumps(result["preview"], ensure_ascii=False).encode()) <= get_config().MCP_RESULT_PREVIEW_BYTES
@@ -162,7 +165,13 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
             marker = CURRENT_TOOL_CALL_ID.set("api-call")
             try:
                 result = json.loads(
-                    await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=encrypt_credentials("credential", {}))
+                    await deliver_mcp_result(
+                        response(),
+                        context,
+                        tool_name="query",
+                        config=http_snapshot("http://unused"),
+                        credentials=encrypt_credentials("credential", {}),
+                    )
                 )
             finally:
                 CURRENT_TOOL_CALL_ID.reset(marker)
@@ -271,7 +280,7 @@ async def remote_server(monkeypatch, *, error=False):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     try:
         yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", calls
     finally:
@@ -297,7 +306,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
 
             monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", slow_storage)
         async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
-            remote = (await mcp_tools.discover_mcp_tools(url))[0]
+            remote = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]
             async with sessions.begin() as db:
                 db.add(
                     UserTool(id=9, owner_id=1, name="large_write", description="创建订单", kind="mcp", visibility="private", enabled=True, current_version=1)
@@ -312,7 +321,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                         recovery_policy="manual",
                         requires_approval=True,
                         verified=True,
-                        mcp_url=url,
+                        mcp_config=http_snapshot(url),
                         mcp_tool_name="create_orders",
                     )
                 )
@@ -351,10 +360,10 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
             if mode in {"remote_error", "transport_limit"}:
-                assert result.state in {"failed", "timed_out"} and invocation.state == "unknown"
+                assert result.state == "failed" and result.failure_code == "tool_result_unknown" and invocation.state == "unknown"
                 assert not items
             elif mode == "delivery_timeout":
-                assert result.state == "timed_out" and invocation.state == "completed" and invocation.failure_code is None
+                assert result.state == "completed" and invocation.state == "completed" and invocation.failure_code is None
                 from app.services.run_calls import load_run_calls
 
                 async with sessions() as db:
@@ -394,7 +403,7 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
                 """同一轮两项已成功的响应竞争一个留存位置。"""
                 marker = CURRENT_TOOL_CALL_ID.set(call_id)
                 try:
-                    return json.loads(await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=None))
+                    return json.loads(await deliver_mcp_result(response(), context, tool_name="query", config=http_snapshot("http://unused"), credentials=None))
                 finally:
                     CURRENT_TOOL_CALL_ID.reset(marker)
 

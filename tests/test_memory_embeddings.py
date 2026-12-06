@@ -11,7 +11,7 @@ import os
 from urllib.parse import urlsplit
 
 import pytest
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import select
 from sqlalchemy.orm import undefer
@@ -98,6 +98,8 @@ def test_hybrid_tool_search_and_keyword_fallback(tmp_path, monkeypatch, use_http
         """检查工具实际收到的内容与 HTTP 失败后的命中。"""
         async with environment(tmp_path) as (sessions, client, headers):
             await configure_model(sessions, monkeypatch, endpoint)
+            async with sessions.begin() as db:
+                (await db.get(ModelCatalog, 1)).context_window = 16_384
             if not use_http:
                 monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
             memory_id = await create_memory(client, headers, TITLE, FACT)
@@ -153,13 +155,16 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                 return EmbeddingResult([vector], None, None)
 
             class ProbeModel(KnowledgeModel):
-                """从最终系统消息中检查记忆。"""
+                """从最终用户消息的资料块检查记忆。"""
 
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
                     """记录当前请求中的注入，不读取历史工具返回。"""
                     system = " ".join(str(message.content) for message in messages if isinstance(message, SystemMessage))
-                    assert manual not in system
-                    delivered.append(FACT in system)
+                    assert manual not in system and FACT not in system
+                    current = next(message for message in reversed(messages) if isinstance(message, HumanMessage))
+                    content = str(current.content)
+                    assert manual not in content
+                    delivered.append(FACT in content and "<yp-data:" in content)
                     return ChatResult(generations=[ChatGeneration(message=AIMessage(content="完成。"))])
 
             monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
@@ -220,7 +225,8 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
 
 
 @pytest.mark.skipif(os.getenv("IT06_LIVE_EMBEDDING") != "1", reason="按需运行已配置 Embedding 模型的固定样本评测")
-def test_live_memory_injection_quality(tmp_path, monkeypatch):
+@pytest.mark.parametrize("normalize_weekly_report", [True, False], ids=["baseline", "without-weekly-report-rule"])
+def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_report):
     """对固定改写和近主题任务测量实际注入率、查询耗时及供应商完成数。"""
     from time import perf_counter
 
@@ -232,16 +238,23 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
         (TITLE, FACT),
         ("会议纪要格式", "整理会议纪要时，我习惯开头先列出已定事项和负责人。"),
         ("缺陷报告模板", "我写缺陷报告时总是附上最短复现步骤和预期结果。"),
+        ("周报签名", "我的周报签名一直是北岸运营组。"),
     )
     paraphrases = (
         (PARAPHRASE, TITLE),
         ("把会后笔记整理成我常用的记录版式。", "会议纪要格式"),
         ("按我的习惯把这个软件问题写成可提交的错误单。", "缺陷报告模板"),
+        ("请把我固定的每周汇报落款也放进去。", "周报签名"),
+        ("例会结束后按我常用的顺序记下决定和责任人。", "会议纪要格式"),
+        ("照我以前的样子填上那份七天工作总结末尾的署名。", "周报签名"),
     )
     nearby_tasks = (
         ("项目复盘定在下周几合适？", None),
         ("会议纪要存在哪个文件夹？", None),
         ("统计上个月提交的缺陷报告数量。", None),
+        ("每周汇报应该在哪个群发？", None),
+        ("总结产品上线后的监控指标，不需要跟进安排。", None),
+        ("财务合同签名的电子印章在哪里开通？", None),
     )
 
     async def exercise():
@@ -257,6 +270,8 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
 
         monkeypatch.setattr(memory_embeddings, "memory_embedding_model", live_target)
         monkeypatch.setattr(memory_retrieval, "memory_embedding_model", live_target)
+        if not normalize_weekly_report:
+            monkeypatch.setattr(memory_retrieval, "_normalize_search_text", str)
 
         async def live_embed(model, provider, texts, *, dimensions):
             """向实际供应商提交本次虚构样本并记录请求耗时，包含超时退出。"""
@@ -302,6 +317,7 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
             report = {
                 "model": target.model.external_id,
                 "dimensions": target.model.embedding_dimensions,
+                "normalize_weekly_report": normalize_weekly_report,
                 "paraphrase_hits": sum(row["expected"] in row["injected"] for row in positives),
                 "paraphrase_count": len(positives),
                 "near_topic_false_injections": sum(bool(row["injected"]) for row in negatives),

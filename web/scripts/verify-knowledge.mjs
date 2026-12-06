@@ -231,7 +231,7 @@ try {
     await page.getByRole("button", { name: "查看引用" }).click();
     await page.getByText("已重新核验引用访问权限").waitFor();
     await noOverflow(page, width); await shot(page, `citation-${size}`);
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "关闭", exact: true }).click();
     const strategy = page.getByRole("combobox", { name: "检索方式" });
     await strategy.scrollIntoViewIfNeeded();
     await page.locator(".ant-select").filter({ has: strategy }).click();
@@ -258,7 +258,7 @@ try {
     await uploadFile(page);
     await page.getByRole("button", { name: "上传并建立索引" }).click();
     await page.getByRole("dialog", { name: "上传文档", exact: true }).waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "关闭", exact: true }).click();
     const upload = state.calls.findLast((call) => call.path.endsWith("/documents") && call.method === "POST");
     assert.match(upload.headers["content-type"], /^multipart\/form-data; boundary=/);
     assert.match(upload.raw, /name="expected_revision"\r\n\r\n4/);
@@ -395,7 +395,7 @@ try {
     assert.equal(await page.getByRole("button", { name: "上传并建立索引" }).isDisabled(), true);
     await uploadFile(page); await page.getByRole("button", { name: "上传并建立索引" }).click();
     await page.getByRole("dialog", { name: /更新文档版本/ }).waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "关闭", exact: true }).click();
     assert.equal(state.calls.findLast((call) => call.path.endsWith("/documents/1")).method, "PUT");
     await tab(page, "文档 · 1").click(); await page.getByText("v2", { exact: true }).waitFor();
     await page.getByRole("button", { name: `删除文档 ${citation.filename}` }).click(); await confirm(page);

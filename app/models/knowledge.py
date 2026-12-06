@@ -258,10 +258,17 @@ class KnowledgeRetrieval(CustomBaseModel):
 
 @event.listens_for(KnowledgeChunk.__table__, "after_create")
 def _create_knowledge_keyword_index(_target, connection, **_kwargs) -> None:
-    """测试和部署建表时都创建同方言全文设施，保持 ORM 与迁移一致。"""
-    from app.services.knowledge_backend import create_native_keyword_index
+    """创建对应方言的全文设施，向量扩展不影响数据库初始化。"""
+    dialect = connection.dialect.name
+    if dialect == "sqlite":
+        connection.exec_driver_sql("CREATE VIRTUAL TABLE IF NOT EXISTS yp_knowledge_fts USING fts5(terms, index_id UNINDEXED, chunk_id UNINDEXED)")
+    elif dialect == "postgresql":
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_yp_knowledge_native_terms ON yp_knowledge_chunk USING gin (to_tsvector('simple', search_terms))",
+        )
+    elif dialect == "mysql":
+        connection.exec_driver_sql("CREATE FULLTEXT INDEX ix_yp_knowledge_native_terms ON yp_knowledge_chunk (search_terms)")
 
-    create_native_keyword_index(connection)
 
 
 @event.listens_for(KnowledgeChunk.__table__, "before_drop")

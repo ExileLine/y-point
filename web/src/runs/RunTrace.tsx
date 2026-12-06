@@ -82,18 +82,21 @@ function WorkspaceRelation({ run, thread, turn }: { run: SessionRun; thread: str
   const members = data.turns.filter(row => row.turn === turn);
   const summary = data.coordination?.[turn]?.summary?.sources ?? [];
   const resumedFrom = data.resumed_from?.[turn];
+  const round = data.round_numbers?.[turn];
+  const resumedRound = resumedFrom === undefined ? undefined : data.round_numbers?.[resumedFrom];
   const followup = data.coordination?.[turn]?.followup;
   return <section className="trace-relation" aria-label="工作区轮次">
-    <header><strong><Bot size={16} aria-hidden />{data.title} · 第 {turn} 轮</strong>
+    <header><strong><Bot size={16} aria-hidden />{data.title}{round !== undefined && ` · 第 ${round} 轮`}</strong>
       <Link to={workspaceSourceHref(thread, turn, run.id)}>返回工作区轮次</Link></header>
     {members.length > 1 && <ul>{members.map(row => <li key={row.run_id}>
       {row.run_id === run.id ? <strong>{row.name}</strong> : <Link to={workspaceRunHref(row.run_id, thread, row.turn)}>{row.name}</Link>}
       <RunStatus state={row.state} />
     </li>)}</ul>}
-    {resumedFrom != null && <p>续自第 {resumedFrom} 轮</p>}
+    {resumedRound !== undefined && <p>续自第 {resumedRound} 轮</p>}
     {followup && <p>成员补证 · <Link to={workspaceRunHref(followup.requester_run_id, thread, turn)}>发起补证的 Run</Link></p>}
     {summary.some(source => source.turn !== turn) && <p>历史交付来源 · {summary.filter(source => source.turn !== turn).map(source =>
-      <Link key={source.run_id} to={workspaceRunHref(source.run_id, thread, source.turn)}>{source.name}（第 {source.turn} 轮）</Link>)}</p>}
+      <Link key={source.run_id} to={workspaceRunHref(source.run_id, thread, source.turn)}>{source.name}
+        {data.round_numbers?.[source.turn] !== undefined && `（第 ${data.round_numbers[source.turn]} 轮）`}</Link>)}</p>}
   </section>;
 }
 

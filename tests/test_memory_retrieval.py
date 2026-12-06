@@ -21,6 +21,20 @@ from tests.test_knowledge import KnowledgeModel
 NO_MATCH_RESULT = dict(status="no_match", hits=[], message="本次查询未找到相关的个人记忆。")
 
 
+def memory_result(message: ToolMessage) -> dict:
+    """检查模型收到记忆来源，旧检查点空结果允许通用工具来源。"""
+    if message.content.startswith("<yp-data:"):
+        envelope = json.loads(message.content.splitlines()[1])
+        if envelope["source"] == "memory":
+            assert envelope["owned_by_current_user"] is True
+        else:
+            assert envelope["source"] == "tool_result" and not envelope["content"]["hits"]
+        return envelope["content"]
+    result = json.loads(message.content)
+    assert not result["hits"]
+    return result
+
+
 async def _query(client, headers, sessions, checkpoint, path, query, *, tool_query=None, use_tool=True):
     """提交一轮会话并捕获真实模型输入边界处的检索结果。"""
     response = await submit_agent_run(
@@ -50,7 +64,7 @@ async def _query(client, headers, sessions, checkpoint, path, query, *, tool_que
             last = messages[-1]
             answer = AIMessage(content="受控完成")
             if isinstance(last, ToolMessage):
-                result = json.loads(last.content)
+                result = memory_result(last)
                 if result["status"] == "no_match":
                     system_text = " ".join(str(message.content) for message in messages if isinstance(message, SystemMessage))
                     assert "不能据此断言用户从未保存过相关记忆或推翻历史命中" in system_text
@@ -124,7 +138,7 @@ def test_current_memory_is_delivered_only_after_explicit_search(tmp_path):
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
                     """第一包无记忆，第二包只含当前调用的授权命中。"""
                     if isinstance(messages[-1], ToolMessage):
-                        hits = json.loads(messages[-1].content)["hits"]
+                        hits = memory_result(messages[-1])["hits"]
                         assert [hit["memory_text"] for hit in hits] == ["海盐河狸-4827"]
                     else:
                         assert "海盐河狸-4827" not in str(messages)
@@ -172,10 +186,13 @@ def test_current_memory_is_delivered_only_after_explicit_search(tmp_path):
 
 def test_weekly_report_signoff_queries_match_saved_signature(tmp_path):
     """重放实际对话中的同义词查询，核对模型收到的正文及空结果。"""
+    from app.models.model_catalog import ModelCatalog
 
     async def exercise():
         """用公开记忆接口保存记录并走完整的会话工具链。"""
         async with environment(tmp_path) as (sessions, client, headers):
+            async with sessions.begin() as db:
+                (await db.get(ModelCatalog, 1)).context_window = 16_384
             base = "/api/v1/memories"
             path = "/api/v1/agents/1/sessions/session/runs"
             checkpoint = tmp_path / "checkpoint.db"
@@ -412,7 +429,7 @@ def test_memory_changed_between_search_and_model_request_is_not_delivered(tmp_pa
 
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
                     """收集模型正文字段中的授权结果。"""
-                    seen.extend(json.loads(m.content) for m in messages if isinstance(m, ToolMessage) and m.name == "search_personal_memory")
+                    seen.extend(memory_result(m) for m in messages if isinstance(m, ToolMessage) and m.name == "search_personal_memory")
                     return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
             model = ProbeModel(

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums import (
+    RecoveryPolicy,
     RunCallFailure,
     RunEventType,
     RunState,
@@ -35,7 +36,7 @@ from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services import worker_tools
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+from app.services.run_manager import create_run, decide_approval
 from app.services.script_sandbox import run_script
 from app.services.tool_environments import _docker_output
 from app.services.user_tools import snapshot_run_tools
@@ -100,7 +101,8 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                         version=1,
                         content_hash="a" * 64,
                         effect=effect,
-                        requires_approval=False,
+                        requires_approval=effect == ToolEffect.WRITE,
+                        recovery_policy=RecoveryPolicy.MANUAL if effect == ToolEffect.WRITE else RecoveryPolicy.SAFE,
                         verified=True,
                         script_language=ScriptLanguage.PYTHON,
                         source_code=SOURCE,
@@ -164,15 +166,22 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                     AIMessage(content="报告校验完成"),
                 ],
             )
+            checkpoint = tmp_path / "checkpoints.db"
+            resolve_tools = worker_tools.make_worker_tool_resolver(sessions)
             result = await execute_text_run(
                 sessions,
                 run.id,
                 model,
-                tmp_path / "checkpoints.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
+                checkpoint,
+                resolve_tools=resolve_tools,
                 lease_seconds=10,
                 poll_seconds=1,
             )
+            if effect == ToolEffect.WRITE:
+                assert result.state == RunState.WAITING_FOR_APPROVAL
+                async with sessions.begin() as db:
+                    await decide_approval(db, run.id, 1, "approve")
+                result = await execute_text_run(sessions, run.id, model, checkpoint, resolve_tools=resolve_tools, resume=True)
             assert result.state == (RunState.COMPLETED if effect == ToolEffect.READ else RunState.FAILED), result.failure_code
             assert result.tool_call_count == (2 if effect == ToolEffect.READ else 1)
             assert result.model_call_count == (3 if effect == ToolEffect.READ else 1)

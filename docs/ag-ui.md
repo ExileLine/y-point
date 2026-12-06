@@ -184,11 +184,11 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | --- | --- |
 | 选择成员 | `GET /api/v1/workspace/agents` 返回已启用的本人或获共享 Agent 的 ID、名称和描述。 |
 | 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径支持 `offset` 和 `archived`，默认返回未归档对话，每页 30 条。 |
-| 读取快照 | `GET /api/v1/workspace/threads/{id}` 返回标题、版本、`archived`、普通对话的 `model_id` 和可访问的轮次。每项给出 `turn`、`agent_id`、`session_id`、`run_id`、本次运行的 `model_id` 和状态。 |
-| 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次。固定查询参数并带回 `cursor`，服务端重新投影并核验当前授权后，如页面数据相同则返回 `unchanged: true` 和游标。各页保留主对话的当前活跃轮次。 |
+| 读取快照 | `GET /api/v1/workspace/threads/{id}` 返回标题、版本、`archived`、普通对话的 `model_id` 和可访问的轮次。每项给出 `turn`、`agent_id`、`session_id`、`run_id`、本次运行的 `model_id` 和状态。`round_numbers` 把轮次标识映射为按发生顺序连续计算的显示编号，用于页面、续跑引用、执行历史和追踪；重命名、归档等操作不影响编号，深链接仍使用 `turn`。 |
+| 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次。固定查询参数并带回 `cursor`；服务端先按主对话、共享授权和目录修订号比较游标，命中时直接返回 `unchanged: true` 和游标，不重新投影。各页保留主对话的当前活跃轮次。Web 通过[工作区轮次状态流](runs-and-sessions.md#工作区轮次状态流)接收更新，不再定时轮询。 |
 | 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除，保留正式 Run 和文件。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
-| 发送 | `POST /api/v1/workspace/threads/{id}/ag-ui` 接收主对话 `threadId`、幂等 `runId` 和一条用户消息。`forwardedProps` 必填 `agent_id`、`expected_thread_version`，附件沿用原有字段。成功返回所选 Agent 的 AG-UI SSE。 |
+| 发送 | Web 的三种模式都通过 `POST /api/v1/workspace/threads/{id}/dispatch` 提交，指定成员时使用 `mode=manual` 和 `agent_id`，由服务端判断是新任务、续跑还是目录查询。既有调用方仍可使用 `POST /api/v1/workspace/threads/{id}/ag-ui`：接收主对话 `threadId`、幂等 `runId` 和一条用户消息，`forwardedProps` 必填 `agent_id`、`expected_thread_version`，附件沿用原有字段，成功返回所选 Agent 的 AG-UI SSE。 |
 | 审批与断线恢复 | 本阶段每轮只有一个子 Run，流事件的 `threadId` 对应子会话。用响应头的业务 Run ID、原游标和子会话公开历史恢复观察与审批。等待审批时可以刷新主页面。 |
 
 同一主对话同时执行一轮。原请求重试沿用消息、身份及版本。改写已提交内容、使用旧版本提交新消息、在活动轮次中派发另一任务均返回冲突。下轮可重新选择成员。
@@ -197,9 +197,9 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 工作区按消息生成当轮分工。可复用的固定步骤由 Workflow 目录管理，发布版从该目录发起运行，并把执行过程和交付写入新工作区对话。详见 [Workflow](workflows.md)。
 
-用户只选择模式并发送消息。「自动匹配」优先选择能独立交付的成员，任务包含独立职责时允许分工。「多方协作」按需求优先选择互补成员。服务端先检查本人和指定共享权限、启用状态、模型和供应商状态与已验证文本能力，再用文本模型依据问题、成员名称及职责描述匹配。路由可复用当前主对话最近的公开交付节选，并记录选中的来源 Run ID。成员在编辑页可配置工作区别名。自动匹配可使用 `@名称或别名：任务` 明确指派，遇到重名会要求明确选择。每个子任务收到本轮原始消息、所选附件，以及多人任务中的具体分工。
+用户只选择模式并发送消息。「自动匹配」优先选择能独立交付的成员，任务包含独立职责时允许分工。「多方协作」按需求优先选择互补成员。服务端先检查本人和指定共享权限、启用状态、模型和供应商状态与已验证文本能力，再用文本模型依据问题、成员名称及职责描述匹配。路由可复用当前主对话最近的公开交付节选，并记录选中的来源 Run ID。成员在编辑页可配置工作区别名。自动匹配可使用 `@名称或别名：任务` 明确指派：只识别消息开头的一个指派，正文中的邮箱和其他 `@` 不影响结果；精确匹配到唯一获授权成员时不调用路由模型，遇到重名会要求明确选择。每个子任务收到本轮原始消息、所选附件，以及多人任务中的具体分工。
 
-`POST /api/v1/workspace/threads/{id}/dispatch` 接收 `mode`（`auto` 或 `collaborate`）、`request_id`（UUID）、`expected_version`、`message` 和可选的两组附件 ID。「多方协作」可用 `member_ids` 限定参与范围，并设置 `consult_all: true` 向至少两位选定成员发送同题。语义选人按授权目录分批匹配，单轮可派发的成员数量无固定上限。每轮同时最多执行两个成员任务，实际并发取决于 Worker 容量。已有相关成员但缺少其执行所需的信息时返回具体业务问题。「自动匹配」找不到合适成员时创建普通模型 Run，「多方协作」会提示无可用参与者。提交本轮的全部 Run、原始消息和版本在同一事务中完成。相同请求重试返回同一轮。
+`POST /api/v1/workspace/threads/{id}/dispatch` 接收 `mode`（`auto`、`collaborate` 或指定成员的 `manual`）、`request_id`（UUID）、`expected_version`、`message` 和可选的两组附件 ID。「多方协作」可用 `member_ids` 限定参与范围，并设置 `consult_all: true` 向至少两位选定成员发送同题。语义选人按授权目录分批匹配，单轮可派发的成员数量无固定上限。同一轮同时执行的成员任务数由 `WORKSPACE_CHAT_PARALLEL_LIMIT` 控制（默认 2），等待审批的任务不占名额，实际并发还取决于 Worker 容量。已有相关成员但缺少其执行所需的信息时返回具体业务问题。「自动匹配」找不到合适成员时创建普通模型 Run，「多方协作」会提示无可用参与者。提交本轮的全部 Run、原始消息和版本在同一事务中完成。相同请求重试返回同一轮。
 
 在工作区发送「有什么 Agent」会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
@@ -207,13 +207,13 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，两次请求都计入整轮额度。成员仍使用各自 Agent 的模型快照。对账汇总的 `summary.reconciliation` 按原值保留指标、期间、单位、口径、数值、可选台账名和来源 Run。复核 Run 作为解释与来源保存，补证 Run 提供明确归属的新增原值时可参与复算。
 
-路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。候选每 24 个一组做语义初筛，最多同时处理三组，再对入围成员作最终决策。用户消息和候选的职责摘要会发给该模型。
+路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。候选每 24 个一组做语义初筛，最多同时处理三组，再对入围成员作最终决策。用户消息和候选的职责摘要会发给该模型。路由调用计入整轮额度，也可用 `WORKSPACE_CHAT_MAX_ROUTING_CALLS` 单独设上限，见[工作区整轮预算](configuration.md)。每次派发在路由记录中保存 `reason_type`（如 `exact_mention`、`manual_selection`、`semantic_match`、`model_fallback`、`consult_all`、`continuation`、`agent_catalog`）和简短理由。
 
 两种模式都可按任务依赖选择顺序执行。工作区快照用 `step` 表示顺序，用 `waiting_for_predecessor` 标记尚在等待的步骤。Worker 等前序 Run 完成后才领取下一步。下一步继承本轮前序步骤的最终答复，可用已获授权的内置文件工具读取前序产物。上游取消、失败或超时后，剩余依赖步骤停止并记录 `workspace_dependency_failed`。各步骤独立使用其 Agent 的模型、工具和审批。
 
 语义路由按用户期望的最终交付拆分阶段。开发一个功能可以依序匹配需求、实现、验证三个阶段。明确要求先出方案时，派发截至方案。各阶段的预期交付随路由计划保存。快照的 `uncovered` 按轮次列出当前候选无法覆盖的阶段。
 
-单独发送「继续」或「继续执行」时，服务端读取主对话的执行状态。运行中或等待审批时返回 `focus_turn`，页面展开原轮次。多个未完成轮次通过 `continuation_options` 提示选择。在 `dispatch` 请求加上 `resume_turn` 可指定要继续的轮次，快照通过 `continuable_turns` 列出可尝试续跑的轮次。
+「继续」「有什么 Agent」等意图只由服务端识别，前端不做本地判断。单独发送「继续」「继续执行」或 `continue`、`go on` 等英文写法时，服务端读取主对话的执行状态；`Continue drafting the report.` 这类带具体内容的句子按新任务处理。运行中或等待审批时返回 `focus_turn`，页面展开原轮次。多个未完成轮次通过 `continuation_options` 提示选择。在 `dispatch` 请求加上 `resume_turn` 可指定要继续的轮次，快照通过 `continuable_turns` 列出可尝试续跑的轮次。
 
 停止或失败后的续跑会创建关联的新轮次，快照的 `resumed_from` 标记原轮次。新轮次只执行未完成的步骤，沿用原请求、附件和依赖，已完成的交付继续进入后续输入与汇总。原步骤有已执行或结果待确认的外部写入时，续跑返回冲突，请用户先核对实际结果并提交剩余任务。审批继续沿用原 Run 的检查点。
 

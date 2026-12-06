@@ -4,7 +4,17 @@
 # @File    : __init__.py
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
-from app.models.workspace_thread import WorkspaceThread, WorkspaceTurnBudget
+from app.models.workspace_thread import (
+    ModelUserDailyBudget,
+    WorkspaceDispatchProjection,
+    WorkspaceMemberProjection,
+    WorkspaceModelReservation,
+    WorkspacePageProjection,
+    WorkspaceSnapshotRevision,
+    WorkspaceThread,
+    WorkspaceTurnBudget,
+    WorkspaceTurnProjection,
+)
 from app.models.workflow import Workflow
 from app.models.admin import Admin
 from app.models.aps_task import ApsTask
@@ -23,6 +33,8 @@ from app.models.prompt_history import PromptEvaluation, PromptVersion
 from app.models.agent_share import AgentShare
 from app.models.agent_session import AgentSession
 from app.models.agent_run_event import AgentRunEvent
+from app.models.run_event_cursor import RunEventCursor
+from app.models.run_authorization import RunAuthorizationRevision
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.run_approval import RunApproval
@@ -40,7 +52,14 @@ from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolI
 
 __all__ = [
     "WorkspaceThread",
+    "WorkspaceDispatchProjection",
+    "WorkspaceMemberProjection",
+    "WorkspaceSnapshotRevision",
+    "WorkspaceTurnProjection",
     "WorkspaceTurnBudget",
+    "ModelUserDailyBudget",
+    "WorkspaceModelReservation",
+    "WorkspacePageProjection",
     "Workflow",
     "PromptEvaluation",
     "PromptVersion",
@@ -71,6 +90,8 @@ __all__ = [
     "AgentShare",
     "AgentSession",
     "AgentRunEvent",
+    "RunEventCursor",
+    "RunAuthorizationRevision",
     "AgentRunMessage",
     "AgentMessageAttachment",
     "RunApproval",

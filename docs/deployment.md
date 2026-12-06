@@ -6,6 +6,16 @@
 
 本文说明 Docker 部署拓扑、配置、升级与运维边界。使用入口见[部署手册](deployment-guide.md)，设计资料见 [Docker 部署调研](deployment-research.md)。
 
+## 数据库支持范围
+
+| 后端 | 使用范围 | 调度和实时观察 |
+| --- | --- | --- |
+| PostgreSQL | 生产支持，Compose 默认使用 PostgreSQL 16 | Worker 对候选 Run 用 `FOR UPDATE SKIP LOCKED` 跳过其他事务已锁定的记录。事务提交后通过数据库通知唤醒 SSE 观察端，监听中断时定期补查。 |
+| SQLite | 本地开发和单机回归 | 运行领取用条件更新处理竞争，同轮并行槽位为尽力限制。事件流从库中定期补查，跨进程写入受 SQLite 写锁串行化。 |
+| MySQL | 兼容入口 | 事件流定期检查业务库。生产部署与多 Worker 容量验收以 PostgreSQL 为准。 |
+
+例如，生产中一个 Worker 锁定队列首条 Run 时，第二个 Worker 可跳过该行并领取其他任务。SQLite 开发环境适合验证派发、取消和回放的功能链路。生产并发和唤醒延迟需要在 PostgreSQL 上测量。
+
 ## 命令入口
 
 本文的部署、升级、日志和备份示例使用 `python3 -m ypoint_cli`，该入口只需 Python 标准库。使用 uv 的开发环境可将此前缀替换为 `uv run yp`；已执行 `uv sync --locked` 安装项目并激活虚拟环境时，可替换为 `yp`。`uv run` 可能先同步应用依赖。三种入口调用同一实现，操作时保留原有环境、目录、沙箱参数、`compose` 的 `--` 分隔符，以及备份命令末尾的重定向路径。
@@ -67,6 +77,10 @@ python3 -m ypoint_cli compose -- up -d --wait
 ```
 
 local 的 HTTPS 使用 30 天自签证书，访问 `https://localhost:18443`，HTTP 自动跳转；浏览器需要确认例外或在本机信任证书。HTTP 与 HTTPS 共用 `deploy/nginx/locations.conf`，页面路由、缓存、上传限制、SSE 无缓冲、请求 ID 和日志规则保持一致。镜像启动脚本按 `YPOINT_HTTPS_ENABLED` 选择 HTTP/HTTPS 模板。
+
+Web 镜像为页面、静态资源和 API 统一发送 `nosniff`、`same-origin` Referrer-Policy 和仅报告模式的内容安全策略（CSP）。可在浏览器开发者工具中检查 CSP 提示。Nginx 自身提供 HTTPS 时同时发送有效期为一年的 HSTS。由外层网关终止 HTTPS 的部署在网关上配置 HSTS。
+
+应用默认关闭调试模式、接口文档和跨域来源。生产环境启动时校验 `DEBUG=False` 和 `DOCS_ENABLE=False`。生产和预发布应通过私有配置显式提供独立的 JWT 签名密钥和数据库凭据。使用过旧仓库开发密钥的环境需要轮换密钥，用户随后重新登录。
 
 首次创建管理员使用交互式密码，不将密码写入命令行或 Git：
 
@@ -158,6 +172,8 @@ CPU/内存、监听端口、镜像名、日志阈值通过 `compose.env` 的 `YP
 
 默认镜像为 `redis:7.4-alpine`，可用 `YPOINT_REDIS_IMAGE` 指定标签或 digest。服务仅在 Compose 网络监听 6379，不映射宿主端口。应用使用 `REDIS_ENABLED=True`、`REDIS_HOST=redis`、`REDIS_PORT=6379`、`REDIS_DB=0`，密码由初始化随机生成，与 PostgreSQL 密码独立。
 
+Redis 为启用了 `TOOL_RESULT_CACHE_TARGET` 的脚本工具提供可选的结果缓存。同轮缓存仍可复用，跨轮缓存不可用时按正常规则执行工具。Run 领取、租约、心跳和工作区预算使用业务数据库，生产环境的事件流由 PostgreSQL 提交通知唤醒。
+
 应用密码保存在 `application.env` 的 `REDIS_PWD`，Redis 使用独立 `redis.env` 中的 `REDISCLI_AUTH`；两者必须一致。文件权限为 0600，不提交到 Git。启动脚本以普通 `redis` 用户生成 `/tmp/y-point-redis.conf`，配置位于 tmpfs，不把密码拼到进程参数。Redis 使用 `redis-cli` 自动读取认证环境变量，健康检查只有返回 `PONG` 才算通过。API/worker 同时等待数据库迁移成功和 Redis 健康；Redis 不是 Run 队列或检查点的存储后端。
 
 | 参数 | local / staging 默认 | production 默认 | 用途 |
@@ -210,6 +226,10 @@ python3 -m ypoint_cli compose -- up -d api worker
 | PostgreSQL 日志 | stderr，不启用数据库内部 logging collector，不开启 SQL 全语句日志。 | Docker `local` 驱动轮转。 |
 | Redis 日志 | stdout，仅服务启动、持久化与故障等运行信息；不启用 MONITOR 或命令明细日志。 | Docker `local` 驱动轮转。 |
 | 业务审计 | 认证/资源操作、Run 事件、模型调用、ToolInvocation 与知识检索记录保存在 PostgreSQL；请求 ID用于 HTTP 排查，Run ID用于执行链追踪。 | 随数据库备份和业务保留策略管理；不能用容器日志代替业务审计，也未宣称实现统一 request_id 到每张审计表的关联。 |
+
+在私有应用配置设置 `LOG_FORMAT=json` 并重启 API 和 Worker，即可按行采集应用 JSON 日志。API 请求完成日志的 `record.extra` 含 `service`、`request_id`、`http_method`、`http_path`、`http_status` 和 `duration_ms`。Worker 的执行日志含 `run_id` 和首次提交的 `request_id`，执行结束时另记 `run_state`。默认 `LOG_FORMAT=text`，可按 `rid=` 查找关联日志。Uvicorn 启动、SQLAlchemy 和子进程的独立日志沿用各自格式。
+
+客户端可传 1～64 个 ASCII 字符的 `X-Request-ID`。首字符为字母或数字，其余字符可使用字母、数字以及 `.`、`_`、`:`、`-`。API 优先采用有效的 `X-Request-ID`，其次采用有效的 `X-Log-UUID`，最后生成新值，并在响应头回传。幂等重试的 HTTP 日志使用该次请求的 ID，原 Run 继续关联首次提交。Run 保存首次提交时的请求 ID，较早的历史 Run 可能为空。
 
 每容器默认 `max-size=20m`、`max-file=5`、压缩开启，按日志量约保留 100 MiB 的消息，而非保证保留固定天数或提供整个磁盘硬配额。修改阈值需重建容器；应用自行写其他文件不受该驱动约束。删除或重建容器后，旧容器日志不保证保留；正式跨发布追踪需先接入日志采集/远端聚合，临时诊断可在维护前导出所需范围日志到受限备份位置。Nginx 错误日志保留代理诊断，可能包含请求行；不要把凭据放进 URL。
 

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { App as AntApp, Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Tabs, Tag } from "antd";
 import {
   createUser, listAuditEvents, listUsers, resetUserPassword, setUserStatus,
-  type AuditEvent, type ManagedUser,
+  type AuditPage, type AuditResourceType, type ManagedUser,
 } from "./api";
 import { UserRound, ListChecks } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
@@ -10,6 +10,13 @@ import { PageHeader, ResourceCard, ResourceCollection, ResourceEmpty } from "./c
 import { newPasswordRules } from "./components/password-rules";
 
 type UserFields = Parameters<typeof createUser>[0];
+
+const auditResources: Record<AuditResourceType, string> = {
+  approval: "审批",
+  auth_session: "登录会话",
+  workflow: "Workflow",
+  workspace_turn: "工作区轮次",
+};
 
 function displayTime(value: string | null) {
   return value ? new Date(value).toLocaleString() : "—";
@@ -21,9 +28,13 @@ export default function Users({ currentUserId }: { currentUserId: number }) {
   const tab = params.get("tab") === "audit" ? "audit" : "users";
   const requestedPage = Number(params.get("page"));
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const requestedBefore = Number(params.get("auditBefore"));
+  const auditBefore = Number.isSafeInteger(requestedBefore) && requestedBefore > 0 ? requestedBefore : null;
+  const auditResource = params.get("auditResource") || "";
+  const auditRequest = params.get("auditRequest") || "";
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [total, setTotal] = useState(0);
-  const [audit, setAudit] = useState<AuditEvent[]>([]);
+  const [audit, setAudit] = useState<AuditPage>({ items: [], next_before_id: null });
   const [revision, refresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -39,12 +50,20 @@ export default function Users({ currentUserId }: { currentUserId: number }) {
     setLoading(true);
     const result = tab === "users"
       ? listUsers(page).then((data) => { if (current) { setUsers(data.items); setTotal(data.total); } })
-      : listAuditEvents().then((data) => { if (current) setAudit(data); });
+      : listAuditEvents(auditBefore, auditResource, auditRequest).then((data) => { if (current) setAudit(data); });
     result
       .catch((failure: unknown) => { if (current) setError(failure instanceof Error ? failure.message : "加载失败"); })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
-  }, [tab, page, revision]);
+  }, [tab, page, auditBefore, auditResource, auditRequest, revision]);
+
+  function setAuditParam(name: "auditResource" | "auditRequest" | "auditBefore", value: string) {
+    const next = new URLSearchParams(params);
+    next.delete("auditBefore");
+    if (value) next.set(name, value);
+    else next.delete(name);
+    setParams(next);
+  }
 
   function openEditor(value: "new" | ManagedUser) {
     form.resetFields();
@@ -125,17 +144,40 @@ export default function Users({ currentUserId }: { currentUserId: number }) {
             meta={<>{user.nickname && <div>昵称 {user.nickname}</div>}<div>最近登录 {displayTime(user.last_login_at)}</div></>}
             tags={<><Tag>{role(user)}</Tag>{status(user)}</>}
             actions={actions(user)} />}
-        /> : <ResourceCollection items={error ? [] : audit} rowKey="id" loading={loading} error={error} onRetry={retry}
+        /> : <>
+          <Space wrap>
+            <Select aria-label="资源类型" placeholder="资源类型" allowClear value={auditResource || undefined}
+              options={Object.entries(auditResources).map(([value, label]) => ({ value, label }))}
+              onChange={value => setAuditParam("auditResource", value ?? "")} />
+            <Input.Search key={auditRequest} aria-label="请求 ID" placeholder="按请求 ID 查询" allowClear maxLength={64}
+              defaultValue={auditRequest} onSearch={value => setAuditParam("auditRequest", value.trim())} />
+          </Space>
+          <ResourceCollection items={error ? [] : audit.items} rowKey="id" loading={loading} error={error} onRetry={retry} paginateLocally={false}
           empty={<ResourceEmpty description="暂无操作审计记录" />}
           columns={[
             { title: "时间", dataIndex: "create_time", render: displayTime },
             { title: "操作", dataIndex: "action" },
             { title: "操作人 ID", dataIndex: "actor_id", render: value => value ?? "—" },
             { title: "对象 ID", dataIndex: "target_id", render: value => value ?? "—" },
+            { title: "资源", render: (_, item) => item.resource_type ? `${auditResources[item.resource_type]} · ${item.resource_id ?? "—"}` : "—" },
+            { title: "请求 ID", dataIndex: "request_id", render: value => value ?? "—" },
+            { title: "来源 IP", dataIndex: "ip", render: value => value ?? "—" },
           ]}
-          renderCard={item => <ResourceCard icon={<ListChecks size={18} />} title={item.action} meta={displayTime(item.create_time)}
-            tags={<><Tag>操作人 #{item.actor_id ?? "—"}</Tag><Tag>对象 #{item.target_id ?? "—"}</Tag></>} />}
-        />}
+          renderCard={item => <ResourceCard icon={<ListChecks size={18} />} title={item.action}
+            tags={<><Tag>操作人 #{item.actor_id ?? "—"}</Tag><Tag>对象 #{item.target_id ?? "—"}</Tag></>}
+            meta={<>
+              <div>{displayTime(item.create_time)}</div>
+              {item.resource_type && <div>{auditResources[item.resource_type]} · {item.resource_id}</div>}
+              {item.request_id && <div>请求 ID {item.request_id}</div>}
+              {item.ip && <div>来源 IP {item.ip}</div>}
+            </>} />}
+          />
+          {(auditBefore !== null || audit.next_before_id !== null) && <Space wrap>
+            <Button disabled={loading || auditBefore === null} onClick={() => setAuditParam("auditBefore", "")}>返回最新</Button>
+            <Button disabled={loading || Boolean(error) || audit.next_before_id === null}
+              onClick={() => setAuditParam("auditBefore", String(audit.next_before_id))}>查看更早记录</Button>
+          </Space>}
+        </>}
       </section>
       <Modal title={editor === "new" ? "创建用户" : `重置密码 · ${editor?.username || editor?.mail || ""}`}
         open={editor !== null} onCancel={() => { if (!saving) setEditor(null); }} onOk={() => form.submit()} confirmLoading={saving}

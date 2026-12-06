@@ -69,7 +69,7 @@ function ThreadHistory({ thread, before, update }: { thread: string; before?: nu
       : !data?.turns.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本页没有工作区运行记录" />
       : <ul className="history-run-list">{data.turns.map(run => <li key={run.run_id}>
         <Link to={workspaceRunHref(run.run_id, thread, run.turn)} state={{ historySearch: search }}>
-          <div><strong>第 {run.turn} 轮 · {run.name}</strong><small>{run.title}</small><code>{run.run_id}</code></div>
+          <div><strong>{data.round_numbers?.[run.turn] !== undefined && `第 ${data.round_numbers[run.turn]} 轮 · `}{run.name}</strong><small>{run.title}</small><code>{run.run_id}</code></div>
           <RunStatus state={run.state} /><ArrowUpRight size={16} aria-hidden />
         </Link>
       </li>)}</ul>}

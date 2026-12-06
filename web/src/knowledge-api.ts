@@ -137,7 +137,8 @@ export const listKnowledgeJobs = (id: number): Promise<KnowledgeJob[]> => reques
 export const cancelKnowledgeJob = (jobId: number): Promise<void> => request(`/knowledge-bases/jobs/${jobId}/cancel`, { method: "POST" });
 export const retryKnowledgeJob = (jobId: number, attempts: number): Promise<void> => request(`/knowledge-bases/jobs/${jobId}/retry?expected_attempts=${attempts}`, { method: "POST" });
 export const searchKnowledgeBase = (id: number, draft: KnowledgeSearchDraft): Promise<KnowledgeSearchResult> => request(`/knowledge-bases/${id}/search`, { method: "POST", body: JSON.stringify(draft) });
-export const getKnowledgeCitation = (id: number, chunkId: number): Promise<KnowledgeCitation> => request(`/knowledge-bases/${id}/citations/${chunkId}`);
+export const getKnowledgeCitation = (id: number, chunkId: number, indexId: number): Promise<KnowledgeCitation> =>
+  request(`/knowledge-bases/${id}/citations/${chunkId}?${new URLSearchParams({ index_id: String(indexId) })}`);
 export const listKnowledgeShares = (id: number): Promise<{ user_ids: number[] }> => request(`/knowledge-bases/${id}/shares`);
 export const grantKnowledgeShare = (id: number, userId: number): Promise<void> => request(`/knowledge-bases/${id}/shares`, { method: "POST", body: JSON.stringify({ user_id: userId }) });
 export const revokeKnowledgeShare = (id: number, userId: number): Promise<void> => request(`/knowledge-bases/${id}/shares/${userId}`, { method: "DELETE" });

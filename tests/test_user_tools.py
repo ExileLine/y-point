@@ -6,6 +6,8 @@
 """验证用户 Tool 的权限、版本快照及不依赖 Skill 的对话调用。"""
 
 import asyncio
+from dataclasses import replace
+from unittest.mock import AsyncMock
 import hashlib
 import json
 import shutil
@@ -30,7 +32,10 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.mcp_helpers import http_snapshot
+
 from app.core.config import get_config
+from app.services.call_timeouts import McpTransportLimits
 from app.core.custom_exception import CustomException
 from app.core.enums import RunCallFailure
 from app.core.password import hash_password
@@ -47,6 +52,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.provider_credentials import encrypt_credentials
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import claim_run, create_run, fail_run
 from app.services import mcp_tools
@@ -56,16 +62,23 @@ from app.services.tool_delivery import ToolNotSentError
 from app.services.script_sandbox import SandboxConfigurationError, run_script
 from app.services.tool_environments import _docker_output
 from app.services.skills import snapshot_run_skills, validate_package
+from app.services.mcp_connections import validate_mcp_url
 from app.services.user_tools import (
     model_tool_name,
     skill_tool_catalog,
     snapshot_run_tools,
     tool_name_aliases,
-    validate_mcp_url,
     validate_tool_definition,
 )
 from app.services.worker_tools import make_worker_tool_resolver
 from scripts.report_tool_reuse import read_samples, report
+
+
+def model_tool_payload(message: ToolMessage, source: str) -> dict:
+    """核对模型收到的来源信封，返回其中的工具业务结构。"""
+    envelope = json.loads(message.content.splitlines()[1])
+    assert envelope["source"] == source and envelope["run_id"]
+    return envelope["content"]
 
 
 class ToolModel(FakeMessagesListChatModel):
@@ -78,7 +91,7 @@ class ToolModel(FakeMessagesListChatModel):
         self.tool_messages.extend(message for message in messages if isinstance(message, ToolMessage))
         response = self.responses[self.i]
         if isinstance(response, AIMessage) and response.tool_calls and response.tool_calls[0]["id"] == "read-script-result":
-            result = json.loads(next(message.content for message in self.tool_messages if message.tool_call_id == "call-double"))
+            result = model_tool_payload(next(message for message in self.tool_messages if message.tool_call_id == "call-double"), "script_result")
             response.tool_calls[0]["args"] = {
                 "artifact_id": result.get("artifact_id", "missing"),
                 "expected_sha256": result.get("sha256", "0" * 64),
@@ -433,7 +446,7 @@ def test_mcp_address_is_pinned_to_resolved_ip(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(socket, "getaddrinfo", private_address)
     monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {"https://mcp.example.com/mcp": ["127.0.0.1"]})
-    assert validate_mcp_url("https://mcp.example.com/mcp") == "127.0.0.1"
+    assert asyncio.run(validate_mcp_url("https://mcp.example.com/mcp")) == "127.0.0.1"
 
     async def exercise() -> None:
         """截获固定 IP 的请求，不访问外部服务。"""
@@ -444,7 +457,7 @@ def test_mcp_address_is_pinned_to_resolved_ip(monkeypatch: pytest.MonkeyPatch) -
             seen.append(request)
             return httpx.Response(200, text="ok")
 
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1")
+        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", response_bytes=1024)
         await transport.transport.aclose()
         transport.transport = httpx.MockTransport(respond)
         async with httpx.AsyncClient(transport=transport) as client:
@@ -509,7 +522,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
         }
         return '{"ok": true}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", fake_invoke)
+    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", fake_invoke)
     monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
 
     async def exercise() -> None:
@@ -553,7 +566,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
                             effect_source="remote_read",
                             requires_approval=requires_approval,
                             verified=True,
-                            mcp_url="https://mcp.deepwiki.com/mcp",
+                            mcp_config=http_snapshot("https://mcp.deepwiki.com/mcp"),
                             mcp_tool_name="read_wiki_structure",
                             share_credentials=False,
                             status=1,
@@ -780,13 +793,15 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                 items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.tool_result.is_not(None)))).all()
                 assert (await db.scalars(select(RunTool).where(RunTool.run_id == run.id))).one().tool_version == 1
             if result_case == "capture":
-                assert result.state == "failed"
+                assert result.state == "completed"
                 assert invocations[0].state == "failed" and invocations[0].failure_code == RunCallFailure.RESPONSE_LIMIT
+                feedback = next(message for message in model.tool_messages if message.tool_call_id == "call-double")
+                assert feedback.status == "error" and json.loads(feedback.content)["error"] == RunCallFailure.RESPONSE_LIMIT
                 assert not items
                 return
             assert result.state == "completed", result.failure_code
             assert invocations[0].state == "completed" and len(invocations[0].arguments_hash) == 64
-            delivery = json.loads(next(message.content for message in model.tool_messages if message.tool_call_id == "call-double"))
+            delivery = model_tool_payload(next(message for message in model.tool_messages if message.tool_call_id == "call-double"), "script_result")
             if result_case == "small":
                 assert delivery == expected and not items
                 if measure_reuse:
@@ -807,7 +822,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             (item,) = items
             assert item.id == delivery["artifact_id"] and item.sha256 == delivery["sha256"]
             assert delivery["media_type"] == "application/json" and delivery["filename"] == item.filename
-            first_page = json.loads(next(message.content for message in model.tool_messages if message.tool_call_id == "read-script-result"))
+            first_page = model_tool_payload(next(message for message in model.tool_messages if message.tool_call_id == "read-script-result"), "tool_result")
             assert first_page["artifact_id"] == item.id
             assert first_page["sha256"] == item.sha256 and first_page["next_offset"] > 0
             await _verify_script_result_api(sessions, item, expected)
@@ -872,7 +887,7 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
                 assert len(invocations) == len(values) and all(item.state == "completed" for item in invocations)
-            by_call = {item.tool_call_id: json.loads(item.content) for item in model.tool_messages}
+            by_call = {item.tool_call_id: model_tool_payload(item, "script_result") for item in model.tool_messages}
             return [by_call[f"snapshot-{index}"] for index in range(len(values))]
 
         async def workload() -> list[float]:
@@ -1135,7 +1150,7 @@ def test_tool_aliases_reject_ambiguity_and_reserved_names() -> None:
 def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """新 MCP 接口复用受限 HTTP 客户端，退出和异常时都关闭连接。"""
     seen = []
-    monkeypatch.setattr(get_config(), "MCP_CONNECT_TIMEOUT_SECONDS", 4)
+    limits = replace(McpTransportLimits.capture(), connect_seconds=4)
 
     @asynccontextmanager
     async def fake_stream(url, *, http_client, terminate_on_close=True):
@@ -1152,16 +1167,16 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
     monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
 
     async def exercise() -> None:
         """覆盖正常退出及执行期间异常的资源释放。"""
-        async with mcp_tools._mcp_connection("https://mcp.example.com/mcp", "test-token", 7) as streams:
+        async with mcp_tools._mcp_connection(http_snapshot("https://mcp.example.com/mcp"), encrypt_credentials("test-token", {}), 7, limits=limits) as streams:
             assert streams[:2] == ("read", "write")
         assert seen[-1].is_closed
         with pytest.raises(RuntimeError):
-            async with mcp_tools._mcp_connection("https://mcp.example.com/mcp", "test-token", 7):
+            async with mcp_tools._mcp_connection(http_snapshot("https://mcp.example.com/mcp"), encrypt_credentials("test-token", {}), 7, limits=limits):
                 raise RuntimeError("session failed")
         assert seen[-1].is_closed
 
@@ -1186,7 +1201,7 @@ def test_mcp_transport_rejects_same_origin_redirects(scheme) -> None:
                 },
             )
 
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme)
+        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme, response_bytes=1024)
         await transport.transport.aclose()
         transport.transport = httpx.MockTransport(redirect)
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
@@ -1210,7 +1225,7 @@ def test_mcp_http_address_and_port(monkeypatch, scheme, port) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     default_port = 80 if scheme == "http" else 443
     authority = "mcp.example.com" if port == default_port else f"mcp.example.com:{port}"
-    assert validate_mcp_url(f"{scheme}://{authority}/mcp") == "1.1.1.1"
+    assert asyncio.run(validate_mcp_url(f"{scheme}://{authority}/mcp")) == "1.1.1.1"
     assert seen == [("mcp.example.com", port)]
 
 
@@ -1230,7 +1245,7 @@ def test_mcp_http_address_and_port(monkeypatch, scheme, port) -> None:
 def test_mcp_rejects_invalid_http_address(url) -> None:
     """HTTP 不绕过协议、内嵌凭据、端口和控制字符检查。"""
     with pytest.raises(ValueError, match="MCP 地址必须"):
-        validate_mcp_url(url)
+        asyncio.run(validate_mcp_url(url))
 
 
 @pytest.mark.parametrize(
@@ -1254,7 +1269,7 @@ def test_mcp_transport_pins_scheme_host_and_port(scheme, port, address, host) ->
             seen.append(request)
             return httpx.Response(200, text="ok")
 
-        transport = _PinnedMcpTransport(host, address, scheme=scheme, port=port)
+        transport = _PinnedMcpTransport(host, address, scheme=scheme, port=port, response_bytes=1024)
         await transport.transport.aclose()
         transport.transport = httpx.MockTransport(respond)
         host_header = f"[{host}]" if ":" in host else host
@@ -1287,16 +1302,16 @@ def test_mcp_private_dns_requires_the_approved_endpoint_and_ip(monkeypatch, sche
         )
         monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {})
         with pytest.raises(ValueError, match="须由管理员批准"):
-            validate_mcp_url(endpoint)
+            asyncio.run(validate_mcp_url(endpoint))
         monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [private]})
-        assert validate_mcp_url(endpoint) == private
+        assert asyncio.run(validate_mcp_url(endpoint)) == private
         with pytest.raises(ValueError, match="须由管理员批准"):
-            validate_mcp_url(endpoint + "/other")
+            asyncio.run(validate_mcp_url(endpoint + "/other"))
     for prohibited in ("169.254.169.254", "ff02::1", "0.0.0.0"):
         monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [prohibited]})
         monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (prohibited, 8080))])
         with pytest.raises(ValueError, match="禁止访问"):
-            validate_mcp_url(endpoint)
+            asyncio.run(validate_mcp_url(endpoint))
     monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: ["10.0.0.1"]})
     monkeypatch.setattr(
         socket,
@@ -1304,7 +1319,7 @@ def test_mcp_private_dns_requires_the_approved_endpoint_and_ip(monkeypatch, sche
         lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8080)) for address in ("10.0.0.1", "1.1.1.1")],
     )
     with pytest.raises(ValueError, match="登记不一致"):
-        validate_mcp_url(endpoint)
+        asyncio.run(validate_mcp_url(endpoint))
 
 
 def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:

@@ -280,6 +280,8 @@ def test_running_index_cannot_publish_after_deletion(tmp_path, monkeypatch) -> N
             upload = await _upload(client, owner, kb, "旧任务.txt", "旧任务中的差旅制度。".encode())
             await _drain(sessions)
             old_hit = (await _search(client, owner, kb["id"], "差旅制度", keyword_only=True))["hits"][0]
+            async with sessions.begin() as db:
+                (await db.get(ModelCatalog, 2)).external_id = "new-embedding-space"
             pending = await client.post(
                 f"/api/v1/knowledge-bases/{kb['id']}/rebuild",
                 headers=owner,

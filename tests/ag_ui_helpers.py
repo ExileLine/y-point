@@ -11,11 +11,12 @@ from fastapi.responses import StreamingResponse
 
 from app.api.v1 import ag_ui
 from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection
+from app.services.run_access import require_readable_run
 
 
 async def _submission_stream(run_id, request, actor, db, **kwargs):
     """只截短观察连接，不替换授权、输入校验、数据库事务或 Worker。"""
-    run = await ag_ui._owned_run(db, run_id, actor.id)
+    run = await require_readable_run(db, run_id, actor.id)
     _, frames = await load_projection(db, run)
     encoder = EventEncoder()
     after = kwargs.get("after", 0)

@@ -6,6 +6,7 @@
 """验证小窗口模型的长会话摘要边界。"""
 
 import asyncio
+from dataclasses import replace
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -359,7 +360,10 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
 
 @pytest.mark.parametrize(
     "failure_kind",
-    ["error", "provider_timeout", "nullable_provider_timeout", "stream_timeout", "model_timeout", "connection_once", "connection_error", "connection_budget", "context_overflow"],
+    [
+        "error", "provider_timeout", "nullable_provider_timeout", "stream_timeout", "model_timeout",
+        "connection_once", "connection_error", "connection_budget", "context_overflow",
+    ],
 )
 def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str) -> None:
     """验证摘要失败与两层超时分别归类，并保留历史以供后续会话恢复。"""
@@ -549,9 +553,19 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
 
 def test_context_window_reserves_space_for_input_and_output() -> None:
     """验证上下文窗口为输入和输出预留空间且拒绝不足预算。"""
-    config = RuntimeRunConfig(run_id="run", owner_id=1, thread_id="thread", model_id=1, tool_names=(), context_window=2048, max_output_tokens=256)
+    config = RuntimeRunConfig(
+        "run",
+        1,
+        "thread",
+        1,
+        (),
+        context_window=2048,
+        max_output_tokens=256,
+        recursion_limit=512,
+        attachment_context_max_bytes=20 * 1024 * 1024,
+    )
     assert config.summarization_limits() == (960, 128)
-    too_small = RuntimeRunConfig(run_id="run", owner_id=1, thread_id="thread", model_id=1, tool_names=(), context_window=2048, max_output_tokens=1800)
+    too_small = replace(config, max_output_tokens=1800)
     try:
         too_small.summarization_limits()
     except ValueError:
@@ -880,6 +894,8 @@ def test_catalog_window_reaches_runtime_model_profile(window: int | None) -> Non
         model_id=4,
         tool_names=(),
         context_window=window,
+        recursion_limit=512,
+        attachment_context_max_bytes=20 * 1024 * 1024,
         max_output_tokens=16384,
     )
     DeepAgentsRuntimeAdapter(config, model=model, tools=[], interrupt_on={}, checkpointer=None, middleware=[])

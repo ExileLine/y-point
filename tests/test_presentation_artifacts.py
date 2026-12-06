@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from pptx import Presentation
 from pptx.util import Inches
 from pydantic import ValidationError
@@ -168,6 +169,12 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
 
             class ReadingModel(ScriptedModel):
                 """记录模型真正接收的系统提示和附件上下文，不使用真实供应商。"""
+
+                async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+                    """为独立摘要请求返回文本，不推进生成文件的分步回复。"""
+                    if any("压缩成准确的上下文摘要" in str(message.content) for message in messages):
+                        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="附件记载季度营收为120万元。"))])
+                    return await super()._agenerate(messages, stop, run_manager, **kwargs)
 
                 def _generate(self, messages, stop=None, run_manager=None, **kwargs):
                     """在实际模型调用位置记录输入，然后按脚本返回工具调用。"""
