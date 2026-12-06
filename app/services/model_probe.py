@@ -13,6 +13,7 @@ from app.core.enums import ProviderKind
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ModelTestOut
+from app.services.bedrock_probe import probe_bedrock_model
 from app.services.probe_retry import request_with_probe_retry
 from app.services.provider_probe import provider_request_headers
 from app.services.model_stream import completion_response_json
@@ -21,8 +22,6 @@ from app.services.model_stream import completion_response_json
 async def probe_model(model: ModelCatalog, provider: ProviderConnection, client: httpx.AsyncClient | None = None) -> ModelTestOut:
     """发送最小文本生成请求，诊断指定模型是否可以实际调用。"""
     if provider.kind == ProviderKind.BEDROCK:
-        from app.services.bedrock_probe import probe_bedrock_model
-
         return await probe_bedrock_model(model, provider)
     headers = provider_request_headers(provider)
     base_url = httpx.URL(provider.base_url)

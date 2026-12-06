@@ -18,6 +18,7 @@ from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.mcp_policy import tool_callability
+from app.services.run_errors import RunConflictError
 from app.services.run_event_cursor import reserve_event_sequences
 from app.services.user_tools import model_tool_name, tool_display_name
 
@@ -115,8 +116,6 @@ async def prepare_session_grant(db: AsyncSession, run: AgentRun, approval: RunAp
 
 async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> None:
     """同审批事务以独立版本写会话策略，并记录运行事件与身份审计。"""
-    from app.services.run_manager import RunConflictError
-
     result = await db.execute(
         update(AgentSession)
         .where(AgentSession.id == grant["session_id"], AgentSession.owner_id == run.owner_id, AgentSession.approval_policy_version == grant["version"])

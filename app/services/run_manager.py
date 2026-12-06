@@ -6,6 +6,7 @@
 """运行任务的持久化状态、租约和事件游标管理。"""
 
 from datetime import datetime, timedelta
+from dataclasses import dataclass
 from decimal import Decimal
 from types import EllipsisType
 import re
@@ -37,7 +38,7 @@ from app.core.enums import (
     RunTimeoutReason,
     ToolInvocationState,
 )
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage
@@ -49,13 +50,10 @@ from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
 from app.services.ag_ui_projection import load_projection
 from app.services.identity import audit
+from app.services.run_errors import RunConflictError as RunConflictError, TokenBudgetExceeded as TokenBudgetExceeded
 from app.services.run_event_cursor import reserve_event_sequences, reserve_stream_sequences, set_stream_lease
 from app.services.run_policies import DEFAULT_RUN_POLICIES, ModelCallSettlement, RunPolicies, run_dependencies_completed
 from app.services.session_approval import prepare_session_grant, save_session_grant
-
-
-class RunConflictError(Exception):
-    """表示运行状态已变化或执行器不再持有有效租约。"""
 
 
 class RunNotFoundError(Exception):
@@ -64,10 +62,6 @@ class RunNotFoundError(Exception):
 
 class ModelCallBudgetExceeded(Exception):
     """表示本次运行已用完允许的模型调用次数。"""
-
-
-class TokenBudgetExceeded(Exception):
-    """表示上游报告的 Token 用量已达到本次运行上限。"""
 
 
 class CostBudgetExceeded(Exception):
@@ -92,6 +86,35 @@ ALLOWED_TRANSITIONS = {
     RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunDefaults:
+    """固定一次提交所需的运行默认值和部署限制。"""
+
+    model_timeout_seconds: int | None
+    tool_timeout_seconds: int
+    max_model_timeout_seconds: int
+    max_tool_timeout_seconds: int
+    max_output_tokens: int | None
+    execution_timeout_seconds: int
+    max_model_calls: int
+    max_tool_calls: int
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "RunDefaults":
+        """从提交入口的部署配置读取创建运行所需的字段。"""
+        source = config if config is not None else get_config()
+        return cls(
+            model_timeout_seconds=source.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+            tool_timeout_seconds=source.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+            max_model_timeout_seconds=source.AGENT_MAX_MODEL_TIMEOUT_SECONDS,
+            max_tool_timeout_seconds=source.AGENT_MAX_TOOL_TIMEOUT_SECONDS,
+            max_output_tokens=source.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
+            execution_timeout_seconds=source.AGENT_DEFAULT_RUN_TIMEOUT_SECONDS,
+            max_model_calls=source.AGENT_DEFAULT_MAX_MODEL_CALLS,
+            max_tool_calls=source.AGENT_DEFAULT_MAX_TOOL_CALLS,
+        )
 
 
 async def create_run(
@@ -122,6 +145,7 @@ async def create_run(
     require_mcp_approval: bool = False,
     max_estimated_cost: Decimal | None = None,
     cost_pricing: tuple[Decimal, Decimal, str] | None = None,
+    defaults: RunDefaults | None = None,
 ) -> AgentRun:
     """创建运行及配置快照；省略超时和输出额度采用默认值，显式空值跟随供应商。"""
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -141,7 +165,7 @@ async def create_run(
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
     agent_knowledge_mode = KnowledgeAnswerMode(agent_knowledge_mode)
-    config = get_config()
+    defaults = defaults if defaults is not None else RunDefaults.capture()
     requested_runtime_limits = {
         "max_model_calls": max_model_calls,
         "max_tool_calls": max_tool_calls,
@@ -149,14 +173,14 @@ async def create_run(
     if model_timeout_seconds is not ...:
         requested_runtime_limits["model_timeout_seconds"] = model_timeout_seconds
     if model_timeout_seconds is ...:
-        model_timeout_seconds = config.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS
-    tool_timeout_seconds = config.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS if tool_timeout_seconds is None else tool_timeout_seconds
-    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= config.AGENT_MAX_MODEL_TIMEOUT_SECONDS:
-        raise ValueError(f"模型生成超时秒数必须在 1 到 {config.AGENT_MAX_MODEL_TIMEOUT_SECONDS} 之间")
-    if not 1 <= tool_timeout_seconds <= config.AGENT_MAX_TOOL_TIMEOUT_SECONDS:
-        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {config.AGENT_MAX_TOOL_TIMEOUT_SECONDS} 之间")
+        model_timeout_seconds = defaults.model_timeout_seconds
+    tool_timeout_seconds = defaults.tool_timeout_seconds if tool_timeout_seconds is None else tool_timeout_seconds
+    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= defaults.max_model_timeout_seconds:
+        raise ValueError(f"模型生成超时秒数必须在 1 到 {defaults.max_model_timeout_seconds} 之间")
+    if not 1 <= tool_timeout_seconds <= defaults.max_tool_timeout_seconds:
+        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {defaults.max_tool_timeout_seconds} 之间")
     if agent_max_output_tokens is ...:
-        agent_max_output_tokens = config.AGENT_DEFAULT_MAX_OUTPUT_TOKENS
+        agent_max_output_tokens = defaults.max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
     if type(enable_text_artifact_tool) is not bool:
@@ -271,14 +295,14 @@ async def create_run(
         tool_timeout_seconds=tool_timeout_seconds,
         max_queue_wait_seconds=max_queue_wait_seconds,
         queue_expires_at=now + timedelta(seconds=max_queue_wait_seconds) if max_queue_wait_seconds is not None else None,
-        execution_timeout_seconds=config.AGENT_DEFAULT_RUN_TIMEOUT_SECONDS,
+        execution_timeout_seconds=defaults.execution_timeout_seconds,
         requested_runtime_limits=requested_runtime_limits if request_key is not None else None,
         enable_text_artifact_tool=enable_text_artifact_tool,
         publish_answer_artifact=publish_answer_artifact,
         create_time=now,
         state=RunState.QUEUED,
         version=0,
-        max_model_calls=config.AGENT_DEFAULT_MAX_MODEL_CALLS if max_model_calls is None else max_model_calls,
+        max_model_calls=defaults.max_model_calls if max_model_calls is None else max_model_calls,
         model_call_count=0,
         max_total_tokens=max_total_tokens,
         reported_total_tokens=0,
@@ -287,7 +311,7 @@ async def create_run(
         cost_input_price=cost_pricing[0] if max_estimated_cost is not None else None,
         cost_output_price=cost_pricing[1] if max_estimated_cost is not None else None,
         cost_currency=cost_pricing[2] if max_estimated_cost is not None else None,
-        max_tool_calls=config.AGENT_DEFAULT_MAX_TOOL_CALLS if max_tool_calls is None else max_tool_calls,
+        max_tool_calls=defaults.max_tool_calls if max_tool_calls is None else max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
     )
@@ -320,7 +344,7 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str, *,
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount == 1:
-        run = await db.get(AgentRun, run_id)
+        run = await db.get(AgentRun, run_id, populate_existing=True)
         settlements = []
         for guard in DEFAULT_RUN_POLICIES.model_call_guards:
             decision = await guard(db, run, estimated_input)
@@ -812,7 +836,15 @@ async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | No
     await db.refresh(run, ["event_seq"])
 
 
-async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, checkpoint_id: str | None = None, final_text: str | None = None) -> AgentRun:
+async def complete_run(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    checkpoint_id: str | None = None,
+    final_text: str | None = None,
+    artifact_retention_days: int | None = None,
+) -> AgentRun:
     """由持有租约的执行器在同一事务保存最终回答和完成状态。"""
     if final_text is not None and (not final_text.strip() or len(final_text) > 262144):
         raise ValueError("最终回答为空或超过长度限制")
@@ -851,7 +883,7 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
         )
     ).all()
     if pending:
-        retention_days = get_config().ARTIFACT_RETENTION_DAYS
+        retention_days = artifact_retention_days if artifact_retention_days is not None else get_config().ARTIFACT_RETENTION_DAYS
         if retention_days < 1:
             raise ValueError("文件保留天数必须大于零")
         expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)

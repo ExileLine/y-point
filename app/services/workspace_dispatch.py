@@ -24,7 +24,7 @@ from app.schemas.workspace_chat import DispatchIn
 from app.services.ag_ui_history import protocol_conflict
 from app.services.agent_access import can_use_agent
 from app.services.message_attachments import check_context_files, load_submission_artifacts, save_run_attachments
-from app.services.run_manager import create_run
+from app.services.run_manager import RunDefaults, create_run
 from app.services.workspace_budget import initialize_workspace_budget
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace_coordination import create_workspace_run, workspace_followup_input, workspace_runs
@@ -431,6 +431,7 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
         model_id=model.id,
         input_text=body.message,
         enable_text_artifact_tool=ModelCapability.TOOLS in (model.verified_capabilities or []),
+        defaults=RunDefaults.capture(),
     )
     run.ag_ui_run_id = str(body.request_id)
     if artifacts:

@@ -583,7 +583,9 @@ def test_provider_timeout_does_not_poison_session_history(tmp_path: Path, timeou
             recovered = await execute_text_run(sessions, response.json()["data"]["id"], SessionModel(responses=[AIMessage(content="星河")]), tmp_path / "cp.db")
             assert recovered.state == RunState.COMPLETED, recovered.failure_code
             assert recovered.thread_id == session["thread_id"]
-            assert SessionModel.seen_inputs == ["记住项目叫星河", "项目叫什么？"]
+            prior, route, current = SessionModel.seen_inputs
+            assert [prior, current] == ["记住项目叫星河", "项目叫什么？"]
+            assert '"external_id": "model-1"' in route
             assert [(run.state, run.failure_code) for run in failed] == [(RunState.TIMED_OUT, "provider_timeout")] * 2
 
     asyncio.run(exercise())
@@ -632,10 +634,13 @@ def test_runtime_model_identity_overrides_inherited_assistant_claims(tmp_path: P
                 messages = captured[-1]
                 assert any(message.type == "ai" and message.content == "我是旧模型 Model 1" for message in messages)
                 system = "\n".join(str(message.content) for message in messages if message.type == "system")
-                assert '"model_id": 2' in system
-                assert '"model_name": "Model 2"' in system
-                assert '"external_id": "model-2"' in system
-                assert "历史助手的自我介绍不能作为当前模型身份的依据" in system
+                route, user = messages[-2:]
+                assert route.type == "human" and user.content == "你是谁？"
+                assert '"model_id": 2' in route.content
+                assert '"model_name": "Model 2"' in route.content
+                assert '"external_id": "model-2"' in route.content
+                assert "历史助手的自我介绍不能作为当前模型身份的依据" in route.content
+                assert '"external_id":' not in system
                 assert "帮助用户完成任务" in system
 
     asyncio.run(exercise())
@@ -731,7 +736,9 @@ def test_stored_model_http_timeout_recovery_and_switch(tmp_path: Path) -> None:
                 switched = await dispatch_next_run(sessions, tmp_path / "cp.db")
                 assert switched.state == RunState.COMPLETED and switched.model_id == 2
                 assert [request["model"] for request in requests] == ["model-1", "model-1", "model-1", "model-2"]
-                assert '"external_id": "model-2"' in requests[-1]["messages"][0]["content"]
+                route, user = requests[-1]["messages"][-2:]
+                assert route["role"] == "user" and '"external_id": "model-2"' in route["content"]
+                assert user["content"] == "你是谁？"
                 async with sessions() as db:
                     records = (await db.scalars(select(ModelCallRecord).order_by(ModelCallRecord.id))).all()
                     assert [record.external_id for record in records] == ["model-1", "model-1", "model-1", "model-2"]

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import signal
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import timedelta
@@ -33,7 +34,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.runs import stream_events
 from app.core.config import get_config
-from app.core.enums import RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason, UserRole, Visibility
+from app.core.enums import (
+    ArtifactOrigin,
+    ArtifactState,
+    KnowledgeAnswerMode,
+    RunEventType,
+    RunModelFailureReason,
+    RunRuntimeFailureReason,
+    RunState,
+    RunTimeoutReason,
+    UserRole,
+    Visibility,
+)
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -54,11 +66,13 @@ from app.cli import run_worker as run_worker_module
 from app.services import run_executor as run_executor_module
 from app.services import worker_tools as worker_tools_module
 from app.services.artifact_store import prune_artifacts, save_upload
+from app.services.knowledge_policy import KNOWLEDGE_INSUFFICIENT
 from app.services.message_attachments import load_message_artifacts
 from app.services.run_dispatcher import dispatch_next_run, dispatch_run
 from app.services.run_executor import RunExecutionSettings, _approval_actions, execute_text_run
 from app.services.run_manager import (
     RunConflictError,
+    RunDefaults,
     RunNotFoundError,
     claim_run,
     complete_expired_run,
@@ -2843,6 +2857,142 @@ def test_completed_run(tmp_path: Path) -> None:
     asyncio.run(exercise_completed_run(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
 
 
+@asynccontextmanager
+async def _claimed_stage_run(*, knowledge_mode=KnowledgeAnswerMode.AUTO):
+    """提供已领取的运行和独立数据库，供单个执行阶段使用。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="stage-user", password="unused", role=UserRole.USER, status=1, is_deleted=0))
+            run = await create_run(db, 1, input_text="查询报销制度", agent_knowledge_mode=knowledge_mode)
+        async with sessions.begin() as db:
+            claimed = await claim_run(db, run.id)
+        yield sessions, claimed
+    finally:
+        await engine.dispose()
+
+
+async def _prepare_stage_run(sessions, run):
+    """通过真实准备阶段取得后续步骤共享的上下文。"""
+    model = ScriptedModel(responses=[AIMessage(content="测试答复")])
+    prepared = await run_executor_module._prepare_run_context(sessions, run, model, None, None, False, 30, settings=RunExecutionSettings.capture())
+    assert isinstance(prepared, run_executor_module.PreparedRunContext)
+    return prepared
+
+
+def test_prepare_run_context_selects_knowledge_verifier() -> None:
+    """准备阶段为严格知识库模式选择复核器，并保留原始问句。"""
+
+    async def exercise() -> None:
+        """用持久化的运行快照单独准备上下文。"""
+        async with _claimed_stage_run(knowledge_mode=KnowledgeAnswerMode.KNOWLEDGE_ONLY) as (sessions, run):
+            context = await _prepare_stage_run(sessions, run)
+            assert context.run.lease_token == run.lease_token
+            assert context.input_content == "查询报销制度"
+            assert context.answer.requires_verification and context.defer_text
+
+    asyncio.run(exercise())
+
+
+def test_reconcile_checkpoint_checks_published_checkpoint() -> None:
+    """首轮只从空检查点开始，拒绝检查点存储中未经发布的状态。"""
+
+    async def exercise() -> None:
+        """对照空检查点和数据库未采纳的检查点。"""
+        async with _claimed_stage_run() as (sessions, run):
+            context = await _prepare_stage_run(sessions, run)
+            state = SimpleNamespace(config={}, metadata={}, values={})
+            runtime = SimpleNamespace(state=AsyncMock(return_value=state))
+            invocation = await run_executor_module._reconcile_checkpoint(sessions, context, runtime, resume=False)
+            assert invocation.previous_message_count == 0
+            assert invocation.value["messages"][0].text == context.input_content
+            state.config = dict(configurable=dict(checkpoint_id="unpublished"))
+            assert await run_executor_module._reconcile_checkpoint(sessions, context, runtime, resume=False) is None
+
+    asyncio.run(exercise())
+
+
+def test_run_loop_reports_missing_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """图执行结束而没有保存检查点时，执行阶段单独报告失败。"""
+
+    async def exercise() -> None:
+        """替换模型流并让执行阶段读取缺少标识的检查点。"""
+        async with _claimed_stage_run() as (sessions, run):
+            context = await _prepare_stage_run(sessions, run)
+            runtime = SimpleNamespace(config=dict(configurable={}), state=AsyncMock(return_value=SimpleNamespace(config={})))
+            stream = AsyncMock()
+            monkeypatch.setattr(run_executor_module, "_stream_model_text", stream)
+            result = await run_executor_module._run_loop(
+                sessions,
+                context,
+                lambda: runtime,
+                runtime,
+                run_executor_module.RunInvocation(value=dict(messages=[]), previous_message_count=0),
+                started=time.monotonic(),
+                resume=False,
+                timeout_seconds=2,
+                lease_seconds=30,
+                poll_seconds=0.1,
+                resolve_tools=None,
+            )
+            stream.assert_awaited_once()
+            assert stream.await_args.kwargs["publish_text"]
+            assert (result.state, result.failure_code) == (RunState.FAILED, "checkpoint_error")
+
+    asyncio.run(exercise())
+
+
+def test_finalize_run_verifies_empty_knowledge_draft() -> None:
+    """严格知识库草稿为空时，终态阶段交付证据不足的受控答复。"""
+
+    async def exercise() -> None:
+        """只运行终态事务，核对正文、终态和交付事件的顺序。"""
+        async with _claimed_stage_run(knowledge_mode=KnowledgeAnswerMode.KNOWLEDGE_ONLY) as (sessions, run):
+            context = await _prepare_stage_run(sessions, run)
+            messages = [AIMessage(content="")]
+            result = await run_executor_module._finalize_run(sessions, context, "fixture-checkpoint", messages, messages, time.monotonic())
+            assert (result.state, result.failure_code, result.checkpoint_id) == (RunState.COMPLETED, None, "fixture-checkpoint")
+            async with sessions() as db:
+                events = await replay_events(db, run.id, 1)
+                assert [(event.event_type, event.state, event.failure_code) for event in events] == [
+                    (RunEventType.STATE, RunState.QUEUED, None),
+                    (RunEventType.STATE, RunState.RUNNING, None),
+                    (RunEventType.TEXT_DELTA, RunState.RUNNING, None),
+                    (RunEventType.STATE, RunState.COMPLETED, None),
+                    (RunEventType.DELIVERY_COMPLETED, RunState.COMPLETED, None),
+                ]
+                assert events[2].content == KNOWLEDGE_INSUFFICIENT
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("error_type", "state", "code"),
+    [
+        (run_executor_module.ModelProviderTimeout, RunState.TIMED_OUT, RunTimeoutReason.PROVIDER),
+        (run_executor_module.ModelExecutionTimeout, RunState.TIMED_OUT, RunTimeoutReason.MODEL),
+        (TimeoutError, RunState.TIMED_OUT, RunTimeoutReason.EXECUTION),
+        (run_executor_module.ToolCapacityError, RunState.FAILED, RunRuntimeFailureReason.TOOL_CAPACITY),
+    ],
+)
+def test_finalize_run_exception_maps_error_to_terminal_event(error_type, state, code) -> None:
+    """异常映射优先识别细分超时类型，并写出匹配的终态和公开失败码。"""
+
+    async def exercise() -> None:
+        """单独调用异常处理阶段并回放最后一条事件。"""
+        async with _claimed_stage_run() as (sessions, run):
+            result = await run_executor_module._finalize_run_exception(sessions, run.id, run.lease_token, None, None, [], error_type("test"))
+            assert (result.state, result.failure_code) == (state, code)
+            async with sessions() as db:
+                event = (await replay_events(db, run.id, 1))[-1]
+                assert (event.event_type, event.state, event.failure_code) == (RunEventType.STATE, state, code)
+
+    asyncio.run(exercise())
+
+
 def test_model_call_budget(tmp_path: Path) -> None:
     """运行模型调用次数上限的完整执行测试。"""
     asyncio.run(exercise_model_call_budget(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
@@ -3119,6 +3269,53 @@ def test_worker_expires_queued_run_before_dispatch(tmp_path: Path, monkeypatch: 
                 assert expired.state == "timed_out" and expired.failure_code == "queue_timeout"
                 assert expired.model_call_count == 0
                 assert [event.state for event in await replay_events(db, run.id, 1)] == ["queued", "timed_out"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_worker_keeps_run_defaults_and_uses_injected_artifact_retention(tmp_path: Path) -> None:
+    """部署配置两次捕获，执行使用旧 Run 时限及本次注入的产物保留天数。"""
+    async def exercise() -> None:
+        """用独立库在正式完成入口发布一个待交付产物。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'run-defaults.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            submitted = get_config().model_copy(update=dict(AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS=19, AGENT_DEFAULT_MAX_OUTPUT_TOKENS=137))
+            executing = get_config().model_copy(update=dict(AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS=41, ARTIFACT_RETENTION_DAYS=7))
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="run-defaults", password="unused", role="user", status=1, is_deleted=0))
+                run = await create_run(db, 1, input_text="交付文件", defaults=RunDefaults.capture(submitted))
+                artifact = Artifact(
+                    id="snapshot-artifact",
+                    owner_id=1,
+                    run_id=run.id,
+                    filename="sample.txt",
+                    media_type="text/plain",
+                    byte_size=4,
+                    sha256="0" * 64,
+                    storage_key="snapshot-storage",
+                    source=ArtifactOrigin.GENERATED,
+                    state=ArtifactState.PENDING,
+                )
+                db.add(artifact)
+            started = shanghai_now(naive=True)
+            result = await execute_text_run(
+                sessions,
+                run.id,
+                ScriptedModel(responses=[AIMessage(content="完成")]),
+                tmp_path / "defaults-checkpoint.db",
+                settings=RunExecutionSettings.capture(executing),
+            )
+            assert result.state == RunState.COMPLETED
+            assert result.model_timeout_seconds == 19 and result.agent_max_output_tokens == 137
+            async with sessions() as db:
+                published = await db.get(Artifact, artifact.id)
+                assert published.state == ArtifactState.READY
+                assert (published.expires_at - started).total_seconds() == pytest.approx(7 * 86400, abs=3)
         finally:
             await engine.dispose()
 
@@ -4163,6 +4360,16 @@ def test_normal_model_stop_is_not_inferred_from_usage(tmp_path: Path, content: s
                 poll_seconds=0.1,
             )
             assert (result.state, result.failure_code) == (("completed", None) if content else ("failed", "empty_response"))
+            async with sessions() as db:
+                events = await replay_events(db, run.id, 1)
+                assert [(event.event_type, event.state, event.failure_code) for event in events if not event.event_type.startswith("model_attempt_")] == [
+                    ("state", "queued", None),
+                    ("state", "running", None),
+                    ("model_started", "running", None),
+                    *([("text_delta", "running", None)] if content else []),
+                    ("model_finished", "running", None),
+                    *([("state", "completed", None), ("delivery_completed", "completed", None)] if content else [("state", "failed", "empty_response")]),
+                ]
         finally:
             await engine.dispose()
 

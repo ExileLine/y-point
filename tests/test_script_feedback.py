@@ -38,7 +38,7 @@ from app.services import worker_tools
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run, decide_approval
 from app.services.script_sandbox import run_script
-from app.services.tool_environments import _docker_output
+from app.services.tool_environments import docker_output
 from app.services.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys
@@ -77,7 +77,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'feedback.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
-            image = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"]
+            image = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"]
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:

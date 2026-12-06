@@ -18,7 +18,7 @@ import sys
 import pytest
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
@@ -58,9 +58,9 @@ async def running(sessions, owner=1):
 
 
 @asynccontextmanager
-async def http_server(monkeypatch, *, change_notifications=False):
+async def http_server(monkeypatch, *, change_notifications=False, structured_results=False, progress=False):
     """真实 TCP + 官方有状态 MCP Server；记录握手、调用、取消与 DELETE。"""
-    remote = FastMCP("stateful", json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+    remote = FastMCP("stateful", json_response=not progress, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
     counters, requests, deleted = {}, [], []
     entered = asyncio.Event()
     entered.release = asyncio.Event()
@@ -88,6 +88,10 @@ async def http_server(monkeypatch, *, change_notifications=False):
         """用协议会话身份保留页面状态；慢调用模拟可能已经执行的远端操作。"""
         identity = id(ctx.session)
         counters[identity] = counters.get(identity, 0) + 1
+        if progress:
+            await ctx.report_progress(1, 3, "private-progress-text")
+            await ctx.report_progress(0, 3, "invalid-progress")
+            await ctx.report_progress(3, 3, "private-complete-text")
         if value == "yield":
             await asyncio.sleep(0.05)
         if value == "slow":
@@ -98,6 +102,25 @@ async def http_server(monkeypatch, *, change_notifications=False):
             remote.add_tool(updated, name="inspect", annotations=ToolAnnotations(readOnlyHint=True))
             await ctx.session.send_tool_list_changed()
         return f"{identity}:{counters[identity]}:{value}"
+
+    if structured_results:
+        remote.remove_tool("inspect")
+
+        @remote.tool(name="inspect", structured_output=True)
+        async def count(value: str) -> dict[str, int]:
+            """声明每个数值均为整数的结构化工具。"""
+            return dict(count=42)
+
+        @remote._mcp_server.call_tool()
+        async def structured_call(name, arguments):
+            """模拟成功响应中的正确、错误类型和缺失的结构化结果。"""
+            value = arguments["value"]
+            if value == "valid":
+                return await count(value)
+            return CallToolResult(
+                content=[TextContent(type="text", text="invalid-remote-payload")],
+                structuredContent=dict(count="invalid-remote-payload") if value == "invalid" else None,
+            )
 
     application = remote.streamable_http_app()
 
@@ -198,6 +221,54 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *
 def text(result):
     """提取远端受控结果以判断状态是否延续。"""
     return json.loads(result)["content"][0]["text"]
+
+
+def test_http_mcp_progress_uses_request_token_and_omits_remote_text(tmp_path, monkeypatch):
+    """真实 HTTP SSE 进度与原调用关联，日志只保留递增数值。"""
+    logs = []
+
+    async def exercise():
+        """经过实际 MCP 会话确认业务只调用一次。"""
+        monkeypatch.setattr(mcp_tools.logger, "info", lambda message, *values: logs.append((message, values)))
+        async with database(tmp_path / "progress.db") as sessions:
+            run = await running(sessions)
+            async with http_server(monkeypatch, progress=True) as (url, requests, _, _):
+                schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+                result = await call(None, run, url, schema)
+                tools = [request for request in requests if request.get("method") == "tools/call"]
+                assert len(tools) == 1 and "progressToken" in tools[0]["params"]["_meta"]
+                assert text(result).endswith(":1:page")
+
+    asyncio.run(exercise())
+    progress_logs = [(message, values) for message, values in logs if "MCP 工具进度" in message]
+    assert [values[-2:] for _, values in progress_logs] == [(1, 3), (3, 3)]
+    assert "private-progress-text" not in str(logs) and "private-complete-text" not in str(logs)
+
+
+def test_http_mcp_delivers_only_valid_structured_output(tmp_path, monkeypatch):
+    """用真实 MCP SDK 和 HTTP 服务校验成功输出，错误结果不重复发送写操作。"""
+
+    async def exercise():
+        """在同一真实会话中依次发送有效、错误类型和缺失的结果。"""
+        async with database(tmp_path / "structured-result.db") as sessions, http_server(monkeypatch, structured_results=True) as (url, requests, _, _):
+            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+            requests.clear()
+            run = await running(sessions)
+            pool = RunMcpSessions(sessions, "structured-result-worker")
+            try:
+                valid = json.loads(await call(pool, run, url, schema, "valid", read_only=False))
+                assert valid["structuredContent"] == dict(count=42)
+                for value in ("invalid", "missing"):
+                    invalid = await call(pool, run, url, schema, value, read_only=False)
+                    result = json.loads(invalid)
+                    assert result["operation_succeeded"] is True and result["delivery"] == "unavailable"
+                    assert "invalid-remote-payload" not in invalid and "structuredContent" not in result
+                assert [item["params"]["arguments"]["value"] for item in requests if item["method"] == "tools/call"] == ["valid", "invalid", "missing"]
+                assert sum(item["method"] == "initialize" for item in requests) == 1
+            finally:
+                await pool.aclose()
+
+    asyncio.run(exercise())
 
 
 def test_http_session_catalog_reuses_and_refreshes_after_tool_list_changed(tmp_path, monkeypatch):
@@ -702,7 +773,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                     assert (saved_approval.expires_at - saved_approval.create_time).total_seconds() == pytest.approx(86400, abs=2)
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
-                from app.models.run_mcp_resource import RunMcpResource
+                from app.models.run_mcp_resource import RunMcpSessionLease
                 from app.services.mcp_sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
@@ -713,13 +784,13 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 entry.touched -= waited
                 entry.approval_paused_at -= waited
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     receipt.expires_at = shanghai_now(naive=True) - timedelta(days=365)
                 await pool.sweep()
                 assert len(pool.entries) == 1 and len(deleted) == deletions_before_wait
                 assert await cleanup_abandoned_sessions(sessions) == 0
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     assert receipt.expires_at > shanghai_now(naive=True)
                     assert (await db.get(AgentRun, run.id)).state == "waiting_for_approval"
                     await decide_approval(db, run.id, 1, "approve")
@@ -863,19 +934,20 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp_path, monkeypatch, mode):
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
-    from app.models.run_mcp_resource import RunMcpResource
+    from app.models.run_mcp_resource import RunMcpSessionLease
     from app.services.mcp_sessions import _cipher, cleanup_abandoned_sessions
 
     async def exercise():
         async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
             schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             deleted.clear()
-            pool = RunMcpSessions(sessions, "crashed-worker")
+            settings = replace(McpSessionSettings.capture(), signing_key=b"isolated-test-cleanup-key")
+            pool = RunMcpSessions(sessions, "crashed-worker", settings=settings)
             run = await running(sessions)
             try:
                 await call(pool, run, url, schema)
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     assert receipt is not None and url not in receipt.encrypted_payload and '"session_id"' not in receipt.encrypted_payload
                     if mode == "legacy":
                         cipher = _cipher(pool.settings.signing_key)
@@ -898,15 +970,15 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
                         raise TimeoutError("controlled cleanup failure")
 
                     monkeypatch.setattr(mcp_tools, "terminate_mcp_session", unreachable)
-                    assert await cleanup_abandoned_sessions(sessions) == 0
+                    assert await cleanup_abandoned_sessions(sessions, signing_key=settings.signing_key) == 0
                     async with sessions.begin() as db:
-                        pending = await db.get(RunMcpResource, receipt.id)
+                        pending = await db.get(RunMcpSessionLease, receipt.id)
                         assert pending.next_attempt_at > shanghai_now(naive=True)
                         pending.next_attempt_at = shanghai_now(naive=True) - timedelta(seconds=1)
                     monkeypatch.setattr(mcp_tools, "terminate_mcp_session", original)
-                assert await cleanup_abandoned_sessions(sessions) == 1
+                assert await cleanup_abandoned_sessions(sessions, signing_key=settings.signing_key) == 1
                 async with sessions() as db:
-                    assert await db.scalar(select(RunMcpResource)) is None
+                    assert await db.scalar(select(RunMcpSessionLease)) is None
                 assert len(deleted) == 1
                 assert sum(item.get("method") == "tools/call" for item in requests) == 1
                 assert sum(item.get("method") == "initialize" for item in requests) == 2

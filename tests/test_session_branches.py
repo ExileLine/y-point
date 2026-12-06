@@ -51,8 +51,10 @@ def test_branch_from_earlier_checkpoint(tmp_path, monkeypatch):
                 """观察新线程实际发送的用户消息。"""
 
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-                    """确认新模型请求仅包含分支前缀和新问题。"""
-                    assert [m.content for m in messages if isinstance(m, HumanMessage)] == ["共同条件：六周。", "分支方案：采购。"]
+                    """确认新请求保留分支前缀，并在新问题前附上当前接入信息。"""
+                    prior, route, current = [message.content for message in messages if isinstance(message, HumanMessage)]
+                    assert [prior, current] == ["共同条件：六周。", "分支方案：采购。"]
+                    assert "当前模型接入配置" in route
                     assert any(isinstance(m, AIMessage) and m.text == "收到。" for m in messages)
                     return ChatResult(generations=[ChatGeneration(message=AIMessage(content="采购计划。"))])
 

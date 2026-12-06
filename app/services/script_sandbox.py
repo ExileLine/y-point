@@ -19,17 +19,19 @@ from uuid import uuid4
 from app.core.enums import RunCallFailure, ScriptLanguage
 from app.services.tool_resources import (
     RESOURCE_MARKER,
+    SandboxExecutionError,
     ToolStorageCapacityError,
     async_managed_workspace,
     dependency_root,
     lock_resource_directory,
     mark_resource_directory,
+    read_bounded_output,
+    remove_container,
     resource_io,
     resource_labels,
 )
 from app.core.config import BaseConfig, get_config
 
-MAX_OUTPUT_BYTES = 64 * 1024
 SANDBOX_ROOT = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
 if not SANDBOX_ROOT.is_absolute():
     SANDBOX_ROOT = Path(__file__).resolve().parents[2] / SANDBOX_ROOT
@@ -52,6 +54,7 @@ class ScriptSandboxLimits:
     cpus: float
     tmpfs_mib: int
     nofile: int
+    image: str | None = None
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "ScriptSandboxLimits":
@@ -63,16 +66,8 @@ class ScriptSandboxLimits:
             cpus=source.SCRIPT_SANDBOX_CPUS,
             tmpfs_mib=source.SCRIPT_SANDBOX_TMPFS_MIB,
             nofile=source.SCRIPT_SANDBOX_NOFILE_LIMIT,
+            image=source.SCRIPT_SANDBOX_IMAGE,
         )
-
-
-class SandboxExecutionError(ValueError):
-    """提供固定公开原因码与安全文案，不携带脚本日志。"""
-
-    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
-        """保存可进入调用审计的原因码。"""
-        super().__init__(message)
-        self.failure_code = failure_code
 
 
 class ScriptInputRejected(ValueError):
@@ -81,29 +76,6 @@ class ScriptInputRejected(ValueError):
 
 class SandboxConfigurationError(ValueError):
     """表示可向 Tool 所有者公开的依赖或镜像配置问题。"""
-
-
-async def _read_bounded(stream: asyncio.StreamReader) -> bytes:
-    """读取受限输出，超过上限立即中止调用。"""
-    result = bytearray()
-    while chunk := await stream.read(4096):
-        result.extend(chunk)
-        if len(result) > MAX_OUTPUT_BYTES:
-            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
-    return bytes(result)
-
-
-async def _remove_container(name: str) -> None:
-    """在超时或取消后强制移除本次容器。"""
-    try:
-        cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-    except OSError:
-        return
-    try:
-        await asyncio.wait_for(cleanup.wait(), timeout=3)
-    except TimeoutError:
-        cleanup.kill()
-        await cleanup.wait()
 
 
 async def _was_oom_killed(name: str) -> bool:
@@ -290,7 +262,7 @@ async def run_script(
             mount,
             "--workdir=/app",
             *dependency_mounts,
-            environment.image if environment is not None else get_config().SCRIPT_SANDBOX_IMAGE,
+            environment.image if environment is not None else limits.image or get_config().SCRIPT_SANDBOX_IMAGE,
             *command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -303,8 +275,8 @@ async def run_script(
             await asyncio.wait_for(process.stdin.drain(), timeout=timeout_seconds)
             process.stdin.close()
             readers = [
-                asyncio.create_task(_read_bounded(process.stdout)),
-                asyncio.create_task(_read_bounded(process.stderr)),
+                asyncio.create_task(read_bounded_output(process.stdout)),
+                asyncio.create_task(read_bounded_output(process.stderr)),
                 asyncio.create_task(process.wait()),
             ]
             output, errors, _ = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout_seconds)
@@ -334,7 +306,7 @@ async def run_script(
                 raise SandboxExecutionError(RunCallFailure.INVALID_OUTPUT, "脚本必须输出一个 JSON 值") from exc
             return json.dumps(result, ensure_ascii=False)
         finally:
-            await _remove_container(container_name)
+            await remove_container(container_name)
             if process.returncode is None:
                 process.kill()
                 await process.wait()

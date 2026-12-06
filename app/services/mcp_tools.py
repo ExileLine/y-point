@@ -9,6 +9,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from math import isfinite
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,14 +20,20 @@ from mcp import McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from app.core.config import get_config
-from app.core.enums import McpTransport
+from app.core.enums import McpTransport, ToolResultDelivery
 from app.services.call_timeouts import McpTransportLimits
 from app.services.mcp_auth import assemble_headers
 from app.services.mcp_stdio import stdio_connection
 from app.services.mcp_connections import validate_mcp_url
 from app.services.outbound_http import OutboundEndpointDenied
 from app.services.mcp_results import deliver_mcp_result, redact_mcp_response
-from app.services.mcp_sdk import CancellableClientSession as ClientSession, McpHttpSessionExpired, http_session_expired, is_mcp_timeout
+from app.services.mcp_sdk import (
+    CancellableClientSession as ClientSession,
+    McpHttpSessionExpired,
+    McpOutputValidationError,
+    http_session_expired,
+    is_mcp_timeout,
+)
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_arguments import MCPReadToolError
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
@@ -289,8 +296,9 @@ async def _discover_session(session: ClientSession, *, limits: McpTransportLimit
         for item in response.tools:
             description = item.description or ""
             schema_size = len(json.dumps(item.inputSchema, ensure_ascii=False).encode())
-            if len(item.name.encode()) > 128 or len(description.encode()) > 4096 or schema_size > 16 * 1024:
-                raise ValueError("MCP 工具名称、描述或参数结构超限")
+            output_size = len(json.dumps(item.outputSchema, ensure_ascii=False).encode()) if item.outputSchema is not None else 0
+            if len(item.name.encode()) > 128 or len(description.encode()) > 4096 or max(schema_size, output_size) > 16 * 1024:
+                raise ValueError("MCP 工具名称、描述或输入输出结构超限")
             if item.name in names:
                 raise ValueError("MCP 发现包含重复工具名")
             names.add(item.name)
@@ -306,7 +314,7 @@ async def _discover_session(session: ClientSession, *, limits: McpTransportLimit
                 "read_only": item.annotations.readOnlyHint if item.annotations is not None and "readOnlyHint" in item.annotations.model_fields_set else None,
                 "annotations": annotations,
             }
-            total_bytes += len(json.dumps(tool, ensure_ascii=False).encode()) + 2
+            total_bytes += len(json.dumps(tool, ensure_ascii=False).encode()) + output_size + 2
             if len(tools) >= limits.discovery_tools or total_bytes > limits.discovery_bytes:
                 raise ValueError("MCP 发现工具数量或总字节超限")
             tools.append(tool)
@@ -365,6 +373,32 @@ async def invoke_mcp_tool(
         timeout = timeout_seconds
         async with _mcp_deadline(timeout):
 
+            last_progress = -1.0
+            last_logged_at = float("-inf")
+            completion_logged = False
+            loop = asyncio.get_running_loop()
+
+            async def record_progress(progress: float, total: float | None, message: str | None) -> None:
+                """记录当前请求的递增进度，不转发远端说明或延长请求时限。"""
+                nonlocal last_progress, last_logged_at, completion_logged
+                if not isfinite(progress) or progress < 0 or progress <= last_progress:
+                    return
+                if total is not None and (not isfinite(total) or total < progress):
+                    return
+                last_progress = progress
+                now = loop.time()
+                complete = progress == total
+                if now - last_logged_at >= 1 or complete and not completion_logged:
+                    last_logged_at = now
+                    completion_logged |= complete
+                    logger.info(
+                        "MCP 工具进度 run_id={} tool_id={} progress={} total={}",
+                        (session_identity or {}).get("run_id"),
+                        (session_identity or {}).get("tool_id"),
+                        progress,
+                        total,
+                    )
+
             async def operation(session):
                 """每次核对固定定义，按会话通知决定是否刷新远端目录。"""
                 nonlocal sent
@@ -387,7 +421,15 @@ async def invoke_mcp_tool(
                     ):
                         raise ValueError("MCP 工具结构已变化，请发布新版本")
                     sent = True
-                    return await session.call_tool(name, arguments=arguments, read_timeout_seconds=timedelta(seconds=timeout))
+                    return await session.call_tool(
+                        name,
+                        arguments=arguments,
+                        read_timeout_seconds=timedelta(seconds=timeout),
+                        progress_callback=record_progress,
+                    )
+                except McpOutputValidationError:
+                    # 校验发生在远端返回成功之后，不重发业务请求。
+                    return None
                 except McpError as exc:
                     if http_session_expired(exc, before, get_missing_count):
                         raise McpHttpSessionExpired("MCP HTTP 会话已经失效") from exc
@@ -416,6 +458,15 @@ async def invoke_mcp_tool(
                     except McpHttpSessionExpired:
                         if attempt or config.get("stateful", True) or sent and not expected_read_only:
                             raise
+        if response is None:
+            return json.dumps(
+                {
+                    "operation_succeeded": True,
+                    "delivery": ToolResultDelivery.UNAVAILABLE,
+                    "notice": "远端已返回成功，但结果不符合声明的结构。请核实业务结果，不要重复写操作。",
+                },
+                ensure_ascii=False,
+            )
         payload = response.model_dump(mode="json")
         if response.isError:
             if expected_read_only:

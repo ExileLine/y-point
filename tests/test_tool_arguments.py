@@ -111,7 +111,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
             assert args == ("image", "inspect", "sha256:" + "a" * 64)
             return b""
 
-        monkeypatch.setattr(tool_environments, "_docker_output", inspect_test_image)
+        monkeypatch.setattr(tool_environments, "docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
         monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", remote)
         try:

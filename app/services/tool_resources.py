@@ -22,11 +22,13 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from app.core.config import BASE_DIR, get_config
-from app.core.enums import RunState, ToolInvocationState
+from app.core.enums import RunCallFailure, RunState, ToolInvocationState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
+
+MAX_OUTPUT_BYTES = 64 * 1024
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
@@ -179,13 +181,44 @@ async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int,
         await resource_io(workspace.__exit__, None, None, None)
 
 
+class SandboxExecutionError(ValueError):
+    """提供固定公开原因码与安全文案，不携带脚本日志。"""
+
+    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
+        """保存可进入调用审计的原因码。"""
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+async def read_bounded_output(stream: asyncio.StreamReader) -> bytes:
+    """读取受限输出，超过上限立即中止调用。"""
+    result = bytearray()
+    while chunk := await stream.read(4096):
+        result.extend(chunk)
+        if len(result) > MAX_OUTPUT_BYTES:
+            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
+    return bytes(result)
+
+
+async def remove_container(name: str) -> None:
+    """在超时或取消后强制移除本次容器。"""
+    try:
+        cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return
+    try:
+        await asyncio.wait_for(cleanup.wait(), timeout=3)
+    except TimeoutError:
+        cleanup.kill()
+        await cleanup.wait()
+
+
 async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
     """读取有界 Docker 元数据，故障向调用者报告并留待下轮重试。"""
-    from app.services.script_sandbox import _read_bounded
-
     process = await asyncio.create_subprocess_exec("docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        output, errors, _ = await asyncio.wait_for(asyncio.gather(_read_bounded(process.stdout), _read_bounded(process.stderr), process.wait()), timeout=10)
+        readers = asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait())
+        output, errors, _ = await asyncio.wait_for(readers, timeout=10)
         if process.returncode:
             if missing_ok and any(marker in errors.lower() for marker in (b"no such", b"not found")):
                 return b""

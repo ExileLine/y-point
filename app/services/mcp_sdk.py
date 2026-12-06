@@ -10,11 +10,15 @@ import asyncio
 import anyio
 import httpx
 from mcp import ClientSession, McpError
-from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification
+from mcp.types import CallToolResult, CancelledNotification, CancelledNotificationParams, ClientNotification
 
 
 class McpHttpSessionExpired(Exception):
     """HTTP 传输确认已有会话收到 404。"""
+
+
+class McpOutputValidationError(RuntimeError):
+    """远端报告成功，但结构化响应无法通过目录声明的校验。"""
 
 
 def is_mcp_timeout(exc: Exception) -> bool:
@@ -29,6 +33,13 @@ class CancellableClientSession(ClientSession):
 
     remote_control = None
     protocol_version: str | None = None
+
+    async def _validate_tool_result(self, name: str, result: CallToolResult) -> None:
+        """使用 SDK 的 Schema 校验，并隔离可能含响应正文的异常消息。"""
+        try:
+            await super()._validate_tool_result(name, result)
+        except RuntimeError:
+            raise McpOutputValidationError("MCP 结构化输出校验失败") from None
 
     async def send_request(self, request, result_type, **kwargs):
         """同连接由池串行执行，SDK 请求编号在调用前绑定；通知失败不覆盖原异常。"""

@@ -172,7 +172,7 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
     """发现数量、描述、Schema、结果总量和循环游标分别受到限制。"""
     limits = replace(McpTransportLimits.capture(), discovery_tools=1)
 
-    def tool(name="lookup", description="查找", schema=None):
+    def tool(name="lookup", description="查找", schema=None, output_schema=None):
         """构造协议已解析但仍需业务限额校验的工具。"""
         return SimpleNamespace(
             name=name,
@@ -181,6 +181,7 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
             or {
                 "type": "object",
             },
+            outputSchema=output_schema,
             annotations=None,
         )
 
@@ -204,6 +205,12 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
             tool(description="中" * 1400),
             tool(
                 schema={
+                    "type": "object",
+                    "description": "x" * 16384,
+                },
+            ),
+            tool(
+                output_schema={
                     "type": "object",
                     "description": "x" * 16384,
                 },

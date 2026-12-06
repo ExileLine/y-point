@@ -13,64 +13,33 @@ import signal
 import re
 import sys
 import tempfile
-import unicodedata
 import zipfile
-from dataclasses import dataclass, field
 
 from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
+from app.services.knowledge_content import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
+from app.services.knowledge_config import parse_configuration
+from app.services.knowledge_html import parse_html_knowledge
+from app.services.knowledge_pdf import parse_pdf_knowledge, render_pdf_page
+from app.services.knowledge_slides import parse_pptx_knowledge
+from app.services.knowledge_tables import parse_table_knowledge
 
-MAX_TEXT_CHARACTERS = 500000
 MAX_PARSER_BYTES = 8 * 1024 * 1024
-
-
-class KnowledgeProcessingError(ValueError):
-    """携带脱敏失败类别，原始文件和上游异常不写入日志。"""
-
-    def __init__(self, code: KnowledgeFailure):
-        """保存可持久化和安全对外展示的失败类别。"""
-        self.code = code
-        super().__init__(code.value)
-
-
-@dataclass(frozen=True)
-class ParsedKnowledge:
-    """规范原文和可追溯页面标题块。"""
-
-    text: str
-    blocks: list[dict]
-    metadata: dict = field(default_factory=dict)
-
-
-def _normalize(text: str) -> str:
-    """统一换行和 Unicode，保留可直接切片核对的规范原文。"""
-    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return "\n".join((line.rstrip() for line in text.replace("\x00", "").splitlines())).strip()
 
 
 def parse_knowledge(content: bytes, media_type: str, options: dict | None = None) -> ParsedKnowledge:
     """按实际类型提取文字和可追溯结构，PDF 独立选择文字层或本地 OCR。"""
     if media_type in ("text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
-        from app.services.knowledge_tables import parse_table_knowledge
-
         return parse_table_knowledge(content, media_type, options)
     if media_type == "text/html":
-        from app.services.knowledge_html import parse_html_knowledge
-
         return parse_html_knowledge(content)
     if media_type in ("application/json", "application/yaml"):
-        from app.services.knowledge_config import parse_configuration
-
         return parse_configuration(content, media_type)
     if media_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-        from app.services.knowledge_slides import parse_pptx_knowledge
-
         return parse_pptx_knowledge(content)
     units = []
     if media_type in ("text/plain", "text/markdown"):
         units = [(content.decode("utf-8-sig"), None, None)]
     elif media_type == "application/pdf":
-        from app.services.knowledge_pdf import parse_pdf_knowledge
-
         return parse_pdf_knowledge(content, options)
     elif media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         from docx import Document
@@ -93,7 +62,7 @@ def parse_knowledge(content: bytes, media_type: str, options: dict | None = None
         raise KnowledgeProcessingError(KnowledgeFailure.PARSE_FAILED)
     parts, blocks, offset, heading = [], [], 0, None
     for text, page, inherited_heading in units:
-        for line in _normalize(text).splitlines():
+        for line in normalize_knowledge_text(text).splitlines():
             if not line.strip():
                 continue
             if media_type == "text/markdown" and re.match(r"^#{1,6}\s+", line):
@@ -329,8 +298,6 @@ def main() -> None:
             raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
         options = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
         if sys.argv[1] == "application/pdf" and "_render_page" in options:
-            from app.services.knowledge_pdf import render_pdf_page
-
             sys.stdout.buffer.write(render_pdf_page(content, options["_render_page"]))
             return
         parsed = parse_knowledge(content, sys.argv[1], options)
@@ -355,7 +322,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    # 使用规范模块身份，避免跨模块导入时重复定义异常类型而丢失失败类别。
-    from app.services.knowledge_parser import main as parser_main
-
-    parser_main()
+    main()

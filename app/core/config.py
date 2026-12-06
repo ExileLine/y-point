@@ -336,6 +336,7 @@ class BaseConfig(BaseSettings):
     WORKSPACE_CHAT_MAX_ROUTING_CALLS: int | None = Field(default=None, ge=1, le=1024, description="工作区单轮路由模型调用子上限", examples=[8])
     WORKSPACE_DELETED_THREAD_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650, description="删除主对话后保留派发和预算记录的天数", examples=[30])
     WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID: int | None = Field(default=None, gt=0, description="显式启用混合路由的已验证嵌入模型 ID", examples=[None, 12])
+    WORKSPACE_CHAT_ROUTING_TOP_K: int = Field(default=8, ge=3, le=24, description="混合召回送入单次文本路由的候选上限", examples=[4, 8, 12])
 
     # Workflow 配置参数
     WORKFLOW_MAX_MODEL_CALLS: int | None = Field(default=None, ge=1, le=1024, description="Workflow 单轮模型调用次数上限，省略沿用工作区额度", examples=[120])

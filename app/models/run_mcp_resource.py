@@ -11,7 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 
-class RunMcpResource(CustomBaseModel):
+class RunMcpSessionLease(CustomBaseModel):
     __table_name__ = "run_mcp_resource"
     __table_args__ = (
         {

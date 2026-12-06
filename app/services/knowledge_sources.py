@@ -7,7 +7,7 @@
 
 from app.core.enums import KnowledgeFailure
 from app.services.knowledge_formats import ROUTED_PARSER_VERSION
-from app.services.knowledge_parser import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, _normalize
+from app.services.knowledge_content import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 
 MAX_SOURCE_BYTES = 8192
 MAX_SOURCE_NODES = 20000
@@ -29,7 +29,7 @@ class SourceKnowledgeBuilder:
 
     def append(self, text: str, source: dict, *, heading: str | None = None, page: int | None = None) -> None:
         """原子保存一条规范证据，禁止截断配置值或表格记录冒充完整内容。"""
-        text = _normalize(text)
+        text = normalize_knowledge_text(text)
         if not text:
             return
         if len(text.encode()) > MAX_SOURCE_BYTES or len(self.blocks) >= 10000:
@@ -54,7 +54,7 @@ class SourceKnowledgeBuilder:
 
     def append_text(self, text: str, source: dict, *, heading: str | None = None, page: int | None = None) -> None:
         """长正文按字符预切成有界来源块，配置字段和表格记录使用原子追加。"""
-        text = _normalize(text)
+        text = normalize_knowledge_text(text)
         for start in range(0, len(text), 2000):
             self.append(text[start : start + 2000], dict(source), heading=heading, page=page)
 

@@ -79,7 +79,7 @@ def markdown_literal(value: str) -> str:
     return value.translate(str.maketrans({char: "\\" + char for char in punctuation}))
 
 
-async def load_knowledge_scope(db: AsyncSession, run: AgentRun) -> str:
+async def load_knowledge_scope(db: AsyncSession, run: AgentRun) -> list[dict]:
     """只读取当前仍授权的本轮固定索引目录，最多八库、每库三个文件名，不读取文档正文。"""
     rows = (
         await db.execute(
@@ -124,7 +124,7 @@ async def load_knowledge_scope(db: AsyncSession, run: AgentRun) -> str:
                 "document_name_examples": [name[:160] for name in filenames],
             },
         )
-    return json.dumps(catalog, ensure_ascii=False) if catalog else ""
+    return catalog
 
 
 def knowledge_answer_prompt(mode: KnowledgeAnswerMode, tool_available: bool) -> str:

@@ -667,6 +667,50 @@ def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, 
     asyncio.run(exercise())
 
 
+def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balance(tmp_path):
+    """运行额度只允许一笔并发预留，实报后归还差额，未知结算仍保留占用。"""
+    from app.models.model_catalog import ModelCatalog
+    from app.models.workspace_thread import WorkspaceModelReservation
+    from app.services.run_manager import TokenBudgetExceeded, claim_run, create_run, record_model_tokens, reserve_model_call
+    from app.services.workspace_budget import close_unknown_workspace_model_calls
+
+    async def exercise():
+        """用独立事务竞争同一 Run，并覆盖已有实报与供应商默认输出。"""
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                model = await db.get(ModelCatalog, 1)
+                model.context_window = 4000
+                run = await create_run(db, 1, model_id=model.id, input_text="预算测试", max_total_tokens=1600, agent_max_output_tokens=None)
+                run = await claim_run(db, run.id)
+                await record_model_tokens(db, run.id, run.lease_token, 200)
+
+            async def reserve():
+                """预估输入 200，按 4000 窗口的四分之一预留输出。"""
+                async with sessions.begin() as db:
+                    (settle,) = await reserve_model_call(db, run.id, run.lease_token, estimated_input=200)
+                    return settle
+
+            results = await asyncio.gather(reserve(), reserve(), return_exceptions=True)
+            assert sum(isinstance(result, TokenBudgetExceeded) for result in results) == 1
+            settle = next(result for result in results if not isinstance(result, BaseException))
+            async with sessions.begin() as db:
+                await settle(db, 200, 120, 80)
+                await record_model_tokens(db, run.id, run.lease_token, 200)
+            assert await reserve()
+            with pytest.raises(TokenBudgetExceeded):
+                await reserve()
+            async with sessions.begin() as db:
+                stored = await db.get(AgentRun, run.id)
+                assert stored.model_call_count == 2
+                stored.lease_expires_at = stored.create_time
+            async with sessions.begin() as db:
+                assert await close_unknown_workspace_model_calls(db) == 1
+                charges = list(await db.scalars(select(WorkspaceModelReservation).where(WorkspaceModelReservation.run_id == run.id)))
+                assert sorted((row.tokens, row.settled, row.conservative) for row in charges) == [(200, True, False), (1200, False, True)]
+
+    asyncio.run(exercise())
+
+
 def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatch):
     """SQLite 中连续预留到预算的精确边界时，最后一个名额仍可用。"""
     from decimal import Decimal
@@ -689,10 +733,10 @@ def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatc
                 assert await initialize_workspace_budget(db, *identity, before_claim=True)
             for _ in range(3):
                 async with sessions.begin() as db:
-                    await reserve_workspace_model(db, identity, model)
+                    await reserve_workspace_model(db, identity, model, max_output=400)
             with pytest.raises(WorkspaceBudgetExceeded):
                 async with sessions.begin() as db:
-                    await reserve_workspace_model(db, identity, model)
+                    await reserve_workspace_model(db, identity, model, max_output=400)
             async with sessions() as db:
                 budget = await db.get(WorkspaceTurnBudget, identity)
                 assert (budget.calls, budget.reserved_tokens, budget.reserved_cost) == (3, 2400, Decimal("0.0048"))
@@ -1288,10 +1332,12 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
             assert result.recall["hybrid"] and result.recall["model_calls"] == 1
             assert result.recall["shortlist_size"] == 8 and result.recall["shortlist_ids"][0] == 100
             assert result.recall["embedding_calls"] == 8
+            monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_ROUTING_TOP_K", 4)
             embedding_calls.clear()
             members[0] = dict(members[0], description="负责核账")
             result = await workspace_routing.plan_workspace_tasks(db, WorkspaceMode.AUTO, "核对到账", members, [], actor_id=1)
             assert {item.agent_id for item in result.assignments} == {1, 100}
+            assert result.recall["shortlist_size"] == 4 and result.recall["model_calls"] == 1
             assert embedding_calls == [("角色1 负责核账",), ("核对到账",)]
 
             # 1200 位冷候选不能回到 50 次文本初筛，词法命中应保留在向量候选中。

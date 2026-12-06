@@ -301,7 +301,7 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                         agent_max_output_tokens=256,
                         input_text=text,
                         max_model_calls=3,
-                        max_total_tokens=500,
+                        max_total_tokens=2400,
                         max_estimated_cost=Decimal("0.010000"),
                         cost_pricing=(Decimal("1"), Decimal("1"), "USD"),
                     )

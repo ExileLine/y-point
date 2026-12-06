@@ -23,7 +23,7 @@ from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agent_access import can_use_agent
 from app.services.knowledge import snapshot_run_knowledge
 from app.services.message_attachments import check_context_files, load_submission_artifacts, save_run_attachments
-from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run
+from app.services.run_manager import TERMINAL_STATES, RunConflictError, RunDefaults, create_run
 from app.services.session_models import check_cost_pricing, effective_session_model, session_model_conflict, validate_session_model
 from app.services.skills import snapshot_run_skills
 from app.services.user_tools import snapshot_run_tools
@@ -202,7 +202,7 @@ async def create_session_run(
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
-        run = await create_run(db, owner_id, **options)
+        run = await create_run(db, owner_id, defaults=RunDefaults.capture(), **options)
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))

@@ -198,7 +198,9 @@ async def plan_workspace_tasks(
         raise CustomException(status_code=503, custom_code=10005, detail="缺少可用的已验证文本模型，请检查模型目录")
     pair = models[0]
     embedding_pair = None
-    embedding_id = get_config().WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID
+    routing_config = get_config()
+    embedding_id = routing_config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID
+    recall_top_k = routing_config.WORKSPACE_CHAT_ROUTING_TOP_K
     recall_members = members
     if embedding_id is not None and mode == WorkspaceMode.AUTO and len(members) > BATCH_SIZE:
         try:
@@ -419,7 +421,14 @@ async def plan_workspace_tasks(
             if embedding_pair is not None:
                 try:
                     async with asyncio.timeout(12):
-                        recalled = await recall_workspace_members(message, recall_members, embedding_identity(*embedding_pair), embed, actor_id=actor_id)
+                        recalled = await recall_workspace_members(
+                            message,
+                            recall_members,
+                            embedding_identity(*embedding_pair),
+                            embed,
+                            actor_id=actor_id,
+                            top_k=recall_top_k,
+                        )
                 except (KnowledgeProcessingError, TimeoutError) as exc:
                     recalled = None
                     logger.warning("workspace_routing outcome=embedding_fallback model_id={} error_type={}", embedding_id, type(exc).__name__)

@@ -205,7 +205,7 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
             ]
         ).encode()
 
-    monkeypatch.setattr(tool_environments, "_docker_output", docker_output)
+    monkeypatch.setattr(tool_environments, "docker_output", docker_output)
 
     async def exercise() -> None:
         """用持久化版本验证固定、继承和历史未绑定版本的阻断。"""
@@ -266,7 +266,7 @@ def test_reference_inventory_keeps_deleted_historical_versions_and_detects_legac
             ]
         ).encode()
 
-    monkeypatch.setattr("app.cli.sandbox_images._docker_output", docker_output)
+    monkeypatch.setattr("app.cli.sandbox_images.docker_output", docker_output)
     monkeypatch.setattr(
         get_config(),
         "MCP_STDIO_PROFILES",
@@ -358,7 +358,17 @@ def test_actual_container_permissions_resources_and_cleanup(actual_sandbox_image
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(script_sandbox.asyncio, "create_subprocess_exec", record)
-    limits = ScriptSandboxLimits(pids=128, memory_mib=96, cpus=0.5, tmpfs_mib=32, nofile=128)
+    config = get_config().model_copy(
+        update={
+            "SCRIPT_SANDBOX_PIDS_LIMIT": 128,
+            "SCRIPT_SANDBOX_MEMORY_MIB": 96,
+            "SCRIPT_SANDBOX_CPUS": 0.5,
+            "SCRIPT_SANDBOX_TMPFS_MIB": 32,
+            "SCRIPT_SANDBOX_NOFILE_LIMIT": 128,
+            "SCRIPT_SANDBOX_IMAGE": actual_sandbox_image,
+        },
+    )
+    limits = ScriptSandboxLimits.capture(config)
     source = """import json, os, resource
 try:
     open('/blocked-by-readonly', 'w').close()
@@ -370,7 +380,7 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
                  'nofile': resource.getrlimit(resource.RLIMIT_NOFILE),
                  'privileges': 'NoNewPrivs:\\t1' in open('/proc/self/status').read()}))
 """
-    result = json.loads(asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, environment=ScriptEnvironment(actual_sandbox_image), limits=limits)))
+    result = json.loads(asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, limits=limits)))
     assert result == {
         "uid": 65534,
         "readonly": True,
@@ -379,6 +389,7 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
         "privileges": True,
     }
     run = next(command for command in calls if command[:2] == ("docker", "run"))
+    assert actual_sandbox_image in run
     assert "--memory=96m" in run and "--memory-swap=96m" in run
     assert "--pids-limit=128" in run and "--cpus=0.5" in run and "--tmpfs=/tmp:rw,nosuid,nodev,size=32m" in run
     name = run[run.index("--name") + 1]
@@ -455,7 +466,7 @@ def test_legacy_verified_version_requires_new_version_instead_of_rewriting_histo
     """已验证却未固定镜像的旧版不能补写当前镜像，必须显式创建并验证新版。"""
     db = AsyncMock(spec=AsyncSession)
     docker = AsyncMock()
-    monkeypatch.setattr(tool_environments, "_docker_output", docker)
+    monkeypatch.setattr(tool_environments, "docker_output", docker)
     legacy = UserToolVersion(requirements=[], environment_image=None, verified=True)
     with pytest.raises(SandboxConfigurationError, match="创建新版本"):
         asyncio.run(tool_environments.pin_script_image(db, legacy))
@@ -472,7 +483,7 @@ def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: 
     from app.schemas.tool import ToolEnvironmentRetryIn
 
     docker = AsyncMock()
-    monkeypatch.setattr(tool_environments, "_docker_output", docker)
+    monkeypatch.setattr(tool_environments, "docker_output", docker)
 
     async def exercise() -> None:
         """运行真实版本准备处理器并核对两个版本的持久化结果。"""

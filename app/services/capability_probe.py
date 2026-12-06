@@ -29,7 +29,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ModelTestOut, ProbeCapability
 from app.services.model_adapter import build_chat_model
-from app.services.bedrock_probe import _bedrock_failure
+from app.services.bedrock_probe import bedrock_failure
 from app.services.probe_retry import PROBE_RETRY_DELAY_SECONDS, RETRYABLE_UPSTREAM_STATUSES, request_with_probe_retry
 from app.services.provider_probe import provider_request_headers
 
@@ -314,7 +314,7 @@ async def probe_capability(
         except ChatGoogleGenerativeAIError:
             failure = ModelProbeFailure.INVALID_RESPONSE
         except ClientError as exc:
-            status, failure = _bedrock_failure(exc)
+            status, failure = bedrock_failure(exc)
         except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError):
             failure = ModelProbeFailure.AUTHENTICATION
         except BotoCoreError as exc:

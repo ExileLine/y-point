@@ -91,9 +91,10 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
             """模拟协议初始化。"""
             await phase("initialize")
 
-        async def call_tool(self, name, *, arguments, read_timeout_seconds):
+        async def call_tool(self, name, *, arguments, read_timeout_seconds, progress_callback):
             """模拟真正工具调用，并确认请求时限与会话预算一致。"""
             assert read_timeout_seconds == timedelta(seconds=0.12)
+            await progress_callback(1, 2, "fixture-progress")
             await phase("invoke")
             return SimpleNamespace(
                 isError=False,

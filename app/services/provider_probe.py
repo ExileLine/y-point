@@ -12,6 +12,7 @@ from app.core.enums import ProviderKind
 from app.core.custom_exception import CustomException
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ConnectionTestOut
+from app.services.bedrock_probe import probe_bedrock_provider
 from app.services.probe_retry import request_with_probe_retry
 from app.services.provider_credentials import decrypt_credentials
 
@@ -107,8 +108,6 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
     if provider.kind == ProviderKind.AZURE_OPENAI:
         return ConnectionTestOut(available=False, latency_ms=0, failure="model_list_unavailable")
     if provider.kind == ProviderKind.BEDROCK:
-        from app.services.bedrock_probe import probe_bedrock_provider
-
         return await probe_bedrock_provider(provider)
     headers = provider_request_headers(provider)
     base_url = httpx.URL(provider.base_url)

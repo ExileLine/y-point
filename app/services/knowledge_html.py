@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
 from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
-from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowledge, _normalize
+from app.services.knowledge_content import KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 from app.services.knowledge_sources import MAX_SOURCE_DEPTH, MAX_SOURCE_NODES, SourceKnowledgeBuilder, source_table_text
 
 VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
@@ -103,7 +103,7 @@ def _raw_visible_text(node: HtmlNode) -> str:
 def _visible_text(node: HtmlNode, *, code: bool = False) -> str:
     """按原有行内顺序取文本，保留代码缩进并忽略隐藏或可执行区域。"""
     text = _raw_visible_text(node)
-    return _normalize(text) if code else re.sub(r"\s+", " ", text).strip()
+    return normalize_knowledge_text(text) if code else re.sub(r"\s+", " ", text).strip()
 
 
 def _main_roots(node: HtmlNode, candidates: set[str]) -> list[HtmlNode]:

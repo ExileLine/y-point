@@ -23,6 +23,8 @@ from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
 
+from app.services.run_errors import TokenBudgetExceeded
+
 
 class WorkspaceBudgetExceeded(Exception):
     """模型请求额度已耗尽，或当前模型缺少计算限额所需的配置。"""
@@ -96,6 +98,44 @@ async def _reserve_owner_tokens(db: AsyncSession, owner_id: int | None, input_to
     return budget_date
 
 
+def _output_token_estimate(max_output: int | None, context_window: int | None) -> int | None:
+    """优先采用显式上限，跟随供应商时按运行时使用的四分之一窗口估算。"""
+    if max_output is not None:
+        return max_output
+    return max(1, context_window // 4) if context_window is not None else None
+
+
+async def check_run_token_reservation(
+    db: AsyncSession,
+    run: AgentRun,
+    model: ModelCatalog | None,
+    estimated_input: int | None,
+) -> None:
+    """持有 Run 写锁时合并实报和待结算占用，拦截超过余额的下一笔请求。"""
+    if run.max_total_tokens is None:
+        return
+    charge = WorkspaceModelReservation
+    charges = (
+        await db.execute(
+            select(charge.tokens, charge.settled).where(charge.run_id == run.id).with_for_update(),
+        )
+    ).all()
+    settled = sum(tokens for tokens, is_settled in charges if is_settled)
+    pending = sum(tokens for tokens, is_settled in charges if not is_settled)
+    # 历史运行可能只有累计实报，结果未知的旧租约仍占用额度。
+    used = max(run.reported_total_tokens, settled) + pending
+    if used >= run.max_total_tokens:
+        raise TokenBudgetExceeded("总 Token 用量及预留已达上限")
+    if model is None:
+        return
+    input_tokens = estimated_input if estimated_input is not None else model.context_window
+    output_tokens = _output_token_estimate(run.agent_max_output_tokens, model.context_window)
+    if input_tokens is None or output_tokens is None:
+        raise TokenBudgetExceeded("模型缺少可用于运行预算的 Token 估计")
+    if used + input_tokens + output_tokens > run.max_total_tokens:
+        raise TokenBudgetExceeded("运行剩余 Token 额度不足以预留本次模型请求")
+
+
 async def reserve_workspace_model(
     db: AsyncSession,
     identity: tuple[str, int],
@@ -115,7 +155,7 @@ async def reserve_workspace_model(
         raise WorkspaceBudgetExceeded("工作区整轮模型额度不可用")
     window = model.context_window if model is not None else None
     input_tokens = estimated_input if estimated_input is not None else window
-    output_tokens = max_output if max_output is not None else window
+    output_tokens = _output_token_estimate(max_output, window)
     if (input_tokens is None or output_tokens is None) and (budget.max_tokens is not None or budget.max_cost is not None):
         raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的 Token 估计")
     input_price = output_price = None
@@ -192,12 +232,11 @@ async def reserve_workspace_model(
     return reservation_id
 
 
-async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: int | None) -> str:
+async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: int | None, *, model: ModelCatalog | None = None) -> str:
     """将无工作区预算的运行请求写入同一账本，由运行租约关联回收。"""
-    model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
     context_window = model.context_window if model is not None else None
     input_tokens = estimated_input if estimated_input is not None else context_window
-    output_tokens = run.agent_max_output_tokens if run.agent_max_output_tokens is not None else context_window
+    output_tokens = _output_token_estimate(run.agent_max_output_tokens, context_window)
     input_price, output_price = run.cost_input_price, run.cost_output_price
     currency = run.cost_currency
     if currency is None and model is not None:
@@ -238,6 +277,16 @@ async def settle_workspace_model(
         if not valid_split:
             return
         total_tokens = input_tokens + output_tokens
+    charge = await db.get(WorkspaceModelReservation, reservation_id)
+    if charge is None:
+        return
+    if charge.run_id is not None:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == charge.run_id)
+            .values(reported_total_tokens=AgentRun.reported_total_tokens)
+            .execution_options(synchronize_session=False),
+        )
     applied = await db.execute(
         update(WorkspaceModelReservation)
         .where(

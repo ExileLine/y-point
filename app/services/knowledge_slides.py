@@ -11,7 +11,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
-from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowledge, _normalize
+from app.services.knowledge_content import KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 from app.services.knowledge_sources import MAX_SOURCE_NODES, SourceKnowledgeBuilder, source_table_text
 
 PRESENTATION_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -76,7 +76,7 @@ def _shape_text(shape) -> str:
             elif item.tag == f"{{{DRAWING_NS}}}br":
                 line.append("\n")
         parts.append("".join(line))
-    return _normalize("\n".join(parts))
+    return normalize_knowledge_text("\n".join(parts))
 
 
 def _shapes(tree):

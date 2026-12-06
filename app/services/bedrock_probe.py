@@ -30,7 +30,7 @@ def _bedrock_client(provider: ProviderConnection, service: str) -> Any:
     return boto3.client(service, region_name=provider.region, config=config)
 
 
-def _bedrock_failure(exc: ClientError) -> tuple[int | None, str]:
+def bedrock_failure(exc: ClientError) -> tuple[int | None, str]:
     """将 AWS 错误码映射为不暴露上游正文的故障类别。"""
     status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     code = exc.response.get("Error", {}).get("Code")
@@ -64,7 +64,7 @@ async def probe_bedrock_provider(provider: ProviderConnection) -> ConnectionTest
                 failure = None
                 break
             except ClientError as exc:
-                status, failure = _bedrock_failure(exc)
+                status, failure = bedrock_failure(exc)
                 if attempt == 0 and status in RETRYABLE_UPSTREAM_STATUSES:
                     await asyncio.sleep(PROBE_RETRY_DELAY_SECONDS)
                     continue
@@ -84,7 +84,7 @@ async def probe_bedrock_provider(provider: ProviderConnection) -> ConnectionTest
                 if isinstance(name, str) and name.strip() and name.isprintable():
                     model_names[model_id] = name.strip()
     except ClientError as exc:
-        status, failure = _bedrock_failure(exc)
+        status, failure = bedrock_failure(exc)
     except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError):
         failure = "authentication"
     except BotoCoreError as exc:
@@ -135,7 +135,7 @@ async def probe_bedrock_model(model: ModelCatalog, provider: ProviderConnection)
                 failure = None
                 break
             except ClientError as exc:
-                status, failure = _bedrock_failure(exc)
+                status, failure = bedrock_failure(exc)
                 if attempt == 0 and status in RETRYABLE_UPSTREAM_STATUSES:
                     await asyncio.sleep(PROBE_RETRY_DELAY_SECONDS)
                     continue
@@ -151,7 +151,7 @@ async def probe_bedrock_model(model: ModelCatalog, provider: ProviderConnection)
             input_tokens = reported_input if type(reported_input) is int and reported_input >= 0 else None
             output_tokens = reported_output if type(reported_output) is int and reported_output >= 0 else None
     except ClientError as exc:
-        status, failure = _bedrock_failure(exc)
+        status, failure = bedrock_failure(exc)
     except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError):
         failure = "authentication"
     except BotoCoreError as exc:

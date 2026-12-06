@@ -38,7 +38,7 @@ from app.models.run_authorization import RunAuthorizationRevision
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.run_approval import RunApproval
-from app.models.run_mcp_resource import RunMcpResource
+from app.models.run_mcp_resource import RunMcpSessionLease
 from app.models.run_worker_heartbeat import RunWorkerHeartbeat
 from app.models.artifact import Artifact
 from app.models.artifact_source import ArtifactSource
@@ -95,7 +95,7 @@ __all__ = [
     "AgentRunMessage",
     "AgentMessageAttachment",
     "RunApproval",
-    "RunMcpResource",
+    "RunMcpSessionLease",
     "RunWorkerHeartbeat",
     "Artifact",
     "ArtifactSource",

@@ -740,7 +740,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     completed = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=model_one)
                     assert completed is not None and completed.id == first_run_id and completed.state == "completed"
                     assert prompts[-1].startswith("只回答需求问题\n")
-                    assert '"external_id": "session-model"' in prompts[-1]
+                    assert '"external_id": "session-model"' in SessionModel.seen_inputs[-2]
                     assert "first attachment" in SessionModel.seen_inputs[-1]
                     assert "second attachment" not in SessionModel.seen_inputs[-1]
                     assert generation_settings[-1] == (Decimal("1.00"), 4096)

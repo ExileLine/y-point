@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 from deepagents import create_deep_agent
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -25,9 +27,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from app.core.enums import ProviderKind
+from app.db.session import AsyncSessionLocal, close_db
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
+from app.services.run_executor import _reported_cache_read
 from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer, open_async_sqlite_checkpointer
 from app.services import runtime_adapter
 
@@ -39,7 +44,7 @@ def test_anthropic_prompt_cache_keeps_dynamic_context_after_breakpoint(monkeypat
 
     def record_graph(**options):
         """保留 DeepAgents 收到的系统提示供编码检查。"""
-        created.append(options["system_prompt"])
+        created.append((options["system_prompt"], options["middleware"][-1]))
 
     monkeypatch.setattr(runtime_adapter, "create_deep_agent", record_graph)
     for turn in ("first", "second"):
@@ -53,14 +58,97 @@ def test_anthropic_prompt_cache_keeps_dynamic_context_after_breakpoint(monkeypat
             attachment_context_max_bytes=20 * 1024 * 1024,
             system_prompt="你是制度问答助手。",
             knowledge_mode=runtime_adapter.KnowledgeAnswerMode.KNOWLEDGE_ONLY,
-            knowledge_scope=f"目录 {turn}",
+            knowledge_scope=[
+                {
+                    "name": f"目录 {turn}",
+                },
+            ],
         )
         runtime_adapter.DeepAgentsRuntimeAdapter(config, model=model, tools=[], interrupt_on={}, checkpointer=None, middleware=[])
 
-    first, second = [model._get_request_payload([system, HumanMessage(content="请简要回答")])["system"] for system in created]
-    assert first[0] == second[0] and first[0]["cache_control"]["type"] == "ephemeral"
-    assert "目录 first" in first[1]["text"] and "目录 second" in second[1]["text"]
-    assert "cache_control" not in first[1]
+    async def encode(system, middleware):
+        """经过摘要中间件编码一段旧历史、当前用户消息和工具结果。"""
+        user = HumanMessage(content="请简要回答")
+        history = [
+            HumanMessage(content="上一轮用户原文"),
+            AIMessage(content="上一轮答复"),
+            user,
+            AIMessage(
+                content="",
+                tool_calls=[dict(name="lookup", args={}, id="lookup-1")],
+            ),
+            ToolMessage(content="结果", tool_call_id="lookup-1"),
+        ]
+        request = ModelRequest(model=model, system_message=system, messages=history)
+        payload = {}
+
+        async def capture(outbound):
+            """只读取 SDK 的出站编码，并核对工具调用与原始用户消息配对。"""
+            assert outbound.messages[3] is user
+            assert outbound.messages[-1].tool_call_id == "lookup-1"
+            payload.update(model._get_request_payload([outbound.system_message, *outbound.messages]))
+            return ModelResponse(result=[AIMessage(content="完成")])
+
+        await middleware.awrap_model_call(request, capture)
+        assert request.messages == history and len(request.messages) == 5
+        return payload
+
+    first, second = [asyncio.run(encode(*item)) for item in created]
+    assert first["system"] == second["system"]
+    assert len(first["system"]) == 1 and first["system"][0]["cache_control"]["type"] == "ephemeral"
+    assert first["messages"][:2] == second["messages"][:2]
+    first_text = first["messages"][2]["content"][0]["text"]
+    second_text = second["messages"][2]["content"][0]["text"]
+    assert "目录 first" in first_text and "目录 second" in second_text
+    assert json.loads(first_text.splitlines()[-2])["source"] == "knowledge_scope"
+
+
+@pytest.mark.skipif(not os.environ.get("YPOINT_TEST_ANTHROPIC_CACHE_MODEL_ID"), reason="需指定已配置的真实 Anthropic 模型 ID")
+def test_live_anthropic_cache_second_turn() -> None:
+    """用同一线程的两次实际调用比较缓存命中和首个文本 Token 耗时。"""
+
+    async def exercise() -> None:
+        """从开发库读取模型配置，用合成前缀和内存检查点完成两轮请求。"""
+        try:
+            async with AsyncSessionLocal() as db:
+                catalog = await db.get(ModelCatalog, int(os.environ["YPOINT_TEST_ANTHROPIC_CACHE_MODEL_ID"]))
+                assert catalog is not None
+                provider = await db.get(ProviderConnection, catalog.provider_id)
+                assert provider is not None and provider.kind == ProviderKind.ANTHROPIC
+                model = build_chat_model(catalog, provider, max_output_tokens=64)
+        finally:
+            await close_db()
+        assert isinstance(model, ChatAnthropic)
+        checkpointer = InMemorySaver()
+        fixed_rules = "\n".join(f"测试编号 {index:04d} 的标记为合成数据，仅用于测量稳定的提示前缀。" for index in range(700))
+        prefix = f"你正在进行缓存验收。回复用户要求的数字。\n{fixed_rules}"
+        thread_id = str(uuid4())
+        samples = []
+        for turn in (1, 2):
+            config = runtime_adapter.RuntimeRunConfig(
+                run_id=f"{thread_id}-{turn}",
+                owner_id=1,
+                thread_id=thread_id,
+                model_id=catalog.id,
+                tool_names=(),
+                recursion_limit=12,
+                attachment_context_max_bytes=1024,
+                system_prompt=prefix,
+                workspace_guidance=f"缓存实验阶段 {turn}。",
+            )
+            adapter = runtime_adapter.DeepAgentsRuntimeAdapter(config, model=model, tools=[], interrupt_on={}, checkpointer=checkpointer, middleware=[])
+            started = time.perf_counter()
+            first_token_ms = None
+            async for mode, payload in adapter.events(dict(messages=[HumanMessage(content=f"只回复数字 {turn}。")])):
+                if mode == "messages" and first_token_ms is None and isinstance(payload[0], AIMessage) and payload[0].text:
+                    first_token_ms = round((time.perf_counter() - started) * 1000)
+            reply = (await adapter.state()).values["messages"][-1]
+            assert isinstance(reply, AIMessage) and first_token_ms is not None and str(reply.text).strip() == str(turn)
+            samples.append(dict(turn=turn, cache_read_tokens=_reported_cache_read(reply), first_token_ms=first_token_ms))
+        print(json.dumps(dict(model=catalog.external_id, samples=samples), ensure_ascii=False))
+        assert (samples[1]["cache_read_tokens"] or 0) > 0
+
+    asyncio.run(exercise())
 
 
 @contextmanager

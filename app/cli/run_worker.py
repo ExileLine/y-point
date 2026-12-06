@@ -302,7 +302,7 @@ async def run_worker(
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, checkpoint=settings.checkpoint)
                 if mcp_task is None:
                     mcp_task = asyncio.create_task(mcp_pool.maintain())
-                    mcp_cleanup_task = asyncio.create_task(maintain_abandoned_sessions(AsyncSessionLocal))
+                    mcp_cleanup_task = asyncio.create_task(maintain_abandoned_sessions(AsyncSessionLocal, signing_key=mcp_pool.settings.signing_key))
                 if once:
                     await prepare_next_tool_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
@@ -406,7 +406,7 @@ async def run_worker(
             with suppress(asyncio.CancelledError):
                 await mcp_cleanup_task
             try:
-                await cleanup_abandoned_sessions(AsyncSessionLocal)
+                await cleanup_abandoned_sessions(AsyncSessionLocal, signing_key=mcp_pool.settings.signing_key)
             except Exception as exc:
                 logger.error("MCP 退出回收失败：{}", type(exc).__name__)
         if health_file is not None:

@@ -17,7 +17,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 
 from app.core.enums import KnowledgeFailure, KnowledgeSourceKind
 from app.schemas.knowledge import KnowledgeDocumentOptions
-from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowledge, MAX_TEXT_CHARACTERS
+from app.services.knowledge_content import KnowledgeProcessingError, ParsedKnowledge, MAX_TEXT_CHARACTERS
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 TABLE_MEDIA_TYPES = frozenset((XLSX_MEDIA_TYPE, "text/csv"))

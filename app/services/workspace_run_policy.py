@@ -19,7 +19,13 @@ from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
 from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import WorkspaceDispatch
-from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_run_model, reserve_workspace_model, settle_workspace_model
+from app.services.workspace_budget import (
+    WorkspaceBudgetExceeded,
+    check_run_token_reservation,
+    reserve_run_model,
+    reserve_workspace_model,
+    settle_workspace_model,
+)
 from app.services.workspace_handoff import workspace_origin
 
 WORKSPACE_SLOT_STATES = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
@@ -27,11 +33,12 @@ WORKSPACE_SLOT_STATES = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
 
 async def guard_workspace_model_call(db: AsyncSession, run: AgentRun, estimated_input: int | None):
     """统一记录本次模型预留，工作区调用同时原子占用其主轮次额度。"""
+    model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+    await check_run_token_reservation(db, run, model, estimated_input)
     identity = await workspace_origin(db, run)
     reservation_id = None
     try:
         if identity is not None:
-            model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
             reservation_id = await reserve_workspace_model(
                 db,
                 identity,
@@ -41,7 +48,7 @@ async def guard_workspace_model_call(db: AsyncSession, run: AgentRun, estimated_
                 run=run,
             )
         if reservation_id is None:
-            reservation_id = await reserve_run_model(db, run, estimated_input)
+            reservation_id = await reserve_run_model(db, run, estimated_input, model=model)
     except WorkspaceBudgetExceeded as exc:
         return str(exc)
     return partial(settle_workspace_model, reservation_id=reservation_id)

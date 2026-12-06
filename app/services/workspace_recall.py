@@ -24,7 +24,6 @@ from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool
 from app.services.embedding_adapter import EMBEDDING_BATCH_SIZE
 
-ROUTING_TOP_K = 8
 ROUTING_VECTOR_CACHE_SIZE = 4096
 ROUTING_MAX_COLD_VECTORS = 128
 ROUTING_KEYWORD_CATALOGS = 8
@@ -148,6 +147,7 @@ async def recall_workspace_members(
     embed: Callable[[list[str]], Awaitable[list[list[float]]]],
     *,
     actor_id: int | None,
+    top_k: int,
 ) -> list[dict] | None:
     """复用未变的向量，按语义和词法各保留一部分入围成员。"""
     namespace = json.dumps(embedding_identity, ensure_ascii=False, sort_keys=True)
@@ -183,6 +183,6 @@ async def recall_workspace_members(
     semantic = sorted(
         (index for index, key in enumerate(keys) if key in cached),
         key=lambda index: (-math.sumprod(query, cached[keys[index]]), members[index]["id"]),
-    )[:ROUTING_TOP_K]
-    indexes = list(dict.fromkeys([*semantic[:ROUTING_TOP_K - 2], *keyword[:2], *semantic]))[:ROUTING_TOP_K]
+    )[:top_k]
+    indexes = list(dict.fromkeys([*semantic[:top_k - 2], *keyword[:2], *semantic]))[:top_k]
     return [members[index] for index in indexes]

@@ -37,11 +37,13 @@ from app.services.tool_resources import (
     lock_resource_directory,
     async_managed_workspace,
     mark_resource_directory,
+    read_bounded_output,
+    remove_container,
     resource_io,
     resource_labels,
 )
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, preparation_owner_has_capacity, release_tool_slot
-from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationError, _read_bounded, _remove_container
+from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationError
 
 MAX_ENVIRONMENT_BYTES = 512 * 1024 * 1024
 MAX_ENVIRONMENT_FILES = 20000
@@ -221,11 +223,11 @@ async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
     if version.verified:
         raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
     try:
-        metadata = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
+        metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
         image = metadata[0]["Id"]
         if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
             raise ValueError("沙箱镜像 ID 无效")
-        await _docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
+        await docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
     except (EnvironmentBuildError, OSError, ValueError, KeyError, IndexError, TypeError, TimeoutError) as exc:
         raise SandboxConfigurationError("沙箱镜像不可用，请先构建或导入镜像后重新试运行") from exc
     await db.execute(
@@ -255,20 +257,20 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
     except (EnvironmentBuildError, OSError) as exc:
         raise SandboxConfigurationError("依赖环境缺失或校验失败，请重新准备环境") from exc
     try:
-        await _docker_output("image", "inspect", version.environment_image)
+        await docker_output("image", "inspect", version.environment_image)
     except (EnvironmentBuildError, OSError, TimeoutError) as exc:
         raise SandboxConfigurationError("当前 Tool 版本固定的沙箱镜像不可用，请恢复原镜像，或重新准备环境、试运行并绑定新版本") from exc
     return ScriptEnvironment(version.environment_image, site)
 
 
-async def _docker_output(*arguments: str) -> bytes:
+async def docker_output(*arguments: str) -> bytes:
     """读取 Docker 元数据，限制输出和执行时限。"""
     try:
         process = await asyncio.create_subprocess_exec("docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError as exc:
         raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE) from exc
     try:
-        output, _ = await asyncio.wait_for(asyncio.gather(_read_bounded(process.stdout), process.wait()), timeout=10)
+        output, _ = await asyncio.wait_for(asyncio.gather(read_bounded_output(process.stdout), process.wait()), timeout=10)
         if process.returncode:
             raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
         return output
@@ -346,8 +348,8 @@ async def _package_network(image: str):
     if not script.is_absolute():
         script = BASE_DIR / script
     try:
-        await _docker_output("network", "create", *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS), "--internal", network)
-        await _docker_output(
+        await docker_output("network", "create", *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS), "--internal", network)
+        await docker_output(
             "run",
             "--detach",
             "--pull=never",
@@ -377,9 +379,9 @@ async def _package_network(image: str):
             "-B",
             "/proxy.py",
         )
-        await _docker_output("network", "connect", "--alias", "package-proxy", network, proxy)
+        await docker_output("network", "connect", "--alias", "package-proxy", network, proxy)
         # 有界重试等待代理监听，避免慢速宿主机上准备容器首次连接发生竞争。
-        await _docker_output(
+        await docker_output(
             "exec",
             proxy,
             "python",
@@ -394,9 +396,9 @@ async def _package_network(image: str):
         )
         yield network
     finally:
-        await _remove_container(proxy)
+        await remove_container(proxy)
         try:
-            await _docker_output("network", "rm", network)
+            await docker_output("network", "rm", network)
         except (EnvironmentBuildError, OSError, TimeoutError):
             pass
 
@@ -433,7 +435,7 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    readers = asyncio.gather(_read_bounded(process.stdout), _read_bounded(process.stderr), process.wait())
+    readers = asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait())
     try:
         while not readers.done():
             await asyncio.wait({readers}, timeout=0.5)
@@ -443,7 +445,7 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
             raise _preparation_error(command, errors)
     finally:
         if process.returncode is None:
-            await _remove_container(name)
+            await remove_container(name)
             if process.returncode is None:
                 process.kill()
             await process.wait()
@@ -629,11 +631,11 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
     result = {}
     try:
         async with asyncio.timeout(timeout):
-            metadata = json.loads(await _docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))
+            metadata = json.loads(await docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))
             image = metadata[0]["Id"]
             if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
                 raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
-            await _docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
+            await docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
             identity = {
                 "requirements": requirements,
                 "image": image,

@@ -1207,6 +1207,7 @@ class RunExecutionSettings:
 
     approval_signing_key: bytes = field(repr=False)
     approval_ttl_seconds: int
+    artifact_retention_days: int
     recursion_limit: int
     attachment_context_max_bytes: int
     mcp_approval: Callable[[], McpApprovalSettings]
@@ -1231,6 +1232,7 @@ class RunExecutionSettings:
         return cls(
             approval_signing_key=source.SECRET_KEY.encode(),
             approval_ttl_seconds=source.AGENT_APPROVAL_TTL_SECONDS,
+            artifact_retention_days=source.ARTIFACT_RETENTION_DAYS,
             recursion_limit=source.RUNTIME_RECURSION_LIMIT,
             attachment_context_max_bytes=source.ATTACHMENT_CONTEXT_MAX_BYTES,
             mcp_approval=current_mcp_approval,
@@ -1307,6 +1309,22 @@ async def execute_text_run(
             return await cancel_worker_run(db, run_id, run.lease_token) or run
 
 
+@dataclass(frozen=True)
+class RunAnswerPolicy:
+    """决定模型草稿能否直接发布，以及如何生成可交付的答复。"""
+
+    verify: Callable[[AsyncSession, AgentRun, str], Awaitable[str]] | None = None
+
+    @property
+    def requires_verification(self) -> bool:
+        """有证据复核时，草稿和推理都先留在内部。"""
+        return self.verify is not None
+
+    async def resolve(self, db: AsyncSession, run: AgentRun, draft: str) -> str:
+        """把草稿交给已选的复核器，普通对话直接使用草稿。"""
+        return await self.verify(db, run, draft) if self.verify is not None else draft
+
+
 @dataclass(frozen=True, kw_only=True)
 class PreparedRunContext:
     """保存一次运行准备阶段的权限快照、模型及交付约束。"""
@@ -1316,6 +1334,7 @@ class PreparedRunContext:
     config: RuntimeRunConfig
     middleware: RunContext
     approval_ttl_seconds: int
+    artifact_retention_days: int
     input_content: str | list[dict]
     tools: list[BaseTool]
     interrupt_on: dict[str, bool]
@@ -1326,9 +1345,18 @@ class PreparedRunContext:
     session_allowed_names: set[str]
     catalog_model: ModelCatalog | None
     workspace_thread_id: str | None
-    strict_knowledge: bool
-    answer_transform: Callable[[AsyncSession, AgentRun, str], Awaitable[str]] | None
-    required_artifact_suffixes: frozenset[str] | None
+    answer: RunAnswerPolicy
+    delivery: "ArtifactDelivery"
+
+    @property
+    def defer_text(self) -> bool:
+        """需要复核证据、用量或产物时，等约束检查通过后再交付正文。"""
+        return (
+            self.answer.requires_verification
+            or self.run.max_total_tokens is not None
+            or self.run.max_estimated_cost is not None
+            or self.delivery.suffixes is not None
+        )
 
 
 async def _prepare_run_context(
@@ -1473,7 +1501,7 @@ async def _prepare_run_context(
         denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
         original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
         session_allowed_names = set(await allowed_session_tools(db, run))
-        knowledge_scope = await load_knowledge_scope(db, run) if any((tool.metadata or {}).get("trace_kind") == RunCallKind.KNOWLEDGE for tool in tools) else ""
+        knowledge_scope = await load_knowledge_scope(db, run) if any((tool.metadata or {}).get("trace_kind") == RunCallKind.KNOWLEDGE for tool in tools) else []
         catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
             return await fail_run(db, run_id, lease_token, "attachment_unavailable")
@@ -1540,6 +1568,7 @@ async def _prepare_run_context(
         config=runtime_config,
         middleware=middleware,
         approval_ttl_seconds=settings.approval_ttl_seconds,
+        artifact_retention_days=settings.artifact_retention_days,
         input_content=input_content,
         tools=tools,
         interrupt_on=interrupt_on,
@@ -1550,9 +1579,8 @@ async def _prepare_run_context(
         session_allowed_names=session_allowed_names,
         catalog_model=catalog_model,
         workspace_thread_id=workspace_thread_id,
-        strict_knowledge=strict_knowledge,
-        answer_transform=transform_knowledge_answer if strict_knowledge else None,
-        required_artifact_suffixes=required_artifact_suffixes,
+        answer=RunAnswerPolicy(verify=transform_knowledge_answer if strict_knowledge else None),
+        delivery=ArtifactDelivery(required_artifact_suffixes),
     )
 
 
@@ -1774,8 +1802,6 @@ async def _run_loop(
     """运行模型图、持久化审批中断，并在符合条件时发起一次产物补救。"""
     run, tools, catalog_model = context.run, context.tools, context.catalog_model
     run_id, lease_token = run.id, run.lease_token
-    strict_knowledge = context.strict_knowledge
-    delivery = ArtifactDelivery(context.required_artifact_suffixes)
     check_skill_reports = any((tool.metadata or {}).get("renders_skill_report") for tool in tools)
     previous_message_count = invocation.previous_message_count
     current_input = invocation.value
@@ -1788,11 +1814,9 @@ async def _run_loop(
                 sessions,
                 run_id,
                 lease_token,
-                publish_text=(
-                    not strict_knowledge and run.max_total_tokens is None and run.max_estimated_cost is None and delivery.suffixes is None
-                ),
+                publish_text=not context.defer_text,
                 check_skill_reports=check_skill_reports,
-                publish_reasoning=not strict_knowledge and run.agent_thinking_mode != ModelThinkingMode.DISABLED,
+                publish_reasoning=not context.answer.requires_verification and run.agent_thinking_mode != ModelThinkingMode.DISABLED,
             ),
         )
         stop_watch = asyncio.Event()
@@ -1847,7 +1871,7 @@ async def _run_loop(
                     pause_for_approval(run_id)
                 _record_runtime_call(db, run, catalog_model, started, failure=None, messages=new_messages)
                 return await db.get(AgentRun, run_id)
-        retry_input = await delivery.retry_input(sessions, run, tools, may_retry=attempt == 0 and not resume)
+        retry_input = await context.delivery.retry_input(sessions, run, tools, may_retry=attempt == 0 and not resume)
         if retry_input is not None:
             current_input = retry_input
             runtime = build_runtime()
@@ -1855,7 +1879,7 @@ async def _run_loop(
             runtime.config["metadata"]["run_id"] = f"{run_id}:retry"
             continue
         break
-    return await _finalize_run(sessions, context, checkpoint_id, messages, new_messages, delivery, started)
+    return await _finalize_run(sessions, context, checkpoint_id, messages, new_messages, started)
 
 
 async def _finalize_run(
@@ -1864,15 +1888,13 @@ async def _finalize_run(
     checkpoint_id: str,
     messages: Sequence[BaseMessage],
     new_messages: Sequence[BaseMessage],
-    delivery: ArtifactDelivery,
     started: float,
 ) -> AgentRun:
     """复核账号和交付约束后，在同一事务内发布终态及模型用量。"""
     run, catalog_model = context.run, context.catalog_model
     run_id, lease_token = run.id, run.lease_token
-    strict_knowledge = context.strict_knowledge
     final_text = str(messages[-1].text) if messages and isinstance(messages[-1], AIMessage) else ""
-    if not final_text.strip() and not strict_knowledge:
+    if not final_text.strip() and not context.answer.requires_verification:
         return await _finish_interrupted(
             sessions,
             run_id,
@@ -1888,16 +1910,22 @@ async def _finalize_run(
             result = await acknowledge_cancel(db, run_id, lease_token)
             _record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=new_messages)
             return result
-        if not await delivery.delivered(db, run):
+        if not await context.delivery.delivered(db, run):
             result = await fail_run(db, run_id, lease_token, "artifact_required", checkpoint_id=checkpoint_id)
             _record_runtime_call(db, run, catalog_model, started, failure="artifact_required", messages=new_messages)
             return result
-        if context.answer_transform is not None:
-            final_text = await context.answer_transform(db, run, final_text)
-        if strict_knowledge or run.max_total_tokens is not None or run.max_estimated_cost is not None or delivery.suffixes is not None:
+        final_text = await context.answer.resolve(db, run, final_text)
+        if context.defer_text:
             for offset in range(0, len(final_text), 2048):
                 await append_text_delta(db, run_id, lease_token, final_text[offset : offset + 2048])
-        result = await complete_run(db, run_id, lease_token, checkpoint_id=checkpoint_id, final_text=final_text)
+        result = await complete_run(
+            db,
+            run_id,
+            lease_token,
+            checkpoint_id=checkpoint_id,
+            final_text=final_text,
+            artifact_retention_days=context.artifact_retention_days,
+        )
         _record_runtime_call(db, run, catalog_model, started, failure=None, messages=new_messages)
         return result
 

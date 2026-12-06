@@ -16,7 +16,7 @@ from pathlib import Path
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, KnowledgePdfExtraction, KnowledgePdfLayout, KnowledgePdfMode, KnowledgePdfPageKind, KnowledgeSourceKind
-from app.services.knowledge_parser import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, _normalize
+from app.services.knowledge_content import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 
 PDF_PARSER_VERSION = "pdf-layout-ocr-v2"
 MAX_PDF_PAGES = 200
@@ -40,7 +40,7 @@ def pdf_runtime_configuration() -> dict:
 
 def _normalize_pdf_line(text: str) -> str:
     """合并同一提取行内汉字之间的分词空格，保留英文、数字及跨行边界。"""
-    return re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", _normalize(text))
+    return re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", normalize_knowledge_text(text))
 
 
 def _bbox(words: list[dict]) -> list[float]:
@@ -69,7 +69,7 @@ def _native_lines(words: list[dict], center: float) -> list[tuple[str, list[floa
                 lines.append([word])
         for line in lines:
             ordered = sorted(line, key=lambda item: item["x0"])
-            text = _normalize(" ".join(word["text"] for word in ordered))
+            text = normalize_knowledge_text(" ".join(word["text"] for word in ordered))
             if text:
                 result.append((text, _bbox(ordered)))
     return result
@@ -208,7 +208,8 @@ def _native_evidence(page, words: list[dict]) -> list[tuple[str, list[float], Kn
         if len(rows) > 2000 or max(len(row) for row in rows) > 128:
             raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
         for row_number, (values, row) in enumerate(zip(rows, table.rows, strict=True), 1):
-            text = "；".join(f"列{column}={_normalize(str(value)) if value is not None else '[空单元格]'}" for column, value in enumerate(values, 1))
+            cells = (normalize_knowledge_text(str(value)) if value is not None else "[空单元格]" for value in values)
+            text = "；".join(f"列{column}={value}" for column, value in enumerate(cells, 1))
             if any(value is not None and str(value).strip() for value in values):
                 result.append((f"表{number}；行{row_number}；{text}", list(row.bbox), KnowledgePdfLayout.TABLE, f"表{number}"))
     remaining = [

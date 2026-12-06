@@ -36,6 +36,7 @@ from app.schemas.knowledge import KnowledgeSearchIn
 from app.services.knowledge_enrichment import load_processing_model, processing_identity
 from app.services.embedding_adapter import embed_texts, embedding_identity, load_embedding_model
 from app.services.knowledge_backend import keyword_candidates, knowledge_tokens, vector_candidates
+from app.services.knowledge_pdf import pdf_runtime_configuration
 from app.services.knowledge_parser import KnowledgeProcessingError
 
 MAX_KNOWLEDGE_DOCUMENTS = 100
@@ -84,8 +85,6 @@ async def validate_knowledge_configuration(db: AsyncSession, values: dict) -> di
         if configuration["embedding_cost_budget"] is not None and model.input_price is None:
             raise CustomException(status_code=409, custom_code=10005, detail="启用嵌入费用预算前须配置输入价格")
         configuration["embedding_identity"] = embedding_identity(model, provider)
-    from app.services.knowledge_pdf import pdf_runtime_configuration
-
     configuration["pdf_runtime"] = pdf_runtime_configuration()
     for key, default in (
         ("processing_mode", KnowledgeProcessingMode.AUTO),

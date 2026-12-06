@@ -26,5 +26,6 @@ class PromptDataSource(StrEnum):
     MCP_RESULT = "mcp_result"
     SCRIPT_RESULT = "script_result"
     KNOWLEDGE = "knowledge"
+    KNOWLEDGE_SCOPE = "knowledge_scope"
     MEMORY = "memory"
     CONVERSATION_HISTORY = "conversation_history"

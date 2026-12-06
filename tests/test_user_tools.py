@@ -60,7 +60,7 @@ from app.services.mcp_tools import _PinnedMcpTransport
 from app.services.script_result_cache import ScriptResultCache
 from app.services.tool_delivery import ToolNotSentError
 from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_environments import _docker_output
+from app.services.tool_environments import docker_output
 from app.services.skills import snapshot_run_skills, validate_package
 from app.services.mcp_connections import validate_mcp_url
 from app.services.user_tools import (
@@ -671,7 +671,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                             verified=True,
                             script_language="python",
                             source_code=f"import json, sys\na = json.load(sys.stdin)\nprint(json.dumps({{'result': {expression}}}, ensure_ascii=False))\n",
-                            environment_image=json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"],
+                            environment_image=json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"],
                             share_credentials=False,
                             status=1,
                             is_deleted=0,
@@ -854,7 +854,7 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache-runs.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         resolver = make_worker_tool_resolver(sessions)
-        image = json.loads(await _docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))[0]["Id"]
+        image = json.loads(await docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))[0]["Id"]
         source = """import json, sys
 rows = [[11, 13], [3], [5, 7], [17, 19]]
 index = json.load(sys.stdin)["value"]
