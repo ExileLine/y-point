@@ -19,11 +19,14 @@ export type KnowledgeAnswerMode = "auto" | "knowledge_only";
 
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
+export type ArtifactTool = "create_text_artifact" | "create_document_artifact" | "create_spreadsheet_artifact" | "create_presentation_artifact";
+
 export type Agent = {
   id: number;
   name: string;
   description: string | null;
   workspace_aliases?: string[] | null;
+  artifact_tools?: ArtifactTool[] | null;
   workspace_ledger?: string | null;
   icon: string | null;
   system_prompt: string;
@@ -356,6 +359,7 @@ export type AgentDraft = {
   name: string;
   description?: string | null;
   workspace_aliases?: string[] | null;
+  artifact_tools?: ArtifactTool[] | null;
   workspace_ledger?: string | null;
   system_prompt: string;
   welcome_message?: string | null;
@@ -427,8 +431,30 @@ export const updateUserTool = (
 export const retryToolEnvironment = (id: number, expectedVersion: number): Promise<UserTool> =>
   request(`/tools/${id}/environment/retry`, { method: "POST", body: JSON.stringify({ expected_version: expectedVersion }) });
 export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${id}`, { method: "DELETE" });
-export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
-  request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
+type ScriptTestReceipt = { job_id: string };
+type ScriptTestStatus =
+  | { state: "queued" | "running" }
+  | { state: "failed"; error: string }
+  | { state: "completed"; result: string; verified: true; path: string | null };
+
+async function waitForScriptTest(receipt: ScriptTestReceipt): Promise<Extract<ScriptTestStatus, { state: "completed" }>> {
+  const deadline = Date.now() + 8 * 60_000;
+  while (Date.now() < deadline) {
+    const result = await request<ScriptTestStatus>(`/tools/script-tests/${encodeURIComponent(receipt.job_id)}`, {
+      cache: "no-store",
+    });
+    if (result.state === "completed") return result;
+    if (result.state === "failed") throw new ApiError(result.error, 400);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+  }
+  throw new ApiError("等待试运行结果超时", 408);
+}
+
+export async function testUserTool(id: number, args: Record<string, unknown>): Promise<{ result: string }> {
+  return waitForScriptTest(await request<ScriptTestReceipt>(`/tools/${id}/test`, {
+    method: "POST", body: JSON.stringify({ arguments: args }),
+  }));
+}
 export type McpConnection = {
   auth_type?: "none" | "bearer" | "api_key" | "oauth"; oauth_issuer?: string | null; oauth_client_id?: string | null; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
   id: number; name: string; version: number; transport: "streamable_http" | "stdio";
@@ -491,6 +517,12 @@ function downloadFilename(response: Response, fallback: string): string {
   return filename.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim() || "download";
 }
 
+/** 通过已授权的文件接口下载个人记忆。 */
+export async function downloadMemories(): Promise<void> {
+  const response = await fileRequest("/memories/export", { cache: "no-store" });
+  await saveFileResponse(response, "personal-memories.json");
+}
+
 async function saveFileResponse(response: Response, fallback: string): Promise<void> {
   // Blob preserves binary data and MIME; even HTML is saved rather than opened in the app.
   const url = URL.createObjectURL(await response.blob());
@@ -532,6 +564,7 @@ export type AgentSession = {
   source_session_id?: string | null;
   source_run_id?: string | null;
   source_checkpoint_id?: string | null;
+  replayed_attachment?: AttachmentRange & { filename: string; sha256: string } | null;
   id: string;
   agent_id: number;
   thread_id: string;
@@ -557,8 +590,10 @@ export type ArtifactPreview = {
 export const getArtifactPreview = (artifactId: string, signal?: AbortSignal): Promise<ArtifactPreview> =>
   request(`/artifacts/${encodeURIComponent(artifactId)}/preview`, { signal, cache: "no-store" });
 
-export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean; template_source?: { skill_id: number; skill_name?: string; skill_version: number; template_name?: string } | null };
+export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; media_type?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean; template_source?: { skill_id: number; skill_name?: string; skill_version: number; template_name?: string } | null };
+export type AttachmentRange = { artifact_id: string; start: number; end: number; total_characters: number };
 export type RunCall = {
+  attachment_range?: AttachmentRange | null;
   call_id: string;
   kind: "skill" | "tool" | "knowledge" | "memory" | "mcp";
   name: string;
@@ -606,7 +641,15 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
+export type HumanPause = {
+  status: "requested" | "waiting" | "ready" | "resumed";
+  version: string;
+  boundary: "before_model" | "before_tools" | "ask_user" | null;
+  question?: string | null;
+  tool_names: string[];
+  expires_at: string | null;
+};
+export type SessionRun = { human_pause?: HumanPause | null; context_budget?: ContextBudget | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
   prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
   tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;
@@ -633,7 +676,7 @@ export type RunApproval = {
   id: string; run_id: string; state: "pending" | "approved" | "rejected" | "expired" | "cancelled" | "resolved";
   decision?: ApprovalDecision | null; decisions?: string[] | null;
   scope?: SessionApprovalScope; allowed_scopes?: SessionApprovalScope[];
-  actions: { name: string; arguments_hash: string; action_id?: string | null; preview?: Record<string, string | number> | null; resource_id?: string | null; resource_name?: string | null }[];
+  actions: { name: string; arguments_hash: string; action_id?: string | null; preview?: Record<string, string | number> | null; resource_id?: string | null; resource_name?: string | null; destructive_hint?: boolean }[];
   expires_at: string | null; decided_at: string | null;
 };
 export type SessionRunPage = { items: SessionRun[]; total: number; page: number; page_size: number };
@@ -648,8 +691,8 @@ export function listAgentSessions(agentId: number, page: number, archived: boole
   return request(`${sessionPath(agentId)}?${query}`);
 }
 export const createAgentSession = (agentId: number, title: string): Promise<AgentSession> => request(sessionPath(agentId), { method: "POST", body: JSON.stringify({ title }) });
-export const createSessionBranch = (agentId: number, sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>
-  request(`${sessionPath(agentId, sessionId)}/runs/${encodeURIComponent(runId)}/branches`, { method: "POST", body: JSON.stringify({ branch_id: branchId }) });
+export const createSessionBranch = (agentId: number, sessionId: string, runId: string, branchId: string, replayArtifactId?: string): Promise<AgentSession> =>
+  request(`${sessionPath(agentId, sessionId)}/runs/${encodeURIComponent(runId)}/branches`, { method: "POST", body: JSON.stringify({ branch_id: branchId, replay_artifact_id: replayArtifactId }) });
 export const getAgentSession = (agentId: number, sessionId: string): Promise<AgentSession> => request(sessionPath(agentId, sessionId));
 export const listSessionModels = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
   request(`${sessionPath(agentId, sessionId)}/models`, { signal });
@@ -730,6 +773,10 @@ export const getRunMessages = (runId: string, signal?: AbortSignal): Promise<Run
 export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
 export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
 export const getRunApproval = (runId: string, signal?: AbortSignal): Promise<RunApproval> => request(`/runs/${encodeURIComponent(runId)}/approval`, { signal });
+export const requestRunPause = (runId: string): Promise<SessionRun> =>
+  request(`/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" });
+export const resumeRunPause = (runId: string, version: string, instruction: string, skipTools: boolean): Promise<SessionRun> =>
+  request(`/runs/${encodeURIComponent(runId)}/pause/resume`, { method: "POST", body: JSON.stringify({ version, instruction, skip_tools: skipTools }) });
 export const cancelRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
 export const issueRunStreamTicket = (runId: string): Promise<{ expires_in: number }> => request(`/runs/${encodeURIComponent(runId)}/stream-ticket`, { method: "POST" });
 export type AgUiSnapshot = { resources_complete?: boolean; run: SessionRun; events: AgUiFrame[]; next_after: number; latest_sequence: number; through: number; has_more: boolean };
@@ -791,7 +838,15 @@ export async function downloadSkillFile(id: number, path: string, version?: numb
 export async function exportSkillVersion(id: number, version: number): Promise<void> {
   await saveFileResponse(await fileRequest(`/skills/${id}/versions/${version}/export`), `skill-${id}-v${version}.zip`);
 }
-export const testSkillScript = (id: number, revision: number, path: string, args: Record<string, unknown>, prepare = false): Promise<{ path: string; verified: boolean; result?: string; environment?: { state: string; message?: string | null } }> => request(`/skills/${id}/draft/scripts/${prepare ? "prepare" : "test"}`, { method: "POST", body: JSON.stringify({ expected_revision: revision, path, arguments: args }) });
+export async function testSkillScript(id: number, revision: number, path: string, args: Record<string, unknown>, prepare = false): Promise<{
+  path: string; verified: boolean; result?: string; environment?: { state: string; message?: string | null };
+}> {
+  const endpoint = `/skills/${id}/draft/scripts`;
+  const init = { method: "POST", body: JSON.stringify({ expected_revision: revision, path, arguments: args }) };
+  if (prepare) return request(`${endpoint}/prepare`, init);
+  const result = await waitForScriptTest(await request<ScriptTestReceipt>(`${endpoint}/test`, init));
+  return { ...result, path };
+}
 
 export const previewSkillFile = (id: number, path: string, version?: number): Promise<ArtifactPreview> => request(`/skills/${id}/files/preview?${new URLSearchParams({ path, ...(version === undefined ? {} : { version: String(version) }) })}`);
 
@@ -800,6 +855,7 @@ export type McpSyncRow = {
   tool_id: number | null; remote_name: string; display_name: string; current_version: number | null;
   state: "added" | "changed" | "removed" | "unchanged"; changes: string[]; schema: unknown; previous_schema: unknown;
   annotations: Record<string, unknown>; previous_annotations: Record<string, unknown>;
+  description: string | null; previous_description: string | null;
   requires_read_confirmation: boolean; requires_idempotency_verification: boolean; approval_mode: string;
 };
 export type McpSyncPreview = { connection_id: number; connection_version: number; preview_hash: string; items: McpSyncRow[] };
@@ -830,7 +886,7 @@ export const revokeMcpConnectionShare = (id: number, share: McpConnectionShare):
 
 export type ContextBudget = {
   tool_loading?: { mode: "dynamic"; available_mcp_tools: number; loaded_mcp_tools: number };
-  estimator: string; scope?: "complete_request" | "current_input_lower_bound"; estimated_input_tokens: number; serialized_input_bytes: number;
+  estimator: string; scope?: "complete_request" | "current_input_lower_bound" | "submission_preflight"; estimated_input_tokens: number; serialized_input_bytes: number;
   context_window: number | null; output_reserve_tokens: number | null; input_limit_tokens: number | null;
   fits: boolean | null; components: Record<string, { bytes: number; tokens: number }>; notice: string; suggestions: string[];
 };

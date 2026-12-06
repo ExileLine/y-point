@@ -37,8 +37,23 @@ class AttachmentContextUnavailable(ValueError):
 IMAGE_CONTEXT_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
 
 
+def attachment_prompt_block(context: str | None, paged_ids: list[str], *, run_id: str, agent_id: int | None) -> dict | None:
+    """为分段附件提供定位和总字符数，其余附件保留全文。"""
+    if context is None:
+        return None
+    records = [json.loads(line) for line in context.split("\n")]
+    for record in records:
+        if record["artifact_id"] in paged_ids:
+            record["total_characters"] = len(record.pop("content"))
+            record["reader"] = "read_attachment_page"
+    return {
+        "type": "text",
+        "text": wrap_prompt_data(records, PromptDataSource.ATTACHMENT, run_id=run_id, agent_id=agent_id, owned=True),
+    }
+
+
 async def load_model_attachment_context(
-    db: AsyncSession, run_id: str, owner_id: int, *, max_bytes: int | None = None, artifacts: ArtifactSettings | None = None,
+    db: AsyncSession, run_id: str, owner_id: int, *, max_bytes: int | None = None, artifacts: ArtifactSettings | None = None, artifact_id: str | None = None,
 ) -> str | None:
     """按提交顺序验证并提取选中文件；原始字节不写入公开消息。"""
     references = (
@@ -51,6 +66,7 @@ async def load_model_attachment_context(
                 AgentRunMessage.role == MessageRole.USER,
                 AgentMessageAttachment.included_in_context.is_(True),
                 AgentMessageAttachment.media_type.in_(CONTEXT_MEDIA_TYPES),
+                *([AgentMessageAttachment.artifact_id == artifact_id] if artifact_id is not None else []),
             )
             .order_by(AgentMessageAttachment.position),
         )
@@ -79,7 +95,12 @@ async def load_model_attachment_context(
         raise AttachmentContextUnavailable("模型上下文附件不可用")
     for reference in references:
         item = by_id[reference.artifact_id]
-        if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
+        if (
+            item.byte_size != reference.byte_size
+            or item.filename != reference.filename
+            or item.media_type != reference.media_type
+            or reference.sha256 is not None and item.sha256 != reference.sha256
+        ):
             raise AttachmentContextUnavailable("模型上下文附件已变化")
     return await build_attachment_context([by_id[reference.artifact_id] for reference in references], max_bytes=max_bytes, artifacts=artifacts)
 
@@ -162,7 +183,12 @@ async def load_model_image_context(
     blocks = []
     for reference in references:
         item = by_id[reference.artifact_id]
-        if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
+        if (
+            item.byte_size != reference.byte_size
+            or item.filename != reference.filename
+            or item.media_type != reference.media_type
+            or reference.sha256 is not None and item.sha256 != reference.sha256
+        ):
             raise AttachmentContextUnavailable("模型上下文图片已变化")
         try:
             artifacts = artifacts if artifacts is not None else ArtifactSettings.capture()
@@ -386,6 +412,7 @@ async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Ar
                 filename=item.filename,
                 media_type=item.media_type,
                 byte_size=item.byte_size,
+                sha256=item.sha256,
                 included_in_context=item.id in context_ids,
             )
             for position, item in enumerate(artifacts)

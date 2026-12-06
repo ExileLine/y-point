@@ -32,7 +32,7 @@ cd /srv/y-point
 
 ## 2. 一键部署
 
-以下部署、协议切换及更新示例均包含 `--sandbox`，用于运行 Python/Bash Tool 和 Skill 受管脚本。它会让受信任的 API/worker 管理宿主 Docker，适用于自己控制的本机或单机环境；正式多租户执行的隔离要求见[沙箱说明](#可选本机脚本沙箱)。只需要聊天、知识库和内置文件生成时，可按该节明确选择无沙箱部署。
+以下部署、协议切换及更新示例均包含 `--sandbox`，用于运行 Python/Bash Tool 和 Skill 受管脚本。它会让受信任的 Worker 管理宿主 Docker，适用于自己控制的本机或单机环境；正式多租户执行的隔离要求见[沙箱说明](#可选本机脚本沙箱)。只需要聊天、知识库和内置文件生成时，可按该节明确选择无沙箱部署。
 
 ### 本机 Docker 模拟生产
 
@@ -94,9 +94,9 @@ python3 -m ypoint_cli deploy --sandbox --environment production --https \
 python3 -m ypoint_cli deploy --sandbox
 ```
 
-额外构建 `Dockerfile.sandbox`，并将 `docker-compose.sandbox.yml` 合并到部署配置，使 API 和 worker 可以调用宿主 Docker。沙箱镜像名从实际 Compose 应用配置中的 `SCRIPT_SANDBOX_IMAGE` 读取。用户脚本容器在调用时临时创建，不是另起一个常驻 sandbox 服务。
+额外构建 `Dockerfile.sandbox`，并将 `docker-compose.sandbox.yml` 合并到部署配置，使 Worker 可以调用宿主 Docker；API 只把脚本试运行排入数据库，由 Worker 执行。沙箱镜像名从实际 Compose 应用配置中的 `SCRIPT_SANDBOX_IMAGE` 读取。用户脚本容器在调用时临时创建，不是另起一个常驻 sandbox 服务。
 
-此方式沿用项目的受信任本机调试方案。Docker socket 提供宿主引擎管理能力，正式多租户执行需要另行完成专用引擎与隔离设计。沙箱开关不会持久化为后续命令的默认值。启用后，后续一键部署及 Compose 命令继续传 `--sandbox`；遗漏该参数重新部署，会按基础配置重建容器并移除 API/worker 的 Docker 接入。
+此方式沿用项目的受信任本机调试方案。Docker socket 提供宿主引擎管理能力，正式多租户执行需要另行完成专用引擎与隔离设计。沙箱开关不会持久化为后续命令的默认值。启用后，后续一键部署及 Compose 命令继续传 `--sandbox`；遗漏该参数重新部署，会按基础配置重建容器并移除 Worker 的 Docker 接入。
 
 仅运行基础功能时，可以明确选择：
 

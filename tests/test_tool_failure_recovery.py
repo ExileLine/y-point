@@ -36,7 +36,7 @@ from app.services.run_manager import claim_run, create_run
 from app.services.skill_reports import skill_document_tool
 from app.services.runtime_adapter import RuntimeRunConfig
 from app.services.tool_registry import ToolContext
-from app.services.worker_tools import _read_generated_artifact
+from app.services.worker_tools import _read_session_file
 from app.services.user_tools import model_tool_name
 from tests.test_skills import SkillModel, skill_text
 
@@ -365,12 +365,12 @@ def test_legacy_failed_report_does_not_poison_following_turn(tmp_path: Path, has
     "tool_name, safe",
     [
         ("read_file", True),
-        ("read_generated_artifact", True),
+        ("read_session_file", True),
         ("search_knowledge_base", True),
         ("search_knowledge_base_extra", False),
         ("create_document_artifact", False),
         ("user_tool_999_unbound", False),
-        ("read_generated_artifact_extra", False),
+        ("read_session_file_extra", False),
     ],
 )
 @pytest.mark.parametrize("ending", [RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED, None])
@@ -455,7 +455,7 @@ def test_history_read_then_artifact_error_timeout_keeps_conversation_usable(tmp_
                     content="",
                     tool_calls=[
                         {
-                            "name": "read_generated_artifact",
+                            "name": "read_session_file",
                             "args": {
                                 "artifact_id": "artifact_not_a_real_platform_id",
                             },
@@ -464,7 +464,7 @@ def test_history_read_then_artifact_error_timeout_keeps_conversation_usable(tmp_
                     ],
                 )
             else:
-                errors = [message for message in messages if isinstance(message, ToolMessage) and message.name == "read_generated_artifact"]
+                errors = [message for message in messages if isinstance(message, ToolMessage) and message.name == "read_session_file"]
                 assert errors and errors[-1].status == "error"
                 assert json.loads(errors[-1].content)["retryable"] is True
                 observations.append("provider_timeout")
@@ -506,7 +506,7 @@ def test_history_read_then_artifact_error_timeout_keeps_conversation_usable(tmp_
 
         async def resolver(db, run):
             """提供正式产物读取工具，历史读取仍由内置授权中间件控制。"""
-            return [_read_generated_artifact(ToolContext(sessions, run.id, run.owner_id, run.lease_token))], {}
+            return [_read_session_file(ToolContext(sessions, run.id, run.owner_id, run.lease_token))], {}
 
         try:
             async with engine.begin() as connection:
@@ -580,7 +580,7 @@ def test_history_read_then_artifact_error_timeout_keeps_conversation_usable(tmp_
                 stored_artifact = await db.get(Artifact, artifact_id)
                 assert stored_artifact.state == ArtifactState.READY and stored_artifact.is_deleted == 0
                 events = (await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == failed.id))).all()
-                assert [event.tool_name for event in events if event.event_type == RunEventType.TOOL_STARTED] == ["read_file", "read_generated_artifact"]
+                assert [event.tool_name for event in events if event.event_type == RunEventType.TOOL_STARTED] == ["read_file", "read_session_file"]
         finally:
             await engine.dispose()
 

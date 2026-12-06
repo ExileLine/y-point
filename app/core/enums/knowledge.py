@@ -143,7 +143,8 @@ class KnowledgeVectorBackend(StrEnum):
 
 
 class KnowledgeRerank(StrEnum):
-    """不依赖额外外部服务的可选重排策略。"""
+    """知识候选的可选重排策略。"""
 
     NONE = "none"
     COVERAGE = "coverage"
+    MODEL = "model"

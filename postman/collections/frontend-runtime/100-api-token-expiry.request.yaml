@@ -1,0 +1,27 @@
+$kind: http-request
+name: Verify API access token lifetime and refresh rotation
+order: 10000
+method: POST
+url: '{{baseUrl}}/auth/refresh'
+auth:
+  type: noauth
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |
+    {"refresh_token":"{{apiRefreshToken}}"}
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("API refresh issues a 15-minute access token", () => {
+        pm.response.to.have.status(200);
+        pm.expect(pm.response.json().data.expires_in).to.equal(900);
+      });
+      pm.test("Refresh token rotates", () => {
+        const data = pm.response.json().data;
+        pm.expect(data.refresh_token).to.be.a("string").and.not.empty;
+        pm.expect(data.refresh_token).to.not.equal(pm.variables.get("apiRefreshToken"));
+      });

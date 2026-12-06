@@ -124,6 +124,7 @@ class ToolSpec:
     artifact_suffixes: tuple[str, ...] = ()
     renders_skill_report: bool = False
     result_source: PromptDataSource | None = None
+    cache_ttl_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,13 +161,13 @@ class ToolRegistry:
             raise ValueError("写工具必须经过审批，或具有可验证的幂等策略")
         self._specs[spec.name] = spec
 
-    async def resolve(self, db: AsyncSession, run: AgentRun, context: ToolContext) -> tuple[list[BaseTool], dict[str, bool]]:
+    async def resolve(self, db: AsyncSession, run: AgentRun, context: ToolContext, *, preflight: bool = False) -> tuple[list[BaseTool], dict[str, bool]]:
         """仅实例化当前运行获准使用的工具，并返回审批配置。"""
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
         builtins = [spec for spec in selected if spec.kind is None]
-        if builtins:
+        if builtins and not preflight:
             await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in builtins))
         tools = [spec.factory(context) for spec in selected]
         if any(tool.name != spec.name for tool, spec in zip(tools, selected, strict=True)):
@@ -174,9 +175,11 @@ class ToolRegistry:
         for tool, spec in zip(tools, selected, strict=True):
             tool.metadata = {
                 **(tool.metadata or {}),
+                "kind": spec.kind or "builtin",
                 "trace_kind": spec.trace_kind,
                 "trace_name": spec.trace_name,
                 "fixed_tool_id": spec.fixed_tool_id,
+                "cache_ttl_seconds": spec.cache_ttl_seconds,
                 "prompt": spec.prompt,
                 "approval_resource_field": spec.approval_resource_field,
                 "artifact_suffixes": spec.artifact_suffixes,

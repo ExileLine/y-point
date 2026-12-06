@@ -37,6 +37,8 @@ from app.core.enums.memory import MemoryConflictDecision, MemoryExtractionState,
 from app.core.enums.model import ModelCapability, ModelOutputLimitReason, ModelProbeFailure, ModelThinkingMode, ProviderKind, UpstreamRetryOperation
 from app.core.enums.prompt import ContextBudgetScope, PromptDataSource
 from app.core.enums.run import (
+    HumanPauseBoundary,
+    HumanPauseStatus,
     ApprovalDecision,
     ApprovalState,
     PlatformRunWindow,
@@ -57,6 +59,8 @@ from app.core.enums.session import AgUiConflictReason, MessageRole, SessionAppro
 from app.core.enums.skill import SkillActivityPhase, SkillFileKind
 from app.core.enums.tool import (
     RecoveryPolicy,
+    SandboxJobKind,
+    SandboxJobState,
     ScriptLanguage,
     ScriptResultCacheOutcome,
     ToolApprovalMode,
@@ -85,6 +89,8 @@ from app.core.enums.workspace import (
 )
 
 __all__ = [
+    "HumanPauseBoundary",
+    "HumanPauseStatus",
     "AgUiConflictReason",
     "ApprovalDecision",
     "ApprovalState",
@@ -144,6 +150,8 @@ __all__ = [
     "RunRuntimeFailureReason",
     "RunState",
     "RunTimeoutReason",
+    "SandboxJobKind",
+    "SandboxJobState",
     "ScriptLanguage",
     "ScriptResultCacheOutcome",
     "SessionApprovalMode",

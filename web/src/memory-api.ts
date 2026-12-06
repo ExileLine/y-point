@@ -3,6 +3,7 @@ import { request } from "./api";
 export type MemoryDraft = {
   title: string;
   memory_text: string;
+  aliases?: string[];
   scope: "account" | "agent";
   agent_id?: number | null;
 };

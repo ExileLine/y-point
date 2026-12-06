@@ -44,7 +44,7 @@ def main() -> None:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not os.access(path, os.W_OK):
             raise SystemExit("持久化目录不可写，请检查部署 UID/GID 和挂载权限")
-    if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
+    if sys.argv[1:4] == ["python", "-m", "app.cli.run_worker"] and os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
         for command in (["docker", "version"], ["docker", "image", "inspect", config.SCRIPT_SANDBOX_IMAGE]):
             result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
             if result.returncode:

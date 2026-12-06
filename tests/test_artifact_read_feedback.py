@@ -31,7 +31,7 @@ from app.models.run_artifact_read import RunArtifactRead
 from app.services import message_attachments, worker_tools
 from app.services.artifact_store import save_upload
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+from app.services.run_manager import create_run, decide_approval
 
 
 class AttachmentReaderModel(FakeMessagesListChatModel):
@@ -49,7 +49,7 @@ class AttachmentReaderModel(FakeMessagesListChatModel):
             feedback = json.loads(failures[-1].content)
             assert feedback["error"] == "generated_artifact_unavailable"
             assert feedback["retryable"] is True
-            assert "参考文件内容" in feedback["message"] and "list_session_artifacts" in feedback["message"]
+            assert "参考文件内容" in feedback["message"] and "list_session_files" in feedback["message"]
             assert "UPLOAD-REFERENCE-CONTENT" not in failures[-1].content
         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
@@ -133,9 +133,9 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                         content="",
                         tool_calls=[
                             {
-                                "name": "read_generated_artifact",
+                                "name": "read_session_file",
                                 "args": {
-                                    "artifact_id": artifact.id,
+                                    "artifact_id": "00000000-0000-0000-0000-000000000000",
                                 },
                                 "id": "wrong-reader",
                             },
@@ -152,6 +152,13 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                 resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,
+            )
+            assert result.state == RunState.WAITING_FOR_APPROVAL, result.failure_code
+            async with sessions.begin() as db:
+                await decide_approval(db, run.id, 1, "approve")
+            result = await execute_text_run(
+                sessions, run.id, model, tmp_path / "checkpoint.db",
+                resolve_tools=worker_tools.make_worker_tool_resolver(sessions), lease_seconds=10, poll_seconds=1, resume=True,
             )
             assert result.state == RunState.COMPLETED, result.failure_code
             assert result.model_call_count == 2 and result.tool_call_count == 1

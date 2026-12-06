@@ -48,6 +48,7 @@ from app.models.artifact import Artifact
 from app.models.artifact_source import ArtifactSource
 from app.models.run_artifact_read import RunArtifactRead
 from app.models.skill import Skill, SkillVersion, AgentSkill, RunSkill
+from app.models.script_test_job import ScriptTestJob
 from app.models.skill_template import SkillTemplate
 from app.models.skill_package import SkillDraft, SkillVersionFile, SkillScript
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
@@ -77,6 +78,7 @@ __all__ = [
     "McpOAuthGrant",
     "AgentMcpTool",
     "McpOperation",
+    "ScriptTestJob",
     "SkillTemplate",
     "SkillDraft",
     "SkillVersionFile",

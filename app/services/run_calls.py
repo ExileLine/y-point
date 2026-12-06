@@ -18,7 +18,7 @@ from app.models.skill import Skill, RunSkill
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool
 from app.services.user_tools import model_tool_name, tool_display_name
-from app.schemas.run import RunCallOut
+from app.schemas.run import AttachmentRangeOut, RunCallOut
 from app.services.knowledge import knowledge_access
 from app.services.run_manager import TERMINAL_STATES
 from app.services.run_call_failures import call_failure_message, FAILURE_MESSAGES
@@ -147,6 +147,8 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
                 call.elapsed_ms = max(0, int((call.finished_at - call.started_at).total_seconds() * 1000))
         if event.event_type == RunEventType.TOOL_COMPLETED:
             call.status = RunCallStatus.SUCCEEDED
+            if tool_name == "read_attachment_page" and (coverage := (event.details or {}).get("attachment_range")):
+                call.attachment_range = AttachmentRangeOut.model_validate(coverage)
         elif event.event_type == RunEventType.TOOL_FAILED:
             call.status = RunCallStatus.INTERRUPTED if event.failure_code == RunCallFailure.RESULT_UNKNOWN else RunCallStatus.FAILED
             call.failure_code = RunCallFailure(event.failure_code) if event.failure_code in FAILURE_MESSAGES else None

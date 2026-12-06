@@ -127,4 +127,4 @@ class KnowledgeSearchIn(BaseModel):
     max_bytes: int = Field(default=12000, ge=512, le=24000, description="返回片段正文的总 UTF-8 字节预算", examples=[12000])
     keyword_only: bool = Field(default=False, description="显式只使用关键词，允许在嵌入服务故障时人工降级", examples=[False])
     min_similarity: float = Field(default=0.7, ge=0, le=1, description="向量候选最低余弦相似度", examples=[0.7])
-    rerank: KnowledgeRerank = Field(default=KnowledgeRerank.NONE, description="可选词项覆盖重排，不调用外部模型", examples=["none"])
+    rerank: KnowledgeRerank = Field(default=KnowledgeRerank.NONE, description="可选词项覆盖或显式模型重排", examples=["none", "coverage", "model"])

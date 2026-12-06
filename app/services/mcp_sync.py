@@ -97,8 +97,12 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
         name = version.mcp_tool_name
         bound.add(name)
         found = remote_by_name.get(name)
+        previous_description = version.mcp_description if version.mcp_description is not None else tool.description
+        description = (found.get("description") or "") if found is not None else None
         changes = []
         if found is not None:
+            if previous_description != description:
+                changes.append("description")
             if version.input_schema != found["input_schema"]:
                 changes.append("schema")
             if (version.mcp_annotations or {}) != (found.get("annotations") or {}):
@@ -121,11 +125,13 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
                 "current_version": version.version,
                 "state": state,
                 "changes": changes,
+                "previous_description": previous_description,
+                "description": description,
                 "previous_schema": version.input_schema,
                 "schema": found["input_schema"] if found else None,
                 "previous_annotations": version.mcp_annotations or {},
                 "annotations": found.get("annotations", {}) if found else {},
-                "requires_read_confirmation": bool(changes and version.effect_source == ToolEffectSource.OWNER_READ),
+                "requires_read_confirmation": bool(set(changes) - {"description"} and version.effect_source == ToolEffectSource.OWNER_READ),
                 "requires_idempotency_verification": version.recovery_policy == RecoveryPolicy.IDEMPOTENT,
                 "approval_mode": version.approval_mode or (ToolApprovalMode.ALWAYS if version.requires_approval else ToolApprovalMode.INHERIT),
             }
@@ -141,6 +147,8 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
                     "current_version": None,
                     "state": McpSyncState.ADDED,
                     "changes": [],
+                    "previous_description": None,
+                    "description": found.get("description") or "",
                     "previous_schema": None,
                     "schema": found["input_schema"],
                     "previous_annotations": {},

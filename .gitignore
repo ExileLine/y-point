@@ -230,10 +230,7 @@ __marimo__/
 .DS_Store
 /logs/*.log
 /.logs/
-/y-point-dev.txt
-/y-point-dev-todo.md
 /.env.development.local
-/y-point-web-reference-standards.md
 
 # Frontend dependencies, build output and caches
 /web/node_modules/

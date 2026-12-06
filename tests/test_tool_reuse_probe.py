@@ -18,10 +18,9 @@ from scripts.report_tool_reuse import Sample, read_samples, report
 
 
 def test_probe_partitions_samples_and_skips_ineligible_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """同一授权与规范化参数可比较，失败、共享和非目标版本不产生样本。"""
+    """同一授权与规范化参数可比较，失败、共享和跨所有者调用不产生样本。"""
     config = get_config()
-    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "")
-    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
+    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr(""))
     run = AgentRun(owner_id=1, agent_id=2)
     tool = UserTool(id=3, owner_id=1, kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE)
     version = UserToolVersion(tool_id=3, version=1, effect=ToolEffect.READ, content_hash="1" * 64)
@@ -35,7 +34,7 @@ def test_probe_partitions_samples_and_skips_ineligible_calls(monkeypatch: pytest
     try:
         with measure_script_reuse(run, tool, version, arguments):
             pass
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "3:1")
+        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("isolated-test-key" * 4))
         with measure_script_reuse(run, tool, version, arguments):
             pass
         with measure_script_reuse(run, tool, version, dict(reversed(list(arguments.items())))):
@@ -54,7 +53,6 @@ def test_probe_partitions_samples_and_skips_ineligible_calls(monkeypatch: pytest
             ("skill_id", 9, tool),
             ("owner_id", 99, run),
             ("effect", ToolEffect.WRITE, version),
-            ("version", 2, version),
             ("TOOL_REUSE_PROBE_HMAC_KEY", SecretStr(""), config),
         ):
             with monkeypatch.context() as overrides:

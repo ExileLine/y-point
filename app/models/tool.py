@@ -7,7 +7,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import RecoveryPolicy, ToolEnvironmentState
@@ -48,12 +48,15 @@ class UserToolVersion(CustomBaseModel):
     tool_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="Tool ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, comment="版本号")
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="执行定义 SHA256")
+    retired_at: Mapped[int | None] = mapped_column(BigInteger, comment="执行资源退役 Unix 时间戳")
+    cache_ttl_seconds: Mapped[int | None] = mapped_column(Integer, comment="显式启用结果缓存的秒数")
     input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="工具输入 JSON Schema")
     effect: Mapped[str] = mapped_column(String(16), nullable=False, comment="只读或外部写入")
     recovery_policy: Mapped[str] = mapped_column(String(24), nullable=False, default=RecoveryPolicy.MANUAL, comment="调用恢复策略")
     approval_mode: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="工具审批覆盖，空值兼容历史布尔设置")
     effect_source: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="MCP 读写判断的证据来源")
     mcp_annotations: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="发布时远端显式提供的 MCP 工具提示")
+    mcp_description: Mapped[str | None] = mapped_column(Text, comment="发布时脱敏后的远端 MCP 工具描述")
     read_confirmation: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="所有者只读确认及绑定执行定义摘要")
     idempotency_key_field: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="远端幂等键参数名")
     write_contract_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="外部写恢复契约是否经管理员验收")

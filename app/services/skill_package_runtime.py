@@ -63,6 +63,28 @@ async def create_script_binding(
     return binding, version
 
 
+async def renew_retired_script(
+    db: AsyncSession, binding: SkillScript, version: UserToolVersion, *, community: bool = False,
+) -> UserToolVersion:
+    """用新版本恢复同一草稿脚本，保留已退役版本的定义及审计记录。"""
+    tool = await db.get(UserTool, binding.tool_id, with_for_update=True, populate_existing=True)
+    await db.refresh(binding)
+    if binding.tool_version != version.version:
+        return await db.scalar(select(UserToolVersion).where(
+            UserToolVersion.tool_id == binding.tool_id, UserToolVersion.version == binding.tool_version,
+        ))
+    tool.current_version += 1
+    binding.tool_version = tool.current_version
+    replacement = UserToolVersion(
+        tool_id=tool.id, version=tool.current_version, content_hash=binding.package_hash, effect=version.effect,
+        requires_approval=version.requires_approval, recovery_policy=version.recovery_policy, verified=community,
+        input_schema=version.input_schema, script_language=version.script_language, source_code=version.source_code,
+        requirements=version.requirements, **initial_environment_fields(version.requirements),
+    )
+    db.add(replacement)
+    return replacement
+
+
 def restrict_external_tools(versions: list[SkillVersion], authorized: list[UserTool]) -> list[UserTool]:
     """对已有授权工具应用每份 Skill 声明，重名时仅接受精确模型名。"""
     tool_counts = Counter(tool.name for tool in authorized)
@@ -152,7 +174,7 @@ async def snapshot_skill_scripts(db: AsyncSession, run_id: str, actor_id: int, s
                     UserToolVersion.version == binding.tool_version,
                 ),
             )
-            if fixed is None or not fixed.verified or fixed.content_hash != version.content_hash:
+            if fixed is None or fixed.retired_at is not None or not fixed.verified or fixed.content_hash != version.content_hash:
                 raise CustomException(status_code=409, custom_code=10005, detail="Skill 包内脚本尚未验证")
             requires_approval = fixed.requires_approval
             if binding.path in community:

@@ -4,8 +4,8 @@ import { chromium } from "playwright";
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" }) });
 try {
-  for (const width of [1280, 375]) {
-    const context = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
+  for (const [width, height] of [[1440, 900], [1280, 800], [768, 1024], [375, 812]]) {
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme: width <= 768 ? "dark" : "light", reducedMotion: "reduce" });
     await context.addInitScript(() => sessionStorage.setItem("yp.access_token", "fixture"));
     const page = await context.newPage(), errors = [], unexpected = [], saved = [], requests = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -15,7 +15,7 @@ try {
       max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120, thinking_mode: "auto", knowledge_mode: "auto", tool_ids: [1] };
     const schema = { type: "object", properties: { title: { type: "string" } }, required: ["title"] };
     const items = [
-      { tool_id: 1, remote_name: "search", display_name: "工单查询", current_version: 1, state: "changed", changes: ["schema", "execution_config"], schema, previous_schema: { type: "object" }, requires_read_confirmation: true },
+      { tool_id: 1, remote_name: "search", display_name: "工单查询", current_version: 1, state: "changed", changes: ["schema", "execution_config", "description"], description: "按工单编号查询负责人", previous_description: "按编号查询", schema, previous_schema: { type: "object" }, requires_read_confirmation: true },
       { tool_id: null, remote_name: "create_ticket", display_name: "创建工单", current_version: null, state: "added", changes: [], schema, previous_schema: null },
       { tool_id: 3, remote_name: "removed", display_name: "旧工具", current_version: 1, state: "removed", changes: [], schema: null, previous_schema: schema },
       { tool_id: 4, remote_name: "same", display_name: "不变工具", current_version: 1, state: "unchanged", changes: [], schema, previous_schema: schema },
@@ -75,6 +75,9 @@ try {
     await manager.getByRole("button", { name: "测试连接并发现工具", exact: true }).click();
     await manager.getByRole("button", { name: "检查更新", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
+    await sync.getByText("查看远端描述差异", { exact: true }).press("Enter");
+    await sync.getByText("原版本 按编号查询", { exact: true }).waitFor();
+    await sync.getByText("远端版本 按工单编号查询负责人", { exact: true }).waitFor();
     assert.equal(await sync.getByRole("checkbox", { name: /创建工单|旧工具|不变工具/ }).count(), 0);
     await sync.getByRole("button", { name: "关闭", exact: true }).click();
     await sync.waitFor({ state: "hidden" });

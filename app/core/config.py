@@ -115,6 +115,7 @@ class BaseConfig(BaseSettings):
     DB_BACKEND: str = "sqlite"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: str = ""
+    CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS: list[SecretStr] = Field(default_factory=list, description="按顺序用于解密旧凭据的 Fernet 密钥")
     DEBUG: bool = False
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
@@ -302,6 +303,8 @@ class BaseConfig(BaseSettings):
     KNOWLEDGE_PDF_OCR_MIN_CONFIDENCE: int = Field(default=60, ge=0, le=100, description="PDF 页 OCR 字符加权最低置信度，低于阈值不发布", examples=[60])
     KNOWLEDGE_PDF_OCR_MAX_PAGES: int = Field(default=20, ge=1, le=50, description="单份 PDF 最多执行 OCR 的页数", examples=[20])
     KNOWLEDGE_PDF_OCR_DPI: int = Field(default=180, ge=120, le=240, description="PDF OCR 渲染分辨率，另受单页像素上限约束", examples=[180])
+    KNOWLEDGE_KEYWORD_MIN_COVERAGE: float = Field(default=0.05, gt=0, le=1, description="关键词候选最低查询词项覆盖率", examples=[0.05])
+    KNOWLEDGE_RERANK_MODEL_ID: int | None = Field(default=None, ge=1, description="显式模型重排使用的已验证文本模型 ID", examples=[2])
 
     # TOOL配置参数
     TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
@@ -314,21 +317,8 @@ class BaseConfig(BaseSettings):
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
     TOOL_ENVIRONMENT_RETENTION_SECONDS: int = Field(default=7 * 86400, ge=0, description="无活动引用的依赖缓存保留秒数", examples=[604800])
-    TOOL_REUSE_PROBE_TARGET: str = Field(
-        default="",
-        pattern=r"^(?:[1-9][0-9]*:[1-9][0-9]*)?$",
-        description="估算结果复用率的私有脚本 Tool ID 和版本号，格式为 ID:版本号，留空关闭",
-        examples=["42:1"],
-    )
     TOOL_REUSE_PROBE_HMAC_KEY: SecretStr = Field(default=SecretStr(""), description="调用指纹专用随机密钥，至少 32 个字符，留空关闭")
-    TOOL_RESULT_CACHE_TARGET: str = Field(
-        default="",
-        pattern=r"^(?:[1-9][0-9]*:[1-9][0-9]*)?$",
-        description="启用结果缓存的私有脚本 Tool ID 和版本号，格式为 ID:版本号，留空关闭",
-        examples=["42:1"],
-    )
     TOOL_RESULT_CACHE_KEY: SecretStr = Field(default=SecretStr(""), description="结果缓存使用的独立 32 字节随机密钥，以 64 个十六进制字符表示")
-    TOOL_RESULT_CACHE_TTL_SECONDS: int = Field(default=60, ge=1, le=300, description="脚本结果缓存固定有效期，单位为秒", examples=[60])
 
     # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")

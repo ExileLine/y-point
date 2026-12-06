@@ -117,6 +117,7 @@ async def fixed_tool_specs(
                 recovery=version.recovery_policy,
                 kind=definition.kind,
                 fixed_tool_id=definition.id,
+                cache_ttl_seconds=version.cache_ttl_seconds,
                 trace_kind=trace_kind,
                 verified_write_contract=bool(version.write_contract_verified and version.idempotency_key_field),
             ),

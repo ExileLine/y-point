@@ -59,6 +59,7 @@ from app.services import mcp_tools
 from app.services.mcp_tools import _PinnedMcpTransport
 from app.services.script_result_cache import ScriptResultCache
 from app.services.tool_delivery import ToolNotSentError
+from app.services.script_test_jobs import process_next_script_test
 from app.services.script_sandbox import SandboxConfigurationError, run_script
 from app.services.tool_environments import docker_output
 from app.services.skills import snapshot_run_skills, validate_package
@@ -262,7 +263,7 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                         raise SandboxConfigurationError("沙箱镜像缺少依赖 example_lib，请联系维护者构建预装依赖的镜像")
 
                     with monkeypatch.context() as patch:
-                        patch.setattr("app.api.v1.tools.run_script", missing_dependency)
+                        patch.setattr("app.services.script_test_jobs.run_script", missing_dependency)
                         failed = await client.post(
                             f"/api/v1/tools/{tool_id}/test",
                             headers=owner,
@@ -272,7 +273,12 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                                 },
                             },
                         )
-                        assert failed.status_code == 400
+                        assert failed.status_code == 202
+                        job_id = failed.json()["data"]["job_id"]
+                        assert (await client.get(f"/api/v1/tools/script-tests/{job_id}", headers=other)).status_code == 404
+                        assert await process_next_script_test(sessions)
+                        failed = await client.get(f"/api/v1/tools/script-tests/{job_id}", headers=owner)
+                        assert failed.json()["data"]["state"] == "failed"
                         assert "沙箱镜像缺少依赖 example_lib" in failed.text
                         unchanged = (await client.get(f"/api/v1/tools/{tool_id}", headers=owner)).json()["data"]
                         assert unchanged["verified"] is False and unchanged["enabled"] is False
@@ -285,7 +291,10 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                             },
                         },
                     )
-                    assert tested.status_code == 200, tested.text
+                    assert tested.status_code == 202, tested.text
+                    assert await process_next_script_test(sessions)
+                    tested = await client.get(f"/api/v1/tools/script-tests/{tested.json()['data']['job_id']}", headers=owner)
+                    assert tested.status_code == 200 and tested.json()["data"]["state"] == "completed", tested.text
                     published = await client.put(
                         f"/api/v1/tools/{tool_id}",
                         headers=owner,
@@ -617,7 +626,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
         probe_logs = []
         probe_sink = None
         if measure_reuse:
-            monkeypatch.setattr(get_config(), "TOOL_REUSE_PROBE_TARGET", "4:1")
             monkeypatch.setattr(get_config(), "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
             probe_sink = logger.add(probe_logs.append, filter=lambda record: record["name"] == "app.services.tool_reuse_probe")
         if result_case == "retention":
@@ -844,9 +852,7 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         """比较同一批请求，再逐项验证隔离、失效和 Redis 故障。"""
         config = get_config()
         monkeypatch.setattr(config, "REDIS_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "")
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ab" * 32))
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "4:1")
         monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
         monkeypatch.setattr(redis_client, "redis_pool", redis)
         logs = []
@@ -861,7 +867,7 @@ index = json.load(sys.stdin)["value"]
 print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
 """
 
-        async def run_calls(values: tuple[int, ...], *, agent_id: int = 3) -> list[dict]:
+        async def run_calls(values: tuple[int, ...], *, agent_id: int = 3, tool_name: str = "user_tool_4_snapshot_count") -> list[dict]:
             """通过正式执行器提交一轮查询并核对每次调用的审计。"""
             async with sessions.begin() as db:
                 run = await create_run(db, 1, agent_id=agent_id, input_text="统计快照", max_model_calls=len(values) + 1, max_tool_calls=len(values))
@@ -871,7 +877,7 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                     content="",
                     tool_calls=[
                         {
-                            "name": "user_tool_4_snapshot_count",
+                            "name": tool_name,
                             "args": {
                                 "value": value,
                             },
@@ -930,7 +936,9 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             baseline = await workload()
             assert len(read_samples(logs)) == 16
             logs.clear()
-            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "4:1")
+            async with sessions.begin() as db:
+                v1 = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 4, UserToolVersion.version == 1))
+                v1.cache_ttl_seconds = 60
             cached = await workload()
             assert len(read_samples(logs)) == 4
             hits = sorted(float(line.rsplit("elapsed_ms=", 1)[1]) for line in logs if "script_result_cache outcome=hit " in line)
@@ -941,7 +949,7 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             keys = await redis.keys("yp:script-result:*")
             assert len(keys) == 4
             for key in keys:
-                assert b"private-v1" not in await redis.get(key) and 0 < await redis.ttl(key) <= config.TOOL_RESULT_CACHE_TTL_SECONDS
+                assert b"private-v1" not in await redis.get(key) and 0 < await redis.ttl(key) <= 60
             logs.clear()
             assert (await run_calls((0,), agent_id=5))[0]["count"] == 24
             assert len(read_samples(logs)) == 1
@@ -1010,8 +1018,9 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                 binding = await db.scalar(select(AgentTool).where(AgentTool.agent_id == 3))
                 binding.tool_version = 2
             assert (await run_calls((0,)))[0]["count"] == 48
-            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "4:2")
-            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TTL_SECONDS", 1)
+            async with sessions.begin() as db:
+                v2 = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 4, UserToolVersion.version == 2))
+                v2.cache_ttl_seconds = 1
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
             v2_keys = set(await redis.keys("yp:script-result:*")) - set(keys)
             expiring = [key for key in v2_keys if 0 < await redis.pttl(key) <= 1000]
@@ -1025,6 +1034,21 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
             assert any("script_result_cache outcome=unavailable" in line for line in logs)
             logs.clear()
+            async with sessions.begin() as db:
+                db.add(UserTool(id=6, owner_id=1, name="second_snapshot", description="第二个快照", kind="script", visibility="private"))
+                db.add(AgentTool(agent_id=3, tool_id=6, tool_version=1))
+                db.add(UserToolVersion(
+                    tool_id=6, version=1, input_schema=_schema(), effect="read", content_hash="6" * 64,
+                    requires_approval=False, verified=True, source_code=source.replace("private-v1", "second-private"),
+                    script_language="python", environment_image=image, cache_ttl_seconds=60,
+                ))
+            logs.clear()
+            for _ in range(2):
+                assert (await run_calls((0,), tool_name="user_tool_6_second_snapshot"))[0]["snapshot"] == "second-private"
+            assert len(read_samples(logs)) == 1
+            assert any("script_result_cache outcome=hit" in line for line in logs)
+            assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
+
             monkeypatch.setattr(redis_client, "redis_pool", None)
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
             assert any("script_result_cache outcome=unavailable" in line for line in logs)

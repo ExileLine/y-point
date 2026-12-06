@@ -24,8 +24,8 @@ from app.models.base import shanghai_now
 from app.models.personal_api_key import PersonalApiKey
 
 
-ACCESS_TOKEN_SECONDS = 7 * 24 * 60 * 60
-BROWSER_ACCESS_TOKEN_SECONDS = 15 * 60
+ACCESS_TOKEN_SECONDS = 15 * 60
+BROWSER_ACCESS_TOKEN_SECONDS = ACCESS_TOKEN_SECONDS
 REFRESH_DAYS = 30
 STREAM_TICKET_SECONDS = 5 * 60
 STREAM_COOKIE_NAME = "yp_stream_ticket"
@@ -115,7 +115,10 @@ async def get_current_admin(
                 "require": ["sub", "sid", "ver", "type", "iat", "exp"],
             },
         )
-        if payload["type"] != "access" or type(payload["ver"]) is not int or type(payload["exp"]) is not int:
+        if payload["type"] != "access" or any(type(payload[key]) is not int for key in ("ver", "iat", "exp")):
+            raise unauthorized()
+        expires_at = min(payload["exp"], payload["iat"] + ACCESS_TOKEN_SECONDS)
+        if expires_at <= datetime.now(timezone.utc).timestamp():
             raise unauthorized()
         admin_id = int(payload["sub"])
         session_id = payload["sid"]
@@ -124,7 +127,7 @@ async def get_current_admin(
     except (jwt.InvalidTokenError, ValueError, TypeError, KeyError):
         raise unauthorized() from None
 
-    return await _verified_admin(request, db, admin_id, session_id, payload["ver"], payload["exp"])
+    return await _verified_admin(request, db, admin_id, session_id, payload["ver"], expires_at)
 
 
 async def _verified_admin(request: Request, db: AsyncSession, admin_id: int, session_id: str, token_version: int, expires_at: int) -> Admin:

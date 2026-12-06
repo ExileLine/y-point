@@ -6,7 +6,7 @@ import { Activity, Archive, ArrowDown, ArrowLeft, Bot, History, MessageSquareTex
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   checkSessionAttachments, ApiError, cancelRun, createAgentSession, createSessionBranch, deleteAgentSession, getAgent, getAgentSession, getRun, getSharedAgent,
-  listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, request, updateAgentSession,
+  requestRunPause, resumeRunPause, listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, request, updateAgentSession,
   type Agent, type AgentSession, type AgentSessionPage, type SessionMessage, type SessionRun,
   type AgUiStream, type RunCapabilitySelection, type SharedAgent, type SessionModelOption,
 } from "./api";
@@ -29,6 +29,7 @@ import { useMediaMatch } from "./hooks/useMediaMatch";
 import RunMetrics from "./components/RunMetrics";
 import RunDiagnosticStatus from "./components/RunDiagnosticStatus";
 import { mergeRunSnapshot, pollVisible, terminalRunStates as terminalStates } from "./run-diagnostics";
+import RunPause from "./components/RunPause";
 import RunApproval from "./components/RunApproval";
 import SessionApprovalOptions from "./components/SessionApprovalOptions";
 import SessionMetrics from "./components/SessionMetrics";
@@ -52,6 +53,7 @@ function isSessionAccessError(failure: unknown) {
 const failureLabels: Record<string, string> = {
   approval_rejected: "你已拒绝本次工具调用，本轮运行已取消",
   mcp_session_lost: "MCP 会话已丢失或过期，浏览器等业务状态无法恢复。请核实此前操作结果，再发起新任务。",
+  human_pause_expired: "人工暂停已过期，请重新发起请求",
   approval_expired: "工具审批已过期，请重新发起请求",
   queue_timeout: "排队已超时，请重新发送",
   lease_expired: "执行租约已过期，本轮运行已结束",
@@ -95,15 +97,25 @@ function PartialRunNotice({ state, failureCode }: { state?: string | null; failu
 }
 
 const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspectedRunId, streamCache, ownedAgent, onBranch, traceOrigin }: {
-  onBranch?: (runId: string) => void;
+  onBranch?: (runId: string, artifactId?: string) => void;
   ownedAgent?: number;
   inspectedRunId?: string;
   traceOrigin?: { sessionOrigin: unknown; sessionSearch: string };
   items: SessionMessage[]; pendingRunId: string | null; streamCache: React.MutableRefObject<{ runId: string; text: string } | null>;
 }) {
   const answered = new Set(items.filter(item => item.role === "assistant").map(item => item.run_id));
+  const replaySources = new Map(items.flatMap(item => {
+    const files = item.attachments ?? [];
+    const [file] = files;
+    return item.role === "user" && files.length === 1 && file.available && file.included_in_context && !file.media_type?.startsWith("image/")
+      ? [[item.run_id, file] as const]
+      : [];
+  }));
   return <div className="sessions-messages">
-    {items.map((item) => <Fragment key={item.id}><div className={`session-message session-message-${item.role}`} data-message-id={item.id}
+    {items.map((item) => {
+      const branchable = item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch;
+      const replayFile = replaySources.get(item.run_id);
+      return <Fragment key={item.id}><div className={`session-message session-message-${item.role}`} data-message-id={item.id}
       data-trace-run={item.role === "assistant" && !item.inherited ? item.run_id : undefined}>
       <div className="session-message-avatar">{item.role === "assistant" ? <Bot size={18} /> : "我"}</div>
       <div className="session-message-main">
@@ -111,7 +123,8 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
         {item.role === "assistant" && !item.inherited && item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
         <div className="session-message-content">{item.role === "assistant" ? streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} /> : <MessageContent text={item.content} runId={item.run_id} /> : item.content}</div>
         <MessageActions text={item.content}
-          onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch ? () => onBranch(item.run_id) : undefined} />
+          onBranch={branchable ? () => branchable(item.run_id) : undefined}
+          onReplay={branchable && replayFile ? () => branchable(item.run_id, replayFile.artifact_id) : undefined} />
         {traceOrigin && item.role === "assistant" && !item.inherited && item.run_id && <Link className="session-trace-link" to={runHref(item.run_id)} state={traceOrigin}>查看执行追踪</Link>}
         {item.role === "assistant" && item.run_id && <RunKnowledgeEvidence runId={item.run_id} />}
         <MessageFiles files={item.attachments} />
@@ -129,7 +142,7 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
         <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />
       </div>
     </div> : null}
-    </Fragment>)}
+    </Fragment>; })}
   </div>;
 });
 
@@ -637,14 +650,15 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     finally { setBusy(false); }
   }
 
-  const branchFrom = useCallback(async (runId: string) => {
+  const branchFrom = useCallback(async (runId: string, artifactId?: string) => {
     if (!sessionId || creatingBranch.current) return;
     creatingBranch.current = true;
-    const branchId = branchRequests.current.get(runId) ?? createClientId();
-    branchRequests.current.set(runId, branchId);
+    const requestKey = artifactId ? `${runId}:${artifactId}` : runId;
+    const branchId = branchRequests.current.get(requestKey) ?? createClientId();
+    branchRequests.current.set(requestKey, branchId);
     try {
-      const created = await createSessionBranch(agentId, sessionId, runId, branchId);
-      branchRequests.current.delete(runId);
+      const created = await createSessionBranch(agentId, sessionId, runId, branchId, artifactId);
+      branchRequests.current.delete(requestKey);
       if (currentSessionId.current !== sessionId) return;
       setRevision(value => value + 1);
       openSessionPath(`${basePath}/${created.id}`, true);
@@ -874,6 +888,31 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     pendingResume.current = null;
   }
 
+  async function changePause(instruction?: string, skipTools = false) {
+    if (!activeRun) return;
+    const version = activeRun.human_pause?.version;
+    if (instruction !== undefined && !version) return;
+    const targetSessionId = sessionId;
+    setBusy(true);
+    setRunError("");
+    try {
+      const updated = instruction !== undefined && version
+        ? await resumeRunPause(activeRun.id, version, instruction, skipTools)
+        : await requestRunPause(activeRun.id);
+      if (mounted.current && currentSessionId.current === targetSessionId) {
+        publishRun(updated);
+        diagnosticPoll.current?.refresh();
+      }
+    } catch (failure) {
+      if (!mounted.current || currentSessionId.current !== targetSessionId) return;
+      if (isSessionAccessError(failure)) denyRunAccess();
+      else setRunError(errorText(failure));
+      diagnosticPoll.current?.refresh();
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
   async function stopRun() {
     if (!activeRun) return;
     const targetSessionId = sessionId;
@@ -905,6 +944,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const history = selected && <>
           <div className="sessions-history" ref={historyRef} onScroll={trackScroll}>
             <div className="sessions-history-content" ref={historyContentRef}>
+            {selected.replayed_attachment && <Alert className="sessions-alert" type="info" showIcon
+              message={`已重读 ${selected.replayed_attachment.filename}（${selected.replayed_attachment.end} 字符）`} />}
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
@@ -912,7 +953,9 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
             <div className="sessions-message-details">
               {activeRun?.state === "running" && currentProcess?.entries.some(entry => entry.kind === "call" && entry.call.kind === "mcp" && entry.call.status === "running")
                 && <RunMcpForms key={activeRun.id} runId={activeRun.id} />}
-              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
+              {!task && activeRun?.human_pause && ["requested", "waiting", "ready"].includes(activeRun.human_pause.status)
+                && <RunPause key={activeRun.human_pause.version} pause={activeRun.human_pause} busy={busy} onResume={changePause} />}
+              {activeRun?.state === "waiting_for_approval" && (!activeRun.human_pause || ["requested", "resumed"].includes(activeRun.human_pause.status)) && <RunApproval key={activeRun.id} runId={activeRun.id}
                 observedRevision={embedded ? task?.observation?.approvalRevision ?? "" : undefined}
                 onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
               {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id)
@@ -920,6 +963,9 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
                 <RunDiagnosticStatus run={currentRun} />
                 {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
+                {!task && activeRun && ["queued", "running"].includes(activeRun.state)
+                  && (!activeRun.human_pause || activeRun.human_pause.status === "resumed")
+                  && <Button size="small" loading={busy} onClick={() => void changePause()}>请求暂停</Button>}
                 {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
               </div>}
               {activeRun && diagnosticError && <Alert className="sessions-alert" type="warning" showIcon message="运行诊断暂未更新"

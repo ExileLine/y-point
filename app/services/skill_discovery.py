@@ -132,6 +132,9 @@ def _load_skill(context: ToolContext) -> BaseTool:
     return load_skill
 
 
+SKILL_DISCOVERY_TOOLS = (("search_skills", _search_skills), ("load_skill", _load_skill))
+
+
 async def skill_discovery_specs(db: AsyncSession, run: AgentRun, context: ToolSourceContext) -> list[ToolSpec]:
     """仅在模型支持工具且仍有未绑定可见 Skill 时声明发现工具。"""
     if not context.model_has_tools or not _discovery_enabled(run) or not await db.scalar(select(_discoverable(run).exists())):
@@ -148,5 +151,5 @@ async def skill_discovery_specs(db: AsyncSession, run: AgentRun, context: ToolSo
             prompt=DISCOVERY_PROMPT if name == "search_skills" else None,
             result_source=PromptDataSource.TOOL_RESULT,
         )
-        for name, factory in (("search_skills", _search_skills), ("load_skill", _load_skill))
+        for name, factory in SKILL_DISCOVERY_TOOLS
     ]

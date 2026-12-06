@@ -34,6 +34,7 @@ class AgentSession(CustomBaseModel):
     source_session_id: Mapped[str | None] = mapped_column(String(36), index=True, comment="分支来源会话 ID")
     source_run_id: Mapped[str | None] = mapped_column(String(36), comment="分支来源运行 ID")
     source_checkpoint_id: Mapped[str | None] = mapped_column(String(128), comment="分支来源终态检查点 ID")
+    replayed_attachment: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), comment="分支已重读附件的版本与覆盖范围")
     branch_messages: Mapped[list | None] = mapped_column(JSON(none_as_null=True), deferred=True, comment="分支继承的公开纯文本轮次")
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否已归档")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="会话并发更新版本号")

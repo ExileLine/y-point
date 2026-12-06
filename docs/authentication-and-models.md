@@ -20,7 +20,11 @@ uv run python -m app.cli.create_admin admin --mail admin@example.com
 
 Workflow 创建、编辑、发布和执行分别记录 `workflow.create`、`workflow.update`、`workflow.publish`、`workflow.execute`。重复提交同一执行请求时只记录首次成功派发。刷新令牌重用导致会话撤销、审批到期、停止工作区轮次也会记录资源标识。
 
-`POST /api/v1/auth/login` 使用用户名或邮箱及密码，返回访问令牌和轮换式刷新令牌。访问令牌有效期 7 天，刷新令牌有效期 30 天；服务端仅保存刷新令牌的 SHA-256 摘要。`POST /api/v1/auth/refresh`、`POST /api/v1/auth/logout`、`GET/PUT /api/v1/auth/me`、`POST /api/v1/auth/password` 管理会话与个人资料。每次 Bearer 请求都会核对用户状态、令牌版本和登录会话。普通用户只能访问自己的资源或被指定共享的 Agent；管理员可通过 `/api/v1/users` 管理用户，并读取 `/api/v1/users/audit/events`。成功响应统一包含 `code`、`message` 和可选的 `data`，业务错误保留相应 HTTP 状态与错误码。
+`POST /api/v1/auth/login` 使用用户名或邮箱及密码，返回访问令牌和轮换式刷新令牌。访问令牌有效期 15 分钟（`expires_in=900`），刷新令牌有效期 30 天。服务端仅保存刷新令牌的 SHA-256 摘要。升级后，历史 7 天访问令牌也按签发时间最多接受 15 分钟，超过上限的客户端可使用当前刷新令牌续期。
+
+`POST /api/v1/auth/refresh` 每次返回一对新令牌，客户端应同步保存最新的刷新令牌。访问令牌到期后，刷新成功即可继续请求。每次 Bearer 请求都会核对用户状态、令牌版本和登录会话，`POST /api/v1/auth/logout` 吊销会话后立即拒绝该会话的访问令牌。长期程序化执行使用下文的个人 API Key。
+
+`GET/PUT /api/v1/auth/me` 和 `POST /api/v1/auth/password` 管理个人资料及密码。普通用户只能访问自己的资源或被指定共享的 Agent。管理员可通过 `/api/v1/users` 管理用户，并读取 `/api/v1/users/audit/events`。成功响应统一包含 `code`、`message` 和可选的 `data`，业务错误保留相应 HTTP 状态与错误码。
 
 Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分钟，只保存在页面内存。30 天的浏览器会话凭证通过 HttpOnly、SameSite=Strict Cookie 保存，HTTPS 部署同时启用 Secure。各标签页通过 `POST /api/v1/auth/browser/refresh` 使用同一凭证恢复各自的访问令牌。`POST /api/v1/auth/browser/logout` 撤销登录会话及关联 SSE 票据。浏览器入口校验 Origin，反向代理须保留公开 Host 和端口。旧版 Web 的令牌迁移需要用户重新登录。
 

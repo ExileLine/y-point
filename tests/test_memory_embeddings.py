@@ -225,8 +225,8 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
 
 
 @pytest.mark.skipif(os.getenv("IT06_LIVE_EMBEDDING") != "1", reason="按需运行已配置 Embedding 模型的固定样本评测")
-@pytest.mark.parametrize("normalize_weekly_report", [True, False], ids=["baseline", "without-weekly-report-rule"])
-def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_report):
+@pytest.mark.parametrize("with_alias", [True, False], ids=["configured-alias", "without-alias"])
+def test_live_memory_injection_quality(tmp_path, monkeypatch, with_alias):
     """对固定改写和近主题任务测量实际注入率、查询耗时及供应商完成数。"""
     from time import perf_counter
 
@@ -270,8 +270,6 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_r
 
         monkeypatch.setattr(memory_embeddings, "memory_embedding_model", live_target)
         monkeypatch.setattr(memory_retrieval, "memory_embedding_model", live_target)
-        if not normalize_weekly_report:
-            monkeypatch.setattr(memory_retrieval, "_normalize_search_text", str)
 
         async def live_embed(model, provider, texts, *, dimensions):
             """向实际供应商提交本次虚构样本并记录请求耗时，包含超时退出。"""
@@ -299,6 +297,14 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_r
             await set_preferences(client, headers)
             for _ in facts:
                 assert await memory_embeddings.process_next_memory_embedding(sessions), "固定样本向量未就绪"
+            if with_alias:
+                listed = (await client.get(MEMORIES, headers=headers)).json()["data"]["items"]
+                item = next(memory for memory in listed if memory["title"] == "周报签名")
+                update = await client.put(
+                    f"{MEMORIES}/{item['id']}", headers=headers,
+                    json=dict(title=item["title"], memory_text=item["memory_text"], expected_version=item["version"], aliases=["每周汇报落款"]),
+                )
+                assert update.status_code == 200, update.text
             controls = [(f"请按我的{title}写一份草稿。", title) for title, _ in facts]
             results = []
             for query, expected in (*paraphrases, *nearby_tasks, *controls):
@@ -317,7 +323,7 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_r
             report = {
                 "model": target.model.external_id,
                 "dimensions": target.model.embedding_dimensions,
-                "normalize_weekly_report": normalize_weekly_report,
+                "with_alias": with_alias,
                 "paraphrase_hits": sum(row["expected"] in row["injected"] for row in positives),
                 "paraphrase_count": len(positives),
                 "near_topic_false_injections": sum(bool(row["injected"]) for row in negatives),
@@ -329,5 +335,11 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, normalize_weekly_r
             print(json.dumps(report, ensure_ascii=False))
             assert all(row["completed"] for row in results), "存在向量查询超时或失败，详见逐条结果"
             assert all(row["expected"] in row["injected"] for row in direct), "直接指定标题的对照未能命中"
+            assert report["near_topic_false_injections"] == 0
+            if with_alias:
+                assert "周报签名" in positives[3]["injected"]
+                assert report["paraphrase_hits"] >= 1
+            else:
+                assert "周报签名" not in positives[3]["injected"]
 
     asyncio.run(exercise())

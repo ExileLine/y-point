@@ -12,6 +12,7 @@ class ContextBudgetScope(StrEnum):
     """区分已构造的完整请求与提前拒绝时仅有的当前输入下限。"""
 
     COMPLETE_REQUEST = "complete_request"
+    SUBMISSION_PREFLIGHT = "submission_preflight"
     CURRENT_INPUT_LOWER_BOUND = "current_input_lower_bound"
 
 

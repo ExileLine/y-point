@@ -38,6 +38,7 @@ from app.services.embedding_adapter import embed_texts, embedding_identity, load
 from app.services.knowledge_backend import keyword_candidates, knowledge_tokens, vector_candidates
 from app.services.knowledge_pdf import pdf_runtime_configuration
 from app.services.knowledge_parser import KnowledgeProcessingError
+from app.services.knowledge_rerank import rerank_knowledge_chunks
 
 MAX_KNOWLEDGE_DOCUMENTS = 100
 MAX_KNOWLEDGE_BYTES = 50 * 1024 * 1024
@@ -327,6 +328,20 @@ async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_bas
     return _citation(*row)
 
 
+async def _candidate_rows(db: AsyncSession, ranks: dict[int, float], index_ids: list[int]):
+    """仅加载仍有效的授权候选及固定上传版本。"""
+    if not ranks or not index_ids:
+        return []
+    return (
+        await db.execute(
+            select(KnowledgeChunk, KnowledgeDocumentVersion)
+            .join(KnowledgeDocumentVersion, KnowledgeDocumentVersion.id == KnowledgeChunk.document_version_id)
+            .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
+            .where(KnowledgeChunk.id.in_(ranks), KnowledgeChunk.index_id.in_(index_ids), KnowledgeDocument.is_deleted == 0),
+        )
+    ).all()
+
+
 async def search_knowledge(
     sessions: async_sessionmaker[AsyncSession],
     actor_id: int,
@@ -382,28 +397,32 @@ async def search_knowledge(
         )
         for rank, (identifier, _) in enumerate(candidates, 1):
             ranks[identifier] += 1 / (60 + rank)
+    model_order = {}
+    if body.rerank == KnowledgeRerank.MODEL:
+        try:
+            model_id = get_config().KNOWLEDGE_RERANK_MODEL_ID
+            if model_id is None:
+                raise KnowledgeProcessingError(KnowledgeFailure.MODEL_UNAVAILABLE)
+            async with sessions() as db:
+                current = await allowed_knowledge_indices(db, actor_id, valid_ids)
+                rows = await _candidate_rows(db, ranks, [index.id for index in current])
+                model, provider = await load_processing_model(db, model_id)
+                candidates = sorted((chunk for chunk, _ in rows), key=lambda chunk: (-ranks[chunk.id], chunk.id))
+            order = await rerank_knowledge_chunks(model, provider, body.query, candidates)
+            model_order = {identifier: position for position, identifier in enumerate(order)}
+        except KnowledgeProcessingError as exc:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"知识重排暂不可用：{exc.code}") from None
     hits, byte_count = [], 0
     seen_content = set()
     async with sessions.begin() as db:
         current = await allowed_knowledge_indices(db, actor_id, valid_ids)
         by_index = {index.id: index for index in current}
-        rows = (
-            (
-                await db.execute(
-                    select(KnowledgeChunk, KnowledgeDocumentVersion)
-                    .join(KnowledgeDocumentVersion, KnowledgeDocumentVersion.id == KnowledgeChunk.document_version_id)
-                    .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
-                    .where(KnowledgeChunk.id.in_(list(ranks)), KnowledgeChunk.index_id.in_(list(by_index)), KnowledgeDocument.is_deleted == 0),
-                )
-            ).all()
-            if ranks
-            else []
-        )
+        rows = await _candidate_rows(db, ranks, list(by_index))
         query_terms = set(knowledge_tokens(body.query))
         if body.rerank == KnowledgeRerank.COVERAGE:
             for chunk, _ in rows:
                 ranks[chunk.id] += len(query_terms & set(chunk.search_terms.split())) / max(1, len(query_terms))
-        for chunk, version in sorted(rows, key=lambda row: (-ranks[row[0].id], row[0].id)):
+        for chunk, version in sorted(rows, key=lambda row: (model_order.get(row[0].id, len(model_order)), -ranks[row[0].id], row[0].id)):
             digest = hashlib.sha256(chunk.content.encode()).digest()
             if digest in seen_content:
                 continue
@@ -416,7 +435,6 @@ async def search_knowledge(
             seen_content.add(digest)
             byte_count += size
         if run_id is not None:
-
             run = await db.get(AgentRun, run_id)
             if run is None or run.owner_id != actor_id or run.state != RunState.RUNNING:
                 raise CustomException(status_code=409, custom_code=10005, detail="运行已结束或授权已失效")

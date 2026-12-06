@@ -51,6 +51,8 @@ class AgentRun(CustomBaseModel):
     agent_temperature: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True, comment="提交时生成温度快照")
     agent_max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时最大输出 Token 数快照")
     context_budget: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="最后模型请求的脱敏上下文预算分解")
+    human_pause: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), comment="人工暂停请求、检查点等待计划和补充指示")
+    paged_attachment_ids: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), comment="本轮按需分段读取的附件 ID")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="运行时模型 ID")
     agent_knowledge_mode: Mapped[str] = mapped_column(
         String(16),

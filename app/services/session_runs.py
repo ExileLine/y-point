@@ -25,6 +25,7 @@ from app.services.knowledge import snapshot_run_knowledge
 from app.services.message_attachments import check_context_files, load_submission_artifacts, save_run_attachments
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, RunDefaults, create_run
 from app.services.session_models import check_cost_pricing, effective_session_model, session_model_conflict, validate_session_model
+from app.services.session_preflight import check_session_request
 from app.services.skills import snapshot_run_skills
 from app.services.user_tools import snapshot_run_tools
 from app.services.workspace_handoff import workspace_run_visible
@@ -215,10 +216,16 @@ async def create_session_run(
         await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
+        await db.flush()
+        run.context_budget = await check_session_request(db, run, model, body.input_text)
         if commit:
             await db.commit()
         else:
             await db.flush()
+    except CustomException:
+        if commit:
+            await db.rollback()
+        raise
     except (IntegrityError, RunConflictError, ValueError):
         if not commit:
             raise

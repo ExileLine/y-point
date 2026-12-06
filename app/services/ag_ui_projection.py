@@ -179,11 +179,12 @@ class RunProjection:
                         "interrupts": [
                             {
                                 "id": details.get("interrupt_id", self.identity(f"interrupt:{source.sequence}")),
-                                "reason": "tool_approval",
-                                "message": "工具调用需要你的确认",
+                                "reason": details.get("reason", "tool_approval"),
+                                "message": "运行已在安全节点暂停" if details.get("reason") == "human_pause" else "工具调用需要你的确认",
                                 "metadata": {
                                     "actions": details.get("actions", []),
                                     "expiresAt": details.get("expires_at"),
+                                    **({"boundary": details["boundary"]} if "boundary" in details else {}),
                                 },
                             },
                         ],

@@ -14,6 +14,18 @@ variables:
   workspaceThreadId: ''
   workspaceVersion: '1'
   workspaceRequestId: ''
+  pauseVersion: ''
+  agentId: ''
+  sessionId: ''
+  branchId: ''
+  artifactId: ''
+  apiRefreshToken: ''
+  knowledgeBaseId: ''
+  knowledgeQuery: 'refund limit'
+  knowledgeBestFilename: 'policy.txt'
+  memoryExportExpectedIds: '[]'
+  scriptToolId: ''
+  scriptTestJobId: ''
 auth:
   type: bearer
   credentials:

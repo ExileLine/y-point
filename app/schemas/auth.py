@@ -33,7 +33,7 @@ class TokenOut(BaseModel):
     access_token: str = Field(description="访问令牌", examples=["eyJhbGciOi...access-example"])
     refresh_token: str = Field(description="刷新令牌", examples=["eyJhbGciOi...refresh-example"])
     token_type: str = Field(default="bearer", description="令牌类型", examples=["bearer"])
-    expires_in: int = Field(description="访问令牌有效期（秒）", examples=[604800])
+    expires_in: int = Field(description="访问令牌有效期（秒）", examples=[900])
 
 
 class UserCreateIn(BaseModel):

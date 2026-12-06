@@ -68,7 +68,7 @@ def test_production_initialization_requires_explicit_certificate(tmp_path: Path)
 @pytest.mark.skipif(shutil.which("docker") is None or shutil.which("openssl") is None, reason="需要 Docker Compose 与 openssl")
 @pytest.mark.parametrize("https", [False, True])
 def test_compose_sandbox_is_explicit_and_keeps_server_configuration(tmp_path: Path, https: bool) -> None:
-    """覆盖配置只给受信任服务增加 Docker 权限，同时保留密钥挂载和生产环境。"""
+    """沙箱覆盖配置仅给 Worker 增加 Docker 权限，同时保留密钥挂载和生产环境。"""
     directory = tmp_path / "private"
     result = initialize(directory, *(["--https"] if https else []))
     assert result.returncode == 0, result.stderr
@@ -93,7 +93,9 @@ def test_compose_sandbox_is_explicit_and_keeps_server_configuration(tmp_path: Pa
             mounts = {volume["target"] for volume in server["volumes"]}
             assert "/run/config/application.env" in mounts
             assert str(directory / "data") in mounts
-            assert ("/var/run/docker.sock" in mounts) == sandbox
+            assert ("/var/run/docker.sock" in mounts) == (sandbox and service == "worker")
+            assert (server["environment"].get("YPOINT_SANDBOX_REQUIRED") == "1") == (sandbox and service == "worker")
+            assert (server["environment"].get("YPOINT_MCP_STDIO_WORKER_DISCOVERY") == "1") == (sandbox and service == "api")
             assert "ports" not in server
             assert server["logging"]["driver"] == "local"
         web = config["services"]["web"]

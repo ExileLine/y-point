@@ -19,6 +19,7 @@ from app.core.logging import current_request_id
 
 from app.core.enums import (
     AuditResourceType,
+    HumanPauseStatus,
     ApprovalDecision,
     ApprovalState,
     SessionApprovalScope,
@@ -687,6 +688,7 @@ async def append_tool_event(
     skill_phase: SkillActivityPhase | None = None,
     call_kind: RunCallKind | None = None,
     display_name: str | None = None,
+    attachment_range: dict | None = None,
 ) -> AgentRunEvent:
     """持久化授权工具名称、关联 ID 和受控失败原因码，不保存参数、结果或异常原文。"""
     if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
@@ -712,6 +714,7 @@ async def append_tool_event(
             "skill_phase": skill_phase,
             "call_kind": call_kind,
             "display_name": display_name,
+            **({"attachment_range": attachment_range} if attachment_range is not None else {}),
         }
         if skill_phase or call_kind or display_name
         else None,
@@ -1035,6 +1038,7 @@ async def create_approval_request(
         "arguments_hash",
         "resource_id",
         "preview",
+        "destructive_hint",
         "call_id",
         "action_id",
         "tool_id",
@@ -1047,6 +1051,7 @@ async def create_approval_request(
     if any(
         not isinstance(action, dict)
         or set(action) - allowed
+        or ("destructive_hint" in action and action["destructive_hint"] is not True)
         or not isinstance(action.get("name"), str)
         or not 1 <= len(action["name"]) <= 128
         or not isinstance(action.get("arguments_hash"), str)
@@ -1208,15 +1213,18 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
+    pause = run.human_pause or {}
+    human_ready = pause.get("status") == HumanPauseStatus.READY and pause["expires_at"] > shanghai_now(naive=True).isoformat()
     approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
-    if approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}:
-        raise RunConflictError("审批尚未同意")
+    if not human_ready and (approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}):
+        raise RunConflictError("审批或人工暂停尚未确认")
     await _reserve_run_slot(db, run, policies)
     resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
-    if approval.ag_ui_run_id:
+    protocol_id = pause["protocol_run_id"] if human_ready else approval.ag_ui_run_id
+    if protocol_id:
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == resumed.event_seq))
         state_event.details = {
-            "protocol_run_id": approval.ag_ui_run_id,
+            "protocol_run_id": protocol_id,
         }
         await db.flush()
     return resumed

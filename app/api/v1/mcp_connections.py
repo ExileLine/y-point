@@ -7,6 +7,8 @@
 
 from uuid import uuid4
 
+import os
+
 from fastapi import APIRouter, Depends, Query
 from loguru import logger
 from sqlalchemy import select, update
@@ -37,6 +39,7 @@ from app.services.mcp_directory import cancel_shared_runs, connection_directory,
 from app.services.mcp_oauth import begin_oauth, delete_oauth_grants, finish_oauth, oauth_connection, oauth_token
 from app.services.mcp_policy import cancel_tightened_tool_runs
 from app.services.mcp_sync import apply_connection_sync, connection_preview, replay_operation
+from app.services.script_test_jobs import discover_stdio_on_worker
 from app.services.mcp_tools import McpOAuthRequired, discover_mcp_tools
 from app.services.outbound_http import OutboundEndpointDenied
 from app.services.provider_credentials import decrypt_credentials
@@ -263,10 +266,11 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
     credentials = item.encrypted_credentials
     if item.config.get("auth_type") == McpAuthType.OAUTH:
         credentials = await oauth_token(db, item.id, item.version, actor_id)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     try:
-        async with tool_execution_slot(
-            async_sessionmaker(db.bind, expire_on_commit=False), actor_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS
-        ):
+        async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
+            if os.getenv("YPOINT_MCP_STDIO_WORKER_DISCOVERY") == "1" and item.config["transport"] == McpTransport.STDIO:
+                return await discover_stdio_on_worker(sessions, actor_id, item.config, credentials)
             return await discover_mcp_tools(item.config, credentials)
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc

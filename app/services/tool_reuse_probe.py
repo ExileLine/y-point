@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : tool_reuse_probe.py
 
-"""采集指定只读脚本的实际执行样本，用于估算结果复用收益。"""
+"""采集已授权私有只读脚本的实际执行样本，用于估算结果复用收益。"""
 
 import hmac
 import json
@@ -41,12 +41,10 @@ def _fingerprint(run: AgentRun, version: UserToolVersion, arguments: dict, key: 
 
 @contextmanager
 def measure_script_reuse(run: AgentRun, tool: UserTool, version: UserToolVersion, arguments: dict) -> Iterator[None]:
-    """仅在指定私有只读脚本实际成功执行后写入指纹、开始时间和执行耗时。"""
+    """在私有只读脚本实际成功执行后写入指纹、开始时间和执行耗时。"""
     config = get_config()
     if (
-        not config.TOOL_REUSE_PROBE_TARGET
-        or config.TOOL_REUSE_PROBE_TARGET != f"{tool.id}:{version.version}"
-        or tool.kind != ToolKind.SCRIPT
+        tool.kind != ToolKind.SCRIPT
         or tool.skill_id is not None
         or tool.visibility != Visibility.PRIVATE
         or tool.owner_id != run.owner_id
@@ -66,3 +64,18 @@ def measure_script_reuse(run: AgentRun, tool: UserTool, version: UserToolVersion
     duration_ns = perf_counter_ns() - timer
     with suppress(Exception):
         logger.info("tool_reuse_probe_v1 fingerprint={} started_ns={} duration_ns={}", fingerprint, started_ns, duration_ns)
+
+
+@contextmanager
+def measure_tool_execution(kind: str, call_kind: str) -> Iterator[None]:
+    """记录各类工具执行的耗时与异常，参数和结果留在原执行链路。"""
+    started_ns = perf_counter_ns()
+    outcome = "returned"
+    try:
+        yield
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        with suppress(Exception):
+            logger.debug("tool_execution kind={} call_kind={} outcome={} duration_ns={}", kind, call_kind, outcome, perf_counter_ns() - started_ns)

@@ -5,19 +5,21 @@
 
 import json
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 
 
-def _cipher() -> Fernet:
-    """读取独立加密密钥并构造凭据加解密器。"""
-    key = get_config().CREDENTIAL_ENCRYPTION_KEY
-    if not key:
+def credential_ciphers(settings: BaseConfig) -> tuple[Fernet, MultiFernet]:
+    """用当前密钥签发，新旧密钥按顺序验证和解密。"""
+    primary_key = settings.CREDENTIAL_ENCRYPTION_KEY
+    if not primary_key:
         raise CustomException(status_code=503, custom_code=10005, detail="未配置供应商凭据加密密钥")
     try:
-        return Fernet(key.encode())
+        primary = Fernet(primary_key.encode())
+        previous = [Fernet(key.get_secret_value().encode()) for key in settings.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS]
+        return primary, MultiFernet([primary, *previous])
     except (ValueError, TypeError):
         raise CustomException(status_code=503, custom_code=10005, detail="供应商凭据加密密钥无效") from None
 
@@ -34,7 +36,8 @@ def encrypt_credentials(api_key: str | None, custom_headers: dict[str, str]) -> 
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    return _cipher().encrypt(payload.encode()).decode()
+    _, cipher = credential_ciphers(get_config())
+    return cipher.encrypt(payload.encode()).decode()
 
 
 def decrypt_credentials(ciphertext: str | None) -> tuple[str | None, dict[str, str]]:
@@ -42,7 +45,8 @@ def decrypt_credentials(ciphertext: str | None) -> tuple[str | None, dict[str, s
     if not ciphertext:
         return None, {}
     try:
-        payload = json.loads(_cipher().decrypt(ciphertext.encode()))
+        _, cipher = credential_ciphers(get_config())
+        payload = json.loads(cipher.decrypt(ciphertext.encode()))
         api_key = payload["api_key"]
         headers = payload["custom_headers"]
         if (api_key is not None and not isinstance(api_key, str)) or not isinstance(headers, dict):

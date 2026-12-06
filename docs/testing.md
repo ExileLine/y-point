@@ -70,6 +70,31 @@ uv run --locked python -m scripts.benchmark_knowledge_retrieval --check
 
 纯文档变更核对相对路径、锚点、代码块和实际命令入口即可，无需为排版变更运行整个业务测试集。
 
+### 工作区补证对照
+
+每条样本先依据原始业务证据确定结论代码，再由同一账号创建两个独立工作区。两组首轮使用相同问题、模型、成员、Agent 配置版本和分工。关闭组以 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 派发，开启组以 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=true` 派发。若路由改变分工，重新配对。待成员和汇总终态后，按同一口径人工标注两份交付。汇总失败、交付相互矛盾或无法判断时填 `null`。
+
+评测文件为 JSON 数组。下面以净收入对账为例，`off_thread_id` 与 `on_thread_id` 填写本环境两组主对话的 ID。
+
+```json
+[
+  {
+    "label": "refund-01",
+    "off_thread_id": "<关闭补证的主对话 ID>",
+    "on_thread_id": "<开启补证的主对话 ID>",
+    "expected": "no_gap",
+    "off": "gap",
+    "on": null
+  }
+]
+```
+
+```bash
+uv run python -m scripts.evaluate_workspace_followup --owner-id <账号 ID> --pairs /path/to/private-pairs.json
+```
+
+结论变化率按两组均可判读的配对计算，正确率按各组可判读交付计算。报告同时列出分母、补证派发比例、汇总状态和两组成员 Run 的模型调用次数与供应商报告 Token。工作区的路由和汇总调用另行计量。用于业务决策时保留真实部门样本的抽样范围，汇总报告使用样本标识及代码。
+
 ## 专题回归入口
 
 按变更范围选择相关文件，使用上面的 `uv run pytest -q <测试文件>` 执行；表中的文件名均位于 `tests/`。
@@ -85,15 +110,25 @@ uv run --locked python -m scripts.benchmark_knowledge_retrieval --check
 | 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_tool_failure_recovery.py`、`test_session_models.py`、`test_runtime_checkpoint.py` |
 | AG-UI 提交与公开历史 | `test_ag_ui.py`、`test_ag_ui_version_history.py`、`test_agent_sessions.py`、`test_session_models.py` |
 | Workflow 与运行观测 | `test_workflow_observability.py` 覆盖发布、串行派发、同键重试、平台窗口、模型调用分页和权限。 |
-| 知识格式、PDF/OCR 与删除 | `test_knowledge_formats.py`、`test_knowledge_pdf_acceptance.py`、`test_knowledge_deletion.py` |
+| 知识格式、PDF/OCR 与删除 | `test_knowledge_formats.py`、`test_knowledge_pdf_acceptance.py`、`test_knowledge_deletion.py`。OCR 用例需要 Tesseract 及 `chi_sim`/`eng` 语言包，缺失时跳过，跳过不计为通过。 |
+| 知识检索、模型重排与按文档增量索引 | `test_knowledge.py`、`test_knowledge_lifecycle.py` |
 | 认证、会话轮换与登录限流 | `test_auth.py` |
+| 个人 API Key 与执行接口范围 | `test_ag_ui.py`、`test_auth.py` |
+| 凭据主密钥轮换 | `test_credential_rotation.py` |
 | 工作区派发、对账、交接与状态流 | `test_workspace_chat.py`、`test_workspace_retention.py` |
 | Run 预算、审批到期与调用时限 | `test_run_manager.py`、`test_call_timeouts.py`、`test_optional_model_timeout.py`、`test_runtime_limits.py` |
-| 模型连接重试分类 | `test_model_connection_retry.py` |
+| 模型连接重试、备用模型与 OTel 导出 | `test_model_connection_retry.py` |
+| 运行暂停、补充指示、附件重读分支与提交预检 | `test_run_interactions.py`、`test_session_branches.py` |
+| 提示组装与不可信资料封装 | `test_prompt_assembly.py` |
+| Agent 配置版本与指令评测数据集 | `test_prompt_history.py` |
+| Skill 文件包、标准格式兼容与按需加载 | `test_skills.py`、`test_skill_packages.py`、`test_skill_reports.py` |
+| 脚本试运行任务、结果缓存与版本退役 | `test_user_tools.py`、`test_sandbox_image_retention.py` |
+| MCP OAuth 授权与表单询问 | `test_mcp_connections.py`、`test_mcp_run_sessions.py` |
+| 个人记忆提炼、冲突确认、别名与导出 | `test_personal_memory.py`、`test_memory_extraction.py`、`test_memory_retrieval.py`、`test_memory_embeddings.py` |
+| 备份恢复与统一 CLI | `test_cli.py` |
 | Worker 日志与请求 ID | `test_worker_logging.py` |
 
 数据库变更同时运行对应的 `tests/test_*migration.py`，用目标方言的临时数据库检查升级、旧数据读取、结构一致性与回退保护。涉及模型、MCP 或对象存储的部署检查应使用目标环境配置。
-
 
 ## 多 Worker 与 SSE 压测
 

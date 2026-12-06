@@ -53,6 +53,8 @@ from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_share import AgentShare
 from app.models.agent_session import AgentSession
+from app.models.agent_message_attachment import AgentMessageAttachment
+from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.artifact import Artifact
@@ -3324,7 +3326,8 @@ def test_worker_keeps_run_defaults_and_uses_injected_artifact_retention(tmp_path
     asyncio.run(exercise())
 
 
-def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reader_name", ["read_session_file", "read_text_artifact"])
+def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_name: str) -> None:
     """正式 worker 按运行开关注册文件工具，并在审批恢复后执行。"""
 
     async def exercise() -> None:
@@ -3335,6 +3338,26 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
         storage.mkdir(mode=0o700)
         checkpoint_path = tmp_path / "artifact-checkpoint.db"
         responses = None
+        from app.services.worker_tools import make_worker_tool_resolver
+
+        class InitialResolver:
+            """为兼容验证生成升级前工具名称的检查点。"""
+
+            def __init__(self, resolver):
+                """保留正式 Worker 的工具装配和连接管理。"""
+                self.resolver = resolver
+
+            def __getattr__(self, name):
+                """转交 Worker 使用的连接生命周期方法。"""
+                return getattr(self.resolver, name)
+
+            async def resolve_authorized(self, db, run, authorized_tools, *, execution):
+                """只在初次派发时使用旧工具名生成待审批动作。"""
+                tools, approvals = await self.resolver.resolve_authorized(db, run, authorized_tools, execution=execution)
+                return [
+                    item.model_copy(update={"name": reader_name}) if item.name == "read_session_file" else item
+                    for item in tools
+                ], {reader_name if name == "read_session_file" else name: value for name, value in approvals.items()}
 
         async def resolve_model(db, run):
             """两个 worker 进程轮次各使用一段模型响应。"""
@@ -3352,7 +3375,20 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
                 db.add(Admin(id=1, username="artifact-worker", password="not-used", role="user", status=1, is_deleted=0))
                 artifact, _ = await save_upload(UploadFile(file=io.BytesIO(b"private note"), filename="note.txt"), 1, storage)
                 db.add(artifact)
-                run = await create_run(db, 1, input_text="读取我的文件", enable_text_artifact_tool=True)
+                db.add(ProviderConnection(id=1, name="files", name_key="files", kind="ollama", base_url="http://localhost:11434", creator_id=1))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="files", display_name="files", creator_id=1, verified_capabilities=["tools"]))
+                db.add(AgentConfig(id=1, owner_id=1, name="Files", default_model_id=1))
+                db.add(AgentSession(id="files", owner_id=1, agent_id=1, thread_id="files-thread", title="Files"))
+                run = await create_run(
+                    db, 1, agent_id=1, session_id="files", thread_id="files-thread", model_id=1,
+                    agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=512,
+                    input_text="读取我的文件",
+                )
+                message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "user"))
+                db.add(AgentMessageAttachment(
+                    message_id=message.id, artifact_id=artifact.id, position=0, filename=artifact.filename,
+                    media_type=artifact.media_type, byte_size=artifact.byte_size, sha256=artifact.sha256,
+                ))
                 artifact_id = artifact.id
             responses = iter(
                 [
@@ -3360,7 +3396,7 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
                         content="",
                         tool_calls=[
                             {
-                                "name": "read_text_artifact",
+                                "name": reader_name,
                                 "args": {
                                     "artifact_id": artifact_id,
                                 },
@@ -3373,12 +3409,17 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
             )
             monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
             monkeypatch.setattr(run_worker_module, "dispatch_next_run", dispatch)
-            await run_worker_module.run_worker(checkpoint_path, once=True, artifact_path=storage)
+            with monkeypatch.context() as initial:
+                if reader_name == "read_text_artifact":
+                    initial.setattr(run_worker_module, "make_worker_tool_resolver", lambda *args, **kwargs: InitialResolver(
+                        make_worker_tool_resolver(*args, **kwargs),
+                    ))
+                await run_worker_module.run_worker(checkpoint_path, once=True, artifact_path=storage)
             async with sessions.begin() as db:
                 paused = await db.get(AgentRun, run.id)
                 assert paused.state == "waiting_for_approval" and paused.tool_call_count == 0
                 approval = await get_owned_approval(db, run.id, 1)
-                assert approval.actions[0]["name"] == "read_text_artifact"
+                assert approval.actions[0]["name"] == reader_name
                 assert approval.actions[0]["resource_id"] == artifact_id
                 assert "private note" not in str(approval.actions)
                 await decide_approval(db, run.id, 1, "approve")
@@ -3414,7 +3455,20 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
                 db.add(Admin(id=1, username="artifact-list", password="not-used", role="user", status=1, is_deleted=0))
                 artifact, _ = await save_upload(UploadFile(file=io.BytesIO(b"private note"), filename="note.txt"), 1, root)
                 db.add(artifact)
-                run = await create_run(db, 1, input_text="列出我的文本文件", enable_text_artifact_tool=True, max_tool_calls=1)
+                db.add(ProviderConnection(id=1, name="files", name_key="files", kind="ollama", base_url="http://localhost:11434", creator_id=1))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="files", display_name="files", creator_id=1, verified_capabilities=["tools"]))
+                db.add(AgentConfig(id=1, owner_id=1, name="Files", default_model_id=1))
+                db.add(AgentSession(id="files", owner_id=1, agent_id=1, thread_id="files-thread", title="Files"))
+                run = await create_run(
+                    db, 1, agent_id=1, session_id="files", thread_id="files-thread", model_id=1,
+                    agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=512,
+                    input_text="列出我的文本文件", max_tool_calls=1,
+                )
+                message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "user"))
+                db.add(AgentMessageAttachment(
+                    message_id=message.id, artifact_id=artifact.id, position=0, filename=artifact.filename,
+                    media_type=artifact.media_type, byte_size=artifact.byte_size, sha256=artifact.sha256,
+                ))
             result = await execute_text_run(
                 sessions,
                 run.id,
@@ -3424,7 +3478,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "list_text_artifacts",
+                                    "name": "list_session_files",
                                     "args": {},
                                     "id": "list-call",
                                 },
@@ -3442,8 +3496,8 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
             async with sessions() as db:
                 events = await replay_events(db, run.id, 1)
                 assert [(event.event_type, event.tool_name) for event in events if event.tool_call_id] == [
-                    ("tool_started", "list_text_artifacts"),
-                    ("tool_completed", "list_text_artifacts"),
+                    ("tool_started", "list_session_files"),
+                    ("tool_completed", "list_session_files"),
                 ]
                 assert all("private note" not in str(event.content) for event in events)
                 assert (await db.get(AgentRun, run.id)).state == "completed"

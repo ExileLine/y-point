@@ -135,7 +135,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                 if transport == "streamable_http":
                     draft.update(
                         {
-                            "url": "http://secret.internal:4321/mcp",
+                            "url": "https://secret.internal:4321/mcp",
                             "auth_type": "api_key",
                             "api_key": "private-value",
                             "api_key_header": "X-Secret-Key",

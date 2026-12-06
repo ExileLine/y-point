@@ -15,7 +15,7 @@ from loguru import logger
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ApprovalState, RunState
+from app.core.enums import ApprovalState, HumanPauseStatus, RunState
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -99,7 +99,11 @@ class RunQueue:
                 )
                 .exists()
             )
-            eligible = or_(eligible, and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, approved))
+            human_ready = and_(
+                AgentRun.human_pause["status"].as_string() == HumanPauseStatus.READY,
+                AgentRun.human_pause["expires_at"].as_string() > shanghai_now(naive=True).isoformat(),
+            )
+            eligible = or_(eligible, and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, or_(approved, human_ready)))
         owner = AgentRun.mcp_worker_id.is_(None)
         if mcp_worker_id is not None:
             owner = or_(owner, AgentRun.mcp_worker_id == mcp_worker_id)

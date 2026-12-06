@@ -106,6 +106,7 @@ async def add_tools(sessions, mode=ToolApprovalMode.ALWAYS, owner_id=1):
                     mcp_connection_version=1,
                     mcp_config=http_snapshot("https://mcp.invalid/mcp"),
                     mcp_tool_name=f"click_{tool_id}",
+                    mcp_annotations={"destructiveHint": tool_id == 1},
                 )
             )
             db.add(AgentTool(agent_id=1, tool_id=tool_id, tool_version=1))
@@ -192,6 +193,10 @@ def test_never_manual_write_requires_approval_and_keeps_unknown(tmp_path, monkey
                 poll_seconds=0.05,
             )
             assert paused.state == RunState.WAITING_FOR_APPROVAL and not calls
+            approval = await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)
+            assert approval.status_code == 200
+            action = approval.json()["data"]["actions"][0]
+            assert action["destructive_hint"] is True and "args" not in action
             async with sessions.begin() as db:
                 await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
             result = await execute_text_run(

@@ -265,7 +265,7 @@ async def workspace_handoff_text(db: AsyncSession, run: AgentRun) -> str:
         direct = max(selected.values(), key=lambda source: (source.create_time, source.id))
     older = sorted((item for item in selected.values() if item.id != direct.id), key=lambda item: (item.create_time, item.id), reverse=True)
     title = "前序阶段的交付资料"
-    guidance = "如工具可用，可按来源 Run ID 用 read_workspace_delivery 分页读原文，或通过 list_session_artifacts 查找相关文件。"
+    guidance = "如工具可用，可按来源 Run ID 用 read_workspace_delivery 分页读原文，或通过 list_session_files 查找相关文件。"
     omitted = "其余前序交付已达到本轮资料上限。"
     parts = [title]
     remaining = MAX_HANDOFF_CHARACTERS - len(title) - len(guidance) - len(omitted) - 6

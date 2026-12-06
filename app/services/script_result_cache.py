@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : script_result_cache.py
 
-"""指定私有只读脚本的短期加密结果缓存。"""
+"""显式声明可缓存的私有脚本的短期加密结果缓存。"""
 
 import asyncio
 import base64
@@ -78,8 +78,7 @@ async def script_result_cache(db: AsyncSession, run: AgentRun, tool: UserTool, v
     config = get_config()
     if (
         not config.REDIS_ENABLED
-        or not config.TOOL_RESULT_CACHE_TARGET
-        or config.TOOL_RESULT_CACHE_TARGET != f"{tool.id}:{version.version}"
+        or version.cache_ttl_seconds is None
         or tool.current_version != version.version
         or tool.kind != ToolKind.SCRIPT
         or tool.skill_id is not None
@@ -121,7 +120,7 @@ async def script_result_cache(db: AsyncSession, run: AgentRun, tool: UserTool, v
     ).one_or_none()
     if scope is None:
         return None
-    ttl = config.TOOL_RESULT_CACHE_TTL_SECONDS
+    ttl = version.cache_ttl_seconds
     scope_bytes = json.dumps(
         [
             run.owner_id,

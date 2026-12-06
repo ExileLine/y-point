@@ -250,7 +250,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
             async with sessions() as db:
                 run = await db.get(AgentRun, run.id)
                 tools, _ = await worker_tools.make_worker_tool_resolver(sessions)(db, run)
-            read_tool = next(tool for tool in tools if tool.name == "read_generated_artifact")
+            read_tool = next(tool for tool in tools if tool.name == "read_session_file")
             result = await read_tool.ainvoke(
                 {
                     "artifact_id": artifact.id,

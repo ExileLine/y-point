@@ -7,7 +7,7 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -36,11 +36,15 @@ class AgentMcpConnectionIn(BaseModel):
     tools: list[AgentMcpToolIn] = Field(min_length=1, description="明确选择的工具子集，不自动包含新增工具")
 
 
+ArtifactTool = Literal["create_text_artifact", "create_document_artifact", "create_spreadsheet_artifact", "create_presentation_artifact"]
+
+
 class AgentCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: AgentName = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
+    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
     workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
@@ -99,6 +103,7 @@ class AgentUpdateIn(BaseModel):
     expected_version: int = Field(ge=1, description="提交修改时读取到的配置版本号", examples=[1])
     name: AgentName | None = Field(default=None, description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
+    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
     workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="工作区别名，空列表清除", examples=[["产品负责人"]])
     workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账台账名称，空值清除，省略保留", examples=["销售台账", None])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
@@ -149,6 +154,7 @@ class AgentOut(BaseModel):
     id: int = Field(description="智能体 ID", examples=[1])
     name: str = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
+    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
     workspace_aliases: list[str] | None = Field(default=None, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     workspace_ledger: str | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
     icon: str | None = Field(description="图标标识", examples=["bot"])

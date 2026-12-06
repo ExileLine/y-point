@@ -11,7 +11,7 @@ async function fixture(page, options = {}) {
   let run = { id: "run-approval", session_id: "session-a", agent_id: 11, state: options.live ? "running" : "waiting_for_approval", failure_code: null, create_time: now, update_time: now };
   const expiresAt = options.expiresIn ? Date.now() + options.expiresIn : options.expired ? Date.now() - 1000 : options.deadline ? Date.now() + 3600000 : null;
   let approval = { id: "approval-1", run_id: run.id, state: options.expired ? "expired" : "pending", actions: [{ name: "user_tool_22_mcp_docs_query", arguments_hash: "a".repeat(64), action_id: "action-one", preview: { order_id: "order-7", quantity: 2 }, resource_name: null }], expires_at: expiresAt === null ? null : new Date(expiresAt).toISOString(), decided_at: null };
-  if (options.mixed) approval.actions.push({ name: "delete_orders", arguments_hash: "b".repeat(64), action_id: "action-two", preview: { order_id: "order-8" } });
+  if (options.mixed) approval.actions.push({ name: "delete_orders", arguments_hash: "b".repeat(64), action_id: "action-two", preview: { order_id: "order-8" }, destructive_hint: true });
   let policy = { mode: "ask", version: 1, tools: [], allow_all_available: true, force_approval: false };
   if (options.scopes) approval.allowed_scopes = options.scopes;
   const calls = [];
@@ -138,8 +138,8 @@ try {
     await page.close();
     console.log(`${width}: approval restore, submit lock, same-run next approval and rejection passed`);
   }
-  for (const width of [1280, 375]) {
-    const page = await browser.newPage({ viewport: { width, height: 900 } });
+  for (const [width, height] of [[1440, 900], [1280, 800], [768, 1024], [375, 812], [390, 664]]) {
+    const page = await browser.newPage({ viewport: { width, height }, colorScheme: width <= 768 ? "dark" : "light" });
     const state = await fixture(page);
     await page.getByText("操作预览：order_id: order-7 · quantity: 2", { exact: true }).waitFor();
     await page.getByRole("button", { name: "拒绝本次并继续", exact: true }).click();
@@ -148,8 +148,11 @@ try {
     await state.transition("running");
     await page.getByRole("region", { name: "工具审批" }).waitFor({ state: "hidden" });
     await page.close();
-    const mixed = await browser.newPage({ viewport: { width, height: 900 } });
+    const mixed = await browser.newPage({ viewport: { width, height }, colorScheme: width <= 768 ? "dark" : "light" });
     const batch = await fixture(mixed, { mixed: true });
+    const advisory = mixed.getByText("MCP 服务声明此操作可能具有破坏性", { exact: true });
+    await advisory.waitFor();
+    assert.equal(await advisory.count(), 1);
     assert.equal(await mixed.getByRole("button", { name: "提交逐项决定", exact: true }).isDisabled(), true);
     await mixed.getByRole("group", { name: "操作 1 的决定", exact: true }).getByText("批准此项", { exact: true }).click();
     assert.equal(await mixed.getByRole("button", { name: "提交逐项决定", exact: true }).isDisabled(), true);

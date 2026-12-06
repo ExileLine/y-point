@@ -3,8 +3,10 @@ import { Alert, Button, Checkbox, Drawer, Empty, Input, Space, Tag, Typography }
 import { applyAgentToolUpgrades, applyMcpSync, previewAgentToolUpgrades, previewMcpSync,
   type AgentToolUpgradePreview, type AgentToolUpgradeRequest, type McpBatchResult, type McpSyncPreview, type McpSyncRequest } from "./api";
 
+import "./styles/mcp-tool-sync.css";
+
 const text = (error: unknown) => error instanceof Error ? error.message : "操作失败";
-const changeNames: Record<string, string> = { schema: "参数结构变化", input_schema: "参数结构变化", annotations: "远端声明变化", mcp_annotations: "远端声明变化",
+const changeNames: Record<string, string> = { description: "远端描述变化", schema: "参数结构变化", input_schema: "参数结构变化", annotations: "远端声明变化", mcp_annotations: "远端声明变化",
   execution_config: "连接或凭据变化", revoked_config: "历史配置已撤销", mcp_config: "执行配置变化", credential_sharing: "凭据共享变化", share_credentials: "凭据共享变化",
   approval_mode: "审批策略变化", effect: "动作性质变化", disabled: "工具已停用", access: "授权变化" };
 const stateNames = { added: "新增", changed: "有变化", removed: "远端已移除", unchanged: "无变化" };
@@ -58,6 +60,11 @@ export function McpConnectionSync({ connectionId, toolId, onChanged }: { connect
         {(row.requires_read_confirmation || row.requires_idempotency_verification) && <Checkbox disabled={saving || Boolean(pending)} checked={writes[key(row)] || false}
           onChange={event => setWrites(current => ({ ...current, [key(row)]: event.target.checked }))}>改按普通写发布，调用前审批</Checkbox>}
         {row.requires_idempotency_verification && <Typography.Paragraph type="warning">新版本需重新验收幂等恢复契约；也可改按普通写发布。</Typography.Paragraph>}
+        {row.changes.includes("description") && <details>
+          <summary>查看远端描述差异</summary>
+          <Typography.Paragraph className="mcp-sync-description">原版本 {row.previous_description || "无描述"}</Typography.Paragraph>
+          <Typography.Paragraph className="mcp-sync-description">远端版本 {row.description || "无描述"}</Typography.Paragraph>
+        </details>}
         <SchemaDiff previous={row.previous_schema} current={row.schema} />
       </div>)}
       {plan && !loading && !rows.length && <Empty description={toolId === undefined ? "没有远端或已绑定工具" : "该工具已不在此连接下，请刷新工具目录"} />}

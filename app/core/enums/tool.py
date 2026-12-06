@@ -22,6 +22,22 @@ class ScriptLanguage(StrEnum):
     BASH = "bash"
 
 
+class SandboxJobKind(StrEnum):
+    """需要 Worker 沙箱的操作类型。"""
+
+    SCRIPT = "script"
+    MCP_STDIO = "mcp_stdio"
+
+
+class SandboxJobState(StrEnum):
+    """沙箱任务的排队与执行状态。"""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
 class ToolEffect(StrEnum):
     """工具的副作用类别。"""
 

@@ -141,7 +141,7 @@ async def tool_callability(
         return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权使用此工具", "请所有者授权或选择其他工具")
     if not tool.enabled:
         return blocked(ToolBlockReason.DISABLED, "工具已停用", "请所有者启用工具")
-    if version is None or version.is_deleted != 0 or version.status != 1:
+    if version is None or version.is_deleted != 0 or version.status != 1 or version.retired_at is not None:
         return blocked(ToolBlockReason.VERSION_UNAVAILABLE, "执行版本不可用", "刷新并选择已发布版本")
     if not version.verified:
         return blocked(ToolBlockReason.UNVERIFIED, "工具尚未完成验证", "请所有者先完成试运行")
@@ -224,24 +224,29 @@ async def cancel_tightened_tool_runs(db: AsyncSession, *, tool_id: int | None = 
             await request_cancel(db, run.id, run.owner_id)
 
 
-def prepare_mcp_effect(fields: dict, remote: dict, owner_id: int, previous: UserToolVersion | None = None) -> None:
-    """按远端显式提示或所有者确认推导性质，只读确认绑定实际执行定义。"""
+def mcp_definition_fingerprint(fields: dict) -> str:
+    """计算只读确认绑定的 MCP 执行定义摘要。"""
     import hashlib
     import json
 
-
-    fields["input_schema"] = remote["input_schema"]
-    fields["mcp_annotations"] = dict(remote.get("annotations") or {})
-    hint = remote.get("read_only")
-    if hint is not None:
-        fields["mcp_annotations"]["readOnlyHint"] = hint
-    fingerprint = hashlib.sha256(
+    return hashlib.sha256(
         json.dumps(
             {key: fields.get(key) for key in ("input_schema", "mcp_annotations", "mcp_config", "mcp_url", "mcp_tool_name", "encrypted_credentials")},
             sort_keys=True,
             ensure_ascii=False,
         ).encode(),
     ).hexdigest()
+
+
+def prepare_mcp_effect(fields: dict, remote: dict, owner_id: int, previous: UserToolVersion | None = None) -> None:
+    """按远端显式提示或所有者确认推导性质，只读确认绑定实际执行定义。"""
+    fields["input_schema"] = remote["input_schema"]
+    fields["mcp_description"] = remote.get("description") or ""
+    fields["mcp_annotations"] = dict(remote.get("annotations") or {})
+    hint = remote.get("read_only")
+    if hint is not None:
+        fields["mcp_annotations"]["readOnlyHint"] = hint
+    fingerprint = mcp_definition_fingerprint(fields)
     confirmation = previous.read_confirmation if previous is not None else None
     fields["read_confirmation"] = None
     effect_explicit = fields.pop("effect_explicit", False)

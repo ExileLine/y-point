@@ -1,0 +1,15 @@
+$kind: http-request
+name: Request a pause at the next safe boundary
+order: 9000
+method: POST
+url: '{{baseUrl}}/runs/{{runId}}/pause'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("The owner can request a pause for an active session run", () => {
+        pm.response.to.have.status(200);
+        const pause = pm.response.json().data.human_pause;
+        pm.expect(pause.status).to.equal("requested");
+        pm.expect(pause.version).to.be.a("string");
+      });

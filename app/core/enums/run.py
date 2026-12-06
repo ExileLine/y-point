@@ -21,6 +21,23 @@ class RunState(StrEnum):
     TIMED_OUT = "timed_out"
 
 
+class HumanPauseStatus(StrEnum):
+    """人工暂停的交互阶段。"""
+
+    REQUESTED = "requested"
+    WAITING = "waiting"
+    READY = "ready"
+    RESUMED = "resumed"
+
+
+class HumanPauseBoundary(StrEnum):
+    """工作流允许人工暂停的位置。"""
+
+    BEFORE_MODEL = "before_model"
+    BEFORE_TOOLS = "before_tools"
+    ASK_USER = "ask_user"
+
+
 class PlatformRunWindow(StrEnum):
     """平台运行历史支持的统计窗口。"""
 
@@ -74,6 +91,7 @@ class RunTimeoutReason(StrEnum):
     PROVIDER = "provider_timeout"
     TOOL = "tool_execution_timeout"
     APPROVAL = "approval_expired"
+    HUMAN_PAUSE = "human_pause_expired"
 
 
 class RunRuntimeFailureReason(StrEnum):
@@ -126,6 +144,7 @@ class RunEventType(StrEnum):
     APPROVAL_POLICY_CHANGED = "approval_policy_changed"
     MCP_APPROVAL_ALLOWED = "mcp_approval_allowed"
     STATE = "state"
+    HUMAN_PAUSE_UPDATED = "human_pause_updated"
     TEXT_DELTA = "text_delta"
     REASONING_DELTA = "reasoning_delta"
     MODEL_STARTED = "model_started"

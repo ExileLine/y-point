@@ -100,7 +100,7 @@ python3 -m ypoint_cli compose -- down
 
 ## 启用本机真实脚本沙箱
 
-现有 API 的脚本试运行与 worker 的正式执行都调用 Docker CLI，因此本机完整功能验证需要两个受信任服务接入同一个引擎：
+`docker-compose.sandbox.yml` 将 Docker socket 单独挂载到 Worker。API 将脚本试运行排入数据库，Worker 完成固定版本验证。沙箱模式下受管 MCP stdio 的工具发现也由 Worker 执行，管理 API 等待其结果。部署预检在 Worker 内核对 Docker 与沙箱镜像。启用方式：
 
 ```bash
 docker build -f Dockerfile.sandbox -t y-point-script-sandbox:1 .
@@ -114,7 +114,7 @@ python3 -m ypoint_cli compose --sandbox -- up -d --wait --wait-timeout 180
 
 启用后持续使用同一个 `--sandbox` 参数，包括查看、更新、停止部署。沙箱源文件、依赖环境和受信任下载代理脚本使用 `.deployment/local/data` 下的绝对路径，API、worker 和宿主 Docker 以同一路径访问；初始化脚本将代理源码原子复制到 `data/runtime/package_proxy.py`。不要随意把 bind 目录改成容器内不同路径，也不要把这一方案直接用于远程 daemon。移动部署数据目录或更换主机需要停机迁移，并核对数据库中持久化的依赖路径。
 
-Linux socket 的 GID 与运行用户不同时，初始化可传 `--docker-gid <gid>`；Docker Desktop 通常使用容器内 GID 0。若权限失败，检查 socket 在容器中的实际 GID，再修改私有 `compose.env` 的 `YPOINT_DOCKER_GID` 并重建 API/worker。应用无需改成 root。
+Linux socket 的 GID 与运行用户不同时，初始化可传 `--docker-gid <gid>`；Docker Desktop 通常使用容器内 GID 0。若权限失败，检查 socket 在容器中的实际 GID，再修改私有 `compose.env` 的 `YPOINT_DOCKER_GID` 并重建 worker。应用无需改成 root。
 
 **权限边界：**socket 访问能管理整个宿主 Docker，挂成只读、降低容器用户权限或限制自身 Linux capabilities 都不能把 Docker API 变成只读接口。该覆盖文件适用于用户控制的本机模拟环境；正式多租户/公网执行应先采用专用执行主机或专用 Docker 引擎及相应鉴权隔离。当前项目没有独立的远程沙箱管理服务，不能用增加一个普通 socket proxy 就宣称完成了强隔离。
 
@@ -172,7 +172,7 @@ CPU/内存、监听端口、镜像名、日志阈值通过 `compose.env` 的 `YP
 
 默认镜像为 `redis:7.4-alpine`，可用 `YPOINT_REDIS_IMAGE` 指定标签或 digest。服务仅在 Compose 网络监听 6379，不映射宿主端口。应用使用 `REDIS_ENABLED=True`、`REDIS_HOST=redis`、`REDIS_PORT=6379`、`REDIS_DB=0`，密码由初始化随机生成，与 PostgreSQL 密码独立。
 
-Redis 为启用了 `TOOL_RESULT_CACHE_TARGET` 的脚本工具提供可选的结果缓存。同轮缓存仍可复用，跨轮缓存不可用时按正常规则执行工具。Run 领取、租约、心跳和工作区预算使用业务数据库，生产环境的事件流由 PostgreSQL 提交通知唤醒。
+Redis 为显式声明 `cache_ttl_seconds` 的私有脚本工具提供可选的结果缓存。同轮缓存仍可复用，跨轮缓存不可用时按正常规则执行工具。Run 领取、租约、心跳和工作区预算使用业务数据库，生产环境的事件流由 PostgreSQL 提交通知唤醒。
 
 应用密码保存在 `application.env` 的 `REDIS_PWD`，Redis 使用独立 `redis.env` 中的 `REDISCLI_AUTH`；两者必须一致。文件权限为 0600，不提交到 Git。启动脚本以普通 `redis` 用户生成 `/tmp/y-point-redis.conf`，配置位于 tmpfs，不把密码拼到进程参数。Redis 使用 `redis-cli` 自动读取认证环境变量，健康检查只有返回 `PONG` 才算通过。API/worker 同时等待数据库迁移成功和 Redis 健康；Redis 不是 Run 队列或检查点的存储后端。
 
@@ -279,6 +279,24 @@ uv run yp restore /path/to/private-backups/point-20261206 \
 恢复使用新的 Compose 项目名、私有目录和数据卷。它校验归档 SHA-256、还原 PostgreSQL 与 Redis，`--verify` 还会比对迁移版本及业务与检查点表行数，并检查 Redis 能否从恢复卷启动。验证容器退出后可用同一套配置启动隔离部署，应预先处理宿主端口冲突，使用原环境对应的 Compose 覆盖、镜像和沙箱镜像。恢复会重定位托管数据目录，业务中保存的外部绝对路径应在切流前验证。更换 `DB_BACKEND` 需要独立的数据迁移计划。
 
 恢复验收使用同一次停写时点的数据库及检查点、密钥、私有文件或对象桶版本和脚本镜像。记录备份时间、恢复完成时间及可接受的数据丢失窗口。用新恢复环境核对历史文件下载、待审批 Run 的审批与续跑、撤权资源拒绝访问，以及拟使用的模型能完成业务需要的文本、结构化输出或工具调用。将验证结果与恢复用的镜像和迁移版本一起保存。
+
+### 凭据主密钥轮换
+
+使用与目标数据库迁移版本一致的源码。先备份数据库和私有配置，在轮换窗口停止所有写入该库的 API 和 Worker。为目标应用配置新的 Fernet 主密钥 `CREDENTIAL_ENCRYPTION_KEY`，并把原主密钥及仍在使用的更早密钥填入 `CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS` 的 JSON 数组。`SECRET_KEY` 继续用于登录及 MCP 回收凭单的外层加密，两者拥有独立的轮换周期。
+
+在宿主机源码根目录运行。以下示例适用于 Compose 管理的本地 PostgreSQL，宿主机端口为 15432。使用对应部署的私有配置文件，外部数据库则使用其可达地址。
+
+```bash
+rotation_env=.deployment/local/application.env
+export FAST_API_ENV=production POSTGRESQL_HOSTNAME=127.0.0.1 POSTGRESQL_PORT=15432
+uv run --env-file "$rotation_env" yp rotate-credentials
+uv run --env-file "$rotation_env" yp rotate-credentials --apply
+CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS='[]' uv run --env-file "$rotation_env" yp rotate-credentials
+```
+
+第一条命令核对凭据并统计各表待轮换的字段数。第二条在一个事务内重加密 Provider、MCP 连接、Tool 历史版本、OAuth 授权及 MCP 回收凭单的内层凭据。遇到无法验证的密文时整批回滚。最后一条仅使用新主密钥复验，所有表均应报告 0 个待轮换字段。
+
+复验通过后，将应用配置中的旧密钥列表设置为 `[]`，重新创建 API 和 Worker 以加载配置，并实测使用已保存凭据的模型和 MCP 连接。保存历史备份对应的密钥，恢复历史库后按其密钥配置执行同一轮换流程。
 
 <a id="验证范围与剩余门槛"></a>
 

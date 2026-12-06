@@ -285,6 +285,7 @@ class RequestLoggingMiddleware:
             route == "/api/v1/memories"
             or route.startswith(("/api/v1/memories/", "/api/v1/workspace/threads/"))
             or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
+            or route.startswith("/api/v1/runs/") and route.endswith("/pause/resume")
         )
         if not private_body and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)

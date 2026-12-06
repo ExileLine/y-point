@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Radio, Space, Spin } from "antd";
+import { Alert, Button, Radio, Space, Spin, Tag } from "antd";
 import { getRunApproval, type RunApproval as Approval, type ApprovalDecision, type ApprovalActionDecision, type SessionApprovalScope } from "../api";
 import { serverTime } from "./chat-format";
 
@@ -95,6 +95,7 @@ export default function RunApproval({ runId, onResume, onRefreshRun, observedRev
       <ul className="run-approval-actions">{approval.actions.map((action, index) => <li key={`${action.name}-${index}`}>
         <strong>{action.name}</strong>
         {action.preview && Object.keys(action.preview).length > 0 && <span>操作预览：{Object.entries(action.preview).map(([key, value]) => `${key}: ${value}`).join(" · ")}</span>}
+        {action.destructive_hint && <Tag color="warning">MCP 服务声明此操作可能具有破坏性</Tag>}
         {state === "pending" && action.action_id && approval.actions.length > 1 && <div role="group" aria-label={`操作 ${index + 1} 的决定`}><Radio.Group
           value={choices[`${approval.id}:${action.action_id}`]} disabled={submitting}
           onChange={event => setChoices(current => ({ ...current, [`${approval.id}:${action.action_id}`]: event.target.value }))}>

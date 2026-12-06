@@ -42,6 +42,13 @@ export default function RunCalls({ calls }: { calls: RunCall[] }) {
         <Tooltip title={call.status === "interrupted" ? "未收到调用完成事件，无法确认执行结果" : undefined}>
           <span className={`run-call-result run-call-${call.status}`}><state.Icon size={13} aria-hidden="true" />{state.label}</span>
         </Tooltip>
+        {call.attachment_range && <details className="run-call-details">
+          <summary>查看附件读取范围</summary>
+          <div className="run-call-explanation">
+            <p>字符偏移 [{call.attachment_range.start}, {call.attachment_range.end})，全文 {call.attachment_range.total_characters} 字符</p>
+            <p>附件 ID {call.attachment_range.artifact_id}</p>
+          </div>
+        </details>}
         {(call.status === "failed" || call.status === "interrupted") && <details className="run-call-details">
           <summary>{call.status === "failed" ? "查看失败原因" : "查看中断说明"}</summary>
           <div className="run-call-explanation">

@@ -15,6 +15,7 @@ from uuid import uuid4
 from loguru import logger
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from app.core.config import get_config
 
 from app.core.enums import (
     ArtifactState,
@@ -25,6 +26,7 @@ from app.core.enums import (
     KnowledgeProcessingMode,
     KnowledgePdfExtraction,
     KnowledgePdfLayout,
+    KnowledgeVectorBackend,
     ToolLeaseKind,
     UpstreamRetryOperation,
 )
@@ -58,7 +60,14 @@ from app.services.knowledge_enrichment import enrich_knowledge_chunks, load_proc
 from app.services.knowledge_formats import ROUTED_MEDIA_TYPES, ROUTED_PARSER_VERSION
 from app.services.knowledge_tables import TABLE_MEDIA_TYPES, TABLE_PARSER_VERSION
 from app.services.knowledge_pdf import PDF_PARSER_VERSION, pdf_runtime_configuration
-from app.services.knowledge_backend import knowledge_tokens, remove_keyword_chunks, remove_keyword_rows, write_keyword_rows
+from app.services.knowledge_backend import (
+    knowledge_tokens,
+    prepare_native_vectors,
+    remove_keyword_chunks,
+    remove_keyword_rows,
+    write_keyword_rows,
+    write_native_vectors,
+)
 from app.services.knowledge_parser import KnowledgeProcessingError, ParsedKnowledge, chunk_knowledge, parse_knowledge_isolated
 from app.services.private_blob_store import delete_blob, read_blob
 from app.services.provider_retry_cooldown import UpstreamCoolingDown, claim_recovery_probe, finish_recovery_probe, open_cooldown
@@ -71,6 +80,22 @@ KNOWLEDGE_MAX_ATTEMPTS = 3
 KNOWLEDGE_RETRY_WINDOW_SECONDS = 120
 KNOWLEDGE_RETRY_BASE_SECONDS = 4
 KNOWLEDGE_UNSENT_STAGES = frozenset({KnowledgeJobState.UPLOADED, KnowledgeJobState.PARSING, KnowledgeJobState.CHUNKING})
+KNOWLEDGE_CHUNK_VERSION = 1
+REUSABLE_CHUNK_FIELDS = (
+    "document_id",
+    "document_version_id",
+    "position",
+    "content",
+    "search_terms",
+    "start_offset",
+    "end_offset",
+    "page",
+    "heading",
+    "embedding",
+    "source_locator",
+    "knowledge_notes",
+    "retrieval_text",
+)
 
 
 async def _job_stage(sessions, job_id: int, lease: str, state: KnowledgeJobState | None = None, *, skipped: bool = False) -> None:
@@ -173,7 +198,14 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
         index_id, configuration = index.id, dict(index.configuration)
         knowledge_base_id = index.knowledge_base_id
         version_ids = list(index.document_versions)
+        active = await db.scalar(
+            select(KnowledgeIndex)
+            .join(KnowledgeBase, KnowledgeBase.active_index_id == KnowledgeIndex.id)
+            .where(KnowledgeBase.id == knowledge_base_id, KnowledgeIndex.state == KnowledgeIndexState.READY),
+        )
     parsed_versions = []
+    chunks, reused_versions = [], set()
+    fingerprints, document_metadata = {}, {}
     for version_id in version_ids:
         await _job_stage(sessions, job_id, lease)
         async with sessions() as db:
@@ -194,6 +226,45 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
                     "options": options,
                 },
             )
+            version_key = str(version.id)
+            fingerprints[version_key] = processing_fingerprint(
+                {
+                    "parser": fingerprint,
+                    "chunk_version": KNOWLEDGE_CHUNK_VERSION,
+                    "chunk_size": configuration["chunk_size"],
+                    "chunk_overlap": configuration["chunk_overlap"],
+                    "processing_mode": configuration.get("processing_mode"),
+                    "processing_identity": configuration.get("processing_identity"),
+                    "search_mode": configuration["search_mode"],
+                    "embedding_identity": configuration.get("embedding_identity"),
+                },
+            )
+            if active is not None and active.configuration.get("document_chunk_fingerprints", {}).get(version_key) == fingerprints[version_key]:
+                fields = [getattr(KnowledgeChunk, field) for field in REUSABLE_CHUNK_FIELDS]
+                previous_chunks = (
+                    (
+                        await db.execute(
+                            select(*fields)
+                            .join(KnowledgeIndex, KnowledgeIndex.id == KnowledgeChunk.index_id)
+                            .where(
+                                KnowledgeChunk.index_id == active.id,
+                                KnowledgeIndex.state == KnowledgeIndexState.READY,
+                                KnowledgeChunk.document_version_id == version_id,
+                            )
+                            .order_by(KnowledgeChunk.position),
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                if previous_chunks:
+                    chunks.extend(KnowledgeChunk(index_id=index_id, **row) for row in previous_chunks)
+                    reused_versions.add(version_id)
+                    if version_key in active.processing_metadata:
+                        document_metadata[version_key] = active.processing_metadata[version_key]
+                    if len(chunks) > MAX_INDEX_CHUNKS:
+                        raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                    continue
             if (
                 version.extracted_text is not None
                 and version.blocks is not None
@@ -230,8 +301,10 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
                     ),
                 )
         parsed_versions.append((version, parsed))
+        if parsed.metadata:
+            document_metadata[version_key] = parsed.metadata
     await _job_stage(sessions, job_id, lease, KnowledgeJobState.CHUNKING)
-    chunks = []
+    copied_chunk_count = len(chunks)
     for version, parsed in parsed_versions:
         pieces = await asyncio.to_thread(chunk_knowledge, parsed, configuration["chunk_size"], configuration["chunk_overlap"])
         for piece in pieces:
@@ -281,17 +354,18 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             [chunk for chunk in chunks if chunk.document_version_id == version_id],
             check_active,
         )
-    for chunk in chunks:
+    changed_chunks = chunks[copied_chunk_count:]
+    for chunk in changed_chunks:
         chunk.search_terms = " ".join(knowledge_tokens(chunk.retrieval_text or chunk.content))
     async with sessions() as db:
         previous = await db.get(KnowledgeJob, job_id)
         tokens, cost, reserved = previous.embedding_tokens, previous.estimated_cost, previous.reserved_tokens
-    reused_embeddings = 0
+    reused_embeddings = copied_chunk_count if configuration["search_mode"] == KnowledgeSearchMode.HYBRID else 0
     truncated_embeddings = 0
     split_embeddings = 0
-    if configuration["search_mode"] == KnowledgeSearchMode.HYBRID and chunks:
+    if configuration["search_mode"] == KnowledgeSearchMode.HYBRID and changed_chunks:
         await _job_stage(sessions, job_id, lease, KnowledgeJobState.EMBEDDING)
-        inputs = [chunk.retrieval_text or chunk.content for chunk in chunks]
+        inputs = [chunk.retrieval_text or chunk.content for chunk in changed_chunks]
         async with sessions() as db:
             identity = configuration["embedding_identity"]
             model, provider = await load_embedding_model(db, identity["model_id"])
@@ -300,7 +374,7 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             cached = await _previous_embeddings(db, knowledge_base_id, identity, inputs)
         pending = []
         vectors_by_chunk = {}
-        for position, (chunk, value) in enumerate(zip(chunks, inputs, strict=True)):
+        for position, (chunk, value) in enumerate(zip(changed_chunks, inputs, strict=True)):
             parts, truncated = _embedding_input_parts(chunk)
             truncated_embeddings += int(truncated)
             split_embeddings += int(len(parts) > 1)
@@ -368,13 +442,19 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
                 raise KnowledgeProcessingError(KnowledgeFailure.BUDGET_EXCEEDED)
         for position, vectors in vectors_by_chunk.items():
             if len(vectors) == 1:
-                chunks[position].embedding = vectors[0]
+                changed_chunks[position].embedding = vectors[0]
             else:
                 pooled = [sum(component) for component in zip(*vectors, strict=True)]
-                chunks[position].embedding = normalize_vectors([pooled], 1, identity["dimensions"])[0]
+                changed_chunks[position].embedding = normalize_vectors([pooled], 1, identity["dimensions"])[0]
     else:
         await _job_stage(sessions, job_id, lease, KnowledgeJobState.EMBEDDING, skipped=True)
     await _job_stage(sessions, job_id, lease, KnowledgeJobState.INDEXING)
+    native = (
+        bool(chunks) and configuration["search_mode"] == KnowledgeSearchMode.HYBRID and get_config().KNOWLEDGE_VECTOR_BACKEND == KnowledgeVectorBackend.PGVECTOR
+    )
+    if native:
+        async with sessions.begin() as db:
+            await prepare_native_vectors(db, configuration["embedding_identity"]["dimensions"])
     async with sessions.begin() as db:
         job = await db.scalar(select(KnowledgeJob).where(KnowledgeJob.id == job_id).with_for_update())
         index = await db.get(KnowledgeIndex, index_id)
@@ -406,7 +486,10 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
         db.add_all(chunks)
         await db.flush()
         await write_keyword_rows(db, chunks)
-        index.processing_metadata = {str(version.id): parsed.metadata for version, parsed in parsed_versions if parsed.metadata}
+        if native:
+            await write_native_vectors(db, index_id)
+        index.configuration = {**configuration, "document_chunk_fingerprints": fingerprints}
+        index.processing_metadata = document_metadata
         index.state, index.chunk_count = KnowledgeIndexState.READY, len(chunks)
         kb.active_index_id = index.id
         job.state, job.failure_code = KnowledgeJobState.COMPLETED, None
@@ -414,6 +497,8 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             {
                 "stage": KnowledgeJobState.COMPLETED,
                 "time": shanghai_now().isoformat(),
+                "reused_documents": len(reused_versions),
+                "reused_chunks": copied_chunk_count,
                 "embedding_reused_chunks": reused_embeddings,
                 "embedding_truncated_chunks": truncated_embeddings,
                 "embedding_split_chunks": split_embeddings,

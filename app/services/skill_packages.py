@@ -312,11 +312,11 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                 script_statuses.append(
                     {
                         "path": path,
-                        "verified": bool(version and version.verified),
+                        "verified": bool(version and version.retired_at is None and version.verified),
                         "environment": environment_output(version) if version else None,
                     },
                 )
-                if version is None or not version.verified:
+                if version is None or version.retired_at is not None or not version.verified:
                     raise ValueError("当前文件包内容尚未通过脚本试运行，请准备依赖并重新试运行")
         except (ValueError, TypeError) as exc:
             errors.append(f"{path}: {exc}")

@@ -52,7 +52,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.tool_execution import ToolExecutionLease
 from app.schemas.knowledge import KnowledgeSearchIn
-from app.services import knowledge as knowledge_service, knowledge_jobs
+from app.services import knowledge as knowledge_service, knowledge_jobs, knowledge_rerank
 from app.services.embedding_adapter import MAX_EMBEDDING_INPUT_BYTES, EmbeddingResult, embed_texts, normalize_vectors
 from app.services.knowledge import read_knowledge_citation, search_knowledge
 from app.services.knowledge_backend import write_keyword_rows
@@ -556,6 +556,12 @@ def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.
     """部分文档变化只消耗新增嵌入并保留原文。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     sent = []
+    chunked = []
+
+    def record_chunking(parsed, *args):
+        """记录进入分块的原文，确保未修改文档直接复制。"""
+        chunked.append(parsed.text)
+        return chunk_knowledge(parsed, *args)
 
     async def embed(_model, _provider, values, *, dimensions):
         """记录每次上游请求的内容并返回受控单位向量。"""
@@ -565,6 +571,7 @@ def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.
         return EmbeddingResult([[1.0, 0.0] for _ in values], len(values), None)
 
     monkeypatch.setattr(knowledge_jobs, "embed_texts", embed)
+    monkeypatch.setattr(knowledge_jobs, "chunk_knowledge", record_chunking)
 
     async def exercise() -> None:
         """用真实上传、索引、预算与检索路径完成多代构建。"""
@@ -587,6 +594,63 @@ def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.
             assert second_job["state"] == "completed" and second_job["progress"][-1]["embedding_reused_chunks"] == 1
             assert len(sent) == 1 and "供应商" in sent[0]
             assert second_job["embedding_tokens"] == 1 and second_job["reserved_tokens"] == len(sent[0].encode())
+            sent.clear()
+            chunked.clear()
+            third = await _upload(
+                client,
+                owner,
+                kb,
+                "notes.txt",
+                "供应商改为周三送货。".encode(),
+                document_id=second["document"]["id"],
+            )
+            await _drain(sessions)
+            third_job = (await client.get(f"/api/v1/knowledge-bases/jobs/{third['job_id']}", headers=owner)).json()["data"]
+            assert third_job["state"] == "completed"
+            assert third_job["progress"][-1]["reused_documents"] == third_job["progress"][-1]["reused_chunks"] == 1
+            assert len(sent) == len(chunked) == 1 and "周三" in sent[0] and "周三" in chunked[0]
+            for index_id in (first_job["index_id"], third_job["index_id"]):
+                async with sessions() as db:
+                    preserved = await db.scalar(
+                        select(KnowledgeChunk).where(
+                            KnowledgeChunk.index_id == index_id,
+                            KnowledgeChunk.document_id == first["document"]["id"],
+                        )
+                    )
+                    assert preserved.document_version_id == saved.document_version_id
+                    assert preserved.content == saved.content and preserved.source_locator == saved.source_locator
+
+    asyncio.run(exercise())
+
+
+def test_keyword_floor_and_opt_in_model_rerank(tmp_path, monkeypatch) -> None:
+    """关键词过滤在融合前生效，模型重排只接受当前候选的完整排列。"""
+    monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
+    monkeypatch.setattr(get_config(), "KNOWLEDGE_KEYWORD_MIN_COVERAGE", 0.5)
+    monkeypatch.setattr(get_config(), "KNOWLEDGE_RERANK_MODEL_ID", 1)
+    calls = []
+
+    def chat_model(*_args, **_options):
+        """受控模型记录调用并逆序重排两条证据。"""
+        calls.append(True)
+        return FakeMessagesListChatModel(responses=[AIMessage(content='{"order":[1,0]}')])
+
+    monkeypatch.setattr(knowledge_rerank, "build_chat_model", chat_model)
+
+    async def exercise():
+        """从真实 API 验证默认召回以及显式重排返回的原文引用。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, (owner, _)):
+            await _seed_models(sessions)
+            kb = await _create_kb(client, owner)
+            for title, content in (("weak.txt", "refund"), ("one.txt", "refund april sales"), ("two.txt", "refund april amount explanation")):
+                await _upload(client, owner, kb, title, content.encode())
+            await _drain(sessions)
+            query = "refund april sales amount"
+            original = (await _search(client, owner, kb["id"], query))["hits"]
+            assert not calls
+            assert {hit["filename"] for hit in original} == {"one.txt", "two.txt"}
+            reranked = (await _search(client, owner, kb["id"], query, rerank="model"))["hits"]
+            assert len(calls) == 1 and reranked == original[::-1]
 
     asyncio.run(exercise())
 

@@ -52,7 +52,10 @@ try {
       }
       if (path.endsWith('/draft/validate')) return send({ revision, content_hash: 'fixed-hash', valid: verified, errors: verified ? [] : ['scripts/check.py: 当前完整包尚未通过试运行'], warnings: [], config: { templates: texts['y-point.yaml'].startsWith('{') ? JSON.parse(texts['y-point.yaml']).templates || {} : {}, scripts: { 'scripts/check.py': { input_schema: { type: 'object', properties: {} } } }, required_tools: [] }, scripts: [{ path: 'scripts/check.py', verified, environment: { state: 'not_required' } }] });
       if (path.endsWith('/scripts/prepare')) return send({ path: 'scripts/check.py', verified, environment: { state: 'not_required' } });
-      if (path.endsWith('/scripts/test')) { verified = true; return send({ path: 'scripts/check.py', verified, result: '{"valid":true}' }); }
+      if (path.endsWith('/scripts/test')) return send({ job_id: 'script-check-job', state: 'queued' }, 202);
+      if (path.endsWith('/tools/script-tests/script-check-job')) {
+        verified = true; return send({ path: 'scripts/check.py', state: 'completed', verified, result: '{"valid":true}' });
+      }
       if (path.endsWith('/draft/publish')) { published++; revision++; versions.unshift({ version: published, content_hash: 'fixed-hash', create_time: '2026-11-06T11:30:00', manifest: files() }); return send(skill(), 201); }
       if (path.endsWith('/export')) return route.fulfill({ contentType: 'application/zip', headers: { 'Content-Disposition': 'attachment; filename="skill.zip"' }, body: 'fixture-zip' });
       unexpected.push(`${method} ${path}`); return send(null, 404, 'unexpected');

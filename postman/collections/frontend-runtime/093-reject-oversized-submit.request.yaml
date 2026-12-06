@@ -1,0 +1,34 @@
+$kind: http-request
+name: Reject a conversation request that exceeds the input window
+order: 9300
+method: POST
+url: '{{baseUrl}}/agents/{{agentId}}/ag-ui'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |
+    {
+      "threadId": "{{sessionId}}",
+      "runId": "{{attemptId}}",
+      "messages": [{"id":"{{attemptId}}","role":"user","content":"{{oversizedInput}}"}],
+      "tools": [],
+      "context": []
+    }
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |
+      pm.variables.set("attemptId", pm.variables.replaceIn("{{$guid}}"));
+      pm.variables.set("oversizedInput", "资料".repeat(6000));
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("A small-window model rejects the oversized first turn before enqueue", () => {
+        pm.response.to.have.status(413);
+        pm.expect(pm.response.headers.has("X-Y-Point-Run-ID")).to.equal(false);
+        const error = pm.response.json().data;
+        pm.expect(error.reason).to.equal("context_window_exceeded");
+        pm.expect(error.context_budget.fits).to.equal(false);
+      });

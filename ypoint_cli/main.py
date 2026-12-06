@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog=(
             "子命令：dev（本地开发）、deploy（一键部署）、init（初始化配置）、"
             "compose（Compose 操作）、sandbox-images（沙箱镜像预览与清理）、verify-deployment（部署检查）、"
-            "backup（备份）、restore（恢复）。使用 yp <子命令> --help 查看详细参数。"
+            "backup（备份）、restore（恢复）、rotate-credentials（轮换凭据）。使用 yp <子命令> --help 查看详细参数。"
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {release}")
@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("dev", "deploy", "init", "compose", "sandbox-images", "verify-deployment", "backup", "restore"),
+        choices=("dev", "deploy", "init", "compose", "sandbox-images", "verify-deployment", "backup", "restore", "rotate-credentials"),
         help="要执行的操作",
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
@@ -84,6 +84,13 @@ def main(argv: list[str] | None = None) -> int:
             from ypoint_cli.backup import main as backup
 
             backup(args.command, args.arguments, root=root)
+        elif args.command == "rotate-credentials":
+            rotation_parser = argparse.ArgumentParser(prog="yp rotate-credentials", description="核对或重加密业务凭据。")
+            rotation_parser.add_argument("--apply", action="store_true", help="在维护窗口写入，默认只验证并统计")
+            rotation_args = rotation_parser.parse_args(args.arguments)
+            from ypoint_cli.rotate_credentials import main as rotate_credentials
+
+            rotate_credentials(root=root, apply=rotation_args.apply)
         elif args.command in {"init", "compose"}:
             from ypoint_cli.deployment import main as deployment
 

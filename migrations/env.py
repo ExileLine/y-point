@@ -35,7 +35,9 @@ def include_schema_object(_object, name, type_, _reflected, _compare_to) -> bool
         return False
     if type_ == "index" and name == "ix_yp_agent_run_queued_created_id":
         return context.get_context().dialect.name == "postgresql"
-    return not (type_ == "index" and name == "ix_yp_knowledge_native_terms")
+    if type_ == "column" and name == "embedding_vector" and _object.table.name == "yp_knowledge_chunk":
+        return False
+    return not (type_ == "index" and (name == "ix_yp_knowledge_native_terms" or name.startswith("ix_yp_knowledge_hnsw_")))
 
 
 def run_migrations_offline() -> None:

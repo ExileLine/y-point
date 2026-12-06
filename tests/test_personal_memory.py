@@ -48,6 +48,23 @@ def test_manual_memory_is_visible_only_to_its_owner(tmp_path):
             }
             assert (await client.get(BASE, headers=other)).json()["data"]["items"] == []
             assert (await client.get(f"{BASE}/{memory['id']}", headers=other)).status_code == 404
+            assert (await client.get(f"{BASE}/export")).status_code == 401
+            assert (await client.get(f"{BASE}/export", headers=other)).json() == {"schema_version": 1, "items": []}
+            updated = await client.put(
+                f"{BASE}/{memory['id']}", headers=owner,
+                json=dict(title="新版周报格式", memory_text="使用更新后的三段式。", aliases=["每周汇报版式"], expected_version=1),
+            )
+            assert updated.status_code == 200
+            export = await client.get(f"{BASE}/export", headers=owner)
+            assert export.headers["cache-control"] == "private, no-store"
+            assert export.headers["content-disposition"] == 'attachment; filename="personal-memories.json"'
+            document = export.json()
+            assert document["schema_version"] == 1 and len(document["items"]) == 1
+            item = document["items"][0]
+            assert item["id"] == memory["id"] and item["version"] == 2 and item["aliases"] == ["每周汇报版式"]
+            assert set(item) == {"id", "title", "memory_text", "aliases", "scope", "agent_id", "version", "updated_at", "source", "expires_at"}
+            assert (await client.delete(f"{BASE}/{memory['id']}?expected_version=2", headers=owner)).status_code == 200
+            assert (await client.get(f"{BASE}/export", headers=owner)).json()["items"] == []
 
     asyncio.run(exercise())
 

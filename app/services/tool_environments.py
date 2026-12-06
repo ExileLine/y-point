@@ -595,6 +595,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
             .where(
                 UserTool.is_deleted == 0,
                 UserTool.current_version == UserToolVersion.version,
+                UserToolVersion.retired_at.is_(None),
                 UserToolVersion.environment_state == ToolEnvironmentState.PENDING,
                 preparation_owner_has_capacity(UserTool.owner_id, now),
             )
@@ -613,6 +614,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
             update(UserToolVersion)
             .where(
                 UserToolVersion.id == version.id,
+                UserToolVersion.retired_at.is_(None),
                 UserToolVersion.environment_state == ToolEnvironmentState.PENDING,
             )
             .values(

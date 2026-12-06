@@ -73,7 +73,7 @@ async def create_session(agent_id: int, body: SessionCreateIn, actor: Admin = De
     return api_response(http_code=201, code=201, data=(await session_output(db, session)).model_dump(mode="json"), datetime_format=False)
 
 
-@router.post("/{session_id}/runs/{run_id}/branches", summary="从已完成的纯文本回复创建独立会话")
+@router.post("/{session_id}/runs/{run_id}/branches", summary="从终态检查点创建分支或重读选定附件")
 async def create_branch(
     agent_id: int,
     session_id: str,
@@ -83,7 +83,7 @@ async def create_branch(
     db: AsyncSession = Depends(get_db_session),
 ):
     """按客户端分支 ID 幂等创建新会话，固定来源与可公开的完整问答。"""
-    branch, created = await create_agent_session_branch(db, agent_id, session_id, run_id, actor.id, str(body.branch_id))
+    branch, created = await create_agent_session_branch(db, agent_id, session_id, run_id, actor.id, str(body.branch_id), body.replay_artifact_id)
     status = 201 if created else 200
     return api_response(http_code=status, code=status, data=(await session_output(db, branch)).model_dump(mode="json"), datetime_format=False)
 

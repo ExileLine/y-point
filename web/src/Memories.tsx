@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { App as AntApp, Alert, Button, Drawer, Empty, Form, Input, Modal, Pagination, Select, Skeleton, Switch, Tag, Typography } from "antd";
+import { App as AntApp, Alert, Button, Drawer, Empty, Form, Input, Modal, Pagination, Select, Skeleton, Space, Switch, Tag, Typography } from "antd";
 import { NotebookPen, Plus } from "lucide-react";
-import { ApiError, listAgents, listSharedAgents } from "./api";
+import { ApiError, downloadMemories, listAgents, listSharedAgents } from "./api";
 import { PageHeader, ResourceCard, ResourceCollection } from "./components/ResourcePage";
 import {
   clearMemories, correctMemory, createMemory, deleteMemory, listMemories, listMemoryVersions, readMemory, readMemorySettings, reviewMemoryConflict, saveMemorySettings,
@@ -98,7 +98,7 @@ function MemoryEditor({ current, onClose, onSaved }: { current?: PersonalMemory;
 
   return <Drawer open className="memory-drawer" title={current ? "更正记忆" : "新建记忆"} width="min(100vw, 640px)"
     onClose={onClose} maskClosable={!saving} closable={!saving} keyboard={!saving}>
-    <Form form={form} layout="vertical" initialValues={current ?? { scope: "account" }} onFinish={save}>
+    <Form form={form} layout="vertical" initialValues={current ?? { scope: "account" }} onFinish={save} scrollToFirstError>
       {error && <Form.Item><Alert type="error" showIcon message={error}
         action={conflict && !latest && <Button loading={saving} onClick={() => void loadLatest()}>查看最新版本</Button>} /></Form.Item>}
       {latest && <Form.Item><Alert type="info" message={`当前已保存 v${latest.version} · ${latest.title}`}
@@ -111,6 +111,16 @@ function MemoryEditor({ current, onClose, onSaved }: { current?: PersonalMemory;
       </Form.Item>
       <Form.Item name="memory_text" label="记忆内容" rules={[{ required: true, whitespace: true, message: "请输入记忆内容" }]}>
         <Input.TextArea rows={5} maxLength={2000} showCount />
+      </Form.Item>
+      <Form.Item name="aliases" label="检索别名" extra="可选，最多 8 个，每个 2–40 字。开启使用记忆后，问到标题或别名时可自动引用。"
+        rules={[{ validator: async (_, aliases: string[] = []) => {
+          const phrases = aliases.map(alias => alias.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " "));
+          if (phrases.length > 8 || aliases.some(alias => [...alias.trim()].length > 40)
+            || phrases.some(phrase => [...phrase].length < 2) || new Set(phrases).size !== phrases.length) {
+            throw new Error("请输入最多 8 个不同的别名，每个 2–40 字");
+          }
+        } }]}>
+        <Select mode="tags" maxCount={8} placeholder="输入别名后按回车" />
       </Form.Item>
       <Form.Item name="scope" label="使用范围">
         <Select options={[{ value: "account", label: "我的所有 Agent" }, { value: "agent", label: "指定 Agent" }]} />
@@ -188,6 +198,7 @@ function MemoryDetail({ id, onClose, onEdit, onDelete, onReviewed }: {
           <Tag>v{memory.version}</Tag><Tag>{sourceLabel(memory)}</Tag><Tag>{memory.agent_name ?? scopeLabel(memory)}</Tag>
           {memory.state === "scope_unavailable" && <Tag color="warning">范围不可用</Tag>}
           <p className="memory-text">{memory.memory_text}</p>
+          {!!memory.aliases?.length && <p className="memory-text">检索别名 {memory.aliases.join("、")}</p>}
           {memory.expires_at && <Typography.Text type="secondary">{memory.expires_at.slice(0, 10)} 到期</Typography.Text>}
           {memory.pending_conflict && <section className="memory-conflict" aria-labelledby="memory-conflict-title" aria-busy={!!reviewing}>
             <div className="memory-conflict-heading">
@@ -240,6 +251,7 @@ export default function Memories() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [exporting, setExporting] = useState(false);
   const [editor, setEditor] = useState<PersonalMemory | "new">();
   const [detail, setDetail] = useState<string>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
@@ -263,6 +275,18 @@ export default function Memories() {
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [page, reload]);
+
+  async function exportMemoryFile() {
+    setExporting(true);
+    try {
+      await downloadMemories();
+      notify.success("已下载记忆 JSON");
+    } catch (problem) {
+      notify.error(errorText(problem));
+    } finally {
+      setExporting(false);
+    }
+  }
 
   async function toggle(key: "allow_use" | "allow_extraction", checked: boolean) {
     if (!settings) return;
@@ -336,7 +360,10 @@ export default function Memories() {
 
   return <div className="memory-page resource-page">
     <PageHeader title="个人记忆" description="保存并管理仅归当前账号所有的事实和偏好。"
-      actions={<Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor("new")}>新建记忆</Button>} />
+      actions={<Space wrap>
+        <Button loading={exporting} onClick={() => void exportMemoryFile()}>导出记忆</Button>
+        <Button type="primary" icon={<Plus size={16} />} onClick={() => setEditor("new")}>新建记忆</Button>
+      </Space>} />
     {error && <Alert showIcon type="error" message={error} action={<Button onClick={refresh}>重试</Button>} />}
     <div className="memory-layout">
       <section className="resource-surface memory-directory" aria-labelledby="memory-list-title">

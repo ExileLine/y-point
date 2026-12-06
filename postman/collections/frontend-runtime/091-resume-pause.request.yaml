@@ -1,0 +1,25 @@
+$kind: http-request
+name: Continue a paused run with a supplemental instruction
+order: 9100
+method: POST
+url: '{{baseUrl}}/runs/{{runId}}/pause/resume'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |
+    {
+      "version": "{{pauseVersion}}",
+      "instruction": "请只输出摘要"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("The current pause version becomes ready without exposing the instruction", () => {
+        pm.response.to.have.status(200);
+        const pause = pm.response.json().data.human_pause;
+        pm.expect(pause.status).to.equal("ready");
+        pm.expect(pause).not.to.have.property("instructions");
+      });

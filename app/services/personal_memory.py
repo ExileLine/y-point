@@ -27,6 +27,8 @@ from app.schemas.personal_memory import (
     MemoryConflictOut,
     MemoryConflictReview,
     MemoryCorrection,
+    MemoryExport,
+    MemoryExportItem,
     MemoryFields,
     MemoryOut,
     MemoryPage,
@@ -234,6 +236,17 @@ async def list_memories(db: AsyncSession, owner_id: int, page: int, page_size: i
     return MemoryPage(total=total or 0, items=[_memory_out(item, agents, conflicts.get(item.id)) for item in items])
 
 
+async def export_memories(db: AsyncSession, owner_id: int) -> MemoryExport:
+    """一次查询读取本人的全部当前有效记忆，仅序列化导出契约中的字段。"""
+    query = (
+        select(PersonalMemory)
+        .where(PersonalMemory.owner_id == owner_id, active_memory())
+        .order_by(PersonalMemory.updated_at.desc(), PersonalMemory.id.desc())
+    )
+    rows = await db.scalars(query)
+    return MemoryExport(items=[MemoryExportItem.model_validate(item) for item in rows])
+
+
 async def _scope_agents(db: AsyncSession, owner_id: int, agent_id: int | None) -> dict[int, str]:
     """拒绝把新记忆关联到无权使用的 Agent。"""
     if agent_id is None:
@@ -248,7 +261,7 @@ async def create_memory(db: AsyncSession, owner_id: int, payload: MemoryFields) 
     """为当前账号创建一条手动来源的记忆。"""
     await advance_settings(db, owner_id)
     agents = await _scope_agents(db, owner_id, payload.agent_id)
-    item = PersonalMemory(id=str(uuid4()), owner_id=owner_id, updated_at=shanghai_now(naive=True), **payload.model_dump())
+    item = PersonalMemory(id=str(uuid4()), owner_id=owner_id, updated_at=shanghai_now(naive=True), aliases=payload.aliases or None, **payload.model_dump(exclude={"aliases"}))
     db.add(item)
     await db.flush()
     return _memory_out(item, agents)
@@ -321,6 +334,8 @@ def _replace_memory(db: AsyncSession, item: PersonalMemory, fields: MemoryFields
     db.add(PersonalMemoryVersion(memory_id=item.id, owner_id=item.owner_id, **MemoryVersionOut.model_validate(item).model_dump()))
     item.title = fields.title
     item.memory_text = fields.memory_text
+    if "aliases" in fields.model_fields_set:
+        item.aliases = fields.aliases or None
     item.scope = fields.scope
     item.agent_id = fields.agent_id
     item.source = MemorySource.MANUAL

@@ -8,6 +8,7 @@
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.core.enums import McpTransport, ToolApprovalMode, ToolKind
 from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
@@ -17,6 +18,19 @@ revision = "089"
 down_revision = "088"
 branch_labels = None
 depends_on = None
+
+
+_VERSION_FIELDS = load_only(
+    UserToolVersion.tool_id,
+    UserToolVersion.version,
+    UserToolVersion.mcp_config,
+    UserToolVersion.mcp_url,
+    UserToolVersion.encrypted_credentials,
+    UserToolVersion.share_credentials,
+    UserToolVersion.legacy_mcp_binding,
+    UserToolVersion.mcp_connection_id,
+    UserToolVersion.mcp_connection_version,
+)
 
 
 def _connection_config(version: UserToolVersion) -> dict:
@@ -45,12 +59,12 @@ async def _backfill(connection: AsyncConnection) -> None:
             for tool in tools:
                 last_id = tool.id
                 versions = (await db.scalars(
-                    sa.select(UserToolVersion)
+                    sa.select(UserToolVersion).options(_VERSION_FIELDS)
                     .where(UserToolVersion.tool_id == tool.id, UserToolVersion.mcp_connection_id.is_(None))
                     .order_by(UserToolVersion.version),
                 )).all()
                 current = await db.scalar(
-                    sa.select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version),
+                    sa.select(UserToolVersion).options(_VERSION_FIELDS).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version),
                 )
                 newest = versions[-1]
                 name = f"历史工具-{tool.id}"
@@ -90,7 +104,7 @@ async def _backfill(connection: AsyncConnection) -> None:
 async def _restore(connection: AsyncConnection) -> None:
     """恢复历史绑定，防止回退取消已经生效的连接撤权或共享。"""
     async with AsyncSession(bind=connection) as db:
-        versions = (await db.scalars(sa.select(UserToolVersion).where(UserToolVersion.legacy_mcp_binding.is_not(None)))).all()
+        versions = (await db.scalars(sa.select(UserToolVersion).options(_VERSION_FIELDS).where(UserToolVersion.legacy_mcp_binding.is_not(None)))).all()
         generated = {}
         for version in versions:
             snapshot = version.legacy_mcp_binding

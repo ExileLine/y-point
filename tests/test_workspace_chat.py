@@ -1650,12 +1650,12 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
             artifact_id = upload.json()["data"][0]["id"]
             url, _ = await create(client, headers)
             other_url, _ = await create(client, headers)
-            body = dict(mode="auto", expected_version=1, request_id=str(uuid4()), message="帮我读取 note.txt")
+            body = dict(mode="auto", expected_version=1, request_id=str(uuid4()), message="帮我读取 note.txt", artifact_ids=[artifact_id])
             assert (await client.post(url + "/dispatch", headers=headers, json=body)).status_code == 201
             (turn,) = (await client.get(url, headers=headers)).json()["data"]["turns"]
             run_id = turn["run_id"]
             call = {
-                "name": "read_text_artifact",
+                "name": "read_session_file",
                 "args": dict(artifact_id=artifact_id),
                 "id": str(uuid4()),
             }

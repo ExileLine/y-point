@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums import (
     ApprovalState,
+    HumanPauseStatus,
     ContextBudgetScope,
     McpToolSchemaMode,
     ArtifactOrigin,
@@ -73,6 +74,7 @@ from app.services.knowledge_policy import load_knowledge_scope, verified_knowled
 from app.services.memory_retrieval import prepare_memory_request, record_memory_search
 from app.models.personal_memory import MemorySettings
 from app.models.provider_connection import ProviderConnection
+from app.services.run_pause import HumanPauseMiddleware, human_pause_interrupt, save_human_pause
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolAdmissionLimits, ToolCapacityError, tool_execution_slot
@@ -98,7 +100,7 @@ from app.models.skill_package import SkillScript
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.artifact_store import ArtifactSettings
-from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
+from app.services.message_attachments import AttachmentContextUnavailable, attachment_prompt_block, load_model_attachment_context, load_model_image_context
 from app.services.model_stream import public_reasoning_text
 from app.services.prompt_assembly import wrap_prompt_data, wrap_tool_content
 from app.services.run_manager import (
@@ -129,6 +131,7 @@ from app.services.run_manager import (
 from app.services.session_models import handoff_messages
 from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
 from app.services.mcp_policy import McpApprovalSettings
+from app.services.tool_reuse_probe import measure_tool_execution
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolResultLimits
@@ -429,6 +432,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             tool
             for tool in candidates
             if getattr(tool, "name", None) not in denied_tools
+            and not (getattr(tool, "metadata", None) or {}).get("checkpoint_only")
             and (getattr(tool, "name", None) in self.allowed_names or (getattr(tool, "name", None) == "read_file" and (self.skill_paths or has_history)))
         ]
 
@@ -605,7 +609,9 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             ):
                 token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}")))
                 try:
-                    return await self._execute_authorized_tool_call(request, handler)
+                    metadata = request.tool.metadata or {} if request.tool is not None else {}
+                    with measure_tool_execution(metadata.get("kind", "builtin"), metadata.get("trace_kind", "tool")):
+                        return await self._execute_authorized_tool_call(request, handler)
                 finally:
                     CURRENT_TOOL_CALL_ID.reset(token)
 
@@ -834,6 +840,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 failure_code=failure,
                 call_kind=call_kind,
                 display_name=display_name,
+                attachment_range=result.artifact if tool_name == "read_attachment_page" and event_type == RunEventType.TOOL_COMPLETED
+                and isinstance(result, ToolMessage) else None,
             )
             if activated_skill_id is not None and event_type == RunEventType.TOOL_COMPLETED:
                 await activate_skill_report(db, self.run_id, activated_skill_id)
@@ -1504,7 +1512,8 @@ async def _prepare_run_context(
                     )
         except WorkspaceHandoffUnavailable:
             return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.WORKSPACE_HANDOFF_UNAVAILABLE)
-        if not resume:
+        human_resume = resume and (run.human_pause or {}).get("status") == HumanPauseStatus.READY
+        if not resume or human_resume:
             try:
                 attachment_context = await asyncio.wait_for(
                     load_model_attachment_context(db, run_id, run.owner_id, max_bytes=settings.attachment_context_max_bytes, artifacts=settings.artifacts),
@@ -1516,11 +1525,9 @@ async def _prepare_run_context(
                 )
             except (AttachmentContextUnavailable, TimeoutError):
                 return await fail_run(db, run_id, lease_token, "attachment_unavailable")
-            if attachment_context is not None:
-                attachments = [json.loads(line) for line in attachment_context.split("\n")]
-                data_blocks.append(
-                    dict(type="text", text=wrap_prompt_data(attachments, PromptDataSource.ATTACHMENT, run_id=run.id, agent_id=run.agent_id, owned=True)),
-                )
+            block = attachment_prompt_block(attachment_context, run.paged_attachment_ids or [], run_id=run_id, agent_id=run.agent_id)
+            if block is not None:
+                data_blocks.append(block)
         if resolve_model is not None:
             try:
                 model = await resolve_model(db, run)
@@ -1557,6 +1564,24 @@ async def _prepare_run_context(
                 return await fail_run(db, run_id, lease_token, "runtime_error")
             if not set(interrupt_on) <= set(tool_names):
                 return await fail_run(db, run_id, lease_token, "runtime_error")
+        approval = await db.scalar(
+            select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id),
+        ) if resume else None
+        if resume and tools:
+            pending = {action["name"] for action in approval.actions} if approval is not None else set()
+            if human_resume:
+                pending.update((run.human_pause or {}).get("tool_names", []))
+            by_name = {tool.name: tool for tool in tools}
+            for old, current in (
+                ("list_text_artifacts", "list_session_files"), ("list_session_artifacts", "list_session_files"),
+                ("read_text_artifact", "read_session_file"), ("read_generated_artifact", "read_session_file"),
+            ):
+                if old in pending and old not in by_name and current in by_name:
+                    target = by_name[current]
+                    metadata = {**(target.metadata or {}), "checkpoint_only": True}
+                    tools.append(target.model_copy(update={"name": old, "metadata": metadata}))
+                    if old == "read_text_artifact":
+                        interrupt_on[old] = True
         available_tools = [item for item, _ in authorized_tools]
         fixed_tools = {model_tool_name(item): item for item in available_tools}
         fixed_tool_ids = {tool.name: fixed_tools[tool.name].id for tool in tools if tool.name in fixed_tools}
@@ -1573,9 +1598,8 @@ async def _prepare_run_context(
         aliases = tool_name_aliases(available_tools, {tool.name for tool in tools} | RESERVED_TOOL_NAMES)
         catalog = skill_tool_catalog(available_tools, aliases)
         skill_files = {path: content + catalog if path.endswith("/SKILL.md") else content for path, content in skill_files.items()}
-        if resume and not tools:
+        if resume and not human_resume and not tools:
             return await fail_run(db, run_id, lease_token, "runtime_error")
-        approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id)) if resume else None
         denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
         original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
         session_allowed_names = set(await allowed_session_tools(db, run))
@@ -1727,6 +1751,19 @@ async def _reconcile_checkpoint(
             actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
             expected_checkpoint_id = actual_checkpoint_id
     # 检查点可能先于业务事务提交；恢复审批还须核对已批准动作与当前工具授权。
+    pause = run.human_pause or {}
+    if resume and pause.get("status") == HumanPauseStatus.READY:
+        pending = human_pause_interrupt(snapshot)
+        if (
+            actual_checkpoint_id != run.checkpoint_id
+            or pending is None
+            or pending["version"] != pause["version"]
+            or pending["boundary"] != pause["boundary"]
+            or pending["tool_names"] != pause["tool_names"]
+            or pending.get("question") != pause.get("question")
+        ):
+            return None
+        return RunInvocation(value=Command(resume=pause["version"]), previous_message_count=len(snapshot.values.get("messages", [])))
     if resume:
         try:
             signing_key = context.middleware.approval_signing_key
@@ -1933,6 +1970,13 @@ async def _run_loop(
         messages = snapshot.values.get("messages", [])
         new_messages = messages[previous_message_count:]
         if snapshot.next:
+            if plan := human_pause_interrupt(snapshot):
+                async with sessions.begin() as db:
+                    paused = await save_human_pause(db, run_id, lease_token, checkpoint_id, plan, context.approval_ttl_seconds)
+                    _record_runtime_call(db, run, catalog_model, started, failure=None, messages=new_messages)
+                if close_connections := getattr(resolve_tools, "pause_for_approval", None):
+                    close_connections(run_id)
+                return paused
             signing_key = context.middleware.approval_signing_key
             actions = _approval_actions(snapshot, signing_key, tools)
             async with sessions.begin() as db:
@@ -2150,6 +2194,9 @@ async def _execute_claimed_text_run(
     try:
         async with open_async_checkpointer(checkpoint_path, settings.checkpoint) as checkpointer:
 
+            pause_instructions = (run.human_pause or {}).get("instructions", [])
+            pause_middleware = [HumanPauseMiddleware(sessions, run_id, lease_token)] if run.session_id and run.workspace_step is None else []
+
             def build_runtime() -> DeepAgentsRuntimeAdapter:
                 """使用当前检查点、授权中间件和摘要回调构建运行时。"""
                 return DeepAgentsRuntimeAdapter(
@@ -2171,6 +2218,7 @@ async def _execute_claimed_text_run(
                     },
                     checkpointer=checkpointer,
                     middleware=[
+                        *pause_middleware,
                         AuthorizedToolsMiddleware(
                             prepared.middleware,
                             model_usage=model_usage,
@@ -2180,6 +2228,7 @@ async def _execute_claimed_text_run(
                     summarizer=summarize_history,
                     budget_observer=observe_context_budget,
                     skill_files=skill_files,
+                    pause_instructions=pause_instructions,
                 )
 
             runtime = build_runtime()

@@ -173,7 +173,7 @@ def test_http_connection_dns_runs_once_before_version_lock(tmp_path: Path, monke
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("transport,scheme", [("streamable_http", "https"), ("streamable_http", "http"), ("stdio", None)])
+@pytest.mark.parametrize("transport,scheme", [("streamable_http", "https"), ("stdio", None)])
 def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str, scheme: str | None) -> None:
     """两个工具复用连接；普通更新固定旧版，权限和凭据收紧影响已有运行。"""
     monkeypatch.setattr(
@@ -743,7 +743,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("mode", ["normal", "malformed", "large_output", "large_logs", "nonzero", "stall", "cancel"])
+@pytest.mark.parametrize("mode", ["normal", "worker", "malformed", "large_output", "large_logs", "nonzero", "stall", "cancel"])
 def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """可选真实容器验收，镜像只含受控标准库 Server，不访问真实上游。"""
     import os
@@ -771,6 +771,52 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
         """只比较本次测试涉及的 MCP 容器，不处理其他工作负载。"""
         return set(subprocess.check_output(["docker", "ps", "-a", "--filter", "name=yp-mcp-", "--format", "{{.Names}}"], text=True).splitlines())
 
+    async def discover_through_worker():
+        """保存受管连接，通过 API 提交发现任务，并让 Worker 使用真实 Docker 发现。"""
+        from app.api.v1 import mcp_connections as api
+        from app.services.script_test_jobs import process_next_script_test
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stdio-worker.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        actor = Admin(id=1, username="stdio-worker")
+        direct_discovery = AsyncMock(side_effect=AssertionError("API 不应访问 Docker"))
+        monkeypatch.setenv("YPOINT_MCP_STDIO_WORKER_DISCOVERY", "1")
+        monkeypatch.setattr(get_config(), "MCP_DISCOVERY_TIMEOUT_SECONDS", 12)
+        monkeypatch.setattr(api, "discover_mcp_tools", direct_discovery)
+
+        async def db_override():
+            """让 API 和 Worker 使用同一隔离数据库。"""
+            async with sessions() as db:
+                yield db
+
+        async def serve_job():
+            """等待并处理 API 发出的单个任务。"""
+            async with asyncio.timeout(12):
+                while not await process_next_script_test(sessions):
+                    await asyncio.sleep(0.05)
+
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            app.dependency_overrides[get_db_session] = db_override
+            app.dependency_overrides[get_current_admin] = lambda: actor
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                created = await client.post("/api/v1/mcp-connections", json={
+                    "name": "Worker stdio", "transport": "stdio", "stdio_profile": "docker_test", "args": ["normal"],
+                })
+                assert created.status_code == 201, created.text
+                connection_id = created.json()["data"]["id"]
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(serve_job())
+                    discovered = await client.post(f"/api/v1/mcp-connections/{connection_id}/discover")
+                assert discovered.status_code == 200, discovered.text
+                assert {item["name"] for item in discovered.json()["data"]} == {"echo", "lookup"}
+                direct_discovery.assert_not_called()
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+            app.dependency_overrides.pop(get_current_admin, None)
+            await engine.dispose()
+
     async def exercise():
         """通过生产容器传输验证发现、调用和失败后回收。"""
         config = connection_config(
@@ -781,7 +827,9 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
             }
         )
         before = containers()
-        if mode == "normal":
+        if mode == "worker":
+            await discover_through_worker()
+        elif mode == "normal":
             tools = await mcp_tools.discover_mcp_tools(config)
             assert {tool["name"] for tool in tools} == {"echo", "lookup"}
             result = await mcp_tools.invoke_mcp_tool(

@@ -6,11 +6,9 @@
 """用户脚本与 MCP Tool 的发布、可见性和试运行接口。"""
 
 import hashlib
-from uuid import uuid4
+import os
+from uuid import UUID, uuid4
 
-import asyncio
-
-from jsonschema import Draft202012Validator, ValidationError
 from fastapi import APIRouter, Depends
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -32,25 +30,15 @@ from app.services.mcp_oauth import oauth_token
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool, shared_tool_ids
 from app.services.mcp_connections import bind_connection
-from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
-from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
+from app.services.script_test_jobs import discover_stdio_on_worker, script_test_status, submit_script_test
+from app.services.tool_environments import environment_output, initial_environment_fields
 from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
 
+from app.services.worker_tools import builtin_tool_catalog
+
 router = APIRouter(prefix="/tools", tags=["tools"])
-
-BUILTIN_TOOLS = (
-    ("list_text_artifacts", "列出当前用户可读的文本附件"),
-    ("read_text_artifact", "经审批读取当前用户的文本附件"),
-    ("list_session_artifacts", "列出本会话已生成的产物"),
-    ("read_generated_artifact", "读取本会话已生成的产物"),
-    ("create_text_artifact", "生成文本文件"),
-    ("create_document_artifact", "生成 DOCX 或 PDF"),
-    ("create_spreadsheet_artifact", "生成 XLSX"),
-    ("create_presentation_artifact", "生成 PPTX 演示文稿"),
-)
-
 
 async def _version(db: AsyncSession, tool: UserTool) -> UserToolVersion:
     """读取用户 Tool 当前不可变版本。"""
@@ -97,6 +85,7 @@ def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
                 "has_credentials": bool(version.encrypted_credentials),
                 "share_credentials": version.share_credentials,
                 "content_hash": version.content_hash,
+                "cache_ttl_seconds": version.cache_ttl_seconds,
                 "verified": version.verified,
                 "requirements": version.requirements,
                 "environment": environment_output(version),
@@ -147,7 +136,10 @@ async def _prepare(
         try:
             sessions = async_sessionmaker(db.bind, expire_on_commit=False)
             async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
-                found = await discover_mcp_tools(fields["mcp_config"], credentials)
+                if os.getenv("YPOINT_MCP_STDIO_WORKER_DISCOVERY") == "1" and fields["mcp_config"]["transport"] == McpTransport.STDIO:
+                    found = await discover_stdio_on_worker(sessions, owner_id, fields["mcp_config"], credentials)
+                else:
+                    found = await discover_mcp_tools(fields["mcp_config"], credentials)
         except ToolCapacityError as exc:
             raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
         except Exception as exc:
@@ -191,7 +183,7 @@ async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: Async
             "kind": "builtin",
             "visibility": "builtin",
         }
-        for name, description in BUILTIN_TOOLS
+        for name, description in builtin_tool_catalog()
     ]
     return api_response(
         data={
@@ -376,52 +368,22 @@ async def delete_tool(tool_id: int, actor: Admin = Depends(get_current_admin), d
     return api_response(message="Tool 已删除")
 
 
-@router.post("/{tool_id}/test", summary="在隔离环境中试运行我的 Tool")
+@router.post("/{tool_id}/test", status_code=202, summary="提交 Tool 沙箱试运行")
 async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """仅允许创建者试运行；MCP 工具按正式调用策略审批，不提供直接试运行。"""
-    tool = await _owned(db, tool_id, actor.id)
-    version = await _version(db, tool)
+    """校验固定版本，提交给 Worker 执行。"""
+    tool = await _owned(db, tool_id, actor.id, lock=True)
     if tool.kind != ToolKind.SCRIPT:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP Tool 请在 Agent 对话中审批调用")
-    if version.requirements and version.environment_state != ToolEnvironmentState.READY:
-        raise CustomException(status_code=409, custom_code=10005, detail="依赖环境尚未准备成功，请查看进度或重试")
-    try:
-        Draft202012Validator(version.input_schema).validate(body.arguments)
-        await pin_script_image(db, version)
-        environment = await require_script_environment(version)
-        options = (
-            {
-                "environment": environment,
-            }
-            if environment is not None
-            else {}
-        )
-        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        timeout = get_config().SCRIPT_TEST_TIMEOUT_SECONDS
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout):
-            result = await asyncio.wait_for(run_script(version.script_language, version.source_code, body.arguments, timeout, **options), timeout=timeout)
-    except ToolCapacityError as exc:
-        raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
-    except (SandboxConfigurationError, SandboxExecutionError) as exc:
-        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
-    except TimeoutError as exc:
-        raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行超时，请减少计算量或联系管理员调整执行时限") from exc
-    except (ValidationError, ValueError, OSError) as exc:
-        raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行失败或参数无效") from exc
-    tool = await _owned(db, tool_id, actor.id, lock=True)
-    await db.refresh(tool)
-    if tool.current_version != version.version:
-        raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化，请重新试运行")
-    version.verified = True
-    tool.enabled = True
-    audit(db, "tool.verified", actor_id=actor.id, target_id=tool.id)
-    await db.commit()
-    return api_response(
-        data={
-            "result": result,
-        },
-        datetime_format=False,
-    )
+    data = await submit_script_test(db, actor.id, await _version(db, tool), body.arguments)
+    return api_response(http_code=202, code=202, message="试运行已提交", data=data)
+
+
+@router.get("/script-tests/{job_id}", summary="查询本人提交的脚本试运行")
+async def get_script_test(job_id: UUID, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """查询 Tool 或 Skill 草稿试运行的状态与结果。"""
+    response = api_response(data=await script_test_status(db, str(job_id), actor.id))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("/{tool_id}/environment/retry", summary="重试或重新准备我的 Tool 依赖环境")

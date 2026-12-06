@@ -19,21 +19,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.enums import RunCallFailure, RunState, ToolInvocationState
-from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
-from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.tool import ToolInvocation, UserToolVersion
+from app.services.tool_retirement import ENDED_RUN_STATES, retire_script_versions
 
 MAX_OUTPUT_BYTES = 64 * 1024
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
-ENDED_RUN_STATES = (RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT)
 
 
 class ToolStorageCapacityError(ValueError):
@@ -322,44 +321,18 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
         "networks": 0,
         "directories": 0,
         "unknown_invocations": 0,
+        "retired_versions": 0,
     }
     async with sessions.begin() as db:
-        agent_version = (
-            select(AgentTool.id)
-            .join(AgentConfig, AgentConfig.id == AgentTool.agent_id)
-            .where(
-                AgentTool.tool_id == UserToolVersion.tool_id,
-                AgentTool.tool_version == UserToolVersion.version,
-                AgentTool.is_deleted == 0,
-                AgentConfig.is_deleted == 0,
-            )
-            .exists()
-        )
-        run_version = (
-            select(RunTool.id)
-            .join(AgentRun, AgentRun.id == RunTool.run_id)
-            .where(
-                RunTool.tool_id == UserToolVersion.tool_id,
-                RunTool.tool_version == UserToolVersion.version,
-                AgentRun.state.not_in(ENDED_RUN_STATES),
-            )
-            .exists()
-        )
-        preserved = or_(
-            and_(UserTool.is_deleted == 0, or_(UserTool.current_version == UserToolVersion.version, agent_version)),
-            run_version,
-        )
-        referenced, historical = set(), {}
-        environments = await db.stream(
-            select(UserToolVersion.environment_key, UserToolVersion.update_timestamp, UserTool.update_timestamp, preserved)
-            .outerjoin(UserTool, UserTool.id == UserToolVersion.tool_id)
-            .where(UserToolVersion.environment_key.is_not(None)),
-        )
-        async for key, version_updated, tool_updated, keep in environments:
-            if keep:
-                referenced.add(key)
-            else:
-                historical[key] = max(historical.get(key, 0), version_updated or 0, tool_updated or 0)
+        removed["retired_versions"] = await retire_script_versions(db)
+        referenced = set(await db.scalars(select(UserToolVersion.environment_key).where(
+            UserToolVersion.retired_at.is_(None), UserToolVersion.environment_key.is_not(None),
+        )))
+        historical = dict((await db.execute(
+            select(UserToolVersion.environment_key, func.max(UserToolVersion.update_timestamp))
+            .where(UserToolVersion.retired_at.is_not(None), UserToolVersion.environment_key.is_not(None))
+            .group_by(UserToolVersion.environment_key),
+        )).all())
         ended_runs = select(AgentRun.id).where(AgentRun.state.in_(ENDED_RUN_STATES))
         result = await db.execute(
             update(ToolInvocation)

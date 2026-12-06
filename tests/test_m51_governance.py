@@ -1047,7 +1047,7 @@ asyncio.run(exercise())
             subprocess.run(["docker", "network", "rm", identifier], capture_output=True)
 
 
-@pytest.mark.parametrize("endpoint", ["https://mcp.example.com/mcp", "http://mcp.example.com:8080/mcp"])
+@pytest.mark.parametrize("endpoint", ["https://mcp.example.com/mcp", "https://mcp.example.com:8080/mcp", "http://mcp.example.com:8080/mcp"])
 def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, monkeypatch, endpoint: str) -> None:
     """真实 MCP SDK 经 HTTP 协议验证有效、失效、轮换凭据及限流，并保持 API 错误脱敏。"""
     from mcp.server.fastmcp import FastMCP
@@ -1112,6 +1112,10 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
                 "bearer_token": accepted_token,
             }
             created = await client.post("/api/v1/mcp-connections", headers=owner, json=connection_data)
+            if endpoint.startswith("http://"):
+                assert created.status_code == 400 and "必须使用 HTTPS" in created.json()["message"]
+                assert not received_tokens
+                return
             assert created.status_code == 201, created.text
             connection_path = f"/api/v1/mcp-connections/{created.json()['data']['id']}"
 

@@ -4,7 +4,7 @@
 
 ## 1. 服务按职责与权限拆分
 
-**设计依据：**应用、后台任务和有状态依赖分别声明为 Compose service。当前项目分别运行 web、API、Worker、PostgreSQL 与 Redis；启用 `--sandbox` 时 API 和 Worker 接入宿主 Docker，以支持试运行和正式执行。独立执行服务属于后续隔离方案，当前没有单独的 Docker 管理服务；权限边界见[部署架构](deployment.md#启用本机真实脚本沙箱)。
+**设计依据：**应用、后台任务和有状态依赖分别声明为 Compose service。当前项目分别运行 web、API、Worker、PostgreSQL 与 Redis；启用 `--sandbox` 时只有 Worker 接入宿主 Docker，试运行由 API 排队、Worker 执行。独立执行服务属于后续隔离方案，当前没有单独的 Docker 管理服务；权限边界见[部署架构](deployment.md#启用本机真实脚本沙箱)。
 
 **限制：**拆分便于分别配置健康检查、日志和权限，但管理服务若可访问同一个 Docker daemon，仍能操作该 daemon 管理的其他资源；服务拆分本身不构成强安全隔离。后者是依据 daemon 默认授权模型得出的设计判断。
 
@@ -84,7 +84,7 @@ logging:
 
 ## 6. socket 的 `:ro` 不等于 API 只读
 
-**设计约束：**持有 `/var/run/docker.sock` 的组件属于高权限组件，必须限制可接收的操作及调用方。项目仅在显式启用 `--sandbox` 时为 API 与 Worker 接入宿主 Docker；web、数据库和 Redis 不需要该权限。需要更强的多租户隔离时，执行引擎与 daemon 边界需另行设计。
+**设计约束：**持有 `/var/run/docker.sock` 的组件属于高权限组件，必须限制可接收的操作及调用方。项目仅在显式启用 `--sandbox` 时为 Worker 接入宿主 Docker；web、数据库和 Redis 不需要该权限。需要更强的多租户隔离时，执行引擎与 daemon 边界需另行设计。
 
 **限制：**Docker daemon 默认采用“可访问即拥有全部命令权限”的授权模型。socket 挂载成 `:ro` 仍可建立连接、发送创建／删除／挂载等修改 API，不能称为只读 API 或权限沙箱；容器自身 `read_only`、非 root 用户等措施也不能替代 daemon API 授权。OWASP 官方原文明确说明 socket 只读挂载不限制修改请求；Docker 的 Compose 信任模型页虽建议尽量使用只读 socket 挂载，不能据此推导 API 只读。
 

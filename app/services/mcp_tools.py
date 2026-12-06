@@ -421,7 +421,11 @@ async def discover_mcp_tools(config: dict, credentials: str | None = None) -> li
             async with _mcp_connection(config, credentials, timeout, limits=limits, observe_response=observe_auth) as (read, write, _):
                 async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
                     await session.initialize()
-                    return await _discover_session(session, limits=limits)
+                    tools = await _discover_session(session, limits=limits)
+                    descriptions = redact_mcp_response({"descriptions": [tool["description"] for tool in tools]}, config, credentials)["descriptions"]
+                    for tool, description in zip(tools, descriptions, strict=True):
+                        tool["description"] = description
+                    return tools
         except Exception:
             if challenge is not None:
                 metadata = await _discover_protected_resource(challenge, timeout, limits)

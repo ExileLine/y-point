@@ -208,7 +208,7 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
                         response(),
                         context,
                         tool_name="query",
-                        config=http_snapshot("http://unused"),
+                        config=http_snapshot("https://unused"),
                         credentials=encrypt_credentials("credential", {}),
                     )
                 )

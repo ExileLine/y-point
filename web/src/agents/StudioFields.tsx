@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, Typography, type FormInstance } from "antd";
+import { Alert, Button, Checkbox, Form, Input, InputNumber, Select, Space, Switch, Typography, type FormInstance } from "antd";
 import { toolDisplayName, type Agent, type AgentDraft, type AgentModelOption } from "../api";
 import { HistoryPanel } from "../components/PromptHistory";
 import ModelSelector from "../components/ModelSelector";
@@ -8,7 +8,7 @@ import { McpConnectionPicker } from "../McpConnectionAccess";
 import { AgentToolUpgrades } from "../McpToolSync";
 import type { RuntimeLimits } from "../runtime-limits";
 import type { useStudioDirectories } from "./useStudioDirectories";
-import { studioSections, type StudioSection } from "./studio-draft";
+import { artifactToolOptions, studioSections, type StudioSection } from "./studio-draft";
 
 export function modelLabel(id: number, models: AgentModelOption[]) {
   return models.find(model => model.id === id)?.display_name || `模型 #${id}`;
@@ -136,6 +136,9 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
       </details>}
     </StudioSectionPanel>
     <StudioSectionPanel name="tools" current={section}>
+      <Form.Item name="artifact_tools" label="内置文件生成工具">
+        <Checkbox.Group options={artifactToolOptions} />
+      </Form.Item>
         <Space wrap>
           <Button size="small" loading={toolDirectory.loading} onClick={() => void toolDirectory.refresh()}>刷新工具状态</Button>
           <Typography.Text type="secondary">{toolDirectory.loading ? "正在核对工具状态…" : `目录查询时间：${checkedTime(toolDirectory.loadedAt)}`}</Typography.Text>

@@ -83,7 +83,7 @@ async def exercise_auth(database: Path | URL) -> None:
             assert login.status_code == 200, login.text
             assert login.json()["message"] == "操作成功"
             root_tokens = response_data(login)
-            assert root_tokens["expires_in"] == ACCESS_TOKEN_SECONDS == 604800
+            assert root_tokens["expires_in"] == ACCESS_TOKEN_SECONDS == 900
             root_payload = jwt.decode(root_tokens["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
             assert root_payload["exp"] - root_payload["iat"] == ACCESS_TOKEN_SECONDS
             root_headers = {
@@ -140,6 +140,12 @@ async def exercise_auth(database: Path | URL) -> None:
             )
             assert response_data(updated_profile)["nickname"] == "Alice"
 
+            alice_payload = jwt.decode(alice_tokens["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
+            alice_payload["iat"] -= ACCESS_TOKEN_SECONDS + 1
+            for lifetime in (ACCESS_TOKEN_SECONDS, 7 * 86400):
+                alice_payload["exp"] = alice_payload["iat"] + lifetime
+                expired = jwt.encode(alice_payload, get_config().SECRET_KEY, algorithm="HS256")
+                assert (await client.get("/api/v1/auth/me", headers=dict(Authorization=f"Bearer {expired}"))).status_code == 401
             rotated = await client.post(
                 "/api/v1/auth/refresh",
                 json={
@@ -152,6 +158,8 @@ async def exercise_auth(database: Path | URL) -> None:
             assert rotated_data["expires_in"] == ACCESS_TOKEN_SECONDS
             rotated_payload = jwt.decode(rotated_data["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
             assert rotated_payload["exp"] - rotated_payload["iat"] == ACCESS_TOKEN_SECONDS
+            refreshed_headers = dict(Authorization=f"Bearer {rotated_data['access_token']}")
+            assert (await client.get("/api/v1/auth/me", headers=refreshed_headers)).status_code == 200
             assert (
                 await client.post(
                     "/api/v1/auth/refresh",
@@ -172,6 +180,7 @@ async def exercise_auth(database: Path | URL) -> None:
                 )
             ).status_code == 200
             assert (await client.get("/api/v1/auth/me", headers=alice_headers)).status_code == 401
+            assert (await client.get("/api/v1/auth/me", headers=refreshed_headers)).status_code == 401
             rotated_token = response_data(rotated)["refresh_token"]
             assert (
                 await client.post(

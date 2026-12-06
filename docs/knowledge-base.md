@@ -191,17 +191,6 @@ HTML/配置解析最多 20000 节点（含别名实际展开量）、深度 48�
 
 生产运行使用现有 Python 标准库与 PyYAML，**无需安装 LibreOffice、PowerPoint、浏览器或额外 OCR 引擎来解析这四类格式**；PDF OCR 仍按前述要求安装 Tesseract。知识库 PPTX 解析直接读取有界 OOXML；`python-pptx` 已作为运行依赖供对话生成可编辑演示文稿使用，也用于构造回归样例。API 与 worker 应部署同一版本，依赖或代码更新后同步重建或重启，Docker 操作见[部署手册](deployment-guide.md)。
 
-### 知识文档处理的服务端回归
-
-新格式的固定检索样本保存在 `tests/fixtures/m64_format_retrieval.json`。自动化测试直接使用 `scripts` 中的生成函数构造文件，并使用隔离数据库和私有临时目录，不依赖已生成的 `docs` 样例或前端代码；可按变更范围运行以下专项：
-
-```bash
-uv sync --locked --group dev
-.venv/bin/python -m pytest tests/test_knowledge_formats.py tests/test_knowledge_pdf_acceptance.py tests/test_knowledge_deletion.py -q -rs
-```
-
-格式专项验证上传、索引、关键词检索、路径/页码与精确原文偏移、缓存复用、共享/撤权、失败更新保留旧代及正常删除；加工调用使用可控假模型验证 auto/original/enhanced 和用量分离。PDF 补充专项执行真实本地 OCR 并核对引用原页；需要安装 Tesseract 及 chi_sim/eng，环境缺失时测试会跳过，不能视为通过。上述检查不调用真实供应商模型，不代替真实业务解释质量、费用及目标数据库/存储环境验收。
-
 ### 使用与接口
 
 先启动 API 和独立 worker。关键词模式无需嵌入服务；混合模式先由管理员在模型管理页录入模型并声明「嵌入」能力（候选导入默认只有 `text`，不会按模型名称推断能力），再通过「验证能力 → 验证嵌入」调用 `POST /api/v1/models/{model_id}/embedding-test`，以实际响应验证 `embedding` 能力和维度。通用 `/capabilities/test` 不接受 embedding，聊天、流式或工具能力验证不能替代嵌入验证；探测失败会撤销嵌入标记。嵌入探测成功时同时记录声明能力与已验证能力，模型目录响应中的 `embedding_dimensions` 是探测所得值。知识库设置的嵌入下拉框包含已声明或已验证 `embedding` 的启用模型，兼容历史上仅保存验证结果的模型；只有已通过验证且有实际维度的模型才能用于混合检索构建。适配器支持 Ollama、OpenAI、OpenAI Compatible、Azure OpenAI、Gemini 和 Bedrock 的嵌入协议。Gemini 使用 Developer API Key 和 `batchEmbedContents`，例如模型 `gemini-embedding-001`。该批量响应的用量保留为未知。Bedrock 使用连接区域与 API、Worker 进程的 AWS 凭据链，首个支持的模型为 `amazon.titan-embed-text-v2:0`，以 1024 维生成向量并合计供应商报告的输入 Token。两种连接都通过现有「验证嵌入」入口探测后再选入混合索引。
@@ -274,20 +263,11 @@ uv sync --locked --group dev
 
 `min_similarity` 只过滤向量候选，不过滤关键词结果。向量调用成功但全部候选低于阈值时，最终仍可返回关键词结果；这不是重新选择了检索模式。无候选返回 `no_answer=true`，但 `no_answer=false` 只表示存在返回片段，不能证明片段足以回答问题。两路均成功执行时，稳定的数据、模型与参数通常产生稳定排名；模型变化、索引切换、参数变化或接近阈值的数值差异可能改变结果。Agent 是否调用工具，还受聊天模型的决策影响。
 
-返回的 `score` 是 RRF 排名分数，不是余弦相似度：每路排名从 1 开始，贡献 `1 / (60 + rank)`，同一片段命中两路则累加。`rerank=coverage` 还会增加词项覆盖分，因此不能直接用返回分数与 `min_similarity` 比较。在单个知识库、`rerank=none` 的当前实现下，单路贡献最高为 `1/61 ≈ 0.01639344`；高于这个值可证明两路均有贡献，低于或等于它无法判断该片段的来源，也无法证明没有执行向量检索。
+关键词通道在排序前要求命中至少 `ceil(词项数 × KNOWLEDGE_KEYWORD_MIN_COVERAGE)` 个不同词项，默认覆盖率为 5%。例如 22 个查询词项至少命中两个，仅命中一个的片段仍可由向量通道召回。
 
-#### 查询嵌入的日志排查
+`score` 表示 RRF 排名分数。每路从第 1 名开始贡献 `1 / (60 + rank)`，两路命中同一片段时累加。`rerank=coverage` 会再加词项覆盖分。默认策略 `none` 下，高于 `1/61 ≈ 0.01639344` 的单库命中同时来自两路。
 
-macOS 可监听 Ollama 日志后发起检索请求，按请求时刻核对上游调用：
-
-```bash
-tail -n 0 -F ~/.ollama/logs/server.log \
-  | grep --line-buffered -E 'POST.*(/v1/embeddings|/api/embed)'
-```
-
-命令无输出时通常是在等待新日志，`-n 0` 不显示历史记录；请求结束后查看是否出现状态为 `200` 的 embedding 请求，按 `Ctrl+C` 退出。若仍无输出，可用 `tail -n 50 -F ~/.ollama/logs/server.log` 查看未过滤日志。排查期间避免同时上传、重建或执行其他嵌入请求，防止误认调用来源。
-
-日志中的 embedding `200` 证明上游处理了向量生成请求，需结合请求时刻和当前配置对应到本次查询；它本身不能证明向量候选通过阈值。当前 `/search` 响应没有执行标记、召回来源、候选数或原始相似度字段，仅凭 `index_id` 和低分不能还原完整执行过程。
+配置 `KNOWLEDGE_RERANK_MODEL_ID` 指向已验证文本能力的模型后，可在手动检索显式传入 `"rerank":"model"`。模型接收问题和最多 20 个授权片段的前 600 字符，每次调用最多 15 秒。模型排序后仍按原文引用与字节上限返回，`score` 保留融合分数。返回前复核文档及知识库权限。模型未配置、不可用或输出无效时返回 HTTP 409。
 
 ### 本地 Ollama 接入与任务排查
 
@@ -366,7 +346,9 @@ Agent 关联请求示例，`expected_version=1` 仅作格式示例，必须替�
 
 ### 索引、格式与运行边界
 
-上传请求只保存文件和调度意图，解析、分块、嵌入及索引交给 worker。任务持久化 `uploaded → parsing → chunking → enriching → embedding → indexing → completed` 与失败、请求取消和取消终态。未触发模型加工时记录跳过 enriching，纯关键词或空库记录跳过 embedding。每次处理上限 180 秒，解析子进程上限 25 秒，单个任务最多领取三次。解析期间限制 CPU 和文件描述符，Linux 同时限制虚拟内存。
+上传请求只保存文件和调度意图，解析、分块、嵌入及索引交给 worker。任务持久化 `uploaded → parsing → chunking → enriching → embedding → indexing → completed` 与失败、请求取消和取消终态。未触发模型加工或嵌入时记录跳过对应阶段。每次处理上限 180 秒，解析子进程上限 25 秒，单个任务最多领取三次。解析期间限制 CPU 和文件描述符，Linux 同时限制虚拟内存。
+
+活动代记录每个上传版本的解析、分块、加工和嵌入指纹。更新单个文档时，其他指纹匹配的文档直接将片段、向量与来源位置带入新代。发布事务同步写入片段和活动指针，历史引用继续指向旧代。首个缺少指纹的旧代在下次重建补齐。完成进度的 `reused_documents` 和 `reused_chunks` 记录实际复用数。
 
 首批自动恢复只覆盖未调用加工模型时的首批索引嵌入，并要求上游明确返回白名单 429 或临时 5xx。任务保存下次可领取时间 `retry_at` 和脱敏失败历史，等待期间释放 worker 准备名额。从首次允许自动重试的失败起算，继续尝试最长 120 秒。新代替换和取消优先于再次发送。解析或分块时 worker 中断可自动重新排队。模型阶段中断、超时、401/403、预算耗尽和非法响应由任务详情展示，需核对原因后通过现有重试入口或新代重建处理。
 
@@ -421,7 +403,9 @@ ON yp_knowledge_chunk USING gin (to_tsvector('simple', search_terms));
 
 它出现在 `yp_knowledge_chunk` 的索引列表中，查询使用 `to_tsvector(...) @@ to_tsquery(...)` 并通过 `ts_rank_cd(...)` 排序；`tsvector` 是全文词项结构，与嵌入模型的语义向量不同。SQLite 切换 PG 需要另行迁移业务数据和私有文件，修改连接配置不会自动搬迁；保留 `search_terms` 后建立 GIN 即可恢复关键词索引，不迁移 SQLite 影子表。关键词索引本身不要求重新生成 embedding，是否能沿用已有向量还须核对迁移后索引保存的模型身份、维度与供应商配置。
 
-默认 `KNOWLEDGE_VECTOR_BACKEND=exact`，每次最多读取一万六千个授权向量。设置 `pgvector` 时须在目标 PostgreSQL 安装并启用 `vector` 扩展；该适配当前用原生余弦距离进行精确排序，未建立 ANN 索引，不承诺大规模向量服务性能。扩展不参与默认迁移，不影响 SQLite/MySQL 启动；选择错误后端会明确拒绝检索。
+默认 `KNOWLEDGE_VECTOR_BACKEND=exact`，每次最多读取一万六千个授权向量。选择 `pgvector` 时，先由数据库管理员安装 pgvector 0.8 或更新版本并在目标库执行 `CREATE EXTENSION vector`。首次构建混合索引时，Worker 以表所有者权限创建可选原生列，并为 1–2000 维创建对应的 HNSW 余弦索引。重建成功后，发布事务同时写入 JSON 和原生向量。候选不足时执行授权范围内的精确补查。旧代 JSON 向量和超过 2000 维的向量继续使用精确查询。
+
+每代仍受 2000 片段和 180 秒任务时限约束。调高上限前，按实际嵌入维度、文档加工耗时和上游模型延迟评估整轮构建与召回。
 
 知识资源表及模型维度字段由 Alembic 迁移管理，表间无数据库外键。升级前备份业务库，运行 `uv run alembic upgrade head` 和 `uv run alembic check`，重启 API、worker 使路由和知识任务循环生效。降级会删除知识表和检索记录，应先备份所需知识数据；私有 Blob 另按存储备份/保留策略管理。
 
@@ -431,7 +415,7 @@ ON yp_knowledge_chunk USING gin (to_tsvector('simple', search_terms));
 
 对话的「本轮知识检索记录」和 `GET /runs/{run_id}/knowledge-retrievals` 返回 `embedding_usage`；成功记录中存在查询嵌入用量说明已执行查询向量生成和向量检索分支，但不能证明最终某个引用通过了向量阈值。现有审计仅保留融合后的引用、嵌入用量、耗时和总命中数，未保存逐片段关键词/向量召回来源、原始相似度及两路排名，历史记录无法据此还原当时的逐片段命中来源。检索返回片段也不等于模型最终一定采用了该片段。
 
-SQLite 的 `exact` 已支持向量召回，通过读取已保存的归一化向量逐条计算相似度实现，未建立数据库原生向量加速索引。切换 PostgreSQL 不会自动启用 `pgvector` 或创建 HNSW/IVFFlat；关键词 GIN 索引也不等于向量索引。逐片段召回解释和向量加速索引属于后续开发范围。
+SQLite 的 `exact` 读取已保存的归一化向量并逐条计算相似度。PostgreSQL 可以继续使用该方式，或按上节启用 pgvector 并重建索引。关键词 GIN 索引用于全文召回。
 
 ### 文档删除与索引恢复
 
@@ -443,4 +427,4 @@ SQLite 的 `exact` 已支持向量召回，通过读取已保存的归一化向�
 - 加工/嵌入模型或供应商停用、删除、验证失效，或其他索引配置校验不通过时，删除仍返回 HTTP 200；`job_id=null`、`rebuild_required=true`，`rebuild_reason` 返回可读原因。页面提示「文档已删除，索引重建暂缓」，可进入设置修复模型后保存并重建，不会误报已有新任务。
 - 此情况下删除最后一份文档会清空活动索引指针，空库检索直接返回无答案，不调用失效的向量模型。仍有文档时保留旧索引；混合检索仍需原向量模型可用，不会静默切换为关键词检索，可显式使用 `keyword_only=true` 核对剩余原文。
 
-版本冲突仍返回 409，未授权或已删除文档仍返回 404；数据库及其他服务异常也不会被转换成删除成功。调用方须以成功响应为准。上传、更新和手动重建继续严格校验模型配置，修复模型后重建不会恢复已删除文档。相关专项可运行 `.venv/bin/python -m pytest tests/test_knowledge_deletion.py -q`；真实业务与目标 PostgreSQL/Docker 环境验收仍需另行开展。
+版本冲突仍返回 409，未授权或已删除文档仍返回 404；数据库及其他服务异常也不会被转换成删除成功。调用方须以成功响应为准。上传、更新和手动重建继续严格校验模型配置，修复模型后重建不会恢复已删除文档。

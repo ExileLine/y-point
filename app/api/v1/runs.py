@@ -40,6 +40,7 @@ from app.models.base import shanghai_now
 from app.services.agent_access import can_access_run_agent
 from app.schemas.run import (
     ApprovalOut,
+    HumanPauseResumeIn,
     McpElicitationAnswerIn,
     PlatformRunResponse,
     RunDetailResponse,
@@ -64,6 +65,7 @@ from app.services.run_manager import (
     request_cancel,
 )
 from app.services.worker_monitor import inspect_worker_status
+from app.services.run_pause import update_human_pause
 from app.services.run_access import require_readable_run
 from app.services.run_calls import load_run_calls
 from app.services.run_model_calls import list_run_model_calls
@@ -167,6 +169,37 @@ async def read_run(run_id: str, actor: Admin = Depends(get_execution_admin), db:
     response = api_response(data=data, datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@router.post("/{run_id}/pause", summary="请求运行在下一个安全节点暂停")
+async def request_human_pause(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """仅运行所有者可以提出暂停请求。"""
+    run = await require_readable_run(db, run_id, actor.id)
+    try:
+        run = await update_human_pause(db, run, version=None, instruction=None)
+        await db.commit()
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    return api_response(data=_run_data(run), datetime_format=False)
+
+
+@router.post("/{run_id}/pause/resume", summary="提交补充指示并从安全节点继续运行")
+async def resume_human_pause(
+    run_id: str,
+    body: HumanPauseResumeIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """使用暂停版本确认等待计划，可撤下尚未派发的工具批次。"""
+    run = await require_readable_run(db, run_id, actor.id)
+    try:
+        run = await update_human_pause(db, run, version=str(body.version), instruction=(body.instruction or "").strip(), skip_tools=body.skip_tools)
+        await db.commit()
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    return api_response(data=_run_data(run), datetime_format=False)
 
 
 @router.post("/{run_id}/cancel", summary="取消文本运行")

@@ -7,14 +7,14 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.schemas.personal_memory import MemoryConflictReview, MemoryCorrection, MemoryFields, MemoryPreferencesUpdate
+from app.schemas.personal_memory import MemoryConflictReview, MemoryCorrection, MemoryExport, MemoryFields, MemoryPreferencesUpdate
 from app.services import personal_memory
 
 router = APIRouter(prefix="/memories", tags=["个人记忆"])
@@ -72,6 +72,14 @@ async def clear_memories(
     settings = await personal_memory.clear_memories(db, actor.id, expected_revision)
     await db.commit()
     return _reply(settings)
+
+
+@router.get("/export", summary="下载本人的当前个人记忆", response_model=MemoryExport)
+async def export_memories(response: Response, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)) -> MemoryExport:
+    """下载仅当前登录账号可读取的有效记忆 JSON。"""
+    response.headers["Content-Disposition"] = 'attachment; filename="personal-memories.json"'
+    response.headers["Cache-Control"] = "private, no-store"
+    return await personal_memory.export_memories(db, actor.id)
 
 
 @router.get("/{memory_id}", summary="查看本人记忆")

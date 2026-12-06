@@ -1,4 +1,4 @@
-# 仅向受信任的 API/worker 开放宿主 Docker；用户脚本容器绝不挂载此 socket。
+# 仅向受信任的 Worker 开放宿主 Docker；用户脚本容器绝不挂载此 socket。
 # 该接口具有管理宿主 Docker 的权限；公网生产应使用专用执行主机/引擎。
 x-docker-access: &docker-access
   group_add:
@@ -15,6 +15,7 @@ x-docker-access: &docker-access
 
 services:
   api:
-    <<: *docker-access
+    environment:
+      YPOINT_MCP_STDIO_WORKER_DISCOVERY: "1"
   worker:
     <<: *docker-access

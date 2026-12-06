@@ -6,6 +6,7 @@
 """MCP HTTP 专用鉴权与 Header 校验，发现和执行共用同一组装入口。"""
 
 import re
+from urllib.parse import urlsplit
 
 from app.core.enums import McpAuthType
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
@@ -114,6 +115,8 @@ def http_credentials(data: dict, config: dict, previous_secret: str | None = Non
 
 def assemble_headers(config: dict, secret: str | None, *, require_key: bool = True) -> dict[str, str]:
     """复核固定配置并组装唯一的最终请求头，不允许覆盖 SDK 协议字段。"""
+    if secret and urlsplit(config["url"]).scheme != "https":
+        raise ValueError("带凭据的 MCP 连接必须使用 HTTPS，请更换地址或清除凭据")
     key, secrets = decrypt_credentials(secret)
     mode = config.get("auth_type", McpAuthType.BEARER if key else McpAuthType.NONE)
     headers = normalize_headers(config.get("headers") or {})

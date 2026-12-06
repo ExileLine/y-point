@@ -294,3 +294,74 @@ def test_repeated_default_deployments_do_not_accumulate_unused_pinned_images(dep
         assert references["y-point-script-sandbox-pinned:" + "a" * 64] == history
         assert references["y-point-script-sandbox-pinned:" + references[image][7:]] == references[image]
     assert removed == ["y-point-script-sandbox-pinned:" + character * 64 for character in "bcd"]
+
+
+def test_retirement_keeps_agent_draft_and_in_flight_versions(tmp_path, monkeypatch):
+    """引用解除才退役，历史元数据和共享镜像引用仍可核对。"""
+    import asyncio
+    from time import time
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.cli import sandbox_images
+    from app.core.config import get_config
+    from app.models.agent_config import AgentConfig
+    from app.models.agent_run import AgentRun
+    from app.models.base import Base
+    from app.models.script_test_job import ScriptTestJob
+    from app.models.skill import Skill
+    from app.models.skill_package import SkillDraft, SkillScript
+    from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
+    from app.services.skill_packages import package_digest
+    from app.services.tool_retirement import retire_script_versions
+
+    async def exercise():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retirement.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        old = int(time()) - get_config().TOOL_ENVIRONMENT_RETENTION_SECONDS - 60
+        live_image = "sha256:" + "a" * 64
+        old_image = "sha256:" + "b" * 64
+        async def docker_image(*args):
+            return json.dumps([{"Id": live_image}]).encode()
+
+        monkeypatch.setattr(sandbox_images, "docker_output", docker_image)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(AgentConfig(id=4, owner_id=1, name="bound", default_model_id=1))
+                db.add(AgentTool(agent_id=4, tool_id=1, tool_version=1))
+                db.add(AgentRun(id="run", owner_id=1, state="queued", thread_id="test-thread"))
+                db.add(RunTool(run_id="run", tool_id=2, tool_version=1, content_hash="b" * 64))
+                db.add(Skill(id=7, owner_id=1, name="draft", description="draft", visibility="private"))
+                db.add(SkillDraft(skill_id=7, revision=1, base_version=0, files={}, settings={}))
+                db.add(SkillScript(skill_id=7, tool_id=4, tool_version=1, path="scripts/test.py", package_hash=package_digest({})))
+                db.add(ScriptTestJob(
+                    id="job", owner_id=1, tool_id=3, tool_version=1, state="queued", expires_at=int(time()) + 100,
+                ))
+                for index in range(1, 6):
+                    db.add(UserTool(
+                        id=index, owner_id=1, name=f"tool_{index}", description="test", kind="script", visibility="private",
+                        current_version=1 if index == 4 else 2, update_timestamp=old, skill_id=7 if index == 4 else None,
+                    ))
+                    db.add(UserToolVersion(
+                        id=index, tool_id=index, version=1, content_hash="b" * 64, input_schema={"type": "object"}, effect="read",
+                        requires_approval=False, source_code="print(1)", environment_image=old_image, update_timestamp=old,
+                    ))
+            async with sessions.begin() as db:
+                assert await retire_script_versions(db) == 1
+                assert (await db.get(UserToolVersion, 5)).retired_at is not None
+                assert (await db.get(UserToolVersion, 5)).source_code == "print(1)"
+            assert old_image in (await sandbox_images.image_references(sessions))["images"]
+            async with sessions.begin() as db:
+                await db.delete(await db.get(AgentTool, 1))
+                (await db.get(AgentRun, "run")).state = "completed"
+                (await db.get(ScriptTestJob, "job")).state = "failed"
+                (await db.get(SkillDraft, 1)).is_deleted = 1
+            async with sessions.begin() as db:
+                assert await retire_script_versions(db) == 4
+            assert old_image not in (await sandbox_images.image_references(sessions))["images"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

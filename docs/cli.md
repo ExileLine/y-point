@@ -64,6 +64,7 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | Compose 包装入口与参数转发 | `yp compose -h` | `uv run yp compose -h` | `python3 -m ypoint_cli compose -h` |
 | 沙箱镜像引用预览与清理 | `yp sandbox-images -h` | `uv run yp sandbox-images -h` | `python3 -m ypoint_cli sandbox-images -h` |
 | 已有部署检查 | `yp verify-deployment -h` | `uv run yp verify-deployment -h` | `python3 -m ypoint_cli verify-deployment -h` |
+| 凭据主密钥轮换 | `yp rotate-credentials -h` | `uv run yp rotate-credentials -h` | `python3 -m ypoint_cli rotate-credentials -h` |
 
 例如，`yp deploy --help` 与 `yp deploy -h` 输出相同；`yp -h` 不会列出 `deploy` 的全部部署参数。`yp compose -h` 查看的是本项目包装入口的帮助，`--` 之后才是转发给 Docker Compose 的参数。
 
@@ -81,6 +82,7 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | `yp compose` | 根据所选环境、已保存协议及显式沙箱开关合并 Compose 文件，执行分隔符后的 Docker Compose 命令；省略命令时执行 `ps`。 |
 | `yp sandbox-images` | 读取已有部署的镜像引用并默认只预览；显式传入 `--apply` 才移除未引用的历史受管标签，不初始化、构建或重启服务。 |
 | `yp verify-deployment` | 检查已有部署的页面、健康、Redis、迁移、日志与运行依赖，按选项检查沙箱或重建 API。不会发起模型对话。 |
+| `yp rotate-credentials` | 核对当前数据库中的凭据并按表统计待轮换字段。传入 `--apply` 在单个事务内写入，部署操作见[凭据主密钥轮换](deployment.md#凭据主密钥轮换)。 |
 | `--project-dir PATH` | 源码根目录，放在子命令之前；不是数据目录。 |
 | `--version` | 显示安装包版本；源码未安装时使用当前源码版本。 |
 | `-h` / `--help` | 查看总帮助；`yp <子命令> -h` 或 `yp <子命令> --help` 查看该命令参数，完整入口见 [查看命令帮助](#查看命令帮助)。 |

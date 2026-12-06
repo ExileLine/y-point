@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.api.v1 import skill_packages as package_api
+from app.services import script_test_jobs
 from app.core.enums import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -253,7 +253,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 calls.append(options)
                 return '{"valid":true}'
 
-            monkeypatch.setattr(package_api, "run_script", sandbox)
+            monkeypatch.setattr(script_test_jobs, "run_script", sandbox)
             identifier = await create(client)
             prefix = f"/api/v1/skills/{identifier}"
             response = await client.put(
@@ -284,7 +284,10 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
             prepared = await client.post(prefix + "/draft/scripts/prepare", json=body)
             assert prepared.status_code == 200, prepared.text
             tested = await client.post(prefix + "/draft/scripts/test", json=body)
-            assert tested.status_code == 200, tested.text
+            assert tested.status_code == 202, tested.text
+            assert await script_test_jobs.process_next_script_test(sessions)
+            tested = await client.get(f"/api/v1/tools/script-tests/{tested.json()['data']['job_id']}")
+            assert tested.status_code == 200 and tested.json()["data"]["state"] == "completed", tested.text
             assert calls[0]["package_files"]["references/policy.md"] == b"v1"
             assert (
                 await client.post(
@@ -518,7 +521,10 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     },
                 },
             )
-            assert tested.status_code == 200, tested.text
+            assert tested.status_code == 202, tested.text
+            assert await script_test_jobs.process_next_script_test(sessions)
+            tested = await client.get(f"/api/v1/tools/script-tests/{tested.json()['data']['job_id']}")
+            assert tested.status_code == 200 and tested.json()["data"]["state"] == "completed", tested.text
             assert json.loads(tested.json()["data"]["result"])["result"] == 42
             assert (
                 await client.post(

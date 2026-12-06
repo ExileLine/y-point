@@ -76,6 +76,8 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         raise ValueError("Tool 参数 JSON Schema 无效") from exc
+    if fields.get("cache_ttl_seconds") is not None and (kind != ToolKind.SCRIPT or fields.get("visibility") != Visibility.PRIVATE):
+        raise ValueError("仅私有独立脚本可启用结果缓存")
     requirements = normalize_requirements(fields.get("requirements"))
     if requirements and (kind != ToolKind.SCRIPT or fields.get("script_language") != ScriptLanguage.PYTHON):
         raise ValueError("只有 Python 脚本 Tool 可以声明 pip 依赖")
@@ -134,6 +136,7 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
     """构造新版本的完整执行定义，连接绑定时固定其加密凭据。"""
     keys = (
         "requirements",
+        "cache_ttl_seconds",
         "input_schema",
         "script_language",
         "source_code",

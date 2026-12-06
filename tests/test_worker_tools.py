@@ -14,10 +14,15 @@ from pathlib import Path
 import pytest
 from fastapi import UploadFile
 from langchain_core.tools import tool
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import RecoveryPolicy, RunCallKind, ToolEffect
 from app.models.agent_run import AgentRun
+from app.models.agent_config import AgentConfig
+from app.models.agent_message_attachment import AgentMessageAttachment
+from app.models.agent_run_message import AgentRunMessage
+from app.models.agent_session import AgentSession
 from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
@@ -75,7 +80,18 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 large, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 65537), filename="large.txt"), 1, root)
                 db.add_all([owned, foreign, large])
                 plain = await create_run(db, 1)
-                enabled = await create_run(db, 1, model_id=1, enable_text_artifact_tool=True)
+                db.add(AgentConfig(id=1, owner_id=1, name="File tools", default_model_id=1))
+                db.add(AgentSession(id="files", owner_id=1, agent_id=1, title="Files", thread_id="files-thread"))
+                enabled = await create_run(
+                    db, 1, model_id=1, agent_id=1, session_id="files", thread_id="files-thread",
+                    enable_text_artifact_tool=True, agent_config_version=1, agent_system_prompt="", agent_temperature=1, agent_max_output_tokens=512,
+                    input_text="读取附件",
+                )
+                message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == enabled.id, AgentRunMessage.role == "user"))
+                db.add(AgentMessageAttachment(
+                    message_id=message.id, artifact_id=owned.id, position=0, filename=owned.filename,
+                    media_type=owned.media_type, byte_size=owned.byte_size, sha256=owned.sha256,
+                ))
                 await claim_run(db, plain.id)
                 await claim_run(db, enabled.id)
 
@@ -120,34 +136,40 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 assert await resolver(db, plain) == ([], {})
                 tools, interrupt_on = await resolver(db, enabled)
             assert interrupt_on == {
-                "read_text_artifact": True,
+                "read_session_file": True,
             }
             assert {item.name for item in tools} == {
-                "list_text_artifacts",
-                "read_text_artifact",
+                "list_session_files",
+                "read_session_file",
+                "ask_user",
                 "create_text_artifact",
                 "create_document_artifact",
                 "create_spreadsheet_artifact",
                 "create_presentation_artifact",
             }
-            list_tool, read_tool = (next(item for item in tools if item.name == name) for name in ("list_text_artifacts", "read_text_artifact"))
+            list_tool, read_tool = (next(item for item in tools if item.name == name) for name in ("list_session_files", "read_session_file"))
             assert json.loads(await list_tool.ainvoke({})) == [
                 {
                     "artifact_id": owned.id,
                     "filename": "owned.txt",
-                    "byte_size": 10,
+                    "media_type": "text/plain",
+                    "source": "upload",
                 },
             ]
             result = json.loads(
                 await read_tool.ainvoke(
                     {
-                        "artifact_id": owned.id,
+                        "artifact_id": owned.id, "max_chars": 5,
                     },
                 ),
             )
             assert result == {
                 "filename": "owned.txt",
-                "content": "owned text",
+                "content": "owned",
+                "artifact_id": owned.id,
+                "media_type": "text/plain",
+                "offset": 0,
+                "next_offset": 5,
             }
             create_tool = next(item for item in tools if item.name == "create_text_artifact")
             created = json.loads(
@@ -207,21 +229,11 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 assert (await db.get(Artifact, pdf["artifact_id"])).media_type == "application/pdf"
                 assert (await db.get(Artifact, xlsx["artifact_id"])).media_type == ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             for artifact_id in (foreign.id, large.id):
-                with pytest.raises(ValueError, match="文件不可用"):
-                    await read_tool.ainvoke(
-                        {
-                            "artifact_id": artifact_id,
-                        },
-                    )
+                assert "文件不可读取" in await read_tool.ainvoke({"artifact_id": artifact_id})
             async with sessions.begin() as db:
                 item = await db.get(type(owned), owned.id)
                 item.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
-            with pytest.raises(ValueError, match="文件不可用"):
-                await read_tool.ainvoke(
-                    {
-                        "artifact_id": owned.id,
-                    },
-                )
+            assert "文件不可读取" in await read_tool.ainvoke({"artifact_id": owned.id})
             assert json.loads(await list_tool.ainvoke({})) == []
             async with sessions.begin() as db:
                 item = await db.get(type(owned), owned.id)

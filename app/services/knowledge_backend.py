@@ -5,6 +5,7 @@
 
 """跨数据库原生全文检索、中文稳定词项及可替换向量距离计算。"""
 
+import json
 import math
 import re
 import unicodedata
@@ -12,6 +13,7 @@ import unicodedata
 from sqlalchemy import bindparam, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, KnowledgeVectorBackend
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 from app.services.knowledge_parser import KnowledgeProcessingError
@@ -99,9 +101,20 @@ async def keyword_candidates(db: AsyncSession, index_ids: list[int], query: str,
         predicate = f"{expression} > 0"
         query_value = " ".join(terms)
         order = "DESC"
+    minimum_matches = math.ceil(len(terms) * get_config().KNOWLEDGE_KEYWORD_MIN_COVERAGE)
+    coverage_clause = ""
+    coverage_parameters = {}
+    if minimum_matches > 1:
+        search_terms = "concat(' ', c.search_terms, ' ')" if dialect == "mysql" else "' ' || c.search_terms || ' '"
+        locate = "strpos" if dialect == "postgresql" else "instr"
+        for position, term in enumerate(terms):
+            coverage_parameters[f"term_{position}"] = f" {term} "
+        counts = " + ".join(f"CASE WHEN {locate}({search_terms}, :{name}) > 0 THEN 1 ELSE 0 END" for name in coverage_parameters)
+        coverage_clause = f" AND ({counts}) >= :minimum_matches"
+        coverage_parameters["minimum_matches"] = minimum_matches
     statement = text(
         f"SELECT c.id, {expression} AS score FROM {source} JOIN yp_knowledge_document d ON d.id = c.document_id "
-        f"WHERE c.index_id IN :index_ids AND d.is_deleted = 0 AND {predicate} ORDER BY score {order}, c.id ASC LIMIT :limit",
+        f"WHERE c.index_id IN :index_ids AND d.is_deleted = 0 AND {predicate}{coverage_clause} ORDER BY score {order}, c.id ASC LIMIT :limit",
     ).bindparams(bindparam("index_ids", expanding=True))
     rows = (
         await db.execute(
@@ -110,10 +123,114 @@ async def keyword_candidates(db: AsyncSession, index_ids: list[int], query: str,
                 "query": query_value,
                 "index_ids": index_ids,
                 "limit": limit,
+                **coverage_parameters,
             },
         )
     ).all()
     return [(int(row[0]), float(row[1])) for row in rows]
+
+
+PGVECTOR_HNSW_MAX_DIMENSIONS = 2000
+
+
+async def _require_pgvector(db: AsyncSession) -> None:
+    """选用 pgvector 时核对 PostgreSQL 扩展是否已启用。"""
+    if db.bind.dialect.name != "postgresql" or not await db.scalar(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")):
+        raise KnowledgeProcessingError(KnowledgeFailure.VECTOR_BACKEND_UNAVAILABLE)
+
+
+async def _has_native_vector_column(db: AsyncSession) -> bool:
+    """判断是否已为片段表安装可选的原生列。"""
+    return bool(
+        await db.scalar(
+            text("SELECT 1 FROM pg_attribute WHERE attrelid = 'yp_knowledge_chunk'::regclass AND attname = 'embedding_vector' AND NOT attisdropped")
+        )
+    )
+
+
+async def prepare_native_vectors(db: AsyncSession, dimensions: int) -> None:
+    """在显式选择 pgvector 时，为此维度创建原生列和 HNSW 索引。"""
+    await _require_pgvector(db)
+    can_index = 0 < dimensions <= PGVECTOR_HNSW_MAX_DIMENSIONS
+    index_name = f"ix_yp_knowledge_hnsw_{dimensions}"
+    exists = await db.scalar(text("SELECT to_regclass(:name) IS NOT NULL"), {"name": index_name}) if can_index else True
+    if exists and await _has_native_vector_column(db):
+        return
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('yp_knowledge_pgvector_layout'))"))
+    if not await _has_native_vector_column(db):
+        await db.execute(text("ALTER TABLE yp_knowledge_chunk ADD COLUMN embedding_vector vector"))
+        await db.execute(text("COMMENT ON COLUMN yp_knowledge_chunk.embedding_vector IS '可选 pgvector 原生向量，按维度建立检索索引'"))
+    if can_index:
+        await db.execute(
+            text(
+                f"CREATE INDEX IF NOT EXISTS {index_name} ON yp_knowledge_chunk USING hnsw "
+                f"((embedding_vector::vector({dimensions})) vector_cosine_ops) WHERE vector_dims(embedding_vector) = {dimensions}",
+            )
+        )
+
+
+async def write_native_vectors(db: AsyncSession, index_id: int) -> None:
+    """发布事务内从同批 JSON 向量写入原生列，旧代可继续从 JSON 查询。"""
+    await db.execute(
+        text(
+            "UPDATE yp_knowledge_chunk SET embedding_vector = CAST(CAST(embedding AS text) AS vector) "
+            "WHERE index_id = :index_id AND json_typeof(embedding) = 'array'"
+        ),
+        {"index_id": index_id},
+    )
+
+
+async def _pgvector_candidates(
+    db: AsyncSession,
+    index_ids: list[int],
+    vector: list[float],
+    limit: int,
+    threshold: float,
+) -> list[tuple[int, float]]:
+    """先取当前维度的 ANN 候选，稀疏过滤或旧代向量继续用精确距离。"""
+    await _require_pgvector(db)
+    native = await _has_native_vector_column(db)
+    dimensions = len(vector)
+    parameters = {
+        "index_ids": index_ids,
+        "vector": json.dumps(vector),
+        "limit": limit,
+    }
+
+    async def candidates(expression: str, condition: str, *, approximate: bool = False):
+        """将文档有效性和固定索引代都放入数据库候选查询。"""
+        distance = f"{expression} <=> CAST(:vector AS vector)"
+        order = "distance" if approximate else "distance, c.id"
+        statement = text(
+            f"SELECT c.id, {distance} AS distance FROM yp_knowledge_chunk c "
+            "WHERE c.index_id IN :index_ids AND EXISTS ("
+            "SELECT 1 FROM yp_knowledge_document d WHERE d.id = c.document_id AND d.is_deleted = 0"
+            f") AND {condition} ORDER BY {order} LIMIT :limit",
+        ).bindparams(bindparam("index_ids", expanding=True))
+        return (await db.execute(statement, parameters)).all()
+
+    legacy = "CAST(CAST(c.embedding AS text) AS vector)"
+    if native and 0 < dimensions <= PGVECTOR_HNSW_MAX_DIMENSIONS:
+        await db.execute(text("SET LOCAL hnsw.ef_search = 200"))
+        await db.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
+        # 在 ANN 子查询中排序并限制候选，再与已存在的文档做授权过滤会损失召回。
+        native_rows = await candidates(
+            f"c.embedding_vector::vector({dimensions})",
+            f"vector_dims(c.embedding_vector) = {dimensions}",
+            approximate=True,
+        )
+        if len(native_rows) >= limit:
+            legacy_rows = await candidates(legacy, "c.embedding_vector IS NULL AND json_typeof(c.embedding) = 'array'")
+            rows = [*native_rows, *legacy_rows]
+        else:
+            rows = await candidates(f"COALESCE(c.embedding_vector, {legacy})", "json_typeof(c.embedding) = 'array'")
+    else:
+        expression = f"COALESCE(c.embedding_vector, {legacy})" if native else legacy
+        rows = await candidates(expression, "json_typeof(c.embedding) = 'array'")
+    return sorted(
+        [(int(row[0]), 1 - float(row[1])) for row in rows if row[1] is not None and math.isfinite(row[1]) and 1 - row[1] >= threshold],
+        key=lambda item: (-item[1], item[0]),
+    )[:limit]
 
 
 async def vector_candidates(
@@ -128,27 +245,7 @@ async def vector_candidates(
     if not index_ids:
         return []
     if backend == KnowledgeVectorBackend.PGVECTOR:
-        if db.bind.dialect.name != "postgresql" or not await db.scalar(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")):
-            raise KnowledgeProcessingError(KnowledgeFailure.VECTOR_BACKEND_UNAVAILABLE)
-        statement = text(
-            "SELECT c.id, 1 - (CAST(CAST(c.embedding AS text) AS vector) <=> CAST(:vector AS vector)) AS score "
-            "FROM yp_knowledge_chunk c JOIN yp_knowledge_document d ON d.id = c.document_id "
-            "WHERE c.index_id IN :index_ids AND d.is_deleted = 0 AND c.embedding IS NOT NULL "
-            "ORDER BY score DESC, c.id ASC LIMIT :limit",
-        ).bindparams(bindparam("index_ids", expanding=True))
-        import json
-
-        rows = (
-            await db.execute(
-                statement,
-                {
-                    "index_ids": index_ids,
-                    "vector": json.dumps(vector),
-                    "limit": limit,
-                },
-            )
-        ).all()
-        return [(int(row[0]), float(row[1])) for row in rows if math.isfinite(row[1]) and row[1] >= threshold]
+        return await _pgvector_candidates(db, index_ids, vector, limit, threshold)
     rows = (
         await db.execute(
             select(KnowledgeChunk.id, KnowledgeChunk.embedding)

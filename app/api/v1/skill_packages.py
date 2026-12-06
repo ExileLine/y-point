@@ -17,13 +17,12 @@ from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from jsonschema import Draft202012Validator, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.skill_access import require_owned_skill, selected_skills, skill_output
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolEnvironmentState, ToolLeaseKind, Visibility
+from app.core.enums import ToolEnvironmentState, Visibility
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -33,7 +32,7 @@ from app.models.skill_package import SkillDraft, SkillScript
 from app.models.tool import UserToolVersion
 from app.schemas.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
 from app.services.identity import audit
-from app.services.script_sandbox import run_script
+from app.services.script_test_jobs import submit_script_test
 from app.services.skill_packages import (
     MAX_PACKAGE_BYTES,
     MAX_RESOURCE_BYTES,
@@ -54,11 +53,10 @@ from app.services.skill_packages import (
     version_entries,
     file_kind,
 )
-from app.services.skill_package_runtime import create_script_binding
+from app.services.skill_package_runtime import create_script_binding, renew_retired_script
 from app.services.skill_publish import publish_skill_draft
 from app.services.skills import validate_package
-from app.services.tool_environments import pin_script_image, initial_environment_fields, environment_output, require_script_environment
-from app.services.tool_execution import tool_execution_slot, ToolCapacityError
+from app.services.tool_environments import initial_environment_fields, environment_output
 from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
 
 router = APIRouter(prefix="/skills", tags=["skill-packages"])
@@ -385,7 +383,11 @@ async def _script_binding(db: AsyncSession, item: Skill, draft: SkillDraft, path
     binding = await db.scalar(select(SkillScript).where(SkillScript.skill_id == item.id, SkillScript.package_hash == digest, SkillScript.path == path))
     if binding:
         version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == binding.tool_id, UserToolVersion.version == binding.tool_version))
-        return binding, version
+        if version.retired_at is None:
+            return binding, version
+        replacement = await renew_retired_script(db, binding, version)
+        await db.commit()
+        return binding, replacement
     binding, version = await create_script_binding(db, item, digest, path, fields)
     await db.commit()
     return binding, version
@@ -416,52 +418,22 @@ async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = 
     )
 
 
-@router.post("/{skill_id}/draft/scripts/test", summary="在隔离沙箱中试运行当前 Skill 草稿脚本")
+@router.post("/{skill_id}/draft/scripts/test", status_code=202, summary="提交固定 Skill 草稿的沙箱试运行")
 async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """只读挂载精确包资源，参数验证、并发名额和执行上限沿用 Tool 治理。"""
+    """把草稿修订、完整包摘要和固定脚本提交给 Worker。"""
     item, draft = await require_skill_draft(db, skill_id, actor.id, body.expected_revision)
     try:
         binding, version = await _script_binding(db, item, draft, body.path)
-        Draft202012Validator(version.input_schema).validate(body.arguments)
-        await pin_script_image(db, version)
-        environment = await require_script_environment(version)
-        resources = {path: await read_resource(db, item.owner_id, entry) for path, entry in draft.files.items()}
-        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        timeout = get_config().SCRIPT_TEST_TIMEOUT_SECONDS
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout):
-            result = await asyncio.wait_for(
-                run_script(
-                    version.script_language,
-                    version.source_code,
-                    body.arguments,
-                    timeout,
-                    environment=environment,
-                    package_files=resources,
-                    entrypoint=body.path,
-                ),
-                timeout=timeout,
-            )
-        await db.refresh(draft)
-        if draft.revision != body.expected_revision or package_digest(draft.files) != binding.package_hash:
-            raise CustomException(status_code=409, custom_code=10005, detail="试运行期间草稿已变化，结果不作为新版验证")
-        version.verified = True
-        audit(db, "skill.script_tested", actor_id=actor.id, target_id=skill_id)
-        await db.commit()
+        data = await submit_script_test(
+            db, actor.id, version, body.arguments, draft_revision=body.expected_revision,
+            package_hash=binding.package_hash, path=body.path,
+        )
     except IntegrityError:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail="脚本准备状态已变化，请刷新后重试") from None
-    except ToolCapacityError as exc:
-        raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from None
-    except (ValueError, ValidationError, OSError, TimeoutError, yaml.YAMLError) as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail="脚本试运行失败或配置未就绪：" + str(exc)[:200]) from None
-    return api_response(
-        data={
-            "path": body.path,
-            "result": result,
-            "verified": True,
-        },
-        datetime_format=False,
-    )
+    except (ValueError, yaml.YAMLError) as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+    return api_response(http_code=202, code=202, message="试运行已提交", data=data)
 
 
 @router.get("/{skill_id}/files/preview", summary="预览 Skill 草稿或发布版本的文档资源")

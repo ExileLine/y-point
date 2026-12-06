@@ -57,6 +57,7 @@ from app.services.run_dispatcher import QueuedRun, RunQueue, dispatch_next_run, 
 from app.services.run_executor import RunExecutionSettings, ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
 from app.services.workspace_retention import prune_deleted_workspace_threads
+from app.services.run_pause import expire_human_pauses
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
 from app.services.workspace_budget import close_unknown_workspace_model_calls
 from app.services.run_reconciler import reconcile_expired_runs
@@ -66,6 +67,7 @@ from app.services.worker_tools import make_worker_tool_resolver
 from app.services.mcp_elicitation import prune_expired_forms
 from app.services.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
 from app.services.mcp_tool_provider import McpToolProvider
+from app.services.script_test_jobs import process_next_script_test
 from app.services.tool_environments import prepare_next_tool_environment
 from app.services.tool_resources import prune_tool_resources
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
@@ -107,7 +109,7 @@ async def _tool_resource_loop() -> None:
     while True:
         try:
             resources = await prune_tool_resources(AsyncSessionLocal)
-            if any(resources[key] for key in ("containers", "networks", "directories", "unknown_invocations")):
+            if any(resources[key] for key in ("containers", "networks", "directories", "unknown_invocations", "retired_versions")):
                 logger.info("工具资源核对完成：{}", resources)
         except asyncio.CancelledError:
             raise
@@ -318,7 +320,7 @@ async def run_worker(
                 async with AsyncSessionLocal.begin() as db:
                     await expire_mcp_owners(db)
                     recovered = await recover_expired_runs(db)
-                    expired = await expire_approvals(db)
+                    expired = await expire_approvals(db) + await expire_human_pauses(db)
                     queue_expired = await expire_queued_runs(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
                     closed_budgets = await close_unknown_workspace_model_calls(db) if prune_due else 0
@@ -353,6 +355,7 @@ async def run_worker(
                     await mcp_pool.sweep()
                     if run is not None:
                         _log_run_result(run)
+                    await process_next_script_test(AsyncSessionLocal)
                     await _publish_answers(root)
                     await coordinate_workspace_turn(AsyncSessionLocal)
                     return
@@ -379,6 +382,7 @@ async def run_worker(
                         (coordinate_workspace_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
                         (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
                         (process_next_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
+                        (process_next_script_test, "脚本试运行", 1),
                         (prepare_next_tool_environment, "依赖环境", config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY),
                     ]
                     if config.MEMORY_EMBEDDING_MODEL_ID is not None:
@@ -451,7 +455,7 @@ async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, hear
 
     loop.add_signal_handler(signal.SIGTERM, request_shutdown)
     try:
-        if config.REDIS_ENABLED and config.TOOL_RESULT_CACHE_TARGET:
+        if config.REDIS_ENABLED and config.TOOL_RESULT_CACHE_KEY.get_secret_value():
             try:
                 await create_redis_connection_pool()
             except (ValueError, RuntimeError) as exc:

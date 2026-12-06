@@ -16,6 +16,9 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -26,6 +29,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import artifacts as artifact_api
 from app.core.config import get_config
+from app.core.enums import RunEventType
 from app.core.password import hash_password
 from app.db.session import check_mapped_schema
 from app.db.session import get_db_session
@@ -214,7 +218,8 @@ async def _exercise_isolated_migrations(
                         assert not schema.get_foreign_keys(table.name)
 
                 await connection.run_sync(verify)
-                assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "049"
+                head = ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_current_head()
+                assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == head
                 await connection.run_sync(check_mapped_schema)
             await _assert_tool_slot_processes(engine.url)
             sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -241,8 +246,8 @@ async def _exercise_isolated_migrations(
                     external_id="m3-test",
                     display_name="M3 test",
                     capabilities=["text"],
-                    verified_capabilities=[],
-                    capabilities_verified=False,
+                    verified_capabilities=["text"],
+                    capabilities_verified=True,
                     is_default=False,
                     creator_id=owner.id,
                     status=1,
@@ -296,7 +301,9 @@ async def _exercise_isolated_migrations(
                 completed = await complete_run(db, run.id, lease_token, final_text="done")
                 assert completed.state == "completed"
             async with sessions() as db:
-                assert [event.sequence for event in await replay_events(db, run.id, owner.id)] == [1, 2, 3]
+                events = await replay_events(db, run.id, owner.id)
+                assert [event.sequence for event in events] == [1, 2, 3, 4]
+                assert events[-1].event_type == RunEventType.DELIVERY_COMPLETED
                 assert [message.content for message in await get_owned_messages(db, run.id, owner.id)] == ["test", "done"]
             async with sessions.begin() as db:
                 queued_cancel = await create_run(db, owner.id, request_key="m3-db-queued-cancel", input_text="cancel queued")

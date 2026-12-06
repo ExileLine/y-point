@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
@@ -10,8 +11,8 @@ const root = "/api/v1/memories";
 const memoryId = "58bee44d-e6ac-4e8e-bd54-97707232ef1a";
 
 try {
-  for (const width of [1280, 375]) {
-    const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+  for (const [width, height] of [[1440, 900], [1280, 800], [768, 1024], [375, 812]]) {
+    const page = await browser.newPage({ viewport: { width, height }, colorScheme: width <= 768 ? "dark" : "light", reducedMotion: "reduce" });
     let item;
     let history = [];
     let conflict = true;
@@ -37,11 +38,17 @@ try {
         }
         return send(settings);
       }
+      if (url.pathname === `${root}/export`) {
+        return route.fulfill({
+          headers: { "Content-Type": "application/json", "Content-Disposition": 'attachment; filename="personal-memories.json"' },
+          body: JSON.stringify({ schema_version: 1, items: item ? [item] : [] }),
+        });
+      }
       if (url.pathname === root) {
         if (method === "POST") {
           const draft = request.postDataJSON();
           const scope = conflict ? { scope: "account", agent_id: null } : { scope: "agent", agent_id: 18 };
-          assert.deepEqual(draft, { title: "周报格式", memory_text: "三段式", ...scope });
+          assert.deepEqual(draft, { title: "周报格式", memory_text: "三段式", aliases: ["每周汇报版式"], ...scope });
           item = { ...draft, id: memoryId, version: 1, source: "manual", state: "active", agent_name: conflict ? null : "共享周报助手" };
           settings.revision++;
           return send(item, 201);
@@ -84,8 +91,8 @@ try {
         return send(item);
       }
       if (url.pathname === `${root}/${memoryId}/conflict` && method === "PUT") {
-        assert.deepEqual(request.postDataJSON(), { expected_version: 3, conflict_id: pending.id, decision: width === 1280 ? "accept" : "dismiss" });
-        if (width === 1280) {
+        assert.deepEqual(request.postDataJSON(), { expected_version: 3, conflict_id: pending.id, decision: width >= 1280 ? "accept" : "dismiss" });
+        if (width >= 1280) {
           history = [item, ...history];
           item = { ...item, version: 4, memory_text: pending.memory_text };
         }
@@ -125,6 +132,9 @@ try {
       await page.getByRole("button", { name: "新建记忆" }).click();
       await page.getByLabel("标题").fill("周报格式");
       await page.getByLabel("记忆内容").fill("三段式");
+      const aliases = page.getByRole("combobox", { name: "检索别名" });
+      await aliases.fill("每周汇报版式");
+      await aliases.press("Enter");
       if (agentName) {
         const agentList = page.waitForResponse(response => response.url().endsWith("/api/v1/agents/shared") && response.ok());
         await page.getByRole("combobox", { name: "使用范围" }).press("ArrowDown");
@@ -139,6 +149,7 @@ try {
     }
 
     await create();
+    await page.getByText("检索别名 每周汇报版式", { exact: true }).waitFor();
     await page.getByRole("button", { name: /^更\s*正$/ }).click();
     await page.getByLabel("记忆内容").fill("四段式");
     await page.getByRole("button", { name: "保存记忆" }).click();
@@ -154,10 +165,10 @@ try {
     const suggestion = detail.getByRole("region", { name: "建议更新" });
     await suggestion.getByText(pending.memory_text).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await suggestion.getByRole("button", { name: width === 1280 ? "采用新内容" : "保留当前记忆" }).click();
+    await suggestion.getByRole("button", { name: width >= 1280 ? "采用新内容" : "保留当前记忆" }).click();
     await suggestion.waitFor({ state: "hidden" });
-    await detail.getByRole("region", { name: "当前记忆" }).getByText(width === 1280 ? pending.memory_text : "四段式", { exact: true }).waitFor();
-    if (width === 1280) await detail.getByRole("region", { name: "更正历史" }).getByText("四段式", { exact: true }).waitFor();
+    await detail.getByRole("region", { name: "当前记忆" }).getByText(width >= 1280 ? pending.memory_text : "四段式", { exact: true }).waitFor();
+    if (width >= 1280) await detail.getByRole("region", { name: "更正历史" }).getByText("四段式", { exact: true }).waitFor();
     await page.getByRole("button", { name: /^删\s*除$/ }).click();
     await page.getByRole("button", { name: "确认删除", exact: true }).click();
     await page.getByText("还没有个人记忆").waitFor();
@@ -165,6 +176,12 @@ try {
     await create("共享周报助手");
     await page.getByRole("dialog", { name: "记忆详情" }).locator("button.ant-drawer-close").click();
     await page.getByRole("dialog", { name: "记忆详情" }).waitFor({ state: "hidden" });
+    const downloaded = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出记忆", exact: true }).click();
+    const file = await downloaded;
+    assert.equal(file.suggestedFilename(), "personal-memories.json");
+    const exported = JSON.parse(await readFile(await file.path(), "utf8"));
+    assert.deepEqual(exported.items.map(row => row.aliases), [["每周汇报版式"]]);
     await page.getByRole("button", { name: "彻底清除", exact: true }).click();
     await page.getByRole("button", { name: "确认清除", exact: true }).click();
     await page.getByText("还没有个人记忆").waitFor();

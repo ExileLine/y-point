@@ -25,8 +25,9 @@ from app.services.message_attachments import check_context_files, context_max_by
 from app.services.personal_memory import purge_session_memories
 from app.services.runtime_checkpoint import CheckpointSettings
 from app.services.session_approval import revoke_session_grants, session_policy_output
-from app.services.session_branches import branch_conflict, branch_history
-from app.services.session_models import effective_session_model, session_model_conflict, validate_session_model
+from app.services.session_branches import branch_conflict, branch_history, read_replay_attachment
+from app.services.session_models import check_cost_pricing, effective_session_model, session_model_conflict, validate_session_model
+from app.services.session_preflight import check_session_request
 from app.services.session_runs import ensure_session_idle, require_agent_session, require_session_agent
 
 
@@ -94,6 +95,7 @@ async def create_agent_session_branch(
     run_id: str,
     owner_id: int,
     branch_id: str,
+    replay_artifact_id: str | None = None,
 ) -> tuple[AgentSession, bool]:
     """按客户端分支 ID 幂等创建新会话，固定来源与可公开的完整问答。"""
     source = await require_agent_session(db, agent_id, session_id, owner_id)
@@ -105,13 +107,16 @@ async def create_agent_session_branch(
     if existing is not None:
         if (existing.owner_id, existing.source_session_id, existing.source_run_id, existing.is_deleted) != (owner_id, session_id, run_id, 0):
             raise branch_conflict("分支创建标识已被使用")
+        if (existing.replayed_attachment or {}).get("artifact_id") != replay_artifact_id:
+            raise branch_conflict("分支创建标识已用于不同的重演选择")
         return existing, False
     agent = await db.get(AgentConfig, agent_id, with_for_update=True, populate_existing=True)
     if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_use_agent(db, agent_id, owner_id):
         raise branch_conflict("来源智能体已不可用")
     if run.agent_config_version != agent.version or run.model_id is None:
         raise branch_conflict("来源运行的智能体配置版本已失效")
-    await validate_session_model(db, agent, run.model_id)
+    model = await validate_session_model(db, agent, run.model_id)
+    attachment, replay = await read_replay_attachment(db, run, replay_artifact_id) if replay_artifact_id else (None, None)
     config = get_config()
     history = await branch_history(
         db,
@@ -119,7 +124,11 @@ async def create_agent_session_branch(
         run,
         checkpoint_path=config.CHECKPOINT_SQLITE_PATH,
         checkpoint=CheckpointSettings.capture(config),
+        attachment=attachment,
     )
+    if replay is not None:
+        check_cost_pricing(model, run.max_estimated_cost)
+        await check_session_request(db, run, model, history[-2]["content"], allow_paging=False)
     branch = AgentSession(
         id=branch_id,
         thread_id=str(uuid4()),
@@ -131,9 +140,10 @@ async def create_agent_session_branch(
         source_checkpoint_id=run.checkpoint_id,
         source_run_id=run.id,
         branch_messages=history,
+        replayed_attachment=replay,
     )
     db.add(branch)
-    audit(db, "session.branched", actor_id=owner_id, target_id=agent_id, subject=branch_id)
+    audit(db, "session.attachment_replayed" if replay is not None else "session.branched", actor_id=owner_id, target_id=agent_id, subject=branch_id)
     try:
         await db.commit()
     except IntegrityError:

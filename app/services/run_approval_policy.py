@@ -73,6 +73,8 @@ async def bind_actions(
             if tool.kind == ToolKind.MCP:
                 item["connection_id"] = version.mcp_connection_id
                 item["remote_name"] = version.mcp_tool_name
+                if (version.mcp_annotations or {}).get("destructiveHint") is True:
+                    item["destructive_hint"] = True
                 config = version.mcp_config
                 if version.legacy_mcp_binding and saved_actions and index < len(saved_actions) and saved_actions[index].get("connection_id") is None:
                     # 已保存的审批仍需以迁移前的定义重算签名，执行授权使用当前连接。
@@ -80,7 +82,7 @@ async def bind_actions(
                     config = version.legacy_mcp_binding["config"] or version.mcp_url
                 item["remote_scope"] = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         identity = json.dumps(
-            [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id"}}], sort_keys=True
+            [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id", "destructive_hint"}}], sort_keys=True
         )
         item["action_id"] = hmac.new(signing_key, identity.encode(), hashlib.sha256).hexdigest()
         bound.append(item)

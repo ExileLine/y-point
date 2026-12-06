@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 umask 077
-python /app/deploy/preflight.py
+python /app/deploy/preflight.py "$@"
 exec "$@"
 
 # -e  对当前脚本中的普通顺序命令，执行失败就退出

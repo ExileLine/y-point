@@ -1,5 +1,12 @@
-import type { Agent, AgentDraft } from "../api";
+import type { Agent, AgentDraft, ArtifactTool } from "../api";
 import type { RuntimeLimits } from "../runtime-limits";
+
+export const artifactToolOptions: { label: string; value: ArtifactTool }[] = [
+  { label: "文本与 Markdown", value: "create_text_artifact" },
+  { label: "Word 与 PDF", value: "create_document_artifact" },
+  { label: "Excel", value: "create_spreadsheet_artifact" },
+  { label: "PowerPoint", value: "create_presentation_artifact" },
+];
 
 export const studioSections = {
   basic: { label: "基本信息", description: "设置 Agent 的身份、欢迎语与工作区匹配方式。", fields: {
@@ -9,7 +16,7 @@ export const studioSections = {
     default_model_id: "默认模型", temperature: "生成温度", max_output_tokens: "最大输出 Token", thinking_mode: "思考模式",
   } },
   prompt: { label: "系统指令", description: "编写指令，并对比已保存的版本。", fields: { system_prompt: "系统指令" } },
-  tools: { label: "Tools", description: "绑定已发布的工具，核对可调用性和版本。", fields: { tool_ids: "Tool 绑定" } },
+  tools: { label: "Tools", description: "绑定已发布的工具，核对可调用性和版本。", fields: { tool_ids: "Tool 绑定", artifact_tools: "内置文件生成工具" } },
   mcp: { label: "MCP Servers", description: "从已授权连接中明确选择工具和版本。", fields: { mcp_connections: "MCP 绑定" } },
   skills: { label: "Skills", description: "按需为 Agent 添加已发布的技能。", fields: { skill_ids: "Skill 绑定" } },
   knowledge: { label: "知识库", description: "选择检索来源与回答方式。", fields: { knowledge_base_ids: "知识库绑定", knowledge_mode: "知识回答模式" } },
@@ -55,6 +62,7 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     enabled: agent?.enabled ?? true,
     skill_ids: agent?.skill_ids ?? [],
     tool_ids: agent?.tool_ids ?? [],
+    artifact_tools: agent?.artifact_tools ?? artifactToolOptions.map(option => option.value),
     mcp_connections: agent?.mcp_connections ?? [],
     knowledge_base_ids: agent?.knowledge_base_ids ?? [],
   };

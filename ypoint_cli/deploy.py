@@ -42,17 +42,14 @@ def retain_sandbox_image(image: str, *, allow_missing: bool = False, root: Path 
 
 def sandbox_image_references(compose: list[str], *, root: Path = ROOT, blockers: list[str] | None = None, report: bool = True) -> dict[str, list[str]]:
     """收集同 Docker 内部署引用；预览可收集阻止原因，实际清理必须完整通过核对。"""
-    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.cli.sandbox_images"]]
-    containers = set()
-    for service in ("api", "worker"):
-        listed = run(
-            ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.service={service}", "--format", "{{.ID}}"],
-            capture=True,
-            root=root,
-        ).split()
-        if any(re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None for identifier in listed):
-            raise ValueError("Docker 返回无效的部署容器 ID，停止清理")
-        containers.update(listed)
+    commands = [[*compose, "exec", "-T", "worker", "python", "-m", "app.cli.sandbox_images"]]
+    containers = set(run(
+        ["docker", "ps", "-a", "--filter", "label=com.docker.compose.service=worker", "--format", "{{.ID}}"],
+        capture=True,
+        root=root,
+    ).split())
+    if any(re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None for identifier in containers):
+        raise ValueError("Docker 返回无效的部署容器 ID，停止清理")
     commands.extend(["docker", "exec", identifier, "python", "-m", "app.cli.sandbox_images"] for identifier in sorted(containers))
     protected = {}
     unbound = set()

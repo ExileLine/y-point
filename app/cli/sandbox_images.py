@@ -9,12 +9,15 @@ import asyncio
 import json
 import re
 
+from time import time
+
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunState, ToolEnvironmentState, ToolKind
+from app.core.enums import RunState, SandboxJobState, ToolEnvironmentState, ToolKind
 from app.models.agent_run import AgentRun
+from app.models.script_test_job import ScriptTestJob
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
@@ -44,7 +47,7 @@ async def image_references(sessions: async_sessionmaker) -> dict:
             await db.scalars(
                 select(UserToolVersion)
                 .outerjoin(UserTool, UserTool.id == UserToolVersion.tool_id)
-                .where(or_(UserTool.kind == ToolKind.SCRIPT, UserToolVersion.script_language.is_not(None)))
+                .where(UserToolVersion.retired_at.is_(None), or_(UserTool.kind == ToolKind.SCRIPT, UserToolVersion.script_language.is_not(None)))
             )
         ).all()
         for version in versions:
@@ -72,6 +75,11 @@ async def image_references(sessions: async_sessionmaker) -> dict:
             .limit(1),
         )
         busy_lease = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
+        testing = await db.scalar(
+            select(ScriptTestJob.id)
+            .where(ScriptTestJob.state.in_((SandboxJobState.QUEUED, SandboxJobState.RUNNING)), ScriptTestJob.expires_at > int(time()))
+            .limit(1),
+        )
         building = await db.scalar(select(UserToolVersion.id).where(UserToolVersion.environment_state == ToolEnvironmentState.BUILDING).limit(1))
     return {
         "version": 2,
@@ -79,7 +87,7 @@ async def image_references(sessions: async_sessionmaker) -> dict:
         "images": images,
         "unresolved": unresolved,
         "unresolved_details": unresolved_details,
-        "busy": busy_run is not None or busy_lease is not None or building is not None,
+        "busy": busy_run is not None or busy_lease is not None or building is not None or testing is not None,
     }
 
 

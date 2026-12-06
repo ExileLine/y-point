@@ -8,12 +8,15 @@
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 from app.core.enums import (
     SessionApprovalScope,
+    HumanPauseBoundary,
+    HumanPauseStatus,
     KnowledgeAnswerMode,
     ModelThinkingMode,
     ApprovalState,
@@ -37,6 +40,27 @@ class RunMetricsOut(BaseModel):
     context_budget: dict | None = Field(default=None, description="最后完整模型请求的脱敏预算分解", examples=[None])
     elapsed_ms: int | None = Field(default=None, ge=0, description="从提交到终态的毫秒数，包含排队和审批；运行中为空", examples=[12340])
     total_tokens: int | None = Field(default=None, ge=0, description="累计已报告 Token，可能不含失败请求或缺失用量的调用；未知时为空", examples=[1250])
+
+
+class HumanPauseResumeIn(BaseModel):
+    """确认当前暂停版本并可补充执行指示。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: UUID = Field(description="当前暂停版本", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    instruction: str | None = Field(default=None, max_length=4000, description="本轮补充指示", examples=["只对已确认的数据生成摘要"])
+    skip_tools: bool = Field(default=False, description="撤下暂停时尚未派发的整批工具，交给模型重新规划", examples=[False])
+
+
+class HumanPauseOut(BaseModel):
+    """公开当前暂停计划和操作版本。"""
+
+    status: HumanPauseStatus = Field(description="人工暂停阶段", examples=["waiting"])
+    version: UUID = Field(description="本次暂停版本", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    boundary: HumanPauseBoundary | None = Field(default=None, description="已到达的安全节点", examples=["before_model"])
+    question: str | None = Field(default=None, max_length=500, description="Agent 请求用户补充的信息", examples=["请选择对账月份"])
+    tool_names: list[str] = Field(default_factory=list, description="尚未派发的工具名称", examples=[[]])
+    expires_at: datetime | None = Field(default=None, description="等待确认的截止时间", examples=["2026-12-06T18:30:00"])
 
 
 class RunOut(BaseModel):
@@ -74,10 +98,20 @@ class RunOut(BaseModel):
     thread_id: str = Field(description="检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     state: RunState = Field(description="运行状态", examples=["queued"])
     event_seq: int = Field(description="最新事件序号", examples=[1])
+    human_pause: HumanPauseOut | None = Field(default=None, description="人工暂停计划和操作版本", examples=[None])
     context_budget: dict | None = Field(default=None, description="最后模型请求的近似 Token、字节及组件占用分解，不含正文", examples=[None])
     failure_code: str | None = Field(description="脱敏故障类别", examples=["model_error"])
     create_time: datetime = Field(description="创建时间", examples=["2026-10-22T22:00:00"])
     update_time: datetime = Field(description="更新时间", examples=["2026-10-22T22:00:00"])
+
+
+class AttachmentRangeOut(BaseModel):
+    """分段附件读取的字符覆盖范围。"""
+
+    artifact_id: str = Field(description="附件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    start: int = Field(ge=0, description="起始字符偏移（包含）", examples=[0])
+    end: int = Field(ge=0, description="结束字符偏移（不包含）", examples=[2048])
+    total_characters: int = Field(ge=0, description="提取文本总字符数", examples=[5500])
 
 
 class RunCallOut(BaseModel):
@@ -93,6 +127,8 @@ class RunCallOut(BaseModel):
     elapsed_ms: int | None = Field(default=None, ge=0, description="调用开始至完成或失败的毫秒数；缺少任一事件时为空", examples=[1000])
     failure_code: RunCallFailure | None = Field(default=None, description="受控失败原因码；旧记录可能为空", examples=["tool_timeout"])
     failure_reason: str | None = Field(default=None, description="可安全展示的失败原因，不包含异常原文或工具输入输出", examples=["调用超过单次执行时限。"])
+
+    attachment_range: AttachmentRangeOut | None = Field(default=None, description="分段附件读取范围", examples=[None])
 
 
 class RunMessageOut(BaseModel):
@@ -110,6 +146,7 @@ class ApprovalActionOut(BaseModel):
     arguments_hash: str = Field(description="工具参数的服务端 HMAC-SHA256 摘要", examples=["a" * 64])
     action_id: str | None = Field(default=None, description="绑定检查点、调用、参数及版本的动作 ID")
     preview: dict | None = Field(default=None, description="经白名单脱敏的目标与数量预览，省略敏感及自由文本参数")
+    destructive_hint: bool = Field(default=False, description="固定 MCP 工具版本声明可能执行破坏性操作", examples=[True])
     resource_id: str | None = Field(default=None, description="可安全展示的目标文件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     resource_name: str | None = Field(default=None, description="当前仍归属审批人的目标文件名", examples=["notes.txt"])
 

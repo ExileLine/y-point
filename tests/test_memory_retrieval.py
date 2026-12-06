@@ -184,7 +184,7 @@ def test_current_memory_is_delivered_only_after_explicit_search(tmp_path):
     asyncio.run(exercise())
 
 
-def test_weekly_report_signoff_queries_match_saved_signature(tmp_path):
+def test_owner_configured_aliases_match_without_global_synonyms(tmp_path):
     """重放实际对话中的同义词查询，核对模型收到的正文及空结果。"""
     from app.models.model_catalog import ModelCatalog
 
@@ -196,14 +196,19 @@ def test_weekly_report_signoff_queries_match_saved_signature(tmp_path):
             base = "/api/v1/memories"
             path = "/api/v1/agents/1/sessions/session/runs"
             checkpoint = tmp_path / "checkpoint.db"
-            for title, body in [("周报签名", "雪松-7314"), ("周报模板", "测试模板"), ("合同签名", "测试合同签名")]:
-                assert (await client.post(base, headers=headers, json=dict(title=title, memory_text=body))).status_code == 201
+            drafts = [
+                dict(title="周报签名", memory_text="雪松-7314", aliases=["周报落款", "每周汇报用什么落款"]),
+                dict(title="周报模板", memory_text="测试模板"),
+                dict(title="合同签名", memory_text="测试合同签名"),
+            ]
+            for draft in drafts:
+                assert (await client.post(base, headers=headers, json=draft)).status_code == 201
             assert (
                 await client.put(f"{base}/settings", headers=headers, json=dict(allow_use=True, allow_extraction=False, expected_revision=3))
             ).status_code == 200
 
-            question = "每周汇报用什么落款"
-            for query in ["周报落款", question]:
+            question = "请查个人记忆里每周汇报用什么落款"
+            for query in ["周报落款", "每周汇报用什么落款"]:
                 route, observed = await _query(client, headers, sessions, checkpoint, path, question, tool_query=query)
                 assert observed[0]["status"] == "hit"
                 assert [(item["title"], item["memory_text"]) for item in observed[0]["hits"]] == [("周报签名", "雪松-7314")]

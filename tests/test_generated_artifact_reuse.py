@@ -164,9 +164,9 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
 
             async with sessions() as db:
                 tools, approvals = await make_worker_tool_resolver(sessions)(db, current)
-            assert approvals == {}
+            assert approvals == {"read_session_file": True}
             by_name = {item.name: item for item in tools}
-            listed = json.loads(await by_name["list_session_artifacts"].ainvoke({}))
+            listed = json.loads(await by_name["list_session_files"].ainvoke({}))
             assert {item["filename"] for item in listed} == {"notes.md", "page.html", "report.pdf", "draft.docx", "data.xlsx"}
             expected = {
                 "notes.md": "Reusable notes",
@@ -177,7 +177,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             }
             for filename, term in expected.items():
                 result = json.loads(
-                    await by_name["read_generated_artifact"].ainvoke(
+                    await by_name["read_session_file"].ainvoke(
                         {
                             "artifact_id": artifact_ids[filename],
                         },
@@ -188,7 +188,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 if filename == "page.html":
                     assert "hidden" not in result["content"]
             rejected = json.loads(
-                await by_name["read_generated_artifact"].ainvoke(
+                await by_name["read_session_file"].ainvoke(
                     {
                         "artifact_id": artifact_ids["private.txt"],
                     },
@@ -196,7 +196,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             )
             assert rejected["error"] == "generated_artifact_unavailable"
             assert "content" not in rejected and "private.txt" not in json.dumps(rejected)
-            await by_name["read_generated_artifact"].ainvoke(
+            await by_name["read_session_file"].ainvoke(
                 {
                     "artifact_id": artifact_ids["notes.md"],
                 },
@@ -225,20 +225,16 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             (root / f"{3:032x}").write_bytes(b"changed")
             for filename in ("notes.md", "page.html"):
                 rejected = json.loads(
-                    await by_name["read_generated_artifact"].ainvoke(
+                    await by_name["read_session_file"].ainvoke(
                         {
                             "artifact_id": artifact_ids[filename],
                         },
                     ),
                 )
                 assert rejected["error"] == "generated_artifact_unavailable" and "content" not in rejected
-            with pytest.raises(ValueError, match="产物不可读取"):
-                await by_name["read_generated_artifact"].ainvoke(
-                    {
-                        "artifact_id": artifact_ids["report.pdf"],
-                    },
-                )
-            assert len(json.loads(await by_name["list_session_artifacts"].ainvoke({}))) == 3
+            rejected = await by_name["read_session_file"].ainvoke({"artifact_id": artifact_ids["report.pdf"]})
+            assert json.loads(rejected)["error"] == "generated_artifact_unavailable"
+            assert len(json.loads(await by_name["list_session_files"].ainvoke({}))) == 3
             async with sessions.begin() as db:
                 active = await db.get(AgentRun, current.id)
                 await complete_run(db, current.id, active.lease_token, final_text="合并文件已生成")

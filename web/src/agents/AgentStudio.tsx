@@ -131,7 +131,7 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
 
   function loadDraft(current: Agent, changes: Partial<AgentDraft> = {}) {
     const next = { ...studioDraft(current, limits), ...changes };
-    form.setFieldsValue({ ...next, workspace_aliases: next.workspace_aliases ?? [] });
+    form.setFieldsValue({ ...next, workspace_aliases: next.workspace_aliases ?? [], artifact_tools: next.artifact_tools ?? undefined });
     setDraft(next);
     savedAgent.current = current;
     setAgent(current);

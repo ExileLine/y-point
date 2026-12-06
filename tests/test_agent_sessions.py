@@ -42,6 +42,7 @@ from app.services import run_dispatcher as run_dispatcher_module
 from app.services import message_attachments as message_attachments_module
 from app.services import worker_tools as worker_tools_module
 from app.services.run_executor import execute_text_run
+from app.services.run_manager import decide_approval
 
 
 class SessionModel(FakeMessagesListChatModel):
@@ -555,7 +556,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                                     content="",
                                     tool_calls=[
                                         {
-                                            "name": "list_session_artifacts",
+                                            "name": "list_session_files",
                                             "args": {},
                                             "id": "reuse-list",
                                         },
@@ -565,7 +566,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                                     content="",
                                     tool_calls=[
                                         {
-                                            "name": "read_generated_artifact",
+                                            "name": "read_session_file",
                                             "args": {
                                                 "artifact_id": office_output_id,
                                             },
@@ -582,6 +583,13 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         tmp_path / "checkpoint.db",
                         resolve_model=reuse_model,
                         resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                    )
+                    assert reused.state == "waiting_for_approval", reused.failure_code
+                    async with sessions.begin() as db:
+                        await decide_approval(db, reused.id, 1, "approve")
+                    reused = await execute_text_run(
+                        sessions, reused.id, SessionModel(responses=[AIMessage(content="已读取办公文件总结")]),
+                        tmp_path / "checkpoint.db", resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions), resume=True,
                     )
                     assert reused.id == reuse_run.json()["data"]["id"] and reused.state == "completed", (
                         reused.failure_code,

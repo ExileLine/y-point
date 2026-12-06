@@ -127,7 +127,7 @@ def test_mcp_auth_update_preserves_replaces_clears_and_masks(monkeypatch) -> Non
         assert http_credentials({}, incomplete) is None
         with pytest.raises(ValueError, match="尚未配置"):
             assemble_headers(incomplete, None)
-    config = auth_config(data)
+    config = {"url": "https://mcp.test/mcp", **auth_config(data)}
     secret = http_credentials(data, config)
     assert "private-key" not in secret and "private-header" not in secret
     assert assemble_headers(config, secret) == {
@@ -205,7 +205,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
     server = FastMCP("headers", stateless_http=True, json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
     calls = []
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @server.tool(description="查询。用于验证脱敏的 private-header", annotations=ToolAnnotations(readOnlyHint=True))
     async def search(title: str) -> str:
         """在受控服务中观察业务调用。"""
         calls.append(title)
@@ -236,7 +236,8 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
         self.transport = httpx.ASGITransport(app=observe)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", transport)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
+    resolve = AsyncMock(return_value="127.0.0.1")
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", resolve)
     data = {
         "auth_type": mode,
         "api_key_header": "X-Custom-Key",
@@ -258,8 +259,13 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 
     async def exercise():
         """通过正式发现和执行入口证明配置一致。"""
+        insecure = {**config, "url": "http://mcp.invalid/mcp"}
+        with pytest.raises(ValueError, match="HTTPS"):
+            await mcp_tools.discover_mcp_tools(insecure, secret)
+        resolve.assert_not_awaited()
         async with server.session_manager.run():
             found = await mcp_tools.discover_mcp_tools(config, secret)
+            assert found[0]["description"] == "查询。用于验证脱敏的 [已脱敏]"
             await mcp_tools.invoke_mcp_tool(
                 config,
                 "search",
@@ -325,7 +331,7 @@ def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeyp
                 draft = {
                     "name": "服务 A",
                     "transport": "streamable_http",
-                    "url": "http://mcp.test/mcp",
+                    "url": "https://mcp.test/mcp",
                     "auth_type": "api_key",
                     "api_key_header": "X-Key",
                     "api_key": "private-key",
@@ -336,10 +342,20 @@ def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeyp
                         "X-Secret": "private-header",
                     },
                 }
+                insecure = {**draft, "url": "http://mcp.test/mcp"}
+                rejected = await client.post("/api/v1/mcp-connections", json=insecure)
+                assert rejected.status_code == 400 and "HTTPS" in rejected.text
                 saved = await client.post("/api/v1/mcp-connections", json=draft)
                 assert saved.status_code == 201, saved.text
                 connection = saved.json()["data"]
                 cid = connection["id"]
+                retained = {key: value for key, value in insecure.items() if key not in {"api_key", "sensitive_headers"}}
+                rejected = await client.put(
+                    f"/api/v1/mcp-connections/{cid}", json={**retained, "expected_version": connection["version"]},
+                )
+                assert rejected.status_code == 400 and "HTTPS" in rejected.text
+                with pytest.raises(ValueError, match="HTTPS"):
+                    assemble_headers(insecure, http_credentials(draft, draft))
                 assert connection["header_names"] == ["x-tenant"] and connection["sensitive_header_names"] == ["x-secret"]
                 assert "tenant-a" not in saved.text and "private-key" not in saved.text and "private-header" not in saved.text
 
@@ -405,6 +421,11 @@ def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeyp
                     old_run_id = old_run.id
                 unchanged = await preview()
                 assert unchanged["items"][0]["state"] == "unchanged"
+                definitions[0]["description"] = "查询服务及负责人"
+                description_only = (await preview())["items"][0]
+                assert description_only["changes"] == ["description"] and description_only["state"] == "changed"
+                assert description_only["previous_description"] == "查询服务"
+                assert description_only["description"] == "查询服务及负责人"
                 definitions[0]["input_schema"]["required"] = ["title", "project_id"]
                 definitions[0]["input_schema"]["properties"]["project_id"] = {
                     "type": "string",
@@ -418,7 +439,7 @@ def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeyp
                 )
                 assert stale.status_code == 409
                 changed = await preview()
-                assert changed["items"][0]["changes"] == ["schema"]
+                assert changed["items"][0]["changes"] == ["description", "schema"]
                 await apply(
                     changed,
                     "second",
@@ -430,6 +451,7 @@ def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeyp
                         }
                     ],
                 )
+                assert (await preview())["items"][0]["state"] == "unchanged"
                 async with sessions() as db:
                     assert (await db.scalar(select(AgentTool).where(AgentTool.agent_id == 10))).tool_version == 1
                     assert (await db.scalar(select(RunTool).where(RunTool.run_id == old_run_id))).tool_version == 1

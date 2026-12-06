@@ -31,7 +31,7 @@ from app.models.provider_connection import ProviderConnection
 from app.models.run_authorization import RunAuthorizationRevision
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.mcp_policy import McpApprovalSettings
-from app.services.mcp_tool_search import search_score, selected_mcp_tools
+from app.services.mcp_tool_search import merge_selection, search_score, selected_mcp_tools
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_executor import RunExecutionSettings, execute_text_run
 from app.services.run_manager import create_run, decide_approval
@@ -110,8 +110,8 @@ async def fixed_tools(db, run, *, count=17, write=False, huge=False, url="http:/
     db.add(UserTool(id=99, owner_id=2, name="private_other", description="private-marker", kind="mcp", visibility="private"))
 
 
-def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path):
-    """17 个大 Schema 不预先灌入；名称精确检索、换组与未加载调用均走真实图。"""
+def test_dynamic_graph_loads_only_matching_schemas_and_accumulates_matches(tmp_path):
+    """17 个大 Schema 不预先灌入；名称精确检索、累加与未加载调用均走真实图。"""
 
     async def exercise():
         settings = replace(RunExecutionSettings.capture(), mcp_schema_mode=McpToolSchemaMode.DYNAMIC)
@@ -124,7 +124,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path):
                         provider_id=1,
                         external_id="search",
                         display_name="search",
-                        context_window=32768,
+                        context_window=65536,
                         verified_capabilities=["text", "tools"],
                         creator_id=1,
                     )
@@ -207,7 +207,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path):
             assert executed == [1, 2]
             assert model.bindings[0] == {"tool_search"}
             assert any(names == {"tool_search", "user_tool_1_query_1"} for names in model.bindings)
-            assert model.bindings[-1] == {"tool_search", "user_tool_2_query_2"}
+            assert model.bindings[-1] == {"tool_search", "user_tool_1_query_1", "user_tool_2_query_2"}
             all_results = [message for message in model.received[-1] if isinstance(message, ToolMessage)]
             assert any(message.status == "error" and "尚未加载" in message.content for message in all_results)
             assert "private-marker" not in str(all_results)
@@ -219,7 +219,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path):
             assert budget["tool_loading"] == {
                 "mode": "dynamic",
                 "available_mcp_tools": 17,
-                "loaded_mcp_tools": 1,
+                "loaded_mcp_tools": 2,
             }
 
     asyncio.run(exercise())
@@ -608,3 +608,13 @@ def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     serialized = json.dumps(bound.kwargs, ensure_ascii=False, default=str)
     assert "tool_search" in serialized and "query" in serialized and "offset" in serialized
     assert "tool_call_id" not in serialized and "fixture-only" not in serialized
+
+
+def test_selection_merges_parallel_pages_with_a_run_limit():
+    """并行分支共享本轮去重上限，新 Run 重新积累。"""
+    first = {"run_id": "run-a", "names": [f"tool_{i}" for i in range(15)]}
+    second = {"run_id": "run-a", "names": [f"tool_{i}" for i in range(10, 25)]}
+    merged = merge_selection(first, second)
+    assert merged["names"] == [f"tool_{i}" for i in range(20)]
+    new_run = {"run_id": "run-b", "names": ["tool_25"]}
+    assert merge_selection(merged, new_run) == new_run
