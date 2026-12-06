@@ -51,6 +51,7 @@ from app.services.artifact_renderers import ArtifactSheet, render_document_artif
 from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact, storage_path
 from app.services.private_blob_store import read_blob, using_s3
 from app.services.tool_registry import ToolContext, ToolRegistry, ToolSource, ToolSourceContext, ToolSpec
+from app.services.skill_discovery import skill_discovery_specs
 from app.services.user_tools import load_run_tools
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.tool_environments import require_script_environment
@@ -600,7 +601,7 @@ async def _skill_report_specs(db: AsyncSession, run: AgentRun, context: ToolSour
     has_template = await db.scalar(
         select(SkillTemplate.id)
         .join(RunSkill, ((RunSkill.skill_id == SkillTemplate.skill_id) & (RunSkill.skill_version == SkillTemplate.skill_version)))
-        .where(RunSkill.run_id == run.id)
+        .where(RunSkill.run_id == run.id, RunSkill.body_only.is_(False))
         .limit(1),
     )
     if has_template:
@@ -745,6 +746,7 @@ DEFAULT_TOOL_SOURCES: tuple[ToolSource, ...] = (
     _workspace_specs,
     _memory_specs,
     _generated_artifact_specs,
+    skill_discovery_specs,
     _skill_report_specs,
     _result_reader_specs,
     _script_specs,

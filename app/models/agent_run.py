@@ -115,6 +115,9 @@ class AgentRun(CustomBaseModel):
     active_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="未结束运行占用的检查点线程 ID")
     request_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="用户提交幂等键")
     request_id: Mapped[str | None] = mapped_column(String(64), comment="首次提交运行的 HTTP 请求关联标识")
+    capability_selection: Mapped[dict[str, list[int]] | None] = mapped_column(
+        JSON(none_as_null=True), comment="本轮明确选择的 Skill 和 MCP 连接 ID，保留空数组与缺省的区别"
+    )
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 AG-UI 请求指定的首轮协议运行 ID")
     state: Mapped[str] = mapped_column(String(32), nullable=False, comment="运行状态")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")

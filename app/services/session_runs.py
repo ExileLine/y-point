@@ -61,7 +61,7 @@ async def require_agent_session(db: AsyncSession, agent_id: int, session_id: str
 
 
 
-async def _matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
+async def _matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn, selection: dict) -> AgentRun | None:
     """按用户提交键核对既有 Run，避免配置编辑影响相同请求的幂等重试。"""
     run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == body.request_key))
     if run is None:
@@ -84,13 +84,14 @@ async def _matching_retry(db: AsyncSession, owner_id: int, session_id: str, body
         or message.content != body.input_text
         or run.publish_answer_artifact != body.publish_answer_artifact
         or run.require_mcp_approval != body.require_mcp_approval
+        or (run.capability_selection or {}) != selection
         or saved_artifacts != body.artifact_ids
         or saved_context != set(body.context_artifact_ids)
     ):
         raise CustomException(
             status_code=409,
             custom_code=10005,
-            detail="同一提交键的会话、模型、输入、附件或产物设置不一致",
+            detail="同一提交键的会话、模型、输入、附件、产物或能力设置不一致",
             data={
                 "reason": SessionSubmissionReason.REQUEST_CONFLICT,
             },
@@ -124,7 +125,8 @@ async def create_session_run(
     context_ids = set(body.context_artifact_ids)
     if len(context_ids) != len(body.context_artifact_ids) or not context_ids <= set(body.artifact_ids):
         raise CustomException(status_code=400, custom_code=10006, detail="模型上下文附件必须是未重复的消息附件")
-    existing = await _matching_retry(db, owner_id, session_id, body)
+    selection = body.model_dump(include={"skill_ids", "mcp_connection_ids"}, exclude_none=True)
+    existing = await _matching_retry(db, owner_id, session_id, body, selection)
     if existing is not None:
         return existing
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id).with_for_update().execution_options(populate_existing=True))
@@ -207,8 +209,9 @@ async def create_session_run(
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, agent_id, owner_id)
-        await snapshot_run_tools(db, run.id, agent_id, owner_id)
+        run.capability_selection = selection or None
+        await snapshot_run_tools(db, run.id, agent_id, owner_id, connection_ids=body.mcp_connection_ids, shared_agent=agent.owner_id != owner_id)
+        await snapshot_run_skills(db, run.id, agent_id, owner_id, skill_ids=body.skill_ids, shared_agent=agent.owner_id != owner_id)
         await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
@@ -220,7 +223,7 @@ async def create_session_run(
         if not commit:
             raise
         await db.rollback()
-        existing = await _matching_retry(db, owner_id, session_id, body)
+        existing = await _matching_retry(db, owner_id, session_id, body, selection)
         if existing is not None:
             # 回滚使身份对象也过期，恢复后交给流入口继续执行授权检查。
             await db.refresh(actor)

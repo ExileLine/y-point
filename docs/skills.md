@@ -117,7 +117,22 @@ required_tools:
 
 ### Agent 关联与对话调用
 
-Agent 最多关联 16 个已发布、可见、已启用且名称不冲突的 Skill，`yp_agent_skill` 固定版本；重新保存关联才使用新发布版本。提交对话后 `yp_run_skill` 再固定本轮版本，包内脚本同步生成 `yp_run_tool`；现有 Run 不随编辑或发布漂移。worker 和每次资源/脚本调用仍复核当前授权，禁用、删除或转私有会撤销不再满足条件的访问。
+Agent 可关联任意数量的已发布、可见、已启用且名称不冲突的 Skill。`yp_agent_skill` 固定版本；重新保存关联才使用新发布版本。提交对话后 `yp_run_skill` 再固定本轮版本，包内脚本同步生成 `yp_run_tool`；现有 Run 不随编辑或发布漂移。worker 和每次资源/脚本调用仍复核当前授权，禁用、删除或转私有会撤销不再满足条件的访问。
+
+目录默认提供名称和描述。服务端采用约 2048 Token 的摘要预算，优先保留名称；描述用完预算后继续以名称展示其余已绑定 Skill。模型可由名称通过 `read_file` 读取对应正文。
+
+会话和工作区「指定 Agent」模式可从输入框打开「本轮能力」。Skill 按名称或用途远程搜索，使用 `GET /api/v1/skills?q=合同&limit=20&agent_id=12`。只启用所选能力时，AG-UI 的 `forwardedProps` 和工作区派发请求接受相同字段：
+
+```json
+{
+  "skill_ids": [6, 9],
+  "mcp_connection_ids": []
+}
+```
+
+缺省字段沿用 Agent 绑定，显式数组替换本轮对应能力，空数组清空该类能力。MCP 选择保留独立脚本工具，并遵循连接授权、版本和审批策略。自己的 Agent 可临时挂载目录中的可用能力。使用共享 Agent 时，显式选择限定在 Agent 已绑定且调用方可用的范围内。工作区 API 的同一选择适用于本次所有被派发的成员。Run 的 `capability_selection` 记录显式选择，AG-UI 的 `custom.yPoint.capabilitySelection` 声明支持。
+
+支持工具的模型在本轮未显式选择 Skill 且存在额外可见、启用的已发布 Skill 时，可以调用 `search_skills` 和 `load_skill`。普通问答或者已有绑定满足任务时无需检索。首次成功加载固定发布版本，后续分页沿用该版本并复核实时授权。含脚本或模板的 Skill 通过该入口只提供 `SKILL.md` 正文，完整能力可在提交新一轮时显式选择。
 
 DeepAgents 在本轮受控虚拟空间提供 `/skills/{name}/{path}`，先通过 Skill 元信息匹配任务，再按需 `read_file` 读取正文和参考文件；二进制资源由受控模板工具使用。服务端在虚拟 `SKILL.md` 末尾附加固定资源目录、模板与字段契约以及包内脚本工具名映射，不修改原文件和版本摘要。脚本调用摘要显示 `Skill 名称@版本 / scripts/路径` 及真实成功/失败状态，产物保留模板来源快照。
 

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolCallability, Visibility
+from app.models.agent_run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
@@ -44,7 +45,11 @@ async def check_agent_dependencies(db: AsyncSession, skills: list, tools: list[U
 
 async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, skills: list[AgentSkill]) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
-    links = await agent_tool_rows(db, agent_id)
+    run = await db.get(AgentRun, run_id)
+    if run is not None and "mcp_connection_ids" in (run.capability_selection or {}):
+        links = list(await db.scalars(select(RunTool).where(RunTool.run_id == run_id)))
+    else:
+        links = await agent_tool_rows(db, agent_id)
     tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row.tool_id for row in links]), UserTool.skill_id.is_(None))))
     by_id = {tool.id: tool for tool in tools}
     verified_tools = []
@@ -102,7 +107,7 @@ async def managed_script_resources(
 ) -> dict:
     """复核 Skill 当前授权和 Run 固定包，只读取该包的资源与脚本入口。"""
     skill = await db.get(Skill, tool.skill_id)
-    row = await db.scalar(select(RunSkill).where(RunSkill.run_id == run_id, RunSkill.skill_id == tool.skill_id))
+    row = await db.scalar(select(RunSkill).where(RunSkill.run_id == run_id, RunSkill.skill_id == tool.skill_id, RunSkill.body_only.is_(False)))
     if skill is None or skill.is_deleted or not skill.enabled or (skill.owner_id != actor_id and skill.visibility != Visibility.PUBLIC) or row is None:
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本授权已失效")
     fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill.id, SkillVersion.version == row.skill_version))

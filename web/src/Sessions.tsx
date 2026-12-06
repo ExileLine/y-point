@@ -8,7 +8,7 @@ import {
   checkSessionAttachments, ApiError, cancelRun, createAgentSession, createSessionBranch, deleteAgentSession, getAgent, getAgentSession, getRun, getSharedAgent,
   listAgentSessions, getAgUiThread, listSessionModels, listSessionRuns, openAgUiRun, request, updateAgentSession,
   type Agent, type AgentSession, type AgentSessionPage, type SessionMessage, type SessionRun,
-  type AgUiStream, type SharedAgent, type SessionModelOption,
+  type AgUiStream, type RunCapabilitySelection, type SharedAgent, type SessionModelOption,
 } from "./api";
 import { MessageContent } from "./components/MessageContent";
 import MessageActions from "./components/MessageActions";
@@ -21,6 +21,7 @@ import RunMcpForms from "./components/RunMcpForms";
 import RunToolResults from "./components/RunToolResults";
 import RunInspector from "./components/RunInspector";
 import ConversationInput from "./components/ConversationInput";
+import RunCapabilityPicker from "./components/RunCapabilityPicker";
 import ModelSelector from "./components/ModelSelector";
 import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
 import { useDirectoryParams } from "./hooks/useDirectoryParams";
@@ -159,6 +160,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const inspectorToggle = useRef<HTMLButtonElement>(null);
   const inspectorOpen = !task && Boolean(sessionId && inspectedSession === sessionId);
   const basePath = `/agents/${agentId}/sessions`;
+  const [capabilityDraft, setCapabilityDraft] = useState<{ sessionId: string; value: RunCapabilitySelection }>();
   const [agent, setAgent] = useState<Agent | SharedAgent | null>(null);
   const [agentError, setAgentError] = useState("");
   const [agentLoading, setAgentLoading] = useState(true);
@@ -789,6 +791,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       let next = draft;
       if (!next) {
         const props = {
+          ...(capabilityDraft?.sessionId === targetSessionId ? capabilityDraft.value : {}),
           model_id: selected.model_id ?? undefined,
           expected_session_version: selected.version, publish_answer_artifact: false, require_mcp_approval: requireMcpApproval,
           artifact_ids: files.flatMap(item => item.artifact ? [item.artifact.id] : []),
@@ -809,6 +812,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       if (currentSessionId.current !== targetSessionId) return;
       setPendingDraft(null);
       setComposer("");
+      setCapabilityDraft(undefined);
       setChatFiles(current => ({ ...current, [targetSessionId]: [] }));
       setMessageRevision(value => value + 1);
       refresh();
@@ -1021,6 +1025,9 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               <ChatAttachments key={selected.id} items={files} disabled={!canSend} onChange={update => {
                 const target = selected.id; setChatFiles(current => ({ ...current, [target]: update(current[target] || []) }));
               }} />
+              <RunCapabilityPicker key={selected.id} agentId={agentId} disabled={!canSend}
+                value={capabilityDraft?.sessionId === selected.id ? capabilityDraft.value : {}}
+                onChange={value => setCapabilityDraft({ sessionId: selected.id, value })} />
               {pendingDraft && <div className="sessions-retry"><Button size="small" loading={submitting} onClick={() => void send(pendingDraft)}>重试提交</Button><Button size="small" onClick={() => { setPendingDraft(null); setRunError(""); }}>放弃重试</Button></div>}
             </div>
             <ConversationInput aria-label="消息内容" value={composer} onChange={event => {

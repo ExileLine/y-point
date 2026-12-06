@@ -322,3 +322,75 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_skill_metadata_budget_keeps_names_without_body():
+    """目录预算耗尽后仍能按名称找到固定正文路径。"""
+    import json
+
+    from deepagents.backends import StateBackend
+
+    from app.services.runtime_adapter import RunSkillsMiddleware
+
+    skills = [dict(name=f"skill-{index}", description="完整描述" * 180) for index in range(24)]
+    middleware = RunSkillsMiddleware(backend=StateBackend(), sources=["/skills/"])
+    entries = json.loads(middleware._format_skills_list(skills).splitlines()[1])["content"]
+    assert isinstance(entries[0], dict)
+    assert entries[-1] == "skill-23"
+    assert [entry if isinstance(entry, str) else entry["name"] for entry in entries] == [skill["name"] for skill in skills]
+
+
+def test_discovered_skill_pins_only_body_and_rechecks_visibility(tmp_path):
+    """加载含模板的公开包时只固定正文，并在发布新版或撤权后复核。"""
+    import json
+
+    from sqlalchemy import select
+
+    from app.models.skill import Skill, SkillVersion
+    from app.models.skill_template import SkillTemplate
+    from app.services.run_manager import claim_run, create_run
+    from app.services.skill_discovery import skill_discovery_specs
+    from app.services.tool_registry import ToolContext, ToolSourceContext
+    from tests.test_ag_ui import environment
+
+    async def exercise():
+        """在独立数据库中执行实际工具并核对运行时可用的资源。"""
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, agent_id=1, model_id=1, input_text="请使用已发布规范")
+                run = await claim_run(db, run.id)
+                context = ToolContext(sessions, run.id, 1, run.lease_token)
+                sources = ToolSourceContext(True, [], {})
+                assert await skill_discovery_specs(db, run, sources) == []
+                db.add(Skill(id=1, owner_id=2, name="guide", description="验收规范", visibility="public"))
+                db.add(SkillVersion(
+                    skill_id=1, version=1, content_hash="a" * 64, manifest=[],
+                    files={"SKILL.md": skill_text("guide", "第一版"), "references/internal.md": "私有执行资料"},
+                ))
+                db.add(SkillTemplate(skill_id=1, skill_version=1, template_key="guide.docx", artifact_id="artifact", fields_schema={}))
+                await db.flush()
+                specs = await skill_discovery_specs(db, run, sources)
+                assert [spec.name for spec in specs] == ["search_skills", "load_skill"]
+            search, load = (spec.factory(context) for spec in specs)
+            found = json.loads(await search.ainvoke(dict(query="验收")))
+            assert found[0]["has_templates"] and "第一版" not in str(found)
+            loaded = json.loads(await load.ainvoke(dict(skill_id=1)))
+            assert "第一版" in loaded["body"] and "description:" not in loaded["body"]
+            assert "固定模板" in loaded["notice"]
+            with pytest.raises(Exception, match="仅支持"):
+                await load.ainvoke(dict(skill_id=1, path="references/internal.md"))
+            async with sessions.begin() as db:
+                assert await load_run_skill_files(db, run.id, 1) == {}
+                assert (await db.scalar(select(RunSkill).where(RunSkill.run_id == run.id))).body_only
+                skill = await db.get(Skill, 1)
+                skill.current_version = 2
+                db.add(SkillVersion(skill_id=1, version=2, content_hash="b" * 64, manifest=[], files={"SKILL.md": skill_text("guide", "第二版")}))
+            assert json.loads(await load.ainvoke(dict(skill_id=1)))["version"] == 1
+            async with sessions.begin() as db:
+                skill = await db.get(Skill, 1)
+                skill.visibility = "private"
+            assert json.loads(await search.ainvoke(dict(query="验收"))) == []
+            with pytest.raises(Exception, match="不可用"):
+                await load.ainvoke(dict(skill_id=1))
+
+    asyncio.run(exercise())

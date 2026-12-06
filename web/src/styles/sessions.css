@@ -276,3 +276,8 @@
 @media (width < 768px) {
   .sessions-history-link { width: 36px; min-height: var(--yp-touch-target); }
 }
+
+.run-capability-fields,
+.run-capability-fields .ant-select {
+  width: 100%;
+}

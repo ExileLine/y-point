@@ -23,6 +23,8 @@ const server = createServer(async (req, res) => {
   assert.equal(body.forwardedProps.expected_session_version, 1);
   assert.equal(body.forwardedProps.model_id, 4);
   assert.equal(body.forwardedProps.require_mcp_approval, state.requireMcpApproval);
+  assert.deepEqual(body.forwardedProps.skill_ids, state.requireMcpApproval ? [12] : undefined);
+  assert.deepEqual(body.forwardedProps.mcp_connection_ids, state.requireMcpApproval ? [] : undefined);
   assert.deepEqual(body.tools, []);
   assert.deepEqual(body.context, []);
   const user = body.messages.at(-1);
@@ -91,6 +93,13 @@ try {
       if (path.endsWith('/sessions')) return send({ items: [session], total: 1, page: 1, page_size: 20 });
       if (path.endsWith('/sessions/submit')) return send(session);
       if (path.endsWith('/models')) return send([]);
+      if (path.endsWith('/ag-ui/capabilities')) return route.fulfill({ json: { custom: { yPoint: { capabilitySelection: true } } } });
+      if (path.endsWith('/mcp-connections/catalog')) return send([]);
+      if (path.endsWith('/skills')) {
+        const params = new URL(request.url()).searchParams;
+        assert.equal(params.get('agent_id'), '11');
+        return send(params.get('q') === '验收' ? [{ id: 12, name: 'acceptance' }] : []);
+      }
       if (path.endsWith('/metrics')) return send({ run_count: 1, active_run_count: 0, elapsed_ms: 0, total_tokens: null, missing_duration_runs: 0, calculated_at: now });
       if (path.endsWith('/submit/runs')) return send({ items: [], total: 0, page: 1, page_size: 20 });
       if (path.endsWith('/ag-ui/threads/submit')) return send(state.history);
@@ -111,6 +120,16 @@ try {
       await page.locator('.sessions-approval-trigger').click();
       await page.getByRole('switch', { name: '本轮全部 MCP 调用需审批', exact: true }).click();
       await page.locator('.sessions-approval-trigger').click();
+      await page.getByRole('button', { name: '本轮能力', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '本轮能力' });
+      await dialog.getByRole('checkbox', { name: '指定本轮 Skill' }).check();
+      const skillSearch = dialog.getByRole('combobox', { name: '本轮 Skill' });
+      await skillSearch.click();
+      await skillSearch.fill('验收');
+      await page.getByText('acceptance', { exact: true }).click();
+      await skillSearch.press('Escape');
+      await dialog.getByRole('checkbox', { name: '指定本轮 MCP 连接' }).check();
+      await dialog.getByRole('button', { name: '应用到本轮' }).click();
     }
     await page.getByRole('textbox', { name: '消息内容' }).fill('请使用规范接口发送');
     const sendStart = calls.length;

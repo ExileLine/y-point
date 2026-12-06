@@ -670,10 +670,20 @@ export type AgUiStream = { runId: string; after: number; response: Response };
 export const getAgUiThread = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<AgUiThread> =>
   request(`/agents/${agentId}/ag-ui/threads/${encodeURIComponent(sessionId)}`, { signal });
 
+export type RunCapabilitySelection = { skill_ids?: number[]; mcp_connection_ids?: number[] };
+type AgUiRunInput = RunAgentInput & { forwardedProps?: RunCapabilitySelection & Record<string, unknown> };
+type AgUiCapabilities = { custom?: { yPoint?: { capabilitySelection?: boolean; boundMcpConnectionIds?: number[] | null } } };
+
+export async function getAgUiCapabilities(agentId: number, signal?: AbortSignal): Promise<AgUiCapabilities> {
+  const response = await authorizedFetch(`/agents/${agentId}/ag-ui/capabilities`, { signal });
+  if (!response.ok) return readResponse<never>(response);
+  return response.json();
+}
+
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
-export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
+export const openAgUiRun = (agentId: number, input: AgUiRunInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
 export type WorkspaceMode = "auto" | "collaborate" | "manual";
-export type WorkspaceDispatchInput = {
+export type WorkspaceDispatchInput = RunCapabilitySelection & {
   mode: WorkspaceMode;
   request_id: string;
   expected_version: number;

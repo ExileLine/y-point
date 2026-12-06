@@ -10,7 +10,7 @@ from uuid import UUID
 from typing import Annotated
 
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from app.core.enums import SessionApprovalMode, MessageRole, ModelCapability, RunState, SessionModelReason
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
@@ -92,7 +92,31 @@ class SessionPageOut(BaseModel):
     page_size: int = Field(description="每页数量", examples=[20])
 
 
-class SessionRunCreateIn(BaseModel):
+CapabilityId = Annotated[int, Field(gt=0, strict=True)]
+
+
+class CapabilitySelectionIn(BaseModel):
+    """本轮能力选择，保持空数组与缺省值的区别。"""
+
+    skill_ids: list[CapabilityId] | None = Field(default=None, description="本轮 Skill ID，缺省使用绑定，空数组清空", examples=[[1, 2], []])
+    mcp_connection_ids: list[CapabilityId] | None = Field(
+        default=None,
+        description="本轮 MCP 连接 ID，缺省使用绑定，空数组清空 MCP 工具",
+        examples=[[1, 2], []],
+    )
+
+    @field_validator("skill_ids", "mcp_connection_ids")
+    @classmethod
+    def normalize_capability_ids(cls, ids: list[int] | None) -> list[int] | None:
+        """按集合比较本轮选择，并拒绝重复 ID。"""
+        if ids is None:
+            return None
+        if len(ids) != len(set(ids)):
+            raise ValueError("能力 ID 不能重复")
+        return sorted(ids)
+
+
+class SessionRunCreateIn(CapabilitySelectionIn):
     model_config = ConfigDict(extra="forbid")
 
     model_id: int | None = Field(default=None, gt=0, description="预期会话模型；只校验选择，切换请使用修改会话接口", examples=[1])

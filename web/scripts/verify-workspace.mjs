@@ -29,7 +29,10 @@ try {
         return route.fulfill({ json: envelope({ id: 1, username: "tester", nickname: "测试用户", role: "admin" }) });
       }
       if (pathname === "/api/v1/workspace/models") return route.fulfill({ json: envelope([]) });
-      if (pathname === "/api/v1/workspace/agents") return route.fulfill({ json: envelope([]) });
+      if (pathname === "/api/v1/workspace/agents") return route.fulfill({ json: envelope([{ id: 11, name: "验收成员" }]) });
+      if (pathname.endsWith("/ag-ui/capabilities")) return route.fulfill({ json: { custom: { yPoint: { capabilitySelection: true } } } });
+      if (pathname.endsWith("/mcp-connections/catalog")) return route.fulfill({ json: envelope([]) });
+      if (pathname.endsWith("/skills")) return route.fulfill({ json: envelope([{ id: 12, name: "acceptance" }]) });
       if (pathname === `/api/v1/workspace/threads/${cursor.id}/dispatch`) {
         const input = route.request().postDataJSON();
         submissions.push(input);
@@ -109,6 +112,14 @@ try {
     await page.getByRole("article", { name: "第 20 轮", exact: true }).getByText("原始任务").waitFor();
     await page.getByRole("combobox", { name: "Agent 协同模式" }).press("ArrowDown");
     await page.getByText("指定 Agent", { exact: true }).click();
+    await page.getByRole("combobox", { name: "指定 Agent" }).click();
+    await page.getByText("验收成员 · #11", { exact: true }).click();
+    await page.getByRole("button", { name: "本轮能力", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "本轮能力" });
+    await dialog.getByRole("checkbox", { name: "指定本轮 Skill" }).check();
+    await dialog.getByRole("combobox", { name: "本轮 Skill" }).click();
+    await page.getByText("acceptance", { exact: true }).click();
+    await dialog.getByRole("button", { name: "应用到本轮" }).click();
     const input = page.getByRole("textbox", { name: "任务内容" });
     await input.fill("Please go on!");
     await input.press("Enter");
@@ -120,6 +131,9 @@ try {
     assert.equal(submissions.length, 2);
     assert.deepEqual(submissions[0], submissions[1]);
     assert.equal(submissions[0].mode, "manual");
+    assert.equal(submissions[0].agent_id, 11);
+    assert.deepEqual(submissions[0].skill_ids, [12]);
+    assert.equal(submissions[0].mcp_connection_ids, undefined);
     assert.equal(submissions[0].message, "Please go on!");
     assert.match(submissions[0].request_id, /^[a-f0-9-]{36}$/);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);

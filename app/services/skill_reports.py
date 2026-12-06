@@ -256,7 +256,7 @@ async def activate_skill_report(db: AsyncSession, run_id: str, skill_id: int) ->
     fixed = await db.scalar(
         select(RunSkill)
         .join(SkillTemplate, (RunSkill.skill_id == SkillTemplate.skill_id) & (RunSkill.skill_version == SkillTemplate.skill_version))
-        .where(RunSkill.run_id == run_id, RunSkill.skill_id == skill_id),
+        .where(RunSkill.run_id == run_id, RunSkill.skill_id == skill_id, RunSkill.body_only.is_(False)),
     )
     if fixed is not None:
         fixed.required_report = True
@@ -334,7 +334,7 @@ async def _report_template_for_version(db: AsyncSession, skill_id: int, version:
 
 async def _report_skill_for_run(db: AsyncSession, context: ToolContext, skill_id: int) -> RunSkill:
     """先核对运行绑定，误选 ID 只反馈当前可访问且有模板的绑定，不查询其他 Skill 是否存在。"""
-    fixed = await db.scalar(select(RunSkill).where(RunSkill.run_id == context.run_id, RunSkill.skill_id == skill_id))
+    fixed = await db.scalar(select(RunSkill).where(RunSkill.run_id == context.run_id, RunSkill.skill_id == skill_id, RunSkill.body_only.is_(False)))
     if fixed is not None:
         return fixed
     rows = (
@@ -344,6 +344,7 @@ async def _report_skill_for_run(db: AsyncSession, context: ToolContext, skill_id
             .join(SkillTemplate, and_(SkillTemplate.skill_id == RunSkill.skill_id, SkillTemplate.skill_version == RunSkill.skill_version))
             .where(
                 RunSkill.run_id == context.run_id,
+                RunSkill.body_only.is_(False),
                 Skill.is_deleted == 0,
                 Skill.enabled.is_(True),
                 or_(Skill.owner_id == context.owner_id, Skill.visibility == Visibility.PUBLIC),

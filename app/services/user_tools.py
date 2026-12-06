@@ -19,9 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
 from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
+from app.models.mcp_connection import AgentMcpTool, McpConnection
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.agent_mcp import connection_bindings, validate_binding_versions
-from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access
+from app.services.mcp_access import can_access_tool, can_borrow_credentials, connection_share, connection_valid, require_group_access
 from app.services.mcp_policy import McpApprovalSettings, tool_callability
 from app.services.tool_environments import normalize_requirements
 
@@ -208,10 +209,92 @@ async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool 
     return list(merged.values())
 
 
-async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor_id: int) -> None:
+async def _select_run_connections(
+    db: AsyncSession, agent_id: int, actor_id: int, connection_ids: list[int], shared_agent: bool
+) -> tuple[list[AgentTool], list[AgentMcpTool]]:
+    """筛选固定工具，允许所有者按授权挂载尚未绑定的连接。"""
+    requested = set(connection_ids)
+    direct = []
+    grouped = [row for row in await connection_bindings(db, agent_id) if row.connection_id in requested]
+    for row in await agent_tool_rows(db, agent_id, direct_only=True):
+        tool = await db.get(UserTool, row.tool_id)
+        if tool is None:
+            continue
+        if tool.kind != ToolKind.MCP:
+            direct.append(row)
+            continue
+        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
+        if version is not None and version.mcp_connection_id in requested:
+            grouped.append(AgentMcpTool(connection_id=version.mcp_connection_id, tool_id=row.tool_id, tool_version=row.tool_version))
+    unbound = requested - {row.connection_id for row in grouped}
+    if shared_agent and unbound:
+        raise CustomException(status_code=403, custom_code=10005, detail="共享智能体本轮仅可选择已绑定的 MCP 连接")
+    for connection_id in sorted(unbound):
+        connection = await db.get(McpConnection, connection_id)
+        if connection_valid(None, connection) is not None:
+            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在或不可用")
+        share = None if connection.owner_id == actor_id else await connection_share(db, connection_id, actor_id)
+        if connection.owner_id != actor_id and share is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在或不可用")
+        statement = (
+            select(UserTool.id, UserToolVersion.version)
+            .join(UserToolVersion, (UserToolVersion.tool_id == UserTool.id) & (UserToolVersion.version == UserTool.current_version))
+            .where(
+                UserTool.owner_id == connection.owner_id,
+                UserTool.kind == ToolKind.MCP,
+                UserTool.skill_id.is_(None),
+                UserTool.is_deleted == 0,
+                UserTool.enabled.is_(True),
+                UserToolVersion.verified.is_(True),
+                UserToolVersion.mcp_connection_id == connection_id,
+            )
+            .order_by(UserTool.id)
+        )
+        if share is not None:
+            statement = statement.where(UserTool.id.in_(share.tool_ids))
+        published = (await db.execute(statement)).all()
+        if not published:
+            raise CustomException(status_code=409, custom_code=10005, detail="所选 MCP 连接没有已授权且已验证的工具")
+        grouped.extend(AgentMcpTool(connection_id=connection_id, tool_id=tool_id, tool_version=version) for tool_id, version in published)
+    return direct, grouped
+
+
+async def shared_run_connection_ids(db: AsyncSession, agent_id: int, actor_id: int) -> list[int]:
+    """只展示调用方对固定连接工具拥有分组授权的共享 Agent 连接。"""
+    groups = {}
+    for row in await connection_bindings(db, agent_id):
+        groups.setdefault(row.connection_id, set()).add(row.tool_id)
+    direct = (
+        await db.execute(
+            select(UserToolVersion.mcp_connection_id, AgentTool.tool_id)
+            .join(UserToolVersion, (UserToolVersion.tool_id == AgentTool.tool_id) & (UserToolVersion.version == AgentTool.tool_version))
+            .where(AgentTool.agent_id == agent_id, UserToolVersion.mcp_connection_id.is_not(None))
+        )
+    ).all()
+    for connection_id, tool_id in direct:
+        groups.setdefault(connection_id, set()).add(tool_id)
+    allowed = []
+    for connection_id, tool_ids in groups.items():
+        try:
+            for tool_id in tool_ids:
+                await require_group_access(db, connection_id, tool_id, actor_id)
+        except CustomException:
+            continue
+        allowed.append(connection_id)
+    return sorted(allowed)
+
+
+async def snapshot_run_tools(
+    db: AsyncSession, run_id: str, agent_id: int, actor_id: int, *, connection_ids: list[int] | None = None, shared_agent: bool = False
+) -> None:
     """固定明确选择的工具版本；连接选择缺权时返回修复提示，不静默丢弃。"""
-    rows = await agent_tool_rows(db, agent_id)
-    grouped_rows = await connection_bindings(db, agent_id)
+    if connection_ids is None:
+        rows = await agent_tool_rows(db, agent_id)
+        grouped_rows = await connection_bindings(db, agent_id)
+    else:
+        direct, grouped_rows = await _select_run_connections(db, agent_id, actor_id, connection_ids, shared_agent)
+        validate_binding_versions({row.tool_id: row.tool_version for row in direct}, grouped_rows)
+        rows = list({row.tool_id: row for row in [*direct, *grouped_rows]}.values())
     grouped_ids = {row.tool_id for row in grouped_rows}
     for grouped in grouped_rows:
         await require_group_access(db, grouped.connection_id, grouped.tool_id, actor_id)

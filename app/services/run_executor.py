@@ -654,6 +654,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                             SkillScript.tool_id == item.id,
                             SkillScript.package_hash == version.content_hash,
                             RunSkill.run_id == self.run_id,
+                            RunSkill.body_only.is_(False),
                         ),
                     )
                     fixed_script = binding.first()

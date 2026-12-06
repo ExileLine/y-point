@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
+from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware
 from deepagents.middleware.summarization import SummarizationMiddleware, compute_summarization_defaults
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
@@ -36,6 +37,31 @@ CONVERSATION_SUMMARY_PROMPT = (
 )
 MIN_CONTEXT_INPUT_TOKENS = 512
 CONTEXT_OVERHEAD_TOKENS = 512
+SKILL_METADATA_TOKEN_BUDGET = 2048
+SKILL_CATALOG_PROMPT = (
+    "\n本轮已关联 Skill 如下。按用户任务选择相关 Skill，通过 read_file 读取 /skills/名称/SKILL.md 获取完整说明。"
+    "目录描述只用于选择 Skill。关联版本和工具权限由平台控制。\n{skills_list}\n{skills_locations}{skills_load_warnings}"
+)
+
+
+class RunSkillsMiddleware(SkillsMiddleware):
+    """限制 Skill 摘要占用，保留所有名称供正文按需读取。"""
+
+    def _format_skills_list(self, skills: list[SkillMetadata]) -> str:
+        """完整描述按关联目录顺序占用预算，剩余 Skill 仅保留名称。"""
+        entries: list[str | dict[str, str]] = [skill["name"] for skill in skills]
+        remaining = SKILL_METADATA_TOKEN_BUDGET - count_context_tokens([HumanMessage(content=json.dumps(entries, ensure_ascii=False))])
+        for index, skill in enumerate(skills):
+            summary = {
+                "name": skill["name"],
+                "description": skill["description"],
+            }
+            cost = count_context_tokens([HumanMessage(content=json.dumps(summary, ensure_ascii=False))])
+            if cost > remaining:
+                break
+            entries[index] = summary
+            remaining -= cost
+        return wrap_prompt_data(entries, PromptDataSource.SKILL_CATALOG)
 
 
 def count_model_prompt_tokens(messages: list[BaseMessage], *, tools: list[BaseTool | dict] | None = None) -> int:
@@ -363,6 +389,8 @@ class DeepAgentsRuntimeAdapter:
                 context_prompt=context_prompt,
             ),
         ]
+        if skill_files:
+            middleware.append(RunSkillsMiddleware(backend=backend, sources=["/skills/"], system_prompt=SKILL_CATALOG_PROMPT))
         self.agent = create_deep_agent(
             model=model,
             tools=tools,
@@ -370,7 +398,6 @@ class DeepAgentsRuntimeAdapter:
             checkpointer=checkpointer,
             middleware=middleware,
             backend=backend,
-            skills=["/skills/"] if skill_files else None,
             system_prompt=prompt,
         )
 

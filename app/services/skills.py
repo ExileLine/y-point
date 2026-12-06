@@ -23,6 +23,7 @@ from app.services.skill_access import selected_skills
 from app.services.skill_reports import templates_for_version
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+SKILL_FRONTMATTER = re.compile(r"\A---[^\S\r\n]*\r?\n(.*?)\r?\n---[^\S\r\n]*\r?\n", re.DOTALL)
 MAX_FILES = 32
 MAX_FILE_BYTES = 128 * 1024
 MAX_TOTAL_BYTES = 512 * 1024
@@ -59,7 +60,7 @@ def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
         normalized[path] = data
     if total > MAX_TOTAL_BYTES:
         raise ValueError("Skill 包超过 512 KiB")
-    match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", files["SKILL.md"], re.DOTALL)
+    match = SKILL_FRONTMATTER.match(files["SKILL.md"])
     if match is None:
         raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
     try:
@@ -99,16 +100,25 @@ async def agent_skill_rows(db: AsyncSession, agent_id: int) -> list[AgentSkill]:
     return (await db.scalars(select(AgentSkill).where(AgentSkill.agent_id == agent_id).order_by(AgentSkill.id))).all()
 
 
-async def snapshot_run_skills(db: AsyncSession, run_id: str, agent_id: int, owner_id: int) -> None:
+async def snapshot_run_skills(
+    db: AsyncSession, run_id: str, agent_id: int, owner_id: int, *, skill_ids: list[int] | None = None, shared_agent: bool = False
+) -> None:
     """在 Run 创建事务内固定关联版本并核对本次用户权限。"""
     rows = await agent_skill_rows(db, agent_id)
-    selected = await selected_skills(db, [row.skill_id for row in rows], owner_id)
-    by_id = {item.id: item for item in selected}
-    if len({by_id[row.skill_id].name for row in rows}) != len(rows):
-        raise CustomException(status_code=409, custom_code=10005, detail="Agent 的 Skill 名称冲突")
+    bound = {row.skill_id: row for row in rows}
+    if shared_agent and skill_ids is not None and set(skill_ids) - bound.keys():
+        raise CustomException(status_code=403, custom_code=10005, detail="共享智能体本轮仅可选择已绑定的 Skill")
+    selected = await selected_skills(db, list(bound) if skill_ids is None else skill_ids, owner_id)
+    if skill_ids is not None:
+        selected_by_id = {skill.id: skill for skill in selected}
+        rows = [
+            bound[skill_id] if skill_id in bound else AgentSkill(skill_id=skill_id, skill_version=selected_by_id[skill_id].current_version)
+            for skill_id in skill_ids
+        ]
     from app.services.skill_package_runtime import snapshot_skill_scripts
 
-    await snapshot_skill_scripts(db, run_id, agent_id, owner_id, rows)
+    if rows:
+        await snapshot_skill_scripts(db, run_id, agent_id, owner_id, rows)
     db.add_all([RunSkill(run_id=run_id, skill_id=row.skill_id, skill_version=row.skill_version, is_deleted=0, status=1) for row in rows])
 
 
@@ -120,6 +130,7 @@ async def require_run_skill(db: AsyncSession, run_id: str, owner_id: int, name: 
         .join(SkillVersion, (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version))
         .where(
             RunSkill.run_id == run_id,
+            RunSkill.body_only.is_(False),
             Skill.name == name,
             Skill.is_deleted == 0,
             Skill.enabled.is_(True),
@@ -141,6 +152,7 @@ async def run_skill_paths_authorized(db: AsyncSession, run_id: str, owner_id: in
         .join(SkillVersion, (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version))
         .where(
             RunSkill.run_id == run_id,
+            RunSkill.body_only.is_(False),
             Skill.name.in_(names),
             Skill.is_deleted == 0,
             Skill.enabled.is_(True),
@@ -152,7 +164,7 @@ async def run_skill_paths_authorized(db: AsyncSession, run_id: str, owner_id: in
 
 async def load_run_skill_files(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:
     """运行前复核已固定版本及当前授权，返回受控虚拟路径映射。"""
-    rows = (await db.scalars(select(RunSkill).where(RunSkill.run_id == run_id).order_by(RunSkill.id))).all()
+    rows = (await db.scalars(select(RunSkill).where(RunSkill.run_id == run_id, RunSkill.body_only.is_(False)).order_by(RunSkill.id))).all()
     skills = await selected_skills(db, [row.skill_id for row in rows], owner_id)
     if not rows:
         return {}

@@ -215,6 +215,10 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
                 source_ids=list(dict.fromkeys(inputs)),
                 artifact_ids=attachments,
                 context_artifact_ids=context,
+                capability_selection={
+                    **(previous.capability_selection or {}),
+                    **body.model_dump(include={"skill_ids", "mcp_connection_ids"}, exclude_none=True),
+                },
                 bounded=coordinating,
             )
             new_run.workspace_step = previous.workspace_step
@@ -236,6 +240,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         legacy_fields.add("resume_turn")
     if body.agent_id is None:
         legacy_fields.add("agent_id")
+    legacy_fields.update(field for field in ("skill_ids", "mcp_connection_ids") if getattr(body, field) is None)
     fingerprint = sha256(body.model_dump_json(exclude=legacy_fields).encode()).hexdigest()
     existing = await dispatch_response(db, thread.id, body, fingerprint)
     if existing:
@@ -388,6 +393,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         assignments=[dict(item.model_dump(), workspace_ledger=agents[item.agent_id].workspace_ledger) for item in decision.assignments],
     )
     predecessor_id = None
+    capability_selection = body.model_dump(include={"skill_ids", "mcp_connection_ids"}, exclude_none=True)
     for position, assignment in enumerate(decision.assignments, start=1):
         agent = agents[assignment.agent_id]
         run = await create_workspace_run(
@@ -402,6 +408,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
             source_ids=source_ids,
             artifact_ids=body.artifact_ids,
             context_artifact_ids=body.context_artifact_ids,
+            capability_selection=capability_selection,
             bounded=coordinating,
         )
         if sequential:
@@ -414,6 +421,8 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
 
 async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: DispatchIn) -> AgentRun:
     """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
+    if body.skill_ids or body.mcp_connection_ids:
+        raise protocol_conflict("按轮选择 Skill 或 MCP 连接须指定可用的智能体")
     models = await workspace_text_models(db, thread.model_id, lock=True)
     if not models:
         detail = "所选模型暂不可用，请选择其他模型" if thread.model_id else "缺少可用的已验证文本模型，请检查模型目录"

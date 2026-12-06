@@ -20,6 +20,7 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
+from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage
@@ -31,6 +32,7 @@ from app.services.ag_ui_history import load_session_message_details, protocol_co
 from app.services.run_manager import RunConflictError, decide_approval
 from app.services.session_approval import session_policy_output
 from app.services.agent_access import can_use_agent
+from app.services.user_tools import shared_run_connection_ids
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 
@@ -38,8 +40,10 @@ router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 @router.get("/capabilities", summary="读取 AG-UI 支持范围")
 async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """准确声明当前标准子集与版本化恢复扩展，不授予客户端工具执行权限。"""
-    if not await can_use_agent(db, agent_id, actor.id):
+    agent = await db.get(AgentConfig, agent_id)
+    if agent is None or not await can_use_agent(db, agent_id, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    scope = await shared_run_connection_ids(db, agent_id, actor.id) if agent.owner_id != actor.id else None
     data = AgentCapabilities.model_validate(
         {
             "protocolVersion": "1.0",
@@ -78,6 +82,8 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
                     "tools": "server-authorized-display-only",
                     "recovery": "durable-snapshot-and-wire-cursor",
                     "approvalScopes": list(SessionApprovalScope),
+                    "capabilitySelection": True,
+                    "boundMcpConnectionIds": scope,
                     "clientTools": False,
                     "clientState": False,
                     "clientContext": False,
@@ -154,14 +160,16 @@ async def submit_agent_input(
         "context_artifact_ids",
         "publish_answer_artifact",
         "require_mcp_approval",
+        "skill_ids",
+        "mcp_connection_ids",
     }:
-        raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、回答导出和 MCP 审批收紧选项")
+        raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、回答导出、MCP 审批收紧和本轮能力选择")
     from pydantic import ValidationError
 
     try:
         draft = SessionRunCreateIn(input_text=body.messages[-1].content, request_key=request_key, **props)
     except ValidationError:
-        raise protocol_conflict("会话输入或附件选项无效") from None
+        raise protocol_conflict("会话输入、附件或本轮能力选择无效") from None
     message_id = body.messages[-1].id
     if not 1 <= len(message_id) <= 128:
         raise protocol_conflict("用户消息 ID 为空或过长", reason=AgUiConflictReason.MESSAGE_ID_CONFLICT)

@@ -64,6 +64,11 @@ class RunOut(BaseModel):
     estimated_cost: Decimal = Field(description="启用成本预算时累计的估算成本", examples=["0.000250000000"])
     cost_currency: str | None = Field(description="成本预算的价格币种", examples=["USD"])
     require_mcp_approval: bool = Field(default=False, description="本轮使用者是否要求全部 MCP 调用审批", examples=[False])
+    capability_selection: dict[str, list[int]] | None = Field(
+        default=None,
+        description="本轮显式选择的 Skill 和 MCP 连接，缺省字段沿用智能体配置",
+        examples=[dict(skill_ids=[1], mcp_connection_ids=[]), None],
+    )
     max_tool_calls: int | None = Field(description="本次运行的工具调用次数上限", examples=[5])
     tool_call_count: int = Field(description="本次运行已开始的工具调用次数", examples=[2])
     thread_id: str = Field(description="检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])

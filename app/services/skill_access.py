@@ -39,8 +39,8 @@ def template_key(filename: str) -> str:
 
 async def selected_skills(db: AsyncSession, skill_ids: list[int], owner_id: int, *, lock: bool = False) -> list[Skill]:
     """校验当前用户能关联的启用 Skill，阻止同名包冲突。"""
-    if len(skill_ids) != len(set(skill_ids)) or len(skill_ids) > 16:
-        raise CustomException(status_code=400, custom_code=10005, detail="最多关联 16 个不重复的 Skill")
+    if len(skill_ids) != len(set(skill_ids)):
+        raise CustomException(status_code=400, custom_code=10005, detail="关联的 Skill 不能重复")
     if not skill_ids:
         return []
     statement = select(Skill).where(Skill.id.in_(skill_ids))

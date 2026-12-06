@@ -388,3 +388,106 @@ def test_concurrent_cold_history_reads_share_one_cache_row(tmp_path, monkeypatch
                 assert await db.scalar(select(func.count()).select_from(AgentRunPublicHistory)) == 1
 
     asyncio.run(exercise())
+
+
+def test_capability_selection_is_per_run_and_shared_selection_is_bounded(tmp_path, monkeypatch):
+    """验证 AG-UI 与工作区按轮快照、幂等、所有者临时挂载及共享授权。"""
+    from sqlalchemy import select
+
+    from app.models.agent_share import AgentShare
+    from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
+    from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
+    from app.models.tool import RunTool, UserTool, UserToolVersion
+    from tests.test_skills import skill_text
+
+    async def exercise():
+        """经真实请求入口提交，直接核对存储的固定版本。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            complete_on_stream(monkeypatch, sessions)
+            async with sessions.begin() as db:
+                for skill_id in range(1, 19):
+                    name = f"skill-{skill_id}"
+                    db.add(Skill(id=skill_id, owner_id=1, name=name, description="验收说明", visibility="public"))
+                    db.add(SkillVersion(skill_id=skill_id, version=1, files={"SKILL.md": skill_text(name)}, manifest=[], content_hash="a" * 64))
+                for connection_id in (1, 2):
+                    db.add(McpConnection(id=connection_id, owner_id=1, name=f"mcp-{connection_id}", config={"transport": "streamable_http"}))
+                    db.add(UserTool(id=connection_id, owner_id=1, name=f"tool_{connection_id}", description="验收工具", kind="mcp", visibility="private"))
+                    db.add(
+                        UserToolVersion(
+                            tool_id=connection_id,
+                            version=1,
+                            input_schema={"type": "object"},
+                            content_hash="b" * 64,
+                            effect="read",
+                            verified=True,
+                            requires_approval=False,
+                            mcp_connection_id=connection_id,
+                            mcp_connection_version=1,
+                        ),
+                    )
+                    db.add(McpConnectionShare(connection_id=connection_id, user_id=2, tool_ids=[connection_id]))
+                db.add(AgentMcpTool(agent_id=1, connection_id=1, tool_id=1, tool_version=1))
+                db.add(AgentShare(agent_id=1, user_id=2))
+                db.add(AgentSession(id="shared-session", owner_id=2, agent_id=1, thread_id="shared-checkpoint", title="共享会话"))
+
+            details = (await client.get("/api/v1/agents/1", headers=headers)).json()["data"]
+            bound = list(range(1, 18))
+            edited = await client.put("/api/v1/agents/1", headers=headers, json=dict(expected_version=details["version"], skill_ids=bound))
+            assert edited.status_code == 200, edited.text
+            assert edited.json()["data"]["skill_ids"] == bound
+            caps = (await client.get(URL + "/capabilities", headers=headers)).json()
+            assert caps["custom"]["yPoint"]["capabilitySelection"] is True
+
+            for version, props, expected_skills, expected_tools in (
+                (1, {}, bound, [1]),
+                (2, dict(skill_ids=[], mcp_connection_ids=[]), [], []),
+                (3, dict(skill_ids=[18, 2], mcp_connection_ids=[2]), [2, 18], [2]),
+                (4, {}, bound, [1]),
+            ):
+                body = request_body(version)
+                body["forwardedProps"].update(props)
+                response = await client.post(URL, headers=headers, json=body)
+                assert response.status_code == 200, response.text
+                run_id = response.headers["X-Y-Point-Run-ID"]
+                async with sessions() as db:
+                    assert list(await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == run_id).order_by(RunSkill.skill_id))) == expected_skills
+                    assert list(await db.scalars(select(RunTool.tool_id).where(RunTool.run_id == run_id))) == expected_tools
+                changed = deepcopy(body)
+                changed["forwardedProps"]["skill_ids"] = [1]
+                assert (await client.post(URL, headers=headers, json=changed)).status_code == 409
+
+            login = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
+            shared_headers = dict(Authorization=f"Bearer {login.json()['data']['access_token']}")
+            catalog = await client.get("/api/v1/skills", params=dict(agent_id=1, q="skill-18", limit=10), headers=shared_headers)
+            assert catalog.json()["data"] == []
+            for props in (dict(skill_ids=[18]), dict(mcp_connection_ids=[2]), dict(skill_ids=[2], mcp_connection_ids=[1])):
+                body = request_body()
+                body["threadId"] = "shared-session"
+                body["forwardedProps"].update(props)
+                response = await client.post(URL, headers=shared_headers, json=body)
+                assert response.status_code == (200 if props.get("mcp_connection_ids") == [1] else 403), response.text
+
+            thread_id = str(uuid4())
+            path = f"/api/v1/workspace/threads/{thread_id}"
+            assert (await client.post("/api/v1/workspace/threads", headers=headers, json=dict(id=thread_id))).status_code == 201
+            dispatch = dict(
+                mode="manual",
+                agent_id=1,
+                message="请查阅规范",
+                expected_version=1,
+                request_id=str(uuid4()),
+                skill_ids=[18],
+                mcp_connection_ids=[],
+            )
+            response = await client.post(path + "/dispatch", headers=headers, json=dispatch)
+            assert response.status_code == 201, response.text
+            assert (await client.post(path + "/dispatch", headers=headers, json=dispatch)).status_code == 200
+            assert (await client.post(path + "/dispatch", headers=headers, json=dict(dispatch, skill_ids=[]))).status_code == 409
+            async with sessions() as db:
+                run = await db.scalar(select(AgentRun).join(AgentSession, AgentSession.id == AgentRun.session_id).where(AgentSession.workspace_thread_id == thread_id))
+                assert run.capability_selection == dict(skill_ids=[18], mcp_connection_ids=[])
+                assert list(await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == run.id))) == [18]
+                assert list(await db.scalars(select(RunTool.tool_id).where(RunTool.run_id == run.id))) == []
+                assert list(await db.scalars(select(AgentSkill.skill_id).where(AgentSkill.agent_id == 1).order_by(AgentSkill.skill_id))) == bound
+
+    asyncio.run(exercise())

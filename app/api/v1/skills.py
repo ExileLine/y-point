@@ -5,7 +5,7 @@
 
 """Skill 目录、导出和访问控制接口。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +16,9 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.models.skill import Skill
+from app.models.agent_config import AgentConfig
+from app.models.skill import AgentSkill, Skill
+from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.skill_access import require_owned_skill, load_current_skill_version, skill_output
 from app.services.skill_packages import export_skill_version
@@ -26,15 +28,27 @@ router = APIRouter(prefix="/skills", tags=["skills"])
 
 
 @router.get("", summary="列出可见 Skill")
-async def list_skills(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def list_skills(
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    q: str | None = Query(default=None, max_length=128, description="按名称或用途搜索"),
+    limit: int | None = Query(default=None, ge=1, le=100, description="最多返回的 Skill 数量"),
+    agent_id: int | None = Query(default=None, gt=0, description="本轮选择的智能体，使用共享智能体时仅搜索其绑定的 Skill"),
+):
     """公开 Skill 与本人 Skill 对所有用户可见，正文不在列表中返回。"""
-    items = (
-        await db.scalars(
-            select(Skill)
-            .where(Skill.is_deleted == 0, or_(Skill.owner_id == actor.id, (Skill.visibility == Visibility.PUBLIC) & Skill.enabled.is_(True)))
-            .order_by(Skill.id.desc()),
-        )
-    ).all()
+    statement = select(Skill).where(
+        Skill.is_deleted == 0, or_(Skill.owner_id == actor.id, (Skill.visibility == Visibility.PUBLIC) & Skill.enabled.is_(True))
+    )
+    if agent_id is not None:
+        agent = await db.get(AgentConfig, agent_id)
+        if agent is None or not await can_use_agent(db, agent_id, actor.id):
+            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+        statement = statement.where(Skill.enabled.is_(True), Skill.current_version > 0)
+        if agent.owner_id != actor.id:
+            statement = statement.where(Skill.id.in_(select(AgentSkill.skill_id).where(AgentSkill.agent_id == agent_id)))
+    if q and (term := q.strip()):
+        statement = statement.where(or_(Skill.name.icontains(term, autoescape=True), Skill.description.icontains(term, autoescape=True)))
+    items = (await db.scalars(statement.order_by(Skill.id.desc()).limit(limit))).all()
     return api_response(data=[skill_output(item) for item in items], is_pop=False)
 
 

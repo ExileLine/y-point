@@ -141,6 +141,7 @@ async def create_workspace_run(
     source_ids: list[str] | None = None,
     artifact_ids: list[str] | None = None,
     context_artifact_ids: list[str] | None = None,
+    capability_selection: dict[str, list[int]] | None = None,
     bounded: bool = False,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
@@ -164,6 +165,7 @@ async def create_workspace_run(
         request_key=f"workspace:{session_id}",
         artifact_ids=artifact_ids or [],
         context_artifact_ids=context_artifact_ids or [],
+        **(capability_selection or {}),
     )
     run = await create_session_run(agent.id, session_id, draft, actor, db, protocol_run_id=session_id, protocol_user_message_id=str(uuid4()), commit=False)
     run.workspace_source_ids = source_ids or None
@@ -384,6 +386,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 workspace_ledger=target.workspace_ledger,
                 session_id=str(uuid5(UUID(request["id"]), "evidence")),
                 source_ids=[source.id, target.id],
+                capability_selection=target.capability_selection,
                 bounded=True,
             )
             evidence.request_id = source.request_id
@@ -399,6 +402,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 workspace_ledger=source.workspace_ledger,
                 session_id=str(uuid5(UUID(request["id"]), "review")),
                 source_ids=[source.id, target.id],
+                capability_selection=source.capability_selection,
                 bounded=True,
             )
             review.request_id = source.request_id

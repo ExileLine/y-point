@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.enums import ApprovalDecision, SessionApprovalScope, WorkspaceMode
-from app.schemas.agent_session import ArtifactId
+from app.schemas.agent_session import ArtifactId, CapabilitySelectionIn
 
 
 class ThreadCreateIn(BaseModel):
@@ -48,7 +48,7 @@ class WorkspaceApprovalIn(BaseModel):
     scope: SessionApprovalScope = Field(default=SessionApprovalScope.ONCE, description="批准动作的会话放行范围", examples=["once"])
 
 
-class DispatchIn(BaseModel):
+class DispatchIn(CapabilitySelectionIn):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     mode: WorkspaceMode = Field(description="主对话协同模式", examples=["auto"])

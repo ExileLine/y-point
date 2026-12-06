@@ -547,7 +547,7 @@
   7. `BUILTIN_TOOLS` 目录与实际运行时一致。
 - **D8**：4 个 `create_*_artifact` 工具先改为按 Agent 开关，不直接删除。原因：README 说明 `--sandbox` 是可选部署参数，没有沙箱的环境需要这些工具生成文件。
 
-### SKL-09 Skill 数量上限与按需加载、按轮选择能力 · P2 · #62、#7 · `[ ]`
+### SKL-09 Skill 数量上限与按需加载、按轮选择能力 · P2 · #62、#7 · `[x]`
 
 - **现状（HEAD 已核实）**：`skills.py:136` 和 `schemas/agent.py:86,135` 限制最多 16 个 Skill；`ag_ui.py` 的 forwardedProps 白名单不接受 skill 或 connector 选择（#7）。
 - **方案（D10）**：
@@ -1141,14 +1141,14 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | B6 提示注入统一防护 | 2 | 2 | — | — |
 | B7 工作区正确性与实时化 | 13 | 13 | — | — |
 | B8 治理与观测 | 14 | 5 | — | 9：SEC-07、MCP-08、SKL-07、MEM-01、MEM-02、KB-05、SEC-11、KB-08、RT-13 |
-| B9 能力扩展 | 28 | 6 | — | 22 |
+| B9 能力扩展 | 28 | 7 | — | 21 |
 | 持续 | 8 | 5 | — | 3：VAL-03、VAL-04、OPS-05 |
-| **合计** | **105** | **71** | **0** | **34** |
+| **合计** | **105** | **72** | **0** | **33** |
 
 - PRD-01 至 PRD-11 按 D0 单独立项，不计入本表。
 - RT-11、RT-12、RT-13、SEC-11、SKL-10、KB-08、OBS-05、FE-07、OPS-05 是删除早期计划文档时补入的条目（见 §12.10）。
 
-### 13.2 已完成（71）
+### 13.2 已完成（72）
 
 「与方案的差异」只记录实际做法和方案写法不同、但满足验收标准的地方，以及遗留的小问题。
 
@@ -1189,6 +1189,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | SKL-01 | #14 | 旧的 import/create/update 接口和 `skill_templates` 路由已删除，旧版 Skill 迁移成 package 格式，ZIP 由 `skill_packages` 统一解析。`skills.py:28-89`、`skill_publish.py:51,70` | 088 | 无 |
 | SKL-03 | #16 | 环境校验结果按路径做 LRU 缓存，签名包含 inode、size、mtime 和 ctime。包资源放在内容寻址的只读目录，阻塞 IO 移到线程执行。`tool_environments.py:180-213`、`script_sandbox.py:164-235` | — | **待验收**：原记录中事件循环延迟从 148 ms 降到 5.8 ms，这个探针没有固化成测试 |
 | SKL-04 | #67 第 4 点 | 每个目录按各自的 deadline 和所属 Run 独立回收。历史版本的依赖目录超过 7 天淘汰，磁盘有压力时按最久未用的顺序回收。`tool_resources.py:200-300`、`config.py:305` | — | 无 |
+| SKL-09 | #62、#7 | 以前第 17 个 Skill 无法保存，现在可保存并固定 17 个版本，约 2048 Token 的目录预算用尽后只展示其余名称。以前每轮固定使用 Agent 绑定，现在会话和工作区可临时选择，例如 `skill_ids=[18]`、`mcp_connection_ids=[]` 固定第 18 个 Skill 并清空 MCP，下一次缺省提交恢复绑定。共享使用者即使获授连接 #2，若 Agent 未绑定也会收到 403。真实 DeepSeek 三轮验证通过，普通算术不调用工具，点名未绑定规范时 `search_skills → load_skill` 后返回正文口令并记录只读版本，显式选择时直接 `read_file`。含脚本或模板的按需加载仅提供正文。见 `runtime_adapter.py:47`、`skill_discovery.py:135`、`session_runs.py:111`、`workspace_dispatch.py:235` | 117 | 工作区选择器放在「指定 Agent」模式，工作区 API 将显式数组应用到同一轮各执行成员。SQLite 开发库已升级并通过 `alembic check`。定向回归 122 通过、7 跳过、1 筛除，复跑 `uv run pytest -q tests/test_skills.py tests/test_skill_packages.py tests/test_skill_reports.py tests/test_mcp_connections.py tests/test_ag_ui.py tests/test_ag_ui_version_history.py tests/test_workspace_chat.py -k "not real_sandbox"`。前端构建、`verify:ag-ui-submit` 两种视口及 `verify:workspace` 五种视口通过。 |
 | KB-01 | — | 新增 `RETIRED` 状态。清理时保留活动代、最近两代和未结束 Run 引用的代，其余分批删除；读取已退役的引用返回 410，原因码为 `index_retired`。`knowledge_jobs.py:616`、`knowledge.py:299-305`、`run_worker.py:117-120` | — | 前端没有为 410 单独处理，直接显示后端返回的文案 |
 | KB-02 | — | 以「嵌入身份 + 文本 sha256」为键，复用当前活动代的向量；复用数量记录在 `embedding_reused_chunks`。`knowledge_jobs.py:127-147,307-312` | — | 无 |
 | KB-03 | — | 向量后端的三种异常归一为 `KnowledgeProcessingError`，API 和 Agent 工具都返回 409 加原因码。`knowledge_backend.py:132,161,165`、`knowledge.py:374-375` | — | 原因码在提示文字里，响应 data 中没有独立字段 |
@@ -1230,7 +1231,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 
 无。
 
-### 13.4 未开始（34）
+### 13.4 未开始（33）
 
 「已有基础」列出代码中与该条目相关、但不是为它新做的实现，开工时可以复用。
 
@@ -1245,7 +1246,6 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | SKL-05 | B9 | `TOOL_RESULT_CACHE_TARGET` 仍只支持单个目标（`config.py:313`），`ToolSpec` 没有缓存策略字段 |
 | SKL-06 | B9 | SKILL.md 的 frontmatter 和可选的 `y-point.yaml` 已经支持（`skills.py:62-75`、`skill_packages.py:45,207-214`）。`allowed-tools` 没有映射成权限，未登记的 `scripts/` 不能执行，也没有导入导出往返测试 |
 | SKL-08 | B9 | `list_text_artifacts` 和 `read_text_artifact` 仍在（`worker_tools.py:447,458`）。`tool_search` 不累加，上限 10。`expected_sha256` 仍是必填。没有 `ask_user`。`create_*` 工具不能按 Agent 开关。`BUILTIN_TOOLS` 是静态的 8 项，与运行时不一致（`tools.py:42-51`） |
-| SKL-09 | B9 | 仍限制最多 16 个 Skill（`skill_access.py:42-43`、`schemas/agent.py:88,138`）。forwardedProps、`SessionRunCreateIn` 和 `DispatchIn` 都没有 `skill_ids`、`mcp_connection_ids` |
 | KB-06 | B9 | 现有的 `rerank=coverage` 是旧功能，按词项覆盖率重排、默认关闭（`knowledge.py:404-406`）；没有关键词相关度下限，也没有模型重排 |
 | MEM-04 | B9 | 记忆接口没有导出路由（`memories.py:30-109`） |
 | WF-02 | B9 | Workflow 只有一个草稿和一份发布快照，没有版本历史、删除和运行列表（`workflow.py:28-39`、`workflows.py:167-253`） |

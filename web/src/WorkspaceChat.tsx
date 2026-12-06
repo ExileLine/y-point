@@ -3,10 +3,11 @@ import { App as AntApp, Alert, Button, Checkbox, Dropdown, Empty, Input, Modal, 
 import { Archive, ArrowLeft, ChevronDown, ChevronRight, History, MessageSquareText, MoreHorizontal, Pencil, Plus, RotateCcw, SendHorizontal, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { emptyProcess, readWorkspaceStream, reduceProcess, type WorkspaceRunObservation } from "./ag-ui";
-import { ApiError, request, type WorkspaceDispatchInput, type WorkspaceDispatchResult, type WorkspaceMode } from "./api";
+import { ApiError, request, type WorkspaceDispatchInput, type WorkspaceDispatchResult, type WorkspaceMode, type RunCapabilitySelection } from "./api";
 import { createClientId } from "./browser-compat";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
 import ConversationInput from "./components/ConversationInput";
+import RunCapabilityPicker from "./components/RunCapabilityPicker";
 import ModelSelector from "./components/ModelSelector";
 import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
 import { MessageContent } from "./components/MessageContent";
@@ -64,6 +65,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [modelError, setModelError] = useState("");
   const [mode, setMode] = useState<WorkspaceMode>("auto");
   const [question, setQuestion] = useState("");
+  const [capabilityDraft, setCapabilityDraft] = useState<{ agentId: number; value: RunCapabilitySelection }>();
   const [member, setMember] = useState<number>();
   const [scope, setScope] = useState<number[]>([]);
   const [consultAll, setConsultAll] = useState(false);
@@ -275,7 +277,10 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       expected_version: snapshot.version,
       message: explicitResume ? "继续执行" : content.trim(),
       resume_turn: resumeTurn,
-      ...(!explicitResume && mode === "manual" ? { agent_id: chosen?.id } : {}),
+      ...(!explicitResume && mode === "manual" ? {
+        agent_id: chosen?.id,
+        ...(capabilityDraft?.agentId === chosen?.id ? capabilityDraft?.value : {}),
+      } : {}),
       ...(!explicitResume && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {}),
       artifact_ids: explicitResume ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
       context_artifact_ids: explicitResume ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
@@ -301,6 +306,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       if (input.resume_turn === undefined) {
         setContent("");
         setFiles([]);
+        setCapabilityDraft(undefined);
       }
       onChanged();
       refresh(value => value + 1);
@@ -464,6 +470,9 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             options={models.map(model => ({ value: model.id,
               label: `${model.display_name} · ${model.provider_name}${model.verified_capabilities.includes("tools") ? "" : " · 仅文本"}` }))} />
         </Tooltip>}
+        {mode === "manual" && chosen && <RunCapabilityPicker key={chosen.id} agentId={chosen.id}
+          disabled={composerDisabled || Boolean(retry)} value={capabilityDraft?.agentId === chosen.id ? capabilityDraft.value : {}}
+          onChange={value => setCapabilityDraft({ agentId: chosen.id, value })} />}
         <ChatAttachments items={files} onChange={setFiles} disabled={composerDisabled} /></div>
       <ConversationInput aria-label="任务内容" value={content} onChange={e => setContent(e.target.value)} autoSize={{ minRows: 2, maxRows: 5 }}
         disabled={composerDisabled} placeholder="描述任务、提供数据，或直接提问" canSubmit={Boolean(ready)} onSubmit={() => void send()} />

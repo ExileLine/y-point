@@ -27,5 +27,6 @@ class PromptDataSource(StrEnum):
     SCRIPT_RESULT = "script_result"
     KNOWLEDGE = "knowledge"
     KNOWLEDGE_SCOPE = "knowledge_scope"
+    SKILL_CATALOG = "skill_catalog"
     MEMORY = "memory"
     CONVERSATION_HISTORY = "conversation_history"
