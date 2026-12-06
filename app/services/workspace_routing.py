@@ -49,6 +49,7 @@ ROUTING_PROMPT = """你是工作区的任务路由器，只根据业务语义和
 纯粹询问当前账户有哪些 Agent、Agent 目录时，返回 agent_catalog:true 和空 assignments。询问哪些 Agent 能处理具体任务时，按该任务的语义匹配。
 先判断用户期待的最终交付，再确定完成交付所需的阶段。两种模式都可派发多位职责互补的成员，简单任务可只派发一位。
 候选的 model_capabilities 表示其模型已验证的能力。根据公开职责判断分工，具体可调用工具和资源以执行阶段为准。
+用户明确点名唯一候选并请它执行时，按点名派发。用户按职责要求某类成员时，候选的公开信息必须支持该职责。即使目录只有通用测试成员，也不可将财务复核派给它。
 完整开发任务通常需要明确需求与验收标准、实现、以及基于实际交付的验证，即使用户没有逐项列出。选择完成交付所需的所有匹配成员，
 尊重用户限定的范围和排除的对象，禁止重复执行同一写操作。阶段需要前序产出时，设置 execution 为 sequential，并按依赖顺序输出 assignments。
 例如“现在收到一个需求，需要开发一个登录功能。”应在候选有对应职责时安排三个阶段：整理需求和验收标准 → 交付代码与运行方式 →
@@ -187,6 +188,7 @@ async def plan_workspace_tasks(
     budget_identity: tuple[str, int] | None = None,
     preferred_model_id: int | None = None,
     actor_id: int | None = None,
+    allow_hybrid: bool = True,
 ) -> Decision:
     """分批语义召回后选择成员，目录超过单次窗口时也覆盖全部候选。"""
     if not members:
@@ -202,7 +204,7 @@ async def plan_workspace_tasks(
     embedding_id = routing_config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID
     recall_top_k = routing_config.WORKSPACE_CHAT_ROUTING_TOP_K
     recall_members = members
-    if embedding_id is not None and mode == WorkspaceMode.AUTO and len(members) > BATCH_SIZE:
+    if allow_hybrid and embedding_id is not None and mode == WorkspaceMode.AUTO and len(members) > BATCH_SIZE:
         try:
             embedding_pair = await load_embedding_model(db, embedding_id)
         except KnowledgeProcessingError as exc:

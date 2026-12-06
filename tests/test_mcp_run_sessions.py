@@ -15,9 +15,11 @@ from pathlib import Path
 import socket
 import sys
 
+import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
@@ -58,7 +60,7 @@ async def running(sessions, owner=1):
 
 
 @asynccontextmanager
-async def http_server(monkeypatch, *, change_notifications=False, structured_results=False, progress=False):
+async def http_server(monkeypatch, *, change_notifications=False, structured_results=False, progress=False, elicitation=False):
     """真实 TCP + 官方有状态 MCP Server；记录握手、调用、取消与 DELETE。"""
     remote = FastMCP("stateful", json_response=not progress, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
     counters, requests, deleted = {}, [], []
@@ -83,11 +85,17 @@ async def http_server(monkeypatch, *, change_notifications=False, structured_res
         """以不同请求结构替换原有工具。"""
         return str(required)
 
+    class Destination(BaseModel):
+        city: str
+
     @remote.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def inspect(value: str, ctx: Context) -> str:
         """用协议会话身份保留页面状态；慢调用模拟可能已经执行的远端操作。"""
         identity = id(ctx.session)
         counters[identity] = counters.get(identity, 0) + 1
+        if elicitation:
+            response = await ctx.elicit("请输入目的地", Destination)
+            return f"{response.action}:{response.data.city if response.action == 'accept' else ''}"
         if progress:
             await ctx.report_progress(1, 3, "private-progress-text")
             await ctx.report_progress(0, 3, "invalid-progress")
@@ -463,7 +471,10 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             "session": profile,
         },
     )
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path / "sandbox")
+    limits = McpTransportLimits.capture(get_config().model_copy(update={
+        "SCRIPT_SANDBOX_STORAGE_DIR": str(tmp_path / "sandbox"),
+        "SCRIPT_DEPENDENCY_STORAGE_DIR": str(tmp_path / "dependencies"),
+    }))
     processes, removed, commands = [], [], []
     log = tmp_path / "protocol.jsonl"
 
@@ -510,7 +521,7 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             pool = RunMcpSessions(sessions, "stdio-worker")
             run = await running(sessions)
             try:
-                assert text(await call(pool, run, url, schema, "open")) == "stdio:1:open"
+                assert text(await call(pool, run, url, schema, "open", limits=limits)) == "stdio:1:open"
                 async with sessions.begin() as db:
                     approval = await create_approval_request(
                         db,
@@ -527,13 +538,13 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                     await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id)
                 async with sessions.begin() as db:
                     run = await resume_approved_run(db, run.id)
-                assert text(await call(pool, run, url, schema, "read")) == "stdio:2:read"
+                assert text(await call(pool, run, url, schema, "read", limits=limits)) == "stdio:2:read"
                 assert len(processes) == 1
                 if stop == "timeout":
                     with pytest.raises(TimeoutError):
-                        await call(pool, run, url, schema, "slow", timeout=0.2)
+                        await call(pool, run, url, schema, "slow", timeout=0.2, limits=limits)
                 elif stop == "cancel":
-                    pending = asyncio.create_task(call(pool, run, url, schema, "slow"))
+                    pending = asyncio.create_task(call(pool, run, url, schema, "slow", limits=limits))
                     async with asyncio.timeout(3):
                         while '"slow"' not in log.read_text():
                             await asyncio.sleep(0.01)
@@ -564,6 +575,9 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                     await pool.close_run(run.id)
                 assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
                 assert not list((tmp_path / "sandbox").glob("mcp-*"))
+                env_file = Path(commands[0][commands[0].index("--env-file") + 1])
+                assert env_file.parent.parent == tmp_path / "sandbox"
+                assert (tmp_path / "dependencies" / ".capacity.lock").is_file()
                 requests = [json.loads(line) for line in log.read_text().splitlines()]
                 assert sum(item["method"] == "initialize" for item in requests) == 1
                 if stop in {"timeout", "cancel"}:
@@ -1125,5 +1139,75 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
             result = await tool_resources.prune_tool_resources(sessions)
             assert result["containers"] == result["directories"] == 1
             assert not directory.exists() and removed == ["aaaaaaaaaaaa"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel", "timeout"])
+def test_form_response_continues_one_remote_request(monkeypatch, tmp_path, action):
+    """真实 MCP SSE 表单等待运行所有者，答复或超时后从同一请求退出。"""
+    from app.core.security import get_current_admin
+    from app.db.session import get_db_session
+    from app.main import app
+    from app.services import mcp_elicitation
+    from app.services.tool_registry import ToolContext
+
+    async def exercise():
+        """在两个 HTTP 入口之间验证隔离、字段校验、一次答复和清理。"""
+        actor_id = 1
+        async with database(tmp_path / "mcp-forms.db") as sessions, http_server(monkeypatch, elicitation=True, progress=True) as server:
+            url, requests, _, _ = server
+            run = await running(sessions)
+            context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            config = http_snapshot(url)
+            schema = (await mcp_tools.discover_mcp_tools(config))[0]["input_schema"]
+            if action == "timeout":
+                monkeypatch.setattr(mcp_elicitation, "FORM_MAX_SECONDS", 1)
+
+            async def session_override():
+                """HTTP 请求与 MCP 调用通过独立的数据库事务互动。"""
+                async with sessions() as db:
+                    yield db
+
+            async def on_elicitation(params):
+                """接入正式表单服务，并保留当前运行与租约。"""
+                return await mcp_elicitation.elicit_form(context, "inspect", params, 5)
+
+            app.dependency_overrides[get_current_admin] = lambda: Admin(id=actor_id, username="form-test", password="unused")
+            app.dependency_overrides[get_db_session] = session_override
+            task = asyncio.create_task(mcp_tools.invoke_mcp_tool(
+                config, "inspect", {"value": "form"}, None, 5, schema, elicitation_handler=on_elicitation,
+            ))
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    path = f"/api/v1/runs/{run.id}/mcp-forms"
+                    async with asyncio.timeout(3):
+                        while not (response := (await client.get(path)).json()["data"]):
+                            await asyncio.sleep(0.05)
+                    form = response[0]
+                    assert form["message"] == "请输入目的地" and form["schema"]["required"] == ["city"]
+                    answer_path = f"{path}/{form['id']}"
+                    if action != "timeout":
+                        actor_id = 2
+                        assert (await client.post(answer_path, json={"action": "decline"})).status_code == 404
+                        actor_id = 1
+                        assert (await client.post(answer_path, json={"action": "accept", "elicitation_values": {"wrong": 3}})).status_code == 400
+                        payload = {"action": action}
+                        if action == "accept":
+                            payload["elicitation_values"] = {"city": "上海"}
+                        assert (await client.post(answer_path, json=payload)).status_code == 200
+                        assert (await client.post(answer_path, json=payload)).status_code == 409
+                    result = await task
+                    assert ("accept:上海" if action == "accept" else ("cancel:" if action == "timeout" else f"{action}:")) in result
+                    assert (await client.get(path)).json()["data"] == []
+                assert len([request for request in requests if request.get("method") == "tools/call"]) == 1
+                initialization = [request for request in requests if request.get("method") == "initialize"][-1]
+                assert set(initialization["params"]["capabilities"]["elicitation"]) == {"form"}
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                app.dependency_overrides.pop(get_current_admin, None)
+                app.dependency_overrides.pop(get_db_session, None)
 
     asyncio.run(exercise())

@@ -543,7 +543,7 @@ def test_publication_cleanup_failure_preserves_validation_error(tmp_path: Path, 
                 """模拟成功写入远端对象以触发后续事务失败路径。"""
                 attempts.append(("store", key))
 
-            async def failed_delete(_root: Path, key: str) -> None:
+            async def failed_delete(_root: Path, key: str, *, storage=None) -> None:
                 """模拟删除对象故障，验证清理继续执行并保留原始异常。"""
                 attempts.append(("delete", key))
                 raise OSError("object store unavailable")

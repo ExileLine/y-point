@@ -43,7 +43,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools, "artifact_root", lambda: root)
+        monkeypatch.setattr(worker_tools, "artifact_root", lambda _directory=None: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

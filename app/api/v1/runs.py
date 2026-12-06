@@ -39,6 +39,7 @@ from app.models.base import shanghai_now
 from app.services.agent_access import can_access_run_agent
 from app.schemas.run import (
     ApprovalOut,
+    McpElicitationAnswerIn,
     PlatformRunResponse,
     RunDetailResponse,
     RunMessageOut,
@@ -48,6 +49,7 @@ from app.schemas.run import (
     WorkerStatusResponse,
 )
 from app.schemas.personal_memory import MemoryRetrievalResponse
+from app.services.mcp_elicitation import answer_form, pending_forms
 from app.services.memory_retrieval import list_memory_retrievals
 from app.services.message_attachments import load_message_artifacts, load_message_attachments
 from app.services.run_manager import (
@@ -108,6 +110,25 @@ async def _approval_data(db: AsyncSession, approval: object, owner_id: int) -> d
         ):
             action["resource_name"] = artifact.filename
     return data
+
+
+@router.get("/{run_id}/mcp-forms", summary="查询本轮等待填写的 MCP 表单")
+async def list_run_mcp_forms(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """仅运行所有者可以查看当前调用中仍有效的表单。"""
+    run = await require_readable_run(db, run_id, actor.id)
+    response = api_response(data=await pending_forms(db, run), is_pop=False)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post("/{run_id}/mcp-forms/{form_id}", summary="提交、拒绝或取消 MCP 表单")
+async def answer_run_mcp_form(
+    run_id: str, form_id: str, body: McpElicitationAnswerIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session),
+):
+    """核对当前运行所有权，向原工具请求投递一次答复。"""
+    run = await require_readable_run(db, run_id, actor.id)
+    await answer_form(db, run, form_id, body.action, body.elicitation_values)
+    return api_response(is_pop=False)
 
 
 @router.get("/workers/status", summary="查询运行执行器状态", response_model=WorkerStatusResponse)

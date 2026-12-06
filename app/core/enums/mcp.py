@@ -21,6 +21,7 @@ class McpAuthType(StrEnum):
     NONE = "none"
     BEARER = "bearer"
     API_KEY = "api_key"
+    OAUTH = "oauth"
 
 
 class McpSyncState(StrEnum):

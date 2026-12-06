@@ -400,7 +400,9 @@ def skill_document_tool(context: ToolContext):
                 raise ValueError("模板文件不可用")
             if source.owner_id != available[0].owner_id or source.status != 1:
                 raise ValueError("模板文件归属无效")
-            raw = await read_blob(artifact_root(), source.storage_key, max_bytes=MAX_TEMPLATE_BYTES)
+            raw = await read_blob(
+                artifact_root(context.artifacts.directory), source.storage_key, max_bytes=MAX_TEMPLATE_BYTES, storage=context.artifacts.storage,
+            )
             if hashlib.sha256(raw).hexdigest() != source.sha256:
                 raise ValueError("模板完整性校验失败")
             schema = template.fields_schema
@@ -471,7 +473,8 @@ def skill_document_tool(context: ToolContext):
             context.lease_token,
             filename,
             data,
-            artifact_root(),
+            artifact_root(context.artifacts.directory),
+            settings=context.artifacts,
             template_source=provenance,
         )
         return json.dumps(

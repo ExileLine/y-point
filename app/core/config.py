@@ -8,10 +8,10 @@ from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from loguru import logger
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -89,6 +89,15 @@ def resolve_env_files(env_name: str) -> List[Path]:
 
 
 BASE_SETTINGS_CONFIG = SettingsConfigDict(env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
+
+
+class ModelBillingOrganization(BaseModel):
+    """部署者配置的模型计费归属与共享日额度。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    owner_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, description="计入此组织额度的用户 ID", examples=[[1, 2]])
+    daily_max_tokens: int = Field(gt=0, le=2**63 - 1, description="组织按上海自然日共享的模型 Token 上限", examples=[1000000])
 
 
 class BaseConfig(BaseSettings):
@@ -271,6 +280,8 @@ class BaseConfig(BaseSettings):
         examples=[["https://tools.example.com/mcp"]],
     )
 
+    MCP_OAUTH_REDIRECT_URI: str = Field(default="", description="预注册的 MCP OAuth 浏览器回调地址", examples=["https://yp.example.com/mcp-connections"])
+
     # 知识库配置参数
     KNOWLEDGE_VECTOR_BACKEND: KnowledgeVectorBackend = Field(
         default=KnowledgeVectorBackend.EXACT,
@@ -344,8 +355,24 @@ class BaseConfig(BaseSettings):
     # 应用日志配置参数
     LOG_FORMAT: Literal["text", "json"] = Field(default="text", description="API 和 Worker 应用日志格式", examples=["json"])
 
-    # 模型调用用户额度配置参数
+    # 模型调用额度配置参数
     MODEL_CALL_USER_DAILY_MAX_TOKENS: int | None = Field(default=None, gt=0, description="每位用户按上海自然日累计的执行模型 Token 上限", examples=[500000])
+    MODEL_CALL_BILLING_ORGANIZATIONS: dict[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")], ModelBillingOrganization] = Field(
+        default_factory=dict,
+        description="按组织标识配置计费成员和共享日 Token 上限",
+        examples=[dict(finance=dict(owner_ids=[1, 2], daily_max_tokens=1000000))],
+    )
+
+    @field_validator("MODEL_CALL_BILLING_ORGANIZATIONS")
+    @classmethod
+    def validate_billing_organizations(cls, value: dict[str, ModelBillingOrganization]) -> dict[str, ModelBillingOrganization]:
+        """拒绝重复的用户计费归属。"""
+        owners: set[int] = set()
+        for organization in value.values():
+            if owners.intersection(organization.owner_ids):
+                raise ValueError("同一用户只能归属一个模型计费组织")
+            owners.update(organization.owner_ids)
+        return value
 
     @field_validator(
         "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS",

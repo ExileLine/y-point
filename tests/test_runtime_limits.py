@@ -171,7 +171,7 @@ def test_authenticated_limits_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_upload_and_context_use_live_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """非默认的小容量覆盖上传、提取与 worker 累计正文及元数据检查。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_UPLOAD_MAX_BYTES", 1024)
-    monkeypatch.setattr(message_attachments, "artifact_root", lambda: tmp_path)
+    monkeypatch.setattr(message_attachments, "artifact_root", lambda _directory=None: tmp_path)
 
     async def exercise() -> None:
         """使用真实临时 Blob 验证边界，避免只验证提示文字。"""

@@ -220,6 +220,8 @@ class WorkspaceModelReservation(CustomBaseModel):
     turn: Mapped[int | None] = mapped_column(Integer, comment="主轮次序号")
     owner_id: Mapped[int | None] = mapped_column(BigInteger, comment="费用归属用户 ID，无法追溯的历史记录为空")
     owner_budget_date: Mapped[date | None] = mapped_column(Date, comment="占用用户额度的上海日期，未占用时为空")
+    billing_organization_id: Mapped[str | None] = mapped_column(String(64), comment="预留时的模型计费组织标识，未占用时为空")
+    organization_budget_date: Mapped[date | None] = mapped_column(Date, comment="占用组织额度的上海日期，未占用时为空")
     currency: Mapped[str | None] = mapped_column(String(3), comment="记账币种，无法追溯时为空")
     tokens: Mapped[int] = mapped_column(BigInteger, comment="当前记账的 Token 数")
     cost: Mapped[Decimal] = mapped_column(Numeric(24, 12), comment="当前记账的估算成本")
@@ -248,5 +250,23 @@ class ModelUserDailyBudget(CustomBaseModel):
     __enable_audit_columns__ = False
 
     owner_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="费用归属用户 ID")
+    budget_date: Mapped[date] = mapped_column(Date, primary_key=True, comment="上海记账日期")
+    tokens: Mapped[int] = mapped_column(BigInteger, comment="已结算和仍占用的预留 Token 总数")
+
+
+class ModelOrganizationDailyBudget(CustomBaseModel):
+    """保存计费组织当天共享的执行模型预留与结算总量。"""
+
+    __table_name__ = "model_organization_daily_budget"
+    __table_args__ = (
+        {
+            "comment": "组织模型调用日额度",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    organization_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="模型计费组织标识")
     budget_date: Mapped[date] = mapped_column(Date, primary_key=True, comment="上海记账日期")
     tokens: Mapped[int] = mapped_column(BigInteger, comment="已结算和仍占用的预留 Token 总数")

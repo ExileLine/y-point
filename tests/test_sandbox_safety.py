@@ -24,7 +24,7 @@ from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
 from app.services import script_sandbox, tool_environments
-from app.services.tool_resources import lock_resource_directory
+from app.services.tool_resources import ToolStorageSettings, lock_resource_directory
 from app.services.run_call_failures import tool_exception_failure
 from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, ScriptSandboxLimits, run_script
 from ypoint_cli import deploy
@@ -34,9 +34,9 @@ OLD = "sha256:" + "b" * 64
 UNUSED = "sha256:" + "c" * 64
 
 
-def test_script_packages_reuse_locked_content_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_script_packages_reuse_locked_content_directory(tmp_path: Path) -> None:
     """同内容并发调用共用目录，修改资源后使用新挂载，使用期间不能回收。"""
-    monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path))
+    storage = ToolStorageSettings.capture(get_config().model_copy(update={"SCRIPT_DEPENDENCY_STORAGE_DIR": str(tmp_path)}))
     source = "print(42)"
     files = {
         "scripts/demo.py": source.encode(),
@@ -45,8 +45,8 @@ def test_script_packages_reuse_locked_content_directory(tmp_path: Path, monkeypa
 
     async def exercise():
         """同时打开两个执行挂载并核对内容版本和使用锁。"""
-        async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30) as (_, first):
-            async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30) as (_, second):
+        async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30, storage) as (_, first):
+            async with script_sandbox._script_mount("main.py", source, files, "scripts/demo.py", 30, storage) as (_, second):
                 assert first == second and first.endswith(",dst=/app,readonly")
                 parents = list(tmp_path.glob("package-*"))
                 assert len(parents) == 1 and (parents[0] / "files/references/input.txt").read_bytes() == b"before"
@@ -56,7 +56,7 @@ def test_script_packages_reuse_locked_content_directory(tmp_path: Path, monkeypa
             **files,
             "references/input.txt": b"after",
         }
-        async with script_sandbox._script_mount("main.py", source, versions, "scripts/demo.py", 30) as (_, third):
+        async with script_sandbox._script_mount("main.py", source, versions, "scripts/demo.py", 30, storage) as (_, third):
             assert third != first
             assert len(list(tmp_path.glob("package-*"))) == 2
 
@@ -347,7 +347,7 @@ def actual_sandbox_image() -> str:
     return result.stdout.strip()
 
 
-def test_actual_container_permissions_resources_and_cleanup(actual_sandbox_image: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_actual_container_permissions_resources_and_cleanup(actual_sandbox_image: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """真实检查非 root、只读、无 socket、文件描述符配额和执行后的容器回收。"""
     calls = []
     original = asyncio.create_subprocess_exec
@@ -366,6 +366,8 @@ def test_actual_container_permissions_resources_and_cleanup(actual_sandbox_image
             "SCRIPT_SANDBOX_TMPFS_MIB": 32,
             "SCRIPT_SANDBOX_NOFILE_LIMIT": 128,
             "SCRIPT_SANDBOX_IMAGE": actual_sandbox_image,
+            "SCRIPT_SANDBOX_STORAGE_DIR": str(tmp_path / "sandbox"),
+            "SCRIPT_DEPENDENCY_STORAGE_DIR": str(tmp_path / "dependencies"),
         },
     )
     limits = ScriptSandboxLimits.capture(config)
@@ -392,6 +394,9 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
     assert actual_sandbox_image in run
     assert "--memory=96m" in run and "--memory-swap=96m" in run
     assert "--pids-limit=128" in run and "--cpus=0.5" in run and "--tmpfs=/tmp:rw,nosuid,nodev,size=32m" in run
+    assert run[run.index("--mount") + 1].startswith(f"type=bind,src={tmp_path / 'sandbox'}/run-")
+    assert list((tmp_path / "sandbox").iterdir()) == []
+    assert (tmp_path / "dependencies" / ".capacity.lock").is_file()
     name = run[run.index("--name") + 1]
     assert subprocess.run(["docker", "inspect", name], capture_output=True, timeout=10).returncode != 0
 

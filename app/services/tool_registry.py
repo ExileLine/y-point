@@ -21,6 +21,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.tool import UserTool, UserToolVersion
 from app.services.agent_access import can_access_run_agent
+from app.services.artifact_store import ArtifactSettings
 from app.services.call_timeouts import McpTransportLimits, ToolTimeouts
 from app.services.script_sandbox import ScriptSandboxLimits
 
@@ -35,6 +36,8 @@ class ToolResultLimits:
     script_preview_bytes: int
     mcp_bytes: int
     mcp_preview_bytes: int
+    retention_days: int
+    max_per_run: int
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "ToolResultLimits":
@@ -45,6 +48,8 @@ class ToolResultLimits:
             script_preview_bytes=source.SCRIPT_RESULT_PREVIEW_BYTES,
             mcp_bytes=source.MCP_RESULT_MAX_BYTES,
             mcp_preview_bytes=source.MCP_RESULT_PREVIEW_BYTES,
+            retention_days=source.ARTIFACT_RETENTION_DAYS,
+            max_per_run=source.MCP_RESULT_MAX_PER_RUN,
         )
 
     def for_kind(self, tool_kind: str | None) -> tuple[int, int]:
@@ -61,6 +66,7 @@ class ToolContext:
     mcp_limits: McpTransportLimits = field(default_factory=McpTransportLimits.capture, kw_only=True)
     timeouts: ToolTimeouts = field(default_factory=ToolTimeouts.capture, kw_only=True)
     result_limits: ToolResultLimits = field(default_factory=ToolResultLimits.capture, kw_only=True)
+    artifacts: ArtifactSettings = field(default_factory=ArtifactSettings.capture, kw_only=True)
     sandbox_limits: ScriptSandboxLimits = field(default_factory=ScriptSandboxLimits.capture, kw_only=True)
 
     async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:

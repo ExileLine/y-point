@@ -95,6 +95,7 @@ from app.models.skill import RunSkill, Skill
 from app.models.skill_package import SkillScript
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
+from app.services.artifact_store import ArtifactSettings
 from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
 from app.services.model_stream import public_reasoning_text
 from app.services.prompt_assembly import wrap_prompt_data, wrap_tool_content
@@ -1207,6 +1208,7 @@ class RunExecutionSettings:
 
     approval_signing_key: bytes = field(repr=False)
     approval_ttl_seconds: int
+    artifacts: ArtifactSettings
     artifact_retention_days: int
     recursion_limit: int
     attachment_context_max_bytes: int
@@ -1232,6 +1234,7 @@ class RunExecutionSettings:
         return cls(
             approval_signing_key=source.SECRET_KEY.encode(),
             approval_ttl_seconds=source.AGENT_APPROVAL_TTL_SECONDS,
+            artifacts=ArtifactSettings.capture(source),
             artifact_retention_days=source.ARTIFACT_RETENTION_DAYS,
             recursion_limit=source.RUNTIME_RECURSION_LIMIT,
             attachment_context_max_bytes=source.ATTACHMENT_CONTEXT_MAX_BYTES,
@@ -1430,11 +1433,11 @@ async def _prepare_run_context(
         if not resume:
             try:
                 attachment_context = await asyncio.wait_for(
-                    load_model_attachment_context(db, run_id, run.owner_id, max_bytes=settings.attachment_context_max_bytes),
+                    load_model_attachment_context(db, run_id, run.owner_id, max_bytes=settings.attachment_context_max_bytes, artifacts=settings.artifacts),
                     timeout=min(10, lease_seconds / 2),
                 )
                 image_blocks = await asyncio.wait_for(
-                    load_model_image_context(db, run_id, run.owner_id, agent_id=run.agent_id),
+                    load_model_image_context(db, run_id, run.owner_id, agent_id=run.agent_id, artifacts=settings.artifacts),
                     timeout=min(10, lease_seconds / 2),
                 )
             except (AttachmentContextUnavailable, TimeoutError):
@@ -1463,6 +1466,7 @@ async def _prepare_run_context(
             mcp_limits=settings.mcp_limits,
             timeouts=settings.tool_timeouts,
             result_limits=settings.result_limits,
+            artifacts=settings.artifacts,
             sandbox_limits=settings.sandbox_limits,
         )
         if resolve_tools is not None:

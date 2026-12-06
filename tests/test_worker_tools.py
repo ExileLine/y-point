@@ -39,7 +39,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda _directory=None: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

@@ -22,6 +22,7 @@ try {
         catalogRequests++;
         return catalogFailure ? send('工具目录暂不可用', 503) : send({ builtin: [], user_tools: tools });
       }
+      if (path === '/api/v1/mcp-connections/catalog') return send([]);
       if (path === '/api/v1/mcp-connections/stdio-profiles') return send([{ name: 'local_docs', env_keys: ['API_KEY'] }]);
       if (path === '/api/v1/mcp-connections' && method === 'GET') return send(connections);
       const output = (body, previous) => ({ id: previous?.id || connections.length + 1, name: body.name, transport: body.transport,

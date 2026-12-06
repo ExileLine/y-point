@@ -15,13 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import McpOperationKind, McpTransport, ToolLeaseKind
+from app.core.enums import McpAuthType, McpOperationKind, McpTransport, ToolLeaseKind
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.mcp_connection import McpConnection, McpConnectionShare
-from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpSyncIn
+from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpOAuthFinishIn, McpSyncIn
 from app.services.identity import audit
 from app.services.mcp_access import connection_share
 from app.services.mcp_connections import (
@@ -34,9 +34,10 @@ from app.services.mcp_connections import (
     validate_connection_endpoint,
 )
 from app.services.mcp_directory import cancel_shared_runs, connection_directory, save_connection_share, share_output
+from app.services.mcp_oauth import begin_oauth, delete_oauth_grants, finish_oauth, oauth_connection, oauth_token
 from app.services.mcp_policy import cancel_tightened_tool_runs
 from app.services.mcp_sync import apply_connection_sync, connection_preview, replay_operation
-from app.services.mcp_tools import discover_mcp_tools
+from app.services.mcp_tools import McpOAuthRequired, discover_mcp_tools
 from app.services.outbound_http import OutboundEndpointDenied
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
@@ -157,6 +158,8 @@ async def update_connection(
         old_key, _ = decrypt_credentials(item.encrypted_credentials)
         scope_changed = config.get("auth_type", "bearer" if old_key else "none") != ("bearer" if old_key else "none") or bool(config.get("headers"))
     scope_changed = scope_changed or (item.config.get("stateful", True) is False and config.get("stateful", True) is True)
+    oauth_changed = McpAuthType.OAUTH in (config.get("auth_type"), item.config.get("auth_type"))
+    scope_changed = scope_changed or oauth_changed
     tightened = not body.enabled or rotated or scope_changed
     shared_revoked = item.share_credentials and not body.share_credentials
     previous = item.version
@@ -185,6 +188,8 @@ async def update_connection(
         )
         if result.rowcount != 1:
             raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化")
+        if oauth_changed:
+            await delete_oauth_grants(db, item.id)
         if tightened or shared_revoked:
             await cancel_connection_runs(db, item, others_only=not tightened)
         await db.refresh(item)
@@ -206,10 +211,42 @@ async def delete_connection(connection_id: int, actor: Admin = Depends(get_curre
     item.version += 1
     item.enabled = False
     item.name = f"deleted_{item.id}_{uuid4().hex}"
+    if item.config.get("auth_type") == McpAuthType.OAUTH:
+        await delete_oauth_grants(db, item.id)
     await cancel_connection_runs(db, item)
     audit(db, "mcp_connection.deleted", actor_id=actor.id, target_id=item.id)
     await db.commit()
     return api_response()
+
+
+@router.post("/{connection_id}/oauth/start", summary="发起 MCP 用户授权")
+async def start_connection_oauth(connection_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """发现指定发行方并返回一次性授权地址。"""
+    item = await oauth_connection(db, connection_id, actor.id)
+    response = api_response(data={"authorization_url": await begin_oauth(db, item, actor.id)}, is_pop=False)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post("/{connection_id}/oauth/finish", summary="完成 MCP 用户授权")
+async def finish_connection_oauth(
+    connection_id: int, body: McpOAuthFinishIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session),
+):
+    """仅当前用户可以提交回调，重复或过期的回调无法交换令牌。"""
+    item = await oauth_connection(db, connection_id, actor.id)
+    await finish_oauth(db, item, actor.id, body.oauth_code, body.oauth_state, body.issuer)
+    return api_response(is_pop=False)
+
+
+@router.delete("/{connection_id}/oauth", summary="撤销当前用户的 MCP 授权")
+async def revoke_connection_oauth(connection_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """删除当前用户的授权材料并取消其相关活动运行。"""
+    item = await oauth_connection(db, connection_id, actor.id, lock=True)
+    await delete_oauth_grants(db, item.id, actor.id)
+    await cancel_connection_runs(db, item, actor_id=actor.id)
+    audit(db, "mcp_connection.oauth_revoked", actor_id=actor.id, target_id=item.id)
+    await db.commit()
+    return api_response(is_pop=False)
 
 
 @router.post("/{connection_id}/discover", summary="发现已保存 MCP 连接中的工具")
@@ -223,13 +260,18 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
     """差异预览和发布复核共用正式发现的凭据、容量与超时约束。"""
     if not item.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
+    credentials = item.encrypted_credentials
+    if item.config.get("auth_type") == McpAuthType.OAUTH:
+        credentials = await oauth_token(db, item.id, item.version, actor_id)
     try:
         async with tool_execution_slot(
             async_sessionmaker(db.bind, expire_on_commit=False), actor_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS
         ):
-            return await discover_mcp_tools(item.config, item.encrypted_credentials)
+            return await discover_mcp_tools(item.config, credentials)
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
+    except McpOAuthRequired as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except OutboundEndpointDenied as exc:
         logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", item.owner_id, item.id, str(exc))
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
@@ -302,7 +344,7 @@ async def delete_connection_share(
     db: AsyncSession = Depends(get_db_session),
 ):
     """校验授权版本后撤销摘要、子集及凭据借用，并取消该用户相关运行。"""
-    await owned_connection(db, connection_id, actor.id, lock=True)
+    item = await owned_connection(db, connection_id, actor.id, lock=True)
     share = await connection_share(db, connection_id, user_id)
     if share is None or share.version != expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="连接共享授权已变化，请刷新后重试")
@@ -315,6 +357,8 @@ async def delete_connection_share(
     )
     if changed.rowcount != 1:
         raise CustomException(status_code=409, custom_code=10005, detail="连接共享授权已变化，请刷新后重试")
+    if item.config.get("auth_type") == McpAuthType.OAUTH:
+        await delete_oauth_grants(db, item.id, user_id)
     audit(db, "mcp_connection.share_revoked", actor_id=actor.id, target_id=user_id, subject=str(connection_id))
     await db.commit()
     return api_response()

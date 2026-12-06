@@ -34,7 +34,7 @@ class RoutingSample(BaseModel):
     sequential: bool = Field(default=False, description="是否要求按给定 ID 列表依序执行", examples=[True, False])
 
 
-async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSample]) -> dict:
+async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSample], *, batched: bool = False) -> dict:
     """使用正式目录和模型执行样本，记录精确匹配、误派、漏派和顺序。"""
     config = get_config()
     engine = create_async_engine(config.database_url, echo=False)
@@ -47,16 +47,24 @@ async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSam
                 raise ValueError("指定账号不可用")
             if model_id is not None and not await workspace_text_models(db, model_id):
                 raise ValueError("指定文本模型当前不可用")
+            candidates, versions = await workspace_route_candidates(db, owner_id)
+        for sample in samples:
+            if set(sample.expected_agent_ids) - versions.keys():
+                raise ValueError(f"{sample.label} 的预期成员不在当前账号的可路由目录")
         for sample in samples:
             started = perf_counter()
             expected = set(sample.expected_agent_ids)
             async with sessions() as db:
-                candidates, versions = await workspace_route_candidates(db, owner_id)
-                if expected - versions.keys():
-                    raise ValueError(f"{sample.label} 的预期成员不在当前账号的可路由目录")
                 try:
                     decision = await plan_workspace_tasks(
-                        db, WorkspaceMode.AUTO, sample.message, candidates, [], actor_id=owner_id, preferred_model_id=model_id,
+                        db,
+                        WorkspaceMode.AUTO,
+                        sample.message,
+                        candidates,
+                        [],
+                        actor_id=owner_id,
+                        preferred_model_id=model_id,
+                        allow_hybrid=not batched,
                     )
                 except CustomException as exc:
                     results.append(dict(label=sample.label, failed=True, status_code=exc.status_code, catalog_size=len(candidates)))
@@ -85,16 +93,28 @@ async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSam
     successful = [result for result in results if not result.get("failed")]
     exact = sum(result["exact"] for result in successful)
     misrouted = sum(result["misrouted"] for result in successful)
+    missed = sum(result["missed"] for result in successful)
+    hybrid_targets = [result for result in successful if result["all_targets_recalled"] is not None]
     text_calls = sum(result["text_calls"] for result in successful)
     embedding_calls = sum(result["embedding_calls"] for result in successful)
     return dict(
+        catalog_size=len(candidates),
+        routing_requested="batched" if batched or config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID is None else "hybrid",
+        requested_text_model_id=model_id,
+        configured_embedding_model_id=None if batched else config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID,
+        configured_top_k=None if batched or config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID is None else config.WORKSPACE_CHAT_ROUTING_TOP_K,
+        hybrid_samples=sum(result["hybrid"] for result in successful),
         samples=len(results),
         failed=len(results) - len(successful),
         exact=exact,
         exact_rate=round(exact / len(results), 4),
         misrouted=misrouted,
         misroute_rate=round(misrouted / len(successful), 4) if successful else None,
-        missed=sum(result["missed"] for result in successful),
+        missed=missed,
+        miss_rate=round(missed / len(successful), 4) if successful else None,
+        hybrid_target_samples=len(hybrid_targets),
+        hybrid_incomplete_shortlist=sum(not result["all_targets_recalled"] for result in hybrid_targets),
+        hybrid_missed_with_all_targets_recalled=sum(result["all_targets_recalled"] and result["missed"] for result in hybrid_targets),
         text_calls=text_calls,
         embedding_calls=embedding_calls,
         mean_calls_per_success=round((text_calls + embedding_calls) / len(successful), 2) if successful else None,
@@ -108,11 +128,12 @@ def main() -> None:
     parser.add_argument("--owner-id", required=True, type=int, help="拥有或共享目标目录的活跃账号 ID")
     parser.add_argument("--model-id", type=int, help="优先使用的文本模型 ID")
     parser.add_argument("--samples", required=True, type=Path, help="包含 label、message、expected_agent_ids 的 JSON 数组")
+    parser.add_argument("--batched", action="store_true", help="强制使用分批路由，即使当前环境已配置嵌入模型")
     args = parser.parse_args()
     try:
         adapter = TypeAdapter(Annotated[list[RoutingSample], Field(min_length=1)])
         samples = adapter.validate_json(args.samples.read_bytes())
-        report = asyncio.run(evaluate(args.owner_id, args.model_id, samples))
+        report = asyncio.run(evaluate(args.owner_id, args.model_id, samples, batched=args.batched))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))

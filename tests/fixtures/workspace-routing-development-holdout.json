@@ -1,0 +1,63 @@
+[
+  {
+    "label": "摊主报到",
+    "message": "青岚市集开门前，看看每个摊主有没有来报到、分到哪一格。",
+    "expected_agent_ids": [30]
+  },
+  {
+    "label": "物料改写",
+    "message": "青岚市集开张要用的桌椅和指示牌都备齐了吗？",
+    "expected_agent_ids": [32]
+  },
+  {
+    "label": "临时供电改写",
+    "message": "青岚市集开场前，摊位要用的插座和临时电源够不够？",
+    "expected_agent_ids": [33]
+  },
+  {
+    "label": "入场容量改写",
+    "message": "青岚市集预约的人都来了，场地能不能接得下？",
+    "expected_agent_ids": [35]
+  },
+  {
+    "label": "宣传与时间",
+    "message": "麻烦检查一下青岚市集发给公众的海报，写的开门时间跟正式安排一致吗？",
+    "expected_agent_ids": [36]
+  },
+  {
+    "label": "市集支出改写",
+    "message": "青岚市集这次预计要花的钱，会不会超出批准的额度？",
+    "expected_agent_ids": [37]
+  },
+  {
+    "label": "两个独立场地检查",
+    "message": "青岚市集开幕前，请两位对应的成员并行检查摊位报到和临时接电，各出一份结论。",
+    "expected_agent_ids": [30, 33]
+  },
+  {
+    "label": "销售到财务顺序",
+    "message": "先让负责销售明细的成员生成 Excel 月报，等月报生成后再交给财务复核退款差额。",
+    "expected_agent_ids": [23, 24],
+    "sequential": true
+  },
+  {
+    "label": "仅定义需求",
+    "message": "给现有订单新增收货人修改入口。先梳理用户场景和可验收条件，等我确认规格后才开始实现。",
+    "expected_agent_ids": [25]
+  },
+  {
+    "label": "只做回归验收",
+    "message": "订单修改功能已经实现。请对交付版本做黑盒回归，覆盖并发修改和撤销的边界。",
+    "expected_agent_ids": [27]
+  },
+  {
+    "label": "普通知识问题",
+    "message": "为什么金属摸起来比木头凉？",
+    "expected_agent_ids": []
+  },
+  {
+    "label": "查看成员目录",
+    "message": "工作区里都有哪些成员？我想先看看。",
+    "expected_agent_ids": []
+  }
+]

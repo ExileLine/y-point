@@ -57,6 +57,10 @@ def mock_mcp(monkeypatch: pytest.MonkeyPatch, mode: str, calls: list) -> None:
         async def initialize(self):
             """模拟已初始化。"""
 
+        async def clear_elicitation(self):
+            """模拟工具请求结束时清理询问回调。"""
+            self.elicitation_handler = None
+
         async def call_tool(self, name, arguments, **kwargs):
             """模拟库迁移、错误大响应、HTTP 错误、超时或正常查询。"""
             calls.append(arguments["libraryId"])

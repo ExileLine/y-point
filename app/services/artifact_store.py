@@ -15,6 +15,7 @@ import zipfile
 import zlib
 from PIL import Image, UnidentifiedImageError
 from datetime import timedelta
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunEventType, RunState, ToolKind, Visibility
-from app.core.config import BASE_DIR, get_config
+from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
@@ -39,7 +40,7 @@ from app.models.run_artifact_read import RunArtifactRead
 from app.models.tool import UserTool
 from app.services.agent_access import can_access_run_agent
 from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
-from app.services.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
+from app.services.private_blob_store import BlobStorage, delete_blob, old_blob_batches, store_blob, using_s3
 from app.services.run_event_cursor import reserve_event_sequences
 
 MAX_FILES = 5
@@ -179,9 +180,11 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
     return allowed_types[suffix]
 
 
-async def scan_file(path: Path) -> None:
+async def scan_file(path: Path, *, required: bool | None = None) -> None:
     """按配置调用 ClamAV；启用时无扫描器、超时或错误均拒绝文件。"""
-    if not get_config().ARTIFACT_REQUIRE_MALWARE_SCAN:
+    if required is None:
+        required = get_config().ARTIFACT_REQUIRE_MALWARE_SCAN
+    if not required:
         return
     scanner = shutil.which("clamscan")
     if scanner is None:
@@ -200,10 +203,14 @@ async def scan_file(path: Path) -> None:
         raise ArtifactValidationError("文件未通过恶意内容扫描" if code == 1 else "文件扫描失败")
 
 
-async def enforce_owner_quota(db: AsyncSession, owner_id: int, *, add_count: int, add_bytes: int) -> None:
+async def enforce_owner_quota(db: AsyncSession, owner_id: int, *, add_count: int, add_bytes: int, settings: "ArtifactSettings | None" = None) -> None:
     """锁定所有者记录后核算仍有效文件的数量与字节数。"""
-    config = get_config()
-    if config.ARTIFACT_OWNER_MAX_FILES < 1 or config.ARTIFACT_OWNER_MAX_BYTES < 1:
+    if settings is None:
+        config = get_config()
+        max_files, max_bytes = config.ARTIFACT_OWNER_MAX_FILES, config.ARTIFACT_OWNER_MAX_BYTES
+    else:
+        max_files, max_bytes = settings.max_files, settings.max_bytes
+    if max_files < 1 or max_bytes < 1:
         raise ArtifactValidationError("文件配额配置无效")
     owner = await db.scalar(select(Admin.id).where(Admin.id == owner_id).with_for_update())
     if owner is None:
@@ -219,11 +226,11 @@ async def enforce_owner_quota(db: AsyncSession, owner_id: int, *, add_count: int
             ),
         )
     ).one()
-    if count + add_count > config.ARTIFACT_OWNER_MAX_FILES or total + add_bytes > config.ARTIFACT_OWNER_MAX_BYTES:
+    if count + add_count > max_files or total + add_bytes > max_bytes:
         raise ArtifactValidationError("文件数量或存储容量超过用户配额")
 
 
-async def _cleanup_uncommitted_blob(root: Path, key: str, *, remote_attempted: bool) -> None:
+async def _cleanup_uncommitted_blob(root: Path, key: str, *, remote_attempted: bool, storage: BlobStorage | None = None) -> None:
     """清理失败写入；清理故障交由孤儿扫描重试，不覆盖原始异常。"""
     for path in (root / f".{key}.tmp", storage_path(root, key)):
         try:
@@ -232,7 +239,7 @@ async def _cleanup_uncommitted_blob(root: Path, key: str, *, remote_attempted: b
             logger.warning("未提交文件的本地清理失败：{}", type(exc).__name__)
     if remote_attempted:
         try:
-            await delete_blob(root, key)
+            await delete_blob(root, key, storage=storage)
         except Exception as exc:
             logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
 
@@ -240,6 +247,27 @@ async def _cleanup_uncommitted_blob(root: Path, key: str, *, remote_attempted: b
 def artifact_read_max_bytes() -> int:
     """兼顾上传附件与独立生成产物的读取上限。"""
     return max(upload_max_bytes(), MAX_GENERATED_FILE_BYTES)
+
+
+@dataclass(frozen=True)
+class ArtifactSettings:
+    """固定 Run 的文件目录、存储后端和校验规则。"""
+
+    directory: str
+    storage: BlobStorage
+    max_read_bytes: int
+    max_files: int
+    max_bytes: int
+    require_scan: bool
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ArtifactSettings":
+        """从运行准备配置复制文件读写限制。"""
+        source = config if config is not None else get_config()
+        return cls(
+            source.ARTIFACT_STORAGE_DIR, BlobStorage.capture(source), max(source.ARTIFACT_UPLOAD_MAX_BYTES, MAX_GENERATED_FILE_BYTES),
+            source.ARTIFACT_OWNER_MAX_FILES, source.ARTIFACT_OWNER_MAX_BYTES, source.ARTIFACT_REQUIRE_MALWARE_SCAN,
+        )
 
 
 async def save_upload(
@@ -467,6 +495,9 @@ async def stage_generated_artifact(
     *,
     template_source: dict | None = None,
     tool_result: dict | None = None,
+    result_retention_days: int | None = None,
+    result_max_per_run: int | None = None,
+    settings: ArtifactSettings | None = None,
 ) -> Artifact:
     """幂等暂存生成文件，并即时私有发布已确认成功的工具结果。"""
     suffix = Path(filename).suffix.lower()
@@ -507,6 +538,17 @@ async def stage_generated_artifact(
             raise ArtifactValidationError("同名生成文件内容冲突")
         return existing
 
+    storage = settings.storage if settings is not None else None
+    retention = timedelta(hours=1)
+    if tool_result is not None:
+        if result_retention_days is None:
+            result_retention_days = get_config().ARTIFACT_RETENTION_DAYS
+        if result_max_per_run is None:
+            result_max_per_run = get_config().MCP_RESULT_MAX_PER_RUN
+        if result_retention_days < 1:
+            raise ArtifactValidationError("本轮结果保留期限配置不允许继续保存")
+        retention = timedelta(days=result_retention_days)
+
     key = uuid4().hex
     temporary = root / f".{key}.tmp"
     remote_attempted = False
@@ -515,10 +557,10 @@ async def stage_generated_artifact(
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
         media_type = validate_file(temporary, filename, generated=True)
-        await scan_file(temporary)
-        if using_s3():
+        await scan_file(temporary, required=settings.require_scan if settings is not None else None)
+        if using_s3(storage):
             remote_attempted = True
-            await store_blob(root, key, temporary)
+            await store_blob(root, key, temporary, storage=storage)
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, storage_path(root, key))
@@ -547,9 +589,9 @@ async def stage_generated_artifact(
                 if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
                     raise ArtifactValidationError("结果来源授权已失效")
                 count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
-                if count >= get_config().MCP_RESULT_MAX_PER_RUN or get_config().ARTIFACT_RETENTION_DAYS < 1:
-                    raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
-            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data))
+                if count >= result_max_per_run:
+                    raise ArtifactValidationError("本轮结果超过数量限制")
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=settings)
             reads = (
                 await db.scalars(
                     select(RunArtifactRead.source_artifact_id)
@@ -572,7 +614,7 @@ async def stage_generated_artifact(
                 tool_result=tool_result,
                 source=ArtifactOrigin.GENERATED,
                 state=target_state,
-                expires_at=now + (timedelta(days=get_config().ARTIFACT_RETENTION_DAYS) if tool_result is not None else timedelta(hours=1)),
+                expires_at=now + retention,
                 is_deleted=0,
                 status=1,
             )
@@ -612,7 +654,7 @@ async def stage_generated_artifact(
             )
         return artifact
     except IntegrityError:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, storage=storage)
         existing = await existing_artifact()
         if (
             existing is not None
@@ -625,7 +667,7 @@ async def stage_generated_artifact(
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, storage=storage)
         raise
 
 

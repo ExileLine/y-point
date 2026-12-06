@@ -430,13 +430,13 @@ export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${i
 export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
   request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
 export type McpConnection = {
-  auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
+  auth_type?: "none" | "bearer" | "api_key" | "oauth"; oauth_issuer?: string | null; oauth_client_id?: string | null; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
   id: number; name: string; version: number; transport: "streamable_http" | "stdio";
   url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean; stateful: boolean;
   has_credentials: boolean; share_credentials: boolean; credentials_revoked_through: number; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export type McpConnectionDraft = {
-  auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
+  auth_type?: "none" | "bearer" | "api_key" | "oauth"; oauth_issuer?: string | null; oauth_client_id?: string | null; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
   name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string; stateful?: boolean;
   args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
@@ -447,6 +447,12 @@ export const createMcpConnection = (draft: McpConnectionDraft): Promise<McpConne
 export const updateMcpConnection = (id: number, draft: McpConnectionDraft & { expected_version: number; clear_credentials: boolean }): Promise<McpConnection> =>
   request(`/mcp-connections/${id}`, { method: "PUT", body: JSON.stringify(draft) });
 export const deleteMcpConnection = (id: number): Promise<void> => request(`/mcp-connections/${id}`, { method: "DELETE" });
+export const startMcpOAuth = (id: number): Promise<{ authorization_url: string }> =>
+  request(`/mcp-connections/${id}/oauth/start`, { method: "POST" });
+export const finishMcpOAuth = (id: number, body: { oauth_code: string; oauth_state: string; issuer?: string }): Promise<void> =>
+  request(`/mcp-connections/${id}/oauth/finish`, { method: "POST", body: JSON.stringify(body) });
+export const revokeMcpOAuth = (id: number): Promise<void> =>
+  request(`/mcp-connections/${id}/oauth`, { method: "DELETE" });
 export const discoverMcpConnection = (id: number): Promise<DiscoveredTool[]> => request(`/mcp-connections/${id}/discover`, { method: "POST" });
 
 export type SkillReportTemplate = { template_key?: string; artifact_id: string; filename: string; sha256: string; fields_schema: Record<string, unknown> };
@@ -802,7 +808,7 @@ export const previewAgentToolUpgrades = (id: number): Promise<AgentToolUpgradePr
 export const applyAgentToolUpgrades = (id: number, body: AgentToolUpgradeRequest): Promise<McpBatchResult> => request(`/agents/${id}/tool-upgrades`, { method: "POST", body: JSON.stringify(body) });
 
 export type AgentMcpConnection = { connection_id: number; tools: { tool_id: number; tool_version: number }[] };
-export type McpConnectionSummary = { version?: number; share_version?: number | null; callability_checked_at?: string; id: number; name: string; owner_id: number; enabled: boolean; can_edit: boolean; allow_credentials: boolean;
+export type McpConnectionSummary = { version?: number; share_version?: number | null; callability_checked_at?: string; id: number; name: string; owner_id: number; enabled: boolean; can_edit: boolean; allow_credentials: boolean; requires_oauth?: boolean;
   tools: { tool_id: number; display_name: string; model_name: string; tool_version: number; mcp_connection_version?: number | null; callability_checked_at?: string; callability: ToolCallability }[] };
 export type McpConnectionShare = { user_id: number; username: string; version: number; tool_ids: number[]; allow_credentials: boolean };
 export const listMcpConnectionCatalog = (): Promise<McpConnectionSummary[]> => request("/mcp-connections/catalog");

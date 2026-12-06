@@ -15,13 +15,14 @@ import shutil
 import tempfile
 import time
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
-from app.core.config import BASE_DIR, get_config
+from app.core.config import BASE_DIR, BaseConfig, get_config
 from app.core.enums import RunCallFailure, RunState, ToolInvocationState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -41,22 +42,41 @@ class ToolStorageCapacityError(ValueError):
 
 def dependency_root() -> Path:
     """返回所有 API、worker 必须共享的依赖缓存目录。"""
-    path = Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
-    return (path if path.is_absolute() else BASE_DIR / path).resolve()
+    return (BASE_DIR / Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()).resolve()
 
 
-def resource_scope() -> str:
+@dataclass(frozen=True)
+class ToolStorageSettings:
+    """固定工具沙箱目录、依赖缓存目录和容量预算。"""
+
+    sandbox_root: Path
+    dependency_dir: Path
+    dependency_root: Path
+    max_bytes: int
+    min_free_bytes: int
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ToolStorageSettings":
+        """在业务入口选择存储位置和容量配置。"""
+        source = config if config is not None else get_config()
+        sandbox = Path(source.SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
+        dependency = BASE_DIR / Path(source.SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
+        return cls(BASE_DIR / sandbox, dependency, dependency.resolve(), source.TOOL_STORAGE_MAX_BYTES, source.TOOL_STORAGE_MIN_FREE_BYTES)
+
+
+def resource_scope(storage: ToolStorageSettings | None = None) -> str:
     """同一共享目录使用相同资源标签，隔离测试与其他部署。"""
-    return hashlib.sha256(str(dependency_root()).encode()).hexdigest()[:24]
+    root = storage.dependency_root if storage is not None else dependency_root()
+    return hashlib.sha256(str(root).encode()).hexdigest()[:24]
 
 
-def resource_labels(timeout_seconds: int, *, mcp_run_id: str | None = None) -> list[str]:
+def resource_labels(timeout_seconds: int, *, mcp_run_id: str | None = None, storage: ToolStorageSettings | None = None) -> list[str]:
     """容器和网络保存可核对的作用域及最晚清理时间。"""
     return [
         "--label",
         "y-point.managed=tool",
         "--label",
-        f"y-point.scope={resource_scope()}",
+        f"y-point.scope={resource_scope(storage)}",
         "--label",
         f"y-point.deadline={int(time.time()) + timeout_seconds + 30}",
         *(["--label", f"y-point.mcp-run-id={mcp_run_id}"] if mcp_run_id is not None else []),
@@ -75,9 +95,10 @@ def _directory_bytes(path: Path) -> int:
     return total
 
 
-def storage_status() -> dict:
+def storage_status(storage: ToolStorageSettings | None = None) -> dict:
     """返回应用预算、预留和文件系统余量，避免误称为操作系统硬配额。"""
-    root = dependency_root()
+    storage = storage if storage is not None else ToolStorageSettings.capture()
+    root = storage.dependency_root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     occupied = 0
     for child in root.iterdir():
@@ -93,25 +114,26 @@ def storage_status() -> dict:
             except (OSError, ValueError, KeyError, TypeError):
                 reserved = BUILD_RESERVATION_BYTES
         occupied += max(size, reserved)
-    config = get_config()
     free = shutil.disk_usage(root).free
     return {
         "accounted_bytes": occupied,
-        "budget_bytes": config.TOOL_STORAGE_MAX_BYTES,
+        "budget_bytes": storage.max_bytes,
         "free_bytes": free,
-        "min_free_bytes": config.TOOL_STORAGE_MIN_FREE_BYTES,
-        "warning": occupied >= config.TOOL_STORAGE_MAX_BYTES * 0.8 or free < config.TOOL_STORAGE_MIN_FREE_BYTES,
+        "min_free_bytes": storage.min_free_bytes,
+        "warning": occupied >= storage.max_bytes * 0.8 or free < storage.min_free_bytes,
     }
 
 
-def mark_resource_directory(directory: Path, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None) -> None:
+def mark_resource_directory(
+    directory: Path, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None, storage: ToolStorageSettings | None = None,
+) -> None:
     """为临时目录和待发布缓存记录清理边界，覆盖重命名后尚未提交数据库时的强杀窗口。"""
     (directory / RESOURCE_MARKER).write_text(
         json.dumps(
             {
                 "deadline": int(time.time()) + timeout_seconds + 30,
                 "reserved_bytes": reserve_bytes,
-                "scope": resource_scope(),
+                "scope": resource_scope(storage),
                 "mcp_run_id": mcp_run_id,
             },
         ),
@@ -130,16 +152,19 @@ def lock_resource_directory(directory: Path, *, shared: bool = False):
 
 
 @contextmanager
-def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+def managed_workspace(
+    root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None, storage: ToolStorageSettings | None = None,
+):
     """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = dependency_root() / ".capacity.lock"
+    storage = storage if storage is not None else ToolStorageSettings.capture()
+    lock_path = storage.dependency_root / ".capacity.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ExitStack() as resources:
         with lock_path.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if reserve_bytes:
-                status = storage_status()
+                status = storage_status(storage)
                 if status["accounted_bytes"] + reserve_bytes > status["budget_bytes"] or (
                     status["free_bytes"] - reserve_bytes < status["min_free_bytes"]
                 ):
@@ -148,7 +173,7 @@ def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_
             directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
             resources.enter_context(lock_resource_directory(directory))
             resources.callback(shutil.rmtree, directory)
-            mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
+            mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id, storage=storage)
         yield str(directory)
 
 
@@ -171,9 +196,11 @@ async def resource_io(action, *args):
 
 
 @asynccontextmanager
-async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+async def async_managed_workspace(
+    root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None, storage: ToolStorageSettings | None = None,
+):
     """在线程中分配、锁定和删除临时目录，脚本期间保留原有容量预留。"""
-    workspace = managed_workspace(root, prefix, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
+    workspace = managed_workspace(root, prefix, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id, storage=storage)
     try:
         directory = await resource_io(workspace.__enter__)
         yield directory
@@ -233,16 +260,14 @@ async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
 def _prune_directories(referenced: set[str], historical: dict[str, int], scope: str, cutoff: float, active_mcp_runs: set[str]) -> int:
     """在线程中持共享文件锁删除过期目录，避免磁盘扫描和锁等待阻塞 worker 心跳。"""
     removed = 0
-    root = dependency_root()
+    storage = ToolStorageSettings.capture()
+    root = storage.dependency_root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sandbox_root = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
-    if not sandbox_root.is_absolute():
-        sandbox_root = BASE_DIR / sandbox_root
     candidates = []
     config = get_config()
     with (root / ".capacity.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        for parent in dict.fromkeys((root, sandbox_root)):
+        for parent in dict.fromkeys((root, storage.sandbox_root)):
             if not parent.is_dir():
                 continue
             for path in parent.iterdir():

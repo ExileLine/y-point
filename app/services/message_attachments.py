@@ -24,7 +24,7 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES, context_max_bytes, extract_context_text
-from app.services.artifact_store import artifact_read_max_bytes, MAX_IMAGE_BYTES, artifact_root, can_access_result_source
+from app.services.artifact_store import ArtifactSettings, MAX_IMAGE_BYTES, artifact_root, can_access_result_source
 from app.services.artifact_sources import load_read_source_artifact_ids
 from app.services.private_blob_store import read_blob
 from app.services.prompt_assembly import wrap_prompt_data
@@ -37,7 +37,9 @@ class AttachmentContextUnavailable(ValueError):
 IMAGE_CONTEXT_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
 
 
-async def load_model_attachment_context(db: AsyncSession, run_id: str, owner_id: int, *, max_bytes: int | None = None) -> str | None:
+async def load_model_attachment_context(
+    db: AsyncSession, run_id: str, owner_id: int, *, max_bytes: int | None = None, artifacts: ArtifactSettings | None = None,
+) -> str | None:
     """按提交顺序验证并提取选中文件；原始字节不写入公开消息。"""
     references = (
         await db.scalars(
@@ -79,18 +81,21 @@ async def load_model_attachment_context(db: AsyncSession, run_id: str, owner_id:
         item = by_id[reference.artifact_id]
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
             raise AttachmentContextUnavailable("模型上下文附件已变化")
-    return await build_attachment_context([by_id[reference.artifact_id] for reference in references], max_bytes=max_bytes)
+    return await build_attachment_context([by_id[reference.artifact_id] for reference in references], max_bytes=max_bytes, artifacts=artifacts)
 
 
-async def build_attachment_context(items: list[Artifact], *, max_bytes: int | None = None) -> str | None:
+async def build_attachment_context(items: list[Artifact], *, max_bytes: int | None = None, artifacts: ArtifactSettings | None = None) -> str | None:
     """对已授权文件执行与 worker 一致的完整文本提取、摘要校验和总预算核对。"""
     if not items:
         return None
+    artifacts = artifacts if artifacts is not None else ArtifactSettings.capture()
     byte_limit = max_bytes if max_bytes is not None else context_max_bytes()
     chunks = []
     for item in items:
         try:
-            content = await read_blob(artifact_root(), item.storage_key, max_bytes=artifact_read_max_bytes())
+            content = await read_blob(
+                artifact_root(artifacts.directory), item.storage_key, max_bytes=artifacts.max_read_bytes, storage=artifacts.storage,
+            )
             if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
                 raise AttachmentContextUnavailable("模型上下文附件校验失败")
             decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=byte_limit)
@@ -114,7 +119,9 @@ async def build_attachment_context(items: list[Artifact], *, max_bytes: int | No
     return "\n".join(chunks)
 
 
-async def load_model_image_context(db: AsyncSession, run_id: str, owner_id: int, *, agent_id: int | None = None) -> list[dict]:
+async def load_model_image_context(
+    db: AsyncSession, run_id: str, owner_id: int, *, agent_id: int | None = None, artifacts: ArtifactSettings | None = None,
+) -> list[dict]:
     """复核图片上传引用，并以剥除元数据的内嵌图片块交给视觉模型。"""
     references = (
         await db.scalars(
@@ -158,7 +165,8 @@ async def load_model_image_context(db: AsyncSession, run_id: str, owner_id: int,
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
             raise AttachmentContextUnavailable("模型上下文图片已变化")
         try:
-            content = await read_blob(artifact_root(), item.storage_key, max_bytes=MAX_IMAGE_BYTES)
+            artifacts = artifacts if artifacts is not None else ArtifactSettings.capture()
+            content = await read_blob(artifact_root(artifacts.directory), item.storage_key, max_bytes=MAX_IMAGE_BYTES, storage=artifacts.storage)
             if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
                 raise AttachmentContextUnavailable("模型上下文图片校验失败")
             with Image.open(io.BytesIO(content)) as image:

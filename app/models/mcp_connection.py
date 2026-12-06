@@ -5,7 +5,9 @@
 
 """复用 MCP 连接及其当前发布策略，执行配置由 Tool 版本固定。"""
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import ToolApprovalMode
@@ -65,6 +67,27 @@ class McpConnectionShare(CustomBaseModel):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="共享授权版本，用于并发修改检查")
     tool_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="明确授权的已发布工具 ID，不包含未来新工具")
     allow_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否允许在授权工具中借用凭据，不返回密钥")
+
+
+class McpOAuthGrant(CustomBaseModel):
+    """按用户与连接保存 OAuth 授权及一次性握手。"""
+
+    __table_name__ = "mcp_oauth_grant"
+    __table_args__ = (
+        UniqueConstraint("connection_id", "user_id", name="uq_yp_mcp_oauth_grant_user"),
+        {"comment": "MCP 用户 OAuth 授权"},
+    )
+
+    __enable_audit_columns__ = False
+
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="资源连接 ID")
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="实际使用凭据的用户 ID")
+    connection_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="授权绑定的连接版本")
+    state_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="一次性授权状态摘要")
+    pending: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密的 PKCE 验证码及授权上下文")
+    pending_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="授权请求截止时间")
+    token: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密的 OAuth 令牌")
+    token_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="访问令牌过期时间")
 
 
 class AgentMcpTool(CustomBaseModel):

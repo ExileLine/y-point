@@ -134,7 +134,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
         for module in [artifact_api, message_attachments, worker_tools]:
-            monkeypatch.setattr(module, "artifact_root", lambda: root)
+            monkeypatch.setattr(module, "artifact_root", lambda _directory=None: root)
         async with environment(tmp_path) as (sessions, client, headers):
             content = sample_deck()
             upload = await client.post(
@@ -268,7 +268,7 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
         """沿真实 AG-UI 和执行器流程验证格式校验与失败暂存状态。"""
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools, "artifact_root", lambda: root)
+        monkeypatch.setattr(worker_tools, "artifact_root", lambda _directory=None: root)
         async with environment(tmp_path) as (sessions, client, headers):
             accepted = await submit_agent_run(
                 client,

@@ -7,10 +7,12 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RecoveryPolicy, RunCallKind, ToolEffect, ToolKind
+from app.core.enums import McpAuthType, RecoveryPolicy, RunCallKind, ToolEffect, ToolKind
 from app.models.agent_run import AgentRun
 from app.services.fixed_tools import confirm_tool_success, fixed_tool_specs, prepare_fixed_tool
 from app.services.mcp_access import can_borrow_credentials
+from app.services.mcp_elicitation import elicit_form
+from app.services.mcp_oauth import oauth_connection, oauth_token
 from app.services.mcp_results import deliver_mcp_result
 from app.services.mcp_sessions import RunMcpSessions
 from app.services.mcp_tools import invoke_mcp_tool
@@ -52,7 +54,16 @@ class McpToolProvider:
                 raise ValueError("MCP 工具缺少固定连接配置")
             config = version.mcp_config
             credentials = version.encrypted_credentials
+            if config.get("auth_type") == McpAuthType.OAUTH:
+                if version.mcp_connection_id is None or version.mcp_connection_version is None:
+                    raise ValueError("OAuth 工具缺少固定连接")
+                await oauth_connection(db, version.mcp_connection_id, context.owner_id)
+                credentials = await oauth_token(db, version.mcp_connection_id, version.mcp_connection_version, context.owner_id)
             validate_tool_arguments(version.input_schema, arguments)
+
+        async def elicit(params):
+            """让运行所有者回答远端表单，并维持当前调用。"""
+            return await elicit_form(context, tool_name, params, timeout)
 
         async def deliver(response):
             """在留存或预览前记录远端已确认成功。"""
@@ -69,6 +80,7 @@ class McpToolProvider:
             expected_read_only=version.effect == ToolEffect.READ,
             expected_annotations=version.mcp_annotations,
             result_handler=deliver,
+            elicitation_handler=elicit,
             limits=context.mcp_limits,
             session_pool=self.sessions,
             session_identity={

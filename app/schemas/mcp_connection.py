@@ -28,6 +28,8 @@ class McpConnectionCreateIn(BaseModel):
     )
     bearer_token: str | None = Field(default=None, max_length=8192, description="HTTP Bearer 凭据，仅写入", examples=["secret-token"])
     auth_type: McpAuthType | None = Field(default=None, description="HTTP 鉴权方式，省略保留旧配置", examples=["api_key"])
+    oauth_issuer: str | None = Field(default=None, max_length=512, description="预注册客户端的 OAuth 发行方地址", examples=["https://auth.example.com"])
+    oauth_client_id: str | None = Field(default=None, max_length=256, description="预注册的 OAuth 公共客户端 ID", examples=["ypoint"])
     api_key: str | None = Field(default=None, max_length=8192, description="API Key，仅写入，空值保留", examples=["secret-key"])
     api_key_header: str | None = Field(default=None, max_length=64, description="API Key 使用的 Header 名", examples=["X-API-Key"])
     headers: dict[str, str] | None = Field(
@@ -167,3 +169,11 @@ class McpConnectionShareIn(BaseModel):
     expected_version: int = Field(ge=0, description="首次授权为 0，修改使用已读取的授权版本", examples=[0])
     tool_ids: list[int] = Field(description="明确允许的已发布工具子集，空列表仅共享摘要", examples=[[1, 2]])
     allow_credentials: bool = Field(default=False, description="是否允许指定用户借用授权工具的凭据，永不返回密钥")
+
+
+class McpOAuthFinishIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    oauth_code: str = Field(min_length=1, max_length=4096, description="授权服务器返回的一次性授权码", examples=["example-code"])
+    oauth_state: str = Field(min_length=43, max_length=43, description="发起授权时生成的一次性状态", examples=["a" * 43])
+    issuer: str | None = Field(default=None, max_length=512, description="授权服务器回传的发行方", examples=["https://auth.example.com"])

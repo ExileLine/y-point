@@ -22,7 +22,7 @@ from app.services.tool_resources import (
     SandboxExecutionError,
     ToolStorageCapacityError,
     async_managed_workspace,
-    dependency_root,
+    ToolStorageSettings,
     lock_resource_directory,
     mark_resource_directory,
     read_bounded_output,
@@ -31,11 +31,6 @@ from app.services.tool_resources import (
     resource_labels,
 )
 from app.core.config import BaseConfig, get_config
-
-SANDBOX_ROOT = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
-if not SANDBOX_ROOT.is_absolute():
-    SANDBOX_ROOT = Path(__file__).resolve().parents[2] / SANDBOX_ROOT
-
 
 @dataclass(frozen=True)
 class ScriptEnvironment:
@@ -55,6 +50,7 @@ class ScriptSandboxLimits:
     tmpfs_mib: int
     nofile: int
     image: str | None = None
+    storage: ToolStorageSettings | None = None
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "ScriptSandboxLimits":
@@ -67,6 +63,7 @@ class ScriptSandboxLimits:
             tmpfs_mib=source.SCRIPT_SANDBOX_TMPFS_MIB,
             nofile=source.SCRIPT_SANDBOX_NOFILE_LIMIT,
             image=source.SCRIPT_SANDBOX_IMAGE,
+            storage=ToolStorageSettings.capture(source),
         )
 
 
@@ -143,11 +140,11 @@ def _write_package(directory: Path, package_files: dict[str, bytes]) -> None:
         target.chmod(0o444)
 
 
-def _publish_package(staging: Path, destination: Path, files: dict[str, bytes], timeout_seconds: int) -> None:
+def _publish_package(staging: Path, destination: Path, files: dict[str, bytes], timeout_seconds: int, storage: ToolStorageSettings) -> None:
     """原子发布已经完整落盘的包，允许另一进程先完成同一内容。"""
     staging.mkdir(mode=0o700)
     _write_package(staging / "files", files)
-    mark_resource_directory(staging, timeout_seconds)
+    mark_resource_directory(staging, timeout_seconds, storage=storage)
     try:
         staging.rename(destination)
     except OSError as exc:
@@ -156,15 +153,17 @@ def _publish_package(staging: Path, destination: Path, files: dict[str, bytes], 
 
 
 @asynccontextmanager
-async def _script_mount(filename: str, source: str, package_files: dict[str, bytes] | None, entrypoint: str | None, timeout_seconds: int):
+async def _script_mount(
+    filename: str, source: str, package_files: dict[str, bytes] | None, entrypoint: str | None, timeout_seconds: int, storage: ToolStorageSettings,
+):
     """复用按内容寻址的只读包，运行期间持有共享回收锁。"""
     if package_files is None:
-        async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
+        async with async_managed_workspace(storage.sandbox_root, "run-", timeout_seconds, storage=storage) as directory:
             yield filename, await resource_io(_stage_script, directory, filename, source)
         return
 
     filename, digest, size = await resource_io(_package_identity, source, package_files, entrypoint)
-    root = dependency_root()
+    root = storage.dependency_root
     cached = root / f"package-{digest}"
     for attempt in range(2):
         lease = lock_resource_directory(cached, shared=True)
@@ -182,13 +181,13 @@ async def _script_mount(filename: str, source: str, package_files: dict[str, byt
         if attempt:
             break
         try:
-            async with async_managed_workspace(root, "package-stage-", timeout_seconds, reserve_bytes=size + 4096) as directory:
-                await resource_io(_publish_package, Path(directory) / "cache", cached, package_files, timeout_seconds)
+            async with async_managed_workspace(root, "package-stage-", timeout_seconds, reserve_bytes=size + 4096, storage=storage) as directory:
+                await resource_io(_publish_package, Path(directory) / "cache", cached, package_files, timeout_seconds, storage)
         except ToolStorageCapacityError:
             break
 
     # 缓存容量受限或目录正在被回收时，用临时目录继续执行。
-    async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
+    async with async_managed_workspace(storage.sandbox_root, "run-", timeout_seconds, storage=storage) as directory:
         files = Path(directory) / "files"
         await resource_io(_write_package, files, package_files)
         yield filename, f"type=bind,src={files},dst=/app,readonly"
@@ -209,12 +208,13 @@ async def run_script(
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
     limits = limits if limits is not None else ScriptSandboxLimits.capture()
+    storage = limits.storage if limits.storage is not None else ToolStorageSettings.capture()
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
     filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
     container_name = f"yp-tool-{uuid4().hex}"
-    async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds) as (filename, mount):
+    async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds, storage) as (filename, mount):
         interpreter = [ScriptLanguage.PYTHON, "-B", f"/app/{filename}"] if language == ScriptLanguage.PYTHON else [ScriptLanguage.BASH, f"/app/{filename}"]
         dependency_mounts = []
         if environment is not None and environment.site is not None:
@@ -242,7 +242,7 @@ async def run_script(
             "--log-driver=none",
             "--name",
             container_name,
-            *resource_labels(timeout_seconds),
+            *resource_labels(timeout_seconds, storage=storage),
             "--label",
             "y-point.operation=script",
             "--interactive",

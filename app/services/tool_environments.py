@@ -137,10 +137,10 @@ def environment_output(version: UserToolVersion) -> dict:
     }
 
 
-def environment_root() -> Path:
+def environment_root(root: Path | None = None) -> Path:
     """解析仅由服务端配置的环境存储目录。"""
-    root = Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
-    root = root if root.is_absolute() else BASE_DIR / root
+    if root is None:
+        root = BASE_DIR / Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
     if root.is_symlink():
         raise EnvironmentBuildError(ToolEnvironmentFailure.CONFIGURATION_ERROR)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -172,11 +172,11 @@ def _file_manifest(root: Path) -> list[dict]:
     return manifest
 
 
-def _verify_environment(key: str, manifest: list[dict]) -> Path:
+def _verify_environment(key: str, manifest: list[dict], dependency_dir: Path | None = None) -> Path:
     """确认缓存目录完整且未被替换后返回可只读挂载的目录。"""
     if re.fullmatch(r"[a-f0-9]{64}", key or "") is None or not isinstance(manifest, list):
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
-    path = environment_root() / key
+    path = environment_root(dependency_dir) / key
     with lock_resource_directory(path, shared=True):
         signature = _environment_signature(path)
         with _VERIFIED_ENVIRONMENTS_LOCK:
@@ -241,7 +241,7 @@ async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
     await db.refresh(version)
 
 
-async def require_script_environment(version: UserToolVersion) -> ScriptEnvironment:
+async def require_script_environment(version: UserToolVersion, *, dependency_dir: Path | None = None) -> ScriptEnvironment:
     """执行前验证该 Tool 版本的依赖状态、固定镜像及文件摘要。"""
     if not version.requirements:
         if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
@@ -253,7 +253,7 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
         if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
             raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
         if version.requirements:
-            site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest)
+            site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest, dependency_dir)
     except (EnvironmentBuildError, OSError) as exc:
         raise SandboxConfigurationError("依赖环境缺失或校验失败，请重新准备环境") from exc
     try:

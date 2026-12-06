@@ -7,6 +7,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -295,4 +296,11 @@ class PlatformRunResponse(BaseModel):
                 "items": [],
             },
         ],
+    )
+
+
+class McpElicitationAnswerIn(BaseModel):
+    action: Literal["accept", "decline", "cancel"] = Field(description="用户提交、拒绝或取消表单", examples=["accept"])
+    elicitation_values: dict[str, str | int | float | bool | list[str]] | None = Field(
+        default=None, max_length=16, description="用户填写的表单值，只在提交时使用", examples=[{"city": "上海"}],
     )

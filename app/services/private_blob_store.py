@@ -7,13 +7,36 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
+
+
+@dataclass(frozen=True)
+class BlobStorage:
+    """保存一次操作使用的私有对象存储参数。"""
+
+    backend: str
+    bucket: str
+    prefix: str
+    endpoint: str
+    region: str
+    access_key: str = field(repr=False)
+    secret_key: str = field(repr=False)
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "BlobStorage":
+        """复制存储参数，避免运行中途切换对象桶。"""
+        source = config if config is not None else get_config()
+        return cls(
+            source.ARTIFACT_STORAGE_BACKEND, source.ARTIFACT_S3_BUCKET, source.ARTIFACT_S3_PREFIX, source.ARTIFACT_S3_ENDPOINT_URL,
+            source.ARTIFACT_S3_REGION, source.ARTIFACT_S3_ACCESS_KEY_ID, source.ARTIFACT_S3_SECRET_ACCESS_KEY,
+        )
 
 
 def _check_key(key: str) -> None:
@@ -22,33 +45,32 @@ def _check_key(key: str) -> None:
         raise ValueError("文件存储键无效")
 
 
-def _object_key(key: str) -> str:
+def _object_key(key: str, storage: BlobStorage) -> str:
     """将随机键限制在本服务的对象前缀下。"""
     _check_key(key)
-    prefix = get_config().ARTIFACT_S3_PREFIX
+    prefix = storage.prefix
     if not prefix or not prefix.endswith("/") or prefix.startswith("/") or ".." in prefix.split("/"):
         raise ValueError("对象存储前缀无效")
     return prefix + key
 
 
-def using_s3() -> bool:
+def using_s3(storage: BlobStorage | None = None) -> bool:
     """显式选择对象存储，拒绝未知存储模式。"""
-    backend = get_config().ARTIFACT_STORAGE_BACKEND
+    backend = (storage if storage is not None else BlobStorage.capture()).backend
     if backend not in {"local", "s3"}:
         raise ValueError("文件存储后端无效")
     return backend == "s3"
 
 
-def _client():
+def _client(storage: BlobStorage):
     """使用显式密钥或部署环境的 IAM 凭据链创建 S3 客户端。"""
-    config = get_config()
-    if not config.ARTIFACT_S3_BUCKET:
+    if not storage.bucket:
         raise ValueError("未配置私有对象存储桶")
-    if bool(config.ARTIFACT_S3_ACCESS_KEY_ID) != bool(config.ARTIFACT_S3_SECRET_ACCESS_KEY):
+    if bool(storage.access_key) != bool(storage.secret_key):
         raise ValueError("对象存储访问密钥必须成对配置")
     options = {
-        "endpoint_url": config.ARTIFACT_S3_ENDPOINT_URL or None,
-        "region_name": config.ARTIFACT_S3_REGION or None,
+        "endpoint_url": storage.endpoint or None,
+        "region_name": storage.region or None,
         "config": Config(
             connect_timeout=5,
             read_timeout=30,
@@ -57,43 +79,42 @@ def _client():
             },
         ),
     }
-    if config.ARTIFACT_S3_ACCESS_KEY_ID:
-        options["aws_access_key_id"] = config.ARTIFACT_S3_ACCESS_KEY_ID
-        options["aws_secret_access_key"] = config.ARTIFACT_S3_SECRET_ACCESS_KEY
+    if storage.access_key:
+        options["aws_access_key_id"] = storage.access_key
+        options["aws_secret_access_key"] = storage.secret_key
     return boto3.client("s3", **options)
 
 
-async def store_blob(root: Path, key: str, path: Path) -> None:
+async def store_blob(root: Path, key: str, path: Path, *, storage: BlobStorage | None = None) -> None:
     """写入私有对象；本地文件路径由调用方在事务失败时清理。"""
-    if not using_s3():
+    storage = storage if storage is not None else BlobStorage.capture()
+    if not using_s3(storage):
         return
-    config = get_config()
     await asyncio.to_thread(
-        _client().upload_file,
+        _client(storage).upload_file,
         str(path),
-        config.ARTIFACT_S3_BUCKET,
-        _object_key(key),
+        storage.bucket,
+        _object_key(key, storage),
         ExtraArgs={
             "ServerSideEncryption": "AES256",
         },
     )
 
 
-async def read_blob(root: Path, key: str, *, max_bytes: int) -> bytes:
+async def read_blob(root: Path, key: str, *, max_bytes: int, storage: BlobStorage | None = None) -> bytes:
     """有界读取私有对象；调用方先完成所有权和状态检查。"""
     _check_key(key)
-    if not using_s3():
+    storage = storage if storage is not None else BlobStorage.capture()
+    if not using_s3(storage):
         path = root / key
         if path.is_symlink() or not path.is_file():
             raise FileNotFoundError("文件不存在")
         with path.open("rb") as stream:
             content = stream.read(max_bytes + 1)
     else:
-        config = get_config()
-
         def fetch() -> bytes:
             """有界读取 S3 对象正文，并确保关闭远端响应流。"""
-            response = _client().get_object(Bucket=config.ARTIFACT_S3_BUCKET, Key=_object_key(key))
+            response = _client(storage).get_object(Bucket=storage.bucket, Key=_object_key(key, storage))
             body = response["Body"]
             try:
                 return body.read(max_bytes + 1)
@@ -106,32 +127,32 @@ async def read_blob(root: Path, key: str, *, max_bytes: int) -> bytes:
     return content
 
 
-async def delete_blob(root: Path, key: str) -> None:
+async def delete_blob(root: Path, key: str, *, storage: BlobStorage | None = None) -> None:
     """删除随机键对应的私有文件或对象。"""
     _check_key(key)
-    if not using_s3():
+    storage = storage if storage is not None else BlobStorage.capture()
+    if not using_s3(storage):
         (root / key).unlink(missing_ok=True)
         return
-    config = get_config()
-    await asyncio.to_thread(_client().delete_object, Bucket=config.ARTIFACT_S3_BUCKET, Key=_object_key(key))
+    await asyncio.to_thread(_client(storage).delete_object, Bucket=storage.bucket, Key=_object_key(key, storage))
 
 
 async def old_blob_batches(*, before: datetime, batch_size: int) -> AsyncIterator[list[str]]:
     """分页列出本服务前缀下的旧对象，不将全桶键载入内存。"""
-    if not using_s3():
+    storage = BlobStorage.capture()
+    if not using_s3(storage):
         return
-    config = get_config()
-    prefix = _object_key("0" * 32)[:-32]
+    prefix = _object_key("0" * 32, storage)[:-32]
     token = None
     while True:
         options = {
-            "Bucket": config.ARTIFACT_S3_BUCKET,
+            "Bucket": storage.bucket,
             "Prefix": prefix,
             "MaxKeys": batch_size,
         }
         if token is not None:
             options["ContinuationToken"] = token
-        response = await asyncio.to_thread(_client().list_objects_v2, **options)
+        response = await asyncio.to_thread(_client(storage).list_objects_v2, **options)
         keys = []
         for item in response.get("Contents", []):
             if not item["Key"].startswith(prefix) or item["LastModified"].timestamp() >= before.timestamp():

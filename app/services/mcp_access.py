@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolBlockReason, ToolKind, Visibility
-from app.models.mcp_connection import McpConnection, McpConnectionShare
+from app.models.base import shanghai_now
+from app.models.mcp_connection import McpConnection, McpConnectionShare, McpOAuthGrant
 from app.models.tool import UserTool, UserToolVersion
 
 
@@ -123,4 +124,18 @@ async def require_group_access(db: AsyncSession, connection_id: int, tool_id: in
         status_code=409,
         custom_code=10005,
         detail=f"MCP 连接 #{connection_id} 的工具 #{tool_id} 未授权或已停用，请连接所有者授权该工具子集；共享 Agent 不包含连接权限",
+    )
+
+
+async def current_oauth_token(db: AsyncSession, connection_id: int, version: int, user_id: int) -> str | None:
+    """读取当前用户及固定连接版本尚未过期的密文。"""
+    now = shanghai_now(naive=True)
+    return await db.scalar(
+        select(McpOAuthGrant.token)
+        .join(McpConnection, McpConnection.id == McpOAuthGrant.connection_id)
+        .where(
+            McpOAuthGrant.connection_id == connection_id, McpOAuthGrant.user_id == user_id, McpOAuthGrant.connection_version == version,
+            McpConnection.version == version, McpConnection.enabled.is_(True), McpConnection.is_deleted == 0, McpConnection.status == 1,
+            McpOAuthGrant.token_until > now,
+        )
     )

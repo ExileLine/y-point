@@ -378,7 +378,7 @@ async def exercise_token_budget(database_path: Path, checkpoint_path: Path) -> N
             await connection.run_sync(Base.metadata.create_all)
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="token-user", password="not-used", role="user", status=1, is_deleted=0))
-            allowed = await create_run(db, 1, input_text="预算内回答", max_total_tokens=15)
+            allowed = await create_run(db, 1, input_text="预算内回答", max_total_tokens=15, agent_max_output_tokens=None)
         completed = await execute_text_run(
             sessions,
             allowed.id,
@@ -393,7 +393,7 @@ async def exercise_token_budget(database_path: Path, checkpoint_path: Path) -> N
             assert "".join(event.content for event in await replay_events(db, allowed.id, 1) if event.event_type == "text_delta") == "done"
 
         async with sessions.begin() as db:
-            exceeded = await create_run(db, 1, input_text="超过预算", max_total_tokens=14)
+            exceeded = await create_run(db, 1, input_text="超过预算", max_total_tokens=14, agent_max_output_tokens=None)
         rejected = await execute_text_run(
             sessions,
             exceeded.id,
@@ -411,7 +411,7 @@ async def exercise_token_budget(database_path: Path, checkpoint_path: Path) -> N
             assert not any(event.event_type == "text_delta" for event in events)
 
         async with sessions.begin() as db:
-            unknown = await create_run(db, 1, input_text="缺少用量", max_total_tokens=100)
+            unknown = await create_run(db, 1, input_text="缺少用量", max_total_tokens=100, agent_max_output_tokens=None)
         unavailable = await execute_text_run(
             sessions,
             unknown.id,
@@ -426,7 +426,7 @@ async def exercise_token_budget(database_path: Path, checkpoint_path: Path) -> N
             assert not any(event.event_type == "text_delta" for event in await replay_events(db, unknown.id, 1))
 
         async with sessions.begin() as db:
-            looping = await create_run(db, 1, input_text="工具后继续", max_total_tokens=15)
+            looping = await create_run(db, 1, input_text="工具后继续", max_total_tokens=15, agent_max_output_tokens=None)
         stopped = await execute_text_run(
             sessions,
             looping.id,
@@ -902,6 +902,7 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
                 max_model_calls=2,
                 max_tool_calls=1,
                 max_total_tokens=30,
+                agent_max_output_tokens=None,
                 max_estimated_cost=Decimal("0.000080"),
                 cost_pricing=(Decimal("2"), Decimal("4"), "USD"),
             )
@@ -1979,7 +1980,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        settings = RunExecutionSettings.capture(get_config().model_copy(update={"ARTIFACT_STORAGE_DIR": str(root)}))
         second_call_started = asyncio.Event()
         model_stopped = asyncio.Event()
 
@@ -2081,6 +2082,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                     PausedAfterArtifactModel(responses=[AIMessage(content="fallback")]),
                     tmp_path / "cancel-generated-checkpoint.db",
                     resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                    settings=settings,
                     lease_seconds=2,
                     poll_seconds=0.05,
                 ),
@@ -3371,8 +3373,7 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
             )
             monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
             monkeypatch.setattr(run_worker_module, "dispatch_next_run", dispatch)
-            monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: storage)
-            await run_worker_module.run_worker(checkpoint_path, once=True)
+            await run_worker_module.run_worker(checkpoint_path, once=True, artifact_path=storage)
             async with sessions.begin() as db:
                 paused = await db.get(AgentRun, run.id)
                 assert paused.state == "waiting_for_approval" and paused.tool_call_count == 0
@@ -3381,7 +3382,7 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
                 assert approval.actions[0]["resource_id"] == artifact_id
                 assert "private note" not in str(approval.actions)
                 await decide_approval(db, run.id, 1, "approve")
-            await run_worker_module.run_worker(checkpoint_path, once=True)
+            await run_worker_module.run_worker(checkpoint_path, once=True, artifact_path=storage)
             async with sessions() as db:
                 completed = await db.get(AgentRun, run.id)
                 assert completed.state == "completed" and completed.tool_call_count == 1
@@ -3501,7 +3502,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        settings = RunExecutionSettings.capture(get_config().model_copy(update={"ARTIFACT_STORAGE_DIR": str(root)}))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3570,6 +3571,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 ),
                 tmp_path / "generated-checkpoint.db",
                 resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                settings=settings,
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3950,7 +3952,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        settings = RunExecutionSettings.capture(get_config().model_copy(update={"ARTIFACT_STORAGE_DIR": str(root)}))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -4004,6 +4006,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                 ),
                 tmp_path / "office-checkpoint.db",
                 resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                settings=settings,
                 lease_seconds=2,
                 poll_seconds=0.1,
             )

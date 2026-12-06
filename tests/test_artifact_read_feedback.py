@@ -62,7 +62,7 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
         for module in (message_attachments, worker_tools):
-            monkeypatch.setattr(module, "artifact_root", lambda: root)
+            monkeypatch.setattr(module, "artifact_root", lambda _directory=None: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reader.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:

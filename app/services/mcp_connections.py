@@ -6,12 +6,13 @@
 """连接配置发布、凭据保护和执行前授权，多个 Tool 复用同一策略。"""
 
 import re
+from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import McpTransport, RunState, Visibility
+from app.core.enums import McpAuthType, McpTransport, RunState, Visibility
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserToolVersion
@@ -87,11 +88,25 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
         if old_config and "auth_type" not in old_config:
             old_key, _ = decrypt_credentials(previous.encrypted_credentials)
             old_config["auth_type"] = "bearer" if old_key else "none"
+        auth = auth_config(data, old_config)
+        if auth["auth_type"] == McpAuthType.OAUTH:
+            issuer = data.get("oauth_issuer", old_config.get("oauth_issuer")) or ""
+            client_id = data.get("oauth_client_id", old_config.get("oauth_client_id")) or ""
+            parts = urlsplit(issuer)
+            if not url.startswith("https://") or data.get("share_credentials") or urlsplit(url).query:
+                raise ValueError("OAuth 连接需要不含查询参数的 HTTPS 地址，令牌按用户授权")
+            if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.query or parts.fragment:
+                raise ValueError("OAuth 发行方须为不含凭据、查询或片段的 HTTPS 地址")
+            if not client_id or any(ord(char) < 33 or ord(char) > 126 for char in client_id):
+                raise ValueError("请填写预注册的 OAuth 公共客户端 ID")
+            if auth["headers"] or data.get("sensitive_headers"):
+                raise ValueError("OAuth 连接只能使用用户授权令牌")
+            auth.update(oauth_issuer=issuer, oauth_client_id=client_id)
         return {
             "transport": McpTransport.STREAMABLE_HTTP,
             "url": url,
             **session_config,
-            **auth_config(data, old_config),
+            **auth,
         }
     if data.get("stateful") is False:
         raise ValueError("只有 HTTP 连接可配置为无状态")
@@ -120,6 +135,10 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
 
 def credentials_for(data: dict, config: dict, previous: McpConnection | None = None) -> str | None:
     """凭据只加密写入；同传输的空值保留，显式清除或替换会触发撤销。"""
+    if config.get("auth_type") == McpAuthType.OAUTH:
+        if data.get("api_key") or data.get("bearer_token"):
+            raise ValueError("OAuth 连接只能使用用户授权令牌")
+        return None
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
         return http_credentials(data, config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
@@ -148,6 +167,8 @@ def connection_output(item: McpConnection) -> dict:
         "stateful": item.config.get("stateful", True),
         "auth_type": item.config.get("auth_type", "bearer" if http and token else "none"),
         "api_key_header": item.config.get("api_key_header"),
+        "oauth_issuer": item.config.get("oauth_issuer"),
+        "oauth_client_id": item.config.get("oauth_client_id"),
         "header_names": sorted((item.config.get("headers") or {}).keys()),
         "sensitive_header_names": sorted(secret_headers) if http else [],
         "has_auth_key": bool(token) if http else False,
@@ -203,7 +224,7 @@ async def bind_connection(
     )
 
 
-async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False) -> None:
+async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False, actor_id: int | None = None) -> None:
     """连接策略收紧时取消所有相关活动运行，包括等待审批的运行。"""
     from app.services.run_manager import request_cancel
 
@@ -218,6 +239,8 @@ async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, other
     query = select(AgentRun).where(AgentRun.id.in_(matching_runs))
     if others_only:
         query = query.where(AgentRun.owner_id != item.owner_id)
+    if actor_id is not None:
+        query = query.where(AgentRun.owner_id == actor_id)
     for run in (await db.scalars(query)).all():
         if run.state not in (RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT):
             await request_cancel(db, run.id, run.owner_id)

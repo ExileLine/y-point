@@ -15,6 +15,7 @@ from app.core.config import BaseConfig, get_config
 from app.core.enums import (
     RecoveryPolicy,
     McpApprovalConstraint,
+    McpAuthType,
     RunState,
     ToolApprovalMode,
     ToolBlockReason,
@@ -29,7 +30,7 @@ from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.mcp_access import can_access_tool, can_borrow_credentials, connection_valid
+from app.services.mcp_access import can_access_tool, can_borrow_credentials, connection_share, connection_valid, current_oauth_token
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,11 @@ async def tool_callability(
             return blocked(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
         if reason == ToolBlockReason.CREDENTIALS_REVOKED:
             return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接配置或凭据已撤销", "按当前连接重新发布工具")
+        if (version.mcp_config or {}).get("auth_type") == McpAuthType.OAUTH:
+            if tool.owner_id != actor_id and not await connection_share(db, connection.id, actor_id):
+                return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权为此连接授权", "请所有者共享对应工具")
+            if not await current_oauth_token(db, connection.id, version.mcp_connection_version, actor_id):
+                return blocked(ToolBlockReason.OAUTH_REQUIRED, "当前用户尚未授权 OAuth 连接", "在 MCP 连接中授权当前用户")
     if not await can_borrow_credentials(db, tool, version, actor_id):
         return blocked(ToolBlockReason.CREDENTIALS_NOT_SHARED, "所有者未授权使用连接凭据", "请所有者授权凭据借用")
     if tool.kind == ToolKind.MCP and version.effect != ToolEffect.READ and version.recovery_policy == RecoveryPolicy.IDEMPOTENT:

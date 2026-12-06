@@ -7,7 +7,9 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from math import isfinite
 from urllib.parse import urlsplit
@@ -17,7 +19,14 @@ import anyio
 from loguru import logger
 from mcp.types import ServerNotification, ToolListChangedNotification
 from mcp import McpError
+from mcp.client.auth.utils import (
+    build_protected_resource_metadata_discovery_urls,
+    extract_resource_metadata_from_www_auth,
+    extract_scope_from_www_auth,
+    handle_protected_resource_response,
+)
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.auth import ProtectedResourceMetadata
 
 from app.core.config import get_config
 from app.core.enums import McpTransport, ToolResultDelivery
@@ -75,12 +84,27 @@ class _SessionToolCatalog:
         raise ValueError("MCP 工具列表在核对期间发生变化，请重新执行")
 
 
+class McpOAuthRequired(ValueError):
+    """远端 MCP 地址声明了有效的 OAuth 受保护资源。"""
+
+    def __init__(self, metadata: ProtectedResourceMetadata, scope: str | None):
+        """保留服务端用于发起授权的元数据，对外提供固定提示。"""
+        super().__init__("远端 MCP 连接要求 OAuth 授权")
+        self.metadata = metadata
+        self.scope = scope
+
+
 @asynccontextmanager
-async def open_mcp_session(url, bearer_token, timeout, *, limits: McpTransportLimits, mcp_run_id: str | None = None):
+async def open_mcp_session(url, bearer_token, timeout, *, limits: McpTransportLimits, mcp_run_id: str | None = None, elicitation: bool = False):
     """协议连接的进入和退出由同一拥有者任务完成。"""
     async with _mcp_connection(url, bearer_token, timeout, limits=limits, mcp_run_id=mcp_run_id) as (read, write, cancel_remote):
         catalog = _SessionToolCatalog(limits)
-        async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout), message_handler=catalog.receive) as session:
+        async def on_elicitation(context, params):
+            """将询问委托给当前会话的在途工具。"""
+            return await session.dispatch_elicitation(context, params)
+
+        options = {"elicitation_callback": on_elicitation} if elicitation else {}
+        async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout), message_handler=catalog.receive, **options) as session:
             session.remote_control = cancel_remote
             initialized = await session.initialize()
             session.protocol_version = getattr(initialized, "protocolVersion", None)
@@ -192,7 +216,10 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
 
 
 @asynccontextmanager
-async def _mcp_http_client(config: dict, credentials: str | None, read_timeout: int | None, *, limits: McpTransportLimits):
+async def _mcp_http_client(
+    config: dict, credentials: str | None, read_timeout: int | None, *, limits: McpTransportLimits,
+    observe_response: Callable[[httpx.Response], Awaitable[None]] | None = None,
+):
     """业务和回收控制消息使用同样的认证、固定 IP、来源检查和限时规则。"""
     if config["transport"] != McpTransport.STREAMABLE_HTTP:
         raise ValueError("不支持的 MCP HTTP 传输方式")
@@ -207,6 +234,7 @@ async def _mcp_http_client(config: dict, credentials: str | None, read_timeout: 
         transport=transport,
         trust_env=False,
         follow_redirects=False,
+        event_hooks={"response": [observe_response]} if observe_response is not None else None,
     ) as client:
         yield client, url, transport
 
@@ -227,15 +255,20 @@ async def terminate_mcp_session(config: dict, credentials: str | None, session_i
 
 
 @asynccontextmanager
-async def _mcp_connection(config: dict, credentials: str | None, read_timeout: int, *, limits: McpTransportLimits, mcp_run_id: str | None = None):
+async def _mcp_connection(
+    config: dict, credentials: str | None, read_timeout: int, *, limits: McpTransportLimits, mcp_run_id: str | None = None,
+    observe_response: Callable[[httpx.Response], Awaitable[None]] | None = None,
+):
     """管理固定解析 IP 的 HTTP 客户端及 MCP 连接生命周期。"""
     if config["transport"] == McpTransport.STDIO:
         _, env = decrypt_credentials(credentials)
-        async with stdio_connection(config, env, read_timeout, response_bytes=limits.response_bytes, mcp_run_id=mcp_run_id) as streams:
+        async with stdio_connection(config, env, read_timeout, response_bytes=limits.response_bytes, mcp_run_id=mcp_run_id, storage=limits.storage) as streams:
             yield streams
         return
     # 受管连接的观察流可跨越任意长审批等待；业务操作继续受单次调用预算约束。
-    async with _mcp_http_client(config, credentials, None if mcp_run_id is not None else read_timeout, limits=limits) as (client, endpoint, transport):
+    async with _mcp_http_client(
+        config, credentials, None if mcp_run_id is not None else read_timeout, limits=limits, observe_response=observe_response,
+    ) as (client, endpoint, transport):
         async with streamable_http_client(endpoint, http_client=client, terminate_on_close=False) as streams:
 
             async def cancel_remote(request_id, protocol_version):
@@ -339,16 +372,62 @@ async def _mcp_deadline(seconds: int):
         raise
 
 
+async def _discover_protected_resource(response: httpx.Response, timeout: int, limits: McpTransportLimits) -> ProtectedResourceMetadata | None:
+    """不带连接凭据请求元数据，确认声明与原 MCP 地址绑定。"""
+    resource = response.request.url
+    candidates = build_protected_resource_metadata_discovery_urls(extract_resource_metadata_from_www_auth(response), str(resource))
+    metadata_limits = replace(limits, response_bytes=min(limits.response_bytes, 64 * 1024))
+    for url in dict.fromkeys(candidates):
+        config = {"transport": McpTransport.STREAMABLE_HTTP, "url": url}
+        try:
+            if urlsplit(url).scheme != "https":
+                continue
+            async with _mcp_http_client(config, None, timeout, limits=metadata_limits) as (client, endpoint, _):
+                async with client.stream("GET", endpoint, headers={"Accept": "application/json"}) as reply:
+                    metadata = await handle_protected_resource_response(reply)
+            if (
+                metadata is not None
+                and httpx.URL(str(metadata.resource)) == resource
+                and metadata.authorization_servers
+                and all(
+                    issuer.scheme == "https" and issuer.username is None and issuer.password is None and issuer.fragment is None
+                    for issuer in metadata.authorization_servers
+                )
+            ):
+                return metadata
+        except (ValueError, httpx.HTTPError):
+            continue
+    return None
+
+
 async def discover_mcp_tools(config: dict, credentials: str | None = None) -> list[dict]:
     """在配置的完整连接时限和传输预算内发现远端可发布工具。"""
     config_source = get_config()
     timeout = config_source.MCP_DISCOVERY_TIMEOUT_SECONDS
     limits = McpTransportLimits.capture(config_source)
+    challenge: httpx.Response | None = None
+
+    async def observe_auth(response: httpx.Response) -> None:
+        """只记录来自 HTTPS 发现请求的认证挑战。"""
+        nonlocal challenge
+        if response.status_code == 401 and response.request.url.scheme == "https" and response.request.method == "POST":
+            for header in response.headers.get_list("WWW-Authenticate"):
+                if header.partition(" ")[0].lower() == "bearer":
+                    challenge = response
+                    break
+
     async with _mcp_deadline(timeout):
-        async with _mcp_connection(config, credentials, timeout, limits=limits) as (read, write, _):
-            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
-                await session.initialize()
-                return await _discover_session(session, limits=limits)
+        try:
+            async with _mcp_connection(config, credentials, timeout, limits=limits, observe_response=observe_auth) as (read, write, _):
+                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
+                    await session.initialize()
+                    return await _discover_session(session, limits=limits)
+        except Exception:
+            if challenge is not None:
+                metadata = await _discover_protected_resource(challenge, timeout, limits)
+                if metadata is not None:
+                    raise McpOAuthRequired(metadata, extract_scope_from_www_auth(challenge)) from None
+            raise
 
 
 async def invoke_mcp_tool(
@@ -364,6 +443,7 @@ async def invoke_mcp_tool(
     session_pool=None,
     session_identity: dict | None = None,
     result_handler=None,
+    elicitation_handler=None,
     limits: McpTransportLimits | None = None,
 ) -> str:
     """在单次预算内连接、核对远端工具结构并调用，返回有界内容。"""
@@ -421,12 +501,18 @@ async def invoke_mcp_tool(
                     ):
                         raise ValueError("MCP 工具结构已变化，请发布新版本")
                     sent = True
-                    return await session.call_tool(
-                        name,
-                        arguments=arguments,
-                        read_timeout_seconds=timedelta(seconds=timeout),
-                        progress_callback=record_progress,
-                    )
+                    if elicitation_handler is not None:
+                        session.elicitation_handler = elicitation_handler
+                    try:
+                        return await session.call_tool(
+                            name,
+                            arguments=arguments,
+                            read_timeout_seconds=timedelta(seconds=timeout),
+                            progress_callback=record_progress,
+                        )
+                    finally:
+                        if elicitation_handler is not None:
+                            await session.clear_elicitation()
                 except McpOutputValidationError:
                     # 校验发生在远端返回成功之后，不重发业务请求。
                     return None
@@ -435,8 +521,9 @@ async def invoke_mcp_tool(
                         raise McpHttpSessionExpired("MCP HTTP 会话已经失效") from exc
                     raise
 
+            options = {"elicitation": True} if elicitation_handler is not None else {}
             if session_pool is None:
-                async with open_mcp_session(config, credentials, timeout, limits=limits) as session:
+                async with open_mcp_session(config, credentials, timeout, limits=limits, **options) as session:
                     response = await operation(session)
             else:
                 for attempt in range(2):
@@ -451,6 +538,7 @@ async def invoke_mcp_tool(
                                 session_pool.settings.lifetime_seconds,
                                 limits=limits,
                                 mcp_run_id=session_identity["run_id"],
+                                **options,
                             ),
                             operation=operation,
                         )

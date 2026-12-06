@@ -33,12 +33,13 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
 from app.services import mcp_tools
+from app.services.artifact_store import ArtifactSettings
 from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.provider_credentials import encrypt_credentials
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_manager import create_run, decide_approval, request_cancel
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
-from app.services.tool_registry import ToolContext
+from app.services.tool_registry import ToolContext, ToolResultLimits
 from app.services.tool_results import read_result_page, result_reader_tool
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
@@ -62,6 +63,44 @@ def response():
             "password": "private-password",
         },
     }
+
+
+def test_private_result_uses_execution_storage_and_retention(tmp_path):
+    """用独立配置保存和读取工具结果，并验证同一 Run 的数量限制。"""
+
+    async def exercise():
+        """两次业务都已成功，一次保存且在七天后到期。"""
+        config = get_config().model_copy(update={
+            "ARTIFACT_STORAGE_DIR": str(tmp_path / "private"),
+            "ARTIFACT_RETENTION_DAYS": 7,
+            "MCP_RESULT_MAX_PER_RUN": 1,
+        })
+        limits = ToolResultLimits.capture(config)
+        artifacts = ArtifactSettings.capture(config)
+        async with database(tmp_path / "results.db") as sessions:
+            run = await running(sessions)
+            context = ToolContext(sessions, run.id, 1, run.lease_token, result_limits=limits, artifacts=artifacts)
+            deliveries = []
+            started = shanghai_now(naive=True)
+            for call_id in ("first-call", "second-call"):
+                marker = CURRENT_TOOL_CALL_ID.set(call_id)
+                try:
+                    deliveries.append(json.loads(await deliver_mcp_result(
+                        response(), context, tool_name="query", config=http_snapshot("http://unused"), credentials=None,
+                    )))
+                finally:
+                    CURRENT_TOOL_CALL_ID.reset(marker)
+            stored, unavailable = deliveries
+            assert stored["delivery"] == "stored"
+            assert unavailable["delivery"] == "unavailable" and unavailable["operation_succeeded"]
+            async with sessions() as db:
+                item = (await db.scalars(select(Artifact))).one()
+                assert started + timedelta(days=7) <= item.expires_at <= shanghai_now(naive=True) + timedelta(days=7)
+                assert list((tmp_path / "private").iterdir()) == [tmp_path / "private" / item.storage_key]
+                page = await read_result_page(db, item.id, 1, run_id=run.id, limits=limits, artifacts=artifacts)
+                assert page["sha256"] == stored["sha256"]
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("failure", [None, "quota", "decoded", "count", "storage"])

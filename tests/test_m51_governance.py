@@ -980,7 +980,6 @@ def test_sigkill_host_reclaims_real_container_proxy_network_and_directory(tmp_pa
     monkeypatch.setattr("app.services.tool_resources.BASE_DIR", tmp_path)
     script = """
 import asyncio, os
-from pathlib import Path
 from app.services import script_sandbox
 from app.services.tool_environments import _package_network
 from app.services.tool_resources import managed_workspace, dependency_root
@@ -993,14 +992,13 @@ async def exercise():
                 print("READY", flush=True)
                 await asyncio.Event().wait()
     else:
-        script_sandbox.SANDBOX_ROOT = Path(os.environ["YPOINT_KILL_ROOT"]) / ".run-private" / "tool-sandbox"
         await script_sandbox.run_script("python", "import time; time.sleep(60)", {}, 60)
 asyncio.run(exercise())
 """
     env = {
         **os.environ,
         "SCRIPT_DEPENDENCY_STORAGE_DIR": str(root),
-        "YPOINT_KILL_ROOT": str(tmp_path),
+        "SCRIPT_SANDBOX_STORAGE_DIR": str(tmp_path / ".run-private" / "tool-sandbox"),
         "YPOINT_KILL_PREPARATION": "1" if preparation else "0",
     }
     process = subprocess.Popen([sys.executable, "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

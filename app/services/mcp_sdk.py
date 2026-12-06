@@ -10,7 +10,7 @@ import asyncio
 import anyio
 import httpx
 from mcp import ClientSession, McpError
-from mcp.types import CallToolResult, CancelledNotification, CancelledNotificationParams, ClientNotification
+from mcp.types import CallToolResult, ElicitResult, CancelledNotification, CancelledNotificationParams, ClientNotification
 
 
 class McpHttpSessionExpired(Exception):
@@ -34,6 +34,28 @@ class CancellableClientSession(ClientSession):
     remote_control = None
     protocol_version: str | None = None
 
+    elicitation_handler = None
+    elicitation_task: asyncio.Task | None = None
+
+    async def dispatch_elicitation(self, _context, params) -> ElicitResult:
+        """只把服务端询问交给正在等待结果的工具调用。"""
+        if self.elicitation_handler is None or self.elicitation_task is not None:
+            return ElicitResult(action="decline")
+        task = asyncio.create_task(self.elicitation_handler(params))
+        self.elicitation_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            return ElicitResult(action="cancel")
+        finally:
+            self.elicitation_task = None
+
+    async def clear_elicitation(self) -> None:
+        """结束原工具调用时取消残留表单。"""
+        self.elicitation_handler = None
+        if self.elicitation_task is not None:
+            self.elicitation_task.cancel()
+
     async def _validate_tool_result(self, name: str, result: CallToolResult) -> None:
         """使用 SDK 的 Schema 校验，并隔离可能含响应正文的异常消息。"""
         try:
@@ -43,6 +65,10 @@ class CancellableClientSession(ClientSession):
 
     async def send_request(self, request, result_type, **kwargs):
         """同连接由池串行执行，SDK 请求编号在调用前绑定；通知失败不覆盖原异常。"""
+        if request.root.method == "initialize":
+            elicitation = request.root.params.capabilities.elicitation
+            if elicitation is not None:
+                elicitation.url = None
         request_id = self._request_id
         try:
             return await super().send_request(request, result_type, **kwargs)

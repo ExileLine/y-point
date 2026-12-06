@@ -5,6 +5,7 @@
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
 from app.models.workspace_thread import (
+    ModelOrganizationDailyBudget,
     ModelUserDailyBudget,
     WorkspaceDispatchProjection,
     WorkspaceMemberProjection,
@@ -47,7 +48,8 @@ from app.models.skill import Skill, SkillVersion, AgentSkill, RunSkill
 from app.models.skill_template import SkillTemplate
 from app.models.skill_package import SkillDraft, SkillVersionFile, SkillScript
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
-from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare, McpOperation
+from app.models.mcp_elicitation import McpElicitation
+from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare, McpOAuthGrant, McpOperation
 from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
 
 __all__ = [
@@ -57,14 +59,17 @@ __all__ = [
     "WorkspaceSnapshotRevision",
     "WorkspaceTurnProjection",
     "WorkspaceTurnBudget",
+    "ModelOrganizationDailyBudget",
     "ModelUserDailyBudget",
     "WorkspaceModelReservation",
     "WorkspacePageProjection",
     "Workflow",
     "PromptEvaluation",
     "PromptVersion",
+    "McpElicitation",
     "McpConnection",
     "McpConnectionShare",
+    "McpOAuthGrant",
     "AgentMcpTool",
     "McpOperation",
     "SkillTemplate",

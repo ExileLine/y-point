@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_UP
 from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import Table, and_, func, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -21,8 +21,7 @@ from app.core.enums import RunState
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
-from app.models.workspace_thread import ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
-
+from app.models.workspace_thread import ModelOrganizationDailyBudget, ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
 from app.services.run_errors import TokenBudgetExceeded
 
 
@@ -62,23 +61,23 @@ def _estimated_cost(input_tokens: int, output_tokens: int, input_price: Decimal,
     return cost.quantize(Decimal("0.000000000001"), rounding=ROUND_UP)
 
 
-async def _reserve_owner_tokens(db: AsyncSession, owner_id: int | None, input_tokens: int | None, output_tokens: int | None) -> date | None:
-    """在提交请求前占用用户日额度，并为跨日结算保留原记账日期。"""
-    maximum = get_config().MODEL_CALL_USER_DAILY_MAX_TOKENS
-    if maximum is None:
-        return None
-    if owner_id is None or input_tokens is None or output_tokens is None:
-        raise WorkspaceBudgetExceeded("模型请求缺少用户归属或可用于日额度的 Token 估计")
-    tokens = input_tokens + output_tokens
-    budget_date = shanghai_now().date()
-    budget = ModelUserDailyBudget
-    table = budget.__table__
+async def _reserve_daily_tokens(
+    db: AsyncSession,
+    table: Table,
+    key: str,
+    value: int | str,
+    budget_date: date,
+    tokens: int,
+    maximum: int,
+    exhausted: str,
+) -> None:
+    """并发创建日额度行，并通过条件更新占用余额。"""
     values = {
-        "owner_id": owner_id,
+        key: value,
         "budget_date": budget_date,
         "tokens": 0,
     }
-    identity = [table.c.owner_id, table.c.budget_date]
+    identity = [table.c[key], table.c.budget_date]
     dialect = db.get_bind().dialect.name
     if dialect == "mysql":
         insert_budget = mysql_insert(table).values(**values).on_duplicate_key_update(tokens=table.c.tokens)
@@ -88,14 +87,59 @@ async def _reserve_owner_tokens(db: AsyncSession, owner_id: int | None, input_to
         insert_budget = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=identity)
     await db.execute(insert_budget)
     reserved = await db.execute(
-        update(budget)
-        .where(budget.owner_id == owner_id, budget.budget_date == budget_date, budget.tokens + tokens <= maximum)
-        .values(tokens=budget.tokens + tokens)
-        .execution_options(synchronize_session=False),
+        update(table)
+        .where(table.c[key] == value, table.c.budget_date == budget_date, table.c.tokens <= maximum - tokens)
+        .values(tokens=table.c.tokens + tokens),
     )
     if not reserved.rowcount:
-        raise WorkspaceBudgetExceeded("用户当日模型 Token 额度不足")
-    return budget_date
+        raise WorkspaceBudgetExceeded(exhausted)
+
+
+async def _reserve_shared_tokens(
+    db: AsyncSession,
+    owner_id: int | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> tuple[date | None, str | None, date | None]:
+    """在同一事务依序占用用户与组织日额度，返回预留时的记账信息。"""
+    config = get_config()
+    user_maximum = config.MODEL_CALL_USER_DAILY_MAX_TOKENS
+    organization = next(
+        ((key, entry.daily_max_tokens) for key, entry in config.MODEL_CALL_BILLING_ORGANIZATIONS.items() if owner_id in entry.owner_ids),
+        None,
+    )
+    if user_maximum is None and organization is None:
+        return None, None, None
+    if owner_id is None or input_tokens is None or output_tokens is None:
+        raise WorkspaceBudgetExceeded("模型请求缺少用户归属或可用于日额度的 Token 估计")
+    budget_date = shanghai_now().date()
+    tokens = input_tokens + output_tokens
+    if user_maximum is not None:
+        await _reserve_daily_tokens(
+            db,
+            ModelUserDailyBudget.__table__,
+            "owner_id",
+            owner_id,
+            budget_date,
+            tokens,
+            user_maximum,
+            "用户当日模型 Token 额度不足",
+        )
+    user_date = budget_date if user_maximum is not None else None
+    if organization is None:
+        return user_date, None, None
+    organization_id, organization_maximum = organization
+    await _reserve_daily_tokens(
+        db,
+        ModelOrganizationDailyBudget.__table__,
+        "organization_id",
+        organization_id,
+        budget_date,
+        tokens,
+        organization_maximum,
+        "组织当日模型 Token 额度不足",
+    )
+    return user_date, organization_id, budget_date
 
 
 def _output_token_estimate(max_output: int | None, context_window: int | None) -> int | None:
@@ -126,11 +170,12 @@ async def check_run_token_reservation(
     used = max(run.reported_total_tokens, settled) + pending
     if used >= run.max_total_tokens:
         raise TokenBudgetExceeded("总 Token 用量及预留已达上限")
-    if model is None:
-        return
-    input_tokens = estimated_input if estimated_input is not None else model.context_window
-    output_tokens = _output_token_estimate(run.agent_max_output_tokens, model.context_window)
+    context_window = model.context_window if model is not None else None
+    input_tokens = estimated_input if estimated_input is not None else context_window
+    output_tokens = _output_token_estimate(run.agent_max_output_tokens, context_window)
     if input_tokens is None or output_tokens is None:
+        if model is None:
+            return
         raise TokenBudgetExceeded("模型缺少可用于运行预算的 Token 估计")
     if used + input_tokens + output_tokens > run.max_total_tokens:
         raise TokenBudgetExceeded("运行剩余 Token 额度不足以预留本次模型请求")
@@ -151,7 +196,30 @@ async def reserve_workspace_model(
     if budget is None:
         thread = await db.get(WorkspaceThread, identity[0]) if not routing else None
         if thread is not None and identity[1] < thread.budget_from_turn:
-            return None
+            if run is not None:
+                # 历史成员运行交给普通 Run 路径预留共享额度。
+                return None
+            window = model.context_window if model is not None else None
+            input_tokens = estimated_input if estimated_input is not None else window
+            output_tokens = _output_token_estimate(max_output, window)
+            owner_date, organization_id, organization_date = await _reserve_shared_tokens(db, thread.owner_id, input_tokens, output_tokens)
+            if owner_date is None and organization_date is None:
+                return None
+            reservation_id = str(uuid4())
+            tokens = input_tokens + output_tokens
+            db.add(WorkspaceModelReservation(
+                id=reservation_id,
+                thread_id=thread.id,
+                owner_id=thread.owner_id,
+                owner_budget_date=owner_date,
+                billing_organization_id=organization_id,
+                organization_budget_date=organization_date,
+                tokens=tokens,
+                cost=Decimal(0),
+                estimated_tokens=tokens,
+                expires_at=shanghai_now(naive=True) + timedelta(minutes=2),
+            ))
+            return reservation_id
         raise WorkspaceBudgetExceeded("工作区整轮模型额度不可用")
     window = model.context_window if model is not None else None
     input_tokens = estimated_input if estimated_input is not None else window
@@ -211,13 +279,15 @@ async def reserve_workspace_model(
         raise WorkspaceBudgetExceeded("工作区整轮模型额度已用完或轮次已更新")
     reservation_id = str(uuid4())
     owner_id = run.owner_id if run is not None else await db.scalar(select(WorkspaceThread.owner_id).where(WorkspaceThread.id == identity[0]))
-    owner_budget_date = await _reserve_owner_tokens(db, owner_id, input_tokens, output_tokens)
+    owner_budget_date, organization_id, organization_budget_date = await _reserve_shared_tokens(db, owner_id, input_tokens, output_tokens)
     db.add(WorkspaceModelReservation(
         id=reservation_id,
         thread_id=identity[0],
         turn=identity[1],
         owner_id=owner_id,
         owner_budget_date=owner_budget_date,
+        billing_organization_id=organization_id,
+        organization_budget_date=organization_budget_date,
         currency=budget.currency,
         tokens=tokens,
         cost=cost,
@@ -245,11 +315,13 @@ async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: in
     has_price = input_price is not None and output_price is not None
     cost = _estimated_cost(input_tokens or 0, output_tokens or 0, input_price, output_price) if has_price else Decimal(0)
     reservation_id = str(uuid4())
-    owner_budget_date = await _reserve_owner_tokens(db, run.owner_id, input_tokens, output_tokens)
+    owner_budget_date, organization_id, organization_budget_date = await _reserve_shared_tokens(db, run.owner_id, input_tokens, output_tokens)
     db.add(WorkspaceModelReservation(
         id=reservation_id,
         owner_id=run.owner_id,
         owner_budget_date=owner_budget_date,
+        billing_organization_id=organization_id,
+        organization_budget_date=organization_budget_date,
         currency=currency,
         tokens=tokens,
         cost=cost,
@@ -303,7 +375,7 @@ async def settle_workspace_model(
     actual_cost = charge.cost
     if valid_split and charge.input_price is not None and charge.output_price is not None:
         actual_cost = _estimated_cost(input_tokens, output_tokens, charge.input_price, charge.output_price)
-    if charge.thread_id is not None:
+    if charge.thread_id is not None and charge.turn is not None:
         adjusted_cost = WorkspaceTurnBudget.reserved_cost + (actual_cost - charge.cost)
         if db.bind.dialect.name == "sqlite":
             adjusted_cost = func.round(adjusted_cost, 12)
@@ -321,6 +393,14 @@ async def settle_workspace_model(
         await db.execute(
             update(budget)
             .where(budget.owner_id == charge.owner_id, budget.budget_date == charge.owner_budget_date)
+            .values(tokens=budget.tokens + (total_tokens - charge.tokens))
+            .execution_options(synchronize_session=False),
+        )
+    if charge.organization_budget_date is not None:
+        budget = ModelOrganizationDailyBudget
+        await db.execute(
+            update(budget)
+            .where(budget.organization_id == charge.billing_organization_id, budget.budget_date == charge.organization_budget_date)
             .values(tokens=budget.tokens + (total_tokens - charge.tokens))
             .execution_options(synchronize_session=False),
         )

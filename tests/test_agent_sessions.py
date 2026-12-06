@@ -245,9 +245,9 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(run_dispatcher_module, "build_chat_model", capture_model)
         artifact_root = tmp_path / "artifacts"
         artifact_root.mkdir(mode=0o700)
-        monkeypatch.setattr(artifact_api, "artifact_root", lambda: artifact_root)
-        monkeypatch.setattr(message_attachments_module, "artifact_root", lambda: artifact_root)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: artifact_root)
+        monkeypatch.setattr(artifact_api, "artifact_root", lambda _directory=None: artifact_root)
+        monkeypatch.setattr(message_attachments_module, "artifact_root", lambda _directory=None: artifact_root)
+        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda _directory=None: artifact_root)
         SessionModel.seen_inputs.clear()
         SessionModel.seen_tool_results.clear()
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}")

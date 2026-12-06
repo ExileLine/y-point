@@ -113,7 +113,7 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
         for module in (artifact_api, skill_packages, skill_reports, message_attachments, worker_tools):
-            monkeypatch.setattr(module, "artifact_root", lambda: root)
+            monkeypatch.setattr(module, "artifact_root", lambda _directory=None: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reports.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:

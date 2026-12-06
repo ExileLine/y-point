@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import McpTransport, RecoveryPolicy, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
+from app.core.enums import McpAuthType, McpTransport, RecoveryPolicy, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
@@ -28,6 +28,7 @@ from app.models.tool import ToolInvocation, UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
 from app.schemas.tool import ToolWriteContractVerifyIn
 from app.services.identity import audit
+from app.services.mcp_oauth import oauth_token
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool, shared_tool_ids
 from app.services.mcp_connections import bind_connection
@@ -140,10 +141,13 @@ async def _prepare(
         if fields["mcp_connection_id"] is None or not fields["mcp_tool_name"]:
             raise CustomException(status_code=400, custom_code=10005, detail="MCP Tool 需要已保存的连接和远端工具名")
         await bind_connection(db, fields, owner_id, previous=previous, credentials_revoked_through=credentials_revoked_through)
+        credentials = fields["encrypted_credentials"]
+        if fields["mcp_config"].get("auth_type") == McpAuthType.OAUTH:
+            credentials = await oauth_token(db, fields["mcp_connection_id"], fields["mcp_connection_version"], owner_id)
         try:
             sessions = async_sessionmaker(db.bind, expire_on_commit=False)
             async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
-                found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"])
+                found = await discover_mcp_tools(fields["mcp_config"], credentials)
         except ToolCapacityError as exc:
             raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
         except Exception as exc:

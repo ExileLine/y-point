@@ -65,6 +65,7 @@ class ToolBlockReason(StrEnum):
     VERSION_UNAVAILABLE = "version_unavailable"
     UNVERIFIED = "unverified"
     CREDENTIALS_REVOKED = "credentials_revoked"
+    OAUTH_REQUIRED = "oauth_required"
     CREDENTIALS_NOT_SHARED = "credentials_not_shared"
     CONNECTION_UNAVAILABLE = "connection_unavailable"
     CONNECTION_DISABLED = "connection_disabled"

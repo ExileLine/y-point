@@ -103,7 +103,7 @@ def http_credentials(data: dict, config: dict, previous_secret: str | None = Non
                 secrets.pop(name, None)
             else:
                 secrets[name] = value
-    if mode == McpAuthType.NONE:
+    if mode in {McpAuthType.NONE, McpAuthType.OAUTH}:
         key = None
     if key and (len(key.encode()) > 8192 or any(ord(c) < 33 or ord(c) > 126 for c in key)):
         raise ValueError("MCP 密钥须为可打印 ASCII 且不超过 8192 字节")
@@ -123,10 +123,14 @@ def assemble_headers(config: dict, secret: str | None, *, require_key: bool = Tr
     headers.update(secrets)
     if len(headers) > 16:
         raise ValueError("MCP 自定义 Header 合计最多 16 项")
+    if require_key and mode == McpAuthType.OAUTH and not key:
+        raise ValueError("当前用户需要先授权 OAuth 连接")
     if require_key and mode != McpAuthType.NONE and not key:
         raise ValueError("MCP 鉴权密钥尚未配置，请补充后重新发现和发布工具")
-    if mode == McpAuthType.BEARER:
+    if mode in {McpAuthType.BEARER, McpAuthType.OAUTH}:
         if key:
+            if len(key) > 8192 or any(ord(char) < 33 or ord(char) > 126 for char in key):
+                raise ValueError("MCP Bearer 凭据格式无效")
             headers["authorization"] = f"Bearer {key}"
     elif mode == McpAuthType.API_KEY:
         name = header_name(config.get("api_key_header") or "X-API-Key")

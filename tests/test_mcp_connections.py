@@ -34,6 +34,7 @@ from app.services.mcp_policy import tool_callability
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.run_manager import create_run
 from app.services.user_tools import load_run_tools
+from tests.mcp_helpers import http_snapshot
 
 PROFILE = {
     "image": "sha256:" + "a" * 64,
@@ -50,6 +51,50 @@ SCHEMA = {
     "required": ["value"],
 }
 SERVER = Path(__file__).parent / "fixtures" / "mcp_stdio_server.py"
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_discovery_checks_oauth_resource_without_forwarding_credentials(monkeypatch, matches):
+    """使用正式 SDK 处理 401，并验证元数据请求独立解析且不携带连接认证。"""
+    endpoint = "https://mcp.example.com/mcp"
+    metadata = "https://auth.example.com/resource"
+    requests = []
+    resolved = []
+
+    async def resolve(url):
+        """记录需经过出站策略的地址，用本地传输替换实际网络。"""
+        resolved.append(url)
+        return "1.1.1.1"
+
+    async def handle(request):
+        """返回初始化挑战、绑定声明及真实失败时的回退响应。"""
+        requests.append(request)
+        assert request.url.host == "1.1.1.1"
+        if request.method == "POST":
+            assert json.loads(request.content)["method"] == "initialize"
+            assert request.headers["Authorization"] == "Bearer test-secret"
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'})
+        assert "Authorization" not in request.headers
+        assert "X-Private" not in request.headers
+        if request.headers["Host"] == "auth.example.com":
+            return httpx.Response(200, json={
+                "resource": endpoint if matches else "https://unrelated.example.com/mcp",
+                "authorization_servers": ["https://auth.example.com"],
+            })
+        return httpx.Response(404)
+
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", resolve)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handle))
+    config = {**http_snapshot(endpoint), "auth_type": "bearer", "headers": {"X-Private": "private"}}
+    exc_type = mcp_tools.McpOAuthRequired if matches else ExceptionGroup
+    with pytest.raises(exc_type):
+        asyncio.run(mcp_tools.discover_mcp_tools(config, encrypt_credentials("test-secret", {})))
+    assert [request.method for request in requests].count("POST") == 1
+    assert resolved[:2] == [endpoint, metadata]
+    assert resolved[2:] == ([] if matches else [
+        "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.example.com/.well-known/oauth-protected-resource",
+    ])
 
 
 def test_http_connection_dns_runs_once_before_version_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -380,7 +425,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
     )
     monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 4096)
     monkeypatch.setattr(get_config(), "MCP_DISCOVERY_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path)
+    monkeypatch.setattr(get_config(), "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path))
     processes, commands, removed = [], [], []
 
     async def spawn(command, limit):
@@ -720,7 +765,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
     )
     monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 4096)
     monkeypatch.setattr(get_config(), "MCP_DISCOVERY_TIMEOUT_SECONDS", 3)
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path)
+    monkeypatch.setattr(get_config(), "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path))
 
     def containers():
         """只比较本次测试涉及的 MCP 容器，不处理其他工作负载。"""
@@ -832,4 +877,135 @@ def test_connection_revocation_only_cancels_matching_run_versions(tmp_path: Path
         finally:
             await engine.dispose()
 
+    asyncio.run(exercise())
+
+
+def test_oauth_authorization_isolated_and_single_use(tmp_path, monkeypatch):
+    """通过正式路由和 SDK 验证 PKCE、用户隔离、版本绑定及撤销。"""
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.models.mcp_connection import McpConnectionShare, McpOAuthGrant
+    from app.services import mcp_connections, mcp_oauth
+
+    resource = "https://mcp.example.com/mcp"
+    issuer = "https://auth.example.com/oauth"
+    callback = "https://yp.example.com/mcp-connections"
+    resource_metadata = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+    exchanges = []
+    verified = []
+    user_id = 1
+
+    async def resolve(_url):
+        """在 HTTP 测试传输中保留出站固定 IP 的真实重写。"""
+        return "1.1.1.1"
+
+    async def handle(request):
+        """提供受保护资源和 OAuth 授权服务器的最小协议响应。"""
+        assert request.url.host == "1.1.1.1"
+        if request.method == "GET":
+            assert "Authorization" not in request.headers
+            if request.url.path == urlsplit(resource_metadata).path:
+                return httpx.Response(200, json={"resource": resource, "authorization_servers": [issuer]})
+            assert request.url.path == "/.well-known/oauth-authorization-server/oauth"
+            return httpx.Response(200, json={
+                "issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
+                "response_types_supported": ["code"], "token_endpoint_auth_methods_supported": ["none"],
+                "code_challenge_methods_supported": ["S256"],
+            })
+        if request.url.path == "/oauth/token":
+            assert "Authorization" not in request.headers
+            values = {key: payload[0] for key, payload in parse_qs(request.content.decode()).items()}
+            exchanges.append(values)
+            return httpx.Response(200, json={"access_token": "token-" + values["code"], "token_type": "Bearer", "expires_in": 600})
+        request_body = json.loads(request.content)
+        authorization = request.headers.get("Authorization")
+        if not authorization:
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{resource_metadata}", scope="tool:read"'})
+        verified.append(authorization)
+        if "id" not in request_body:
+            return httpx.Response(202)
+        method = request_body["method"]
+        result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "oauth", "version": "1.0"}}
+        if method == "tools/list":
+            result = {"tools": [{"name": "inspect", "inputSchema": SCHEMA}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": request_body["id"], "result": result})
+
+    async def exercise():
+        """创建两个独立用户和一个连接，按顺序完成授权及拒绝场景。"""
+        nonlocal user_id
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'oauth.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def dependency():
+            """每次请求使用独立事务，模拟正式 API 生命周期。"""
+            async with sessions() as db:
+                yield db
+
+        app.dependency_overrides[get_current_admin] = lambda: Admin(id=user_id, username=f"oauth-{user_id}", password="unused")
+        app.dependency_overrides[get_db_session] = dependency
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                draft = {
+                    "name": "oauth", "transport": "streamable_http", "url": resource, "auth_type": "oauth",
+                    "oauth_issuer": issuer, "oauth_client_id": "ypoint",
+                }
+                created = await client.post("/api/v1/mcp-connections", json=draft)
+                assert created.status_code == 201, created.text
+                connection_id = created.json()["data"]["id"]
+                path = f"/api/v1/mcp-connections/{connection_id}"
+                assert (await client.post(path + "/discover")).status_code == 409
+                started = await client.post(path + "/oauth/start")
+                assert started.status_code == 200, started.text
+                assert started.headers["Cache-Control"] == "no-store"
+                params = parse_qs(urlsplit(started.json()["data"]["authorization_url"]).query)
+                data = {"oauth_code": "owner", "oauth_state": params["state"][0], "issuer": issuer}
+                assert params["scope"] == ["tool:read"] and params["resource"] == [resource] and params["code_challenge_method"] == ["S256"]
+                async with sessions.begin() as db:
+                    db.add(McpConnectionShare(connection_id=connection_id, user_id=2, tool_ids=[1]))
+                user_id = 2
+                assert (await client.post(path + "/oauth/finish", json=data)).status_code == 409
+                user_id = 1
+                assert (await client.post(path + "/oauth/finish", json={**data, "issuer": issuer + "/wrong"})).status_code == 409
+                assert (await client.post(path + "/oauth/finish", json=data)).status_code == 200
+                assert (await client.post(path + "/oauth/finish", json=data)).status_code == 409
+                assert len(exchanges) == 1
+                form = exchanges[0]
+                expected = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+                assert expected == params["code_challenge"][0] and form["redirect_uri"] == callback and form["resource"] == resource
+                discovered = await client.post(path + "/discover")
+                assert discovered.status_code == 200 and discovered.json()["data"][0]["name"] == "inspect"
+                assert set(verified) == {"Bearer token-owner"}
+                user_id = 2
+                started = await client.post(path + "/oauth/start")
+                shared_state = parse_qs(urlsplit(started.json()["data"]["authorization_url"]).query)["state"][0]
+                assert (await client.post(path + "/oauth/finish", json={"oauth_state": shared_state, "oauth_code": "shared"})).status_code == 200
+                async with sessions() as db:
+                    first = await mcp_oauth.oauth_token(db, connection_id, 1, 1)
+                    second = await mcp_oauth.oauth_token(db, connection_id, 1, 2)
+                    assert first != second and decrypt_credentials(second)[0] == "token-shared"
+                    stored = (await db.scalars(select(McpOAuthGrant))).all()
+                    assert all(grant.pending is None and "token-" not in grant.token for grant in stored)
+                assert (await client.delete(path + "/oauth")).status_code == 200
+                async with sessions() as db:
+                    with pytest.raises(CustomException):
+                        await mcp_oauth.oauth_token(db, connection_id, 1, 2)
+                    assert await mcp_oauth.oauth_token(db, connection_id, 1, 1) == first
+                user_id = 1
+                assert (await client.put(path, json={**draft, "expected_version": 1})).status_code == 200
+                async with sessions() as db:
+                    assert (await db.scalars(select(McpOAuthGrant))).first() is None
+        finally:
+            app.dependency_overrides.pop(get_current_admin, None)
+            app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()
+
+    monkeypatch.setattr(get_config(), "MCP_OAUTH_REDIRECT_URI", callback)
+    monkeypatch.setattr(mcp_tools, "validate_mcp_url", resolve)
+    monkeypatch.setattr(mcp_oauth, "validate_mcp_url", resolve)
+    monkeypatch.setattr(mcp_connections, "validate_mcp_url", resolve)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handle))
     asyncio.run(exercise())

@@ -9,7 +9,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolKind
+from app.core.enums import McpAuthType, ToolKind
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -23,7 +23,7 @@ from app.services.user_tools import model_tool_name, tool_display_name
 
 
 async def connection_directory(db: AsyncSession, actor_id: int) -> list[dict]:
-    """摘要只含授权范围内已发布工具，不读取或解密任何连接配置。"""
+    """摘要只含授权范围内已发布工具和鉴权提示，不返回地址或凭据。"""
     granted = select(McpConnectionShare.connection_id).where(
         McpConnectionShare.user_id == actor_id, McpConnectionShare.is_deleted == 0, McpConnectionShare.status == 1
     )
@@ -71,6 +71,7 @@ async def connection_directory(db: AsyncSession, actor_id: int) -> list[dict]:
                 "owner_id": item.owner_id,
                 "enabled": item.enabled,
                 "can_edit": owner,
+                "requires_oauth": item.config.get("auth_type") == McpAuthType.OAUTH,
                 "allow_credentials": owner or bool(share and share.allow_credentials),
                 "tools": tools,
             }
@@ -108,6 +109,8 @@ async def cancel_shared_runs(db: AsyncSession, connection_id: int, user_id: int,
 async def save_connection_share(db: AsyncSession, connection_id: int, user_id: int, owner_id: int, body) -> dict:
     """所有者按授权版本整体替换工具子集，新增工具不会自动得到授权。"""
     connection = await owned_connection(db, connection_id, owner_id, lock=True)
+    if connection.config.get("auth_type") == McpAuthType.OAUTH and body.allow_credentials:
+        raise CustomException(status_code=400, custom_code=10005, detail="OAuth 连接由使用者分别授权")
     user = await db.get(Admin, user_id)
     if user is None or user.id == owner_id or user.is_deleted != 0 or user.status != 1:
         raise CustomException(status_code=404, custom_code=10002, detail="用户不存在或不可共享")

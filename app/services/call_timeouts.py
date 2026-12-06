@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from app.core.config import BaseConfig, get_config
 from app.core.enums import ToolKind
+from app.services.tool_resources import ToolStorageSettings
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,6 +49,7 @@ class McpTransportLimits:
     response_bytes: int
     discovery_tools: int
     discovery_bytes: int
+    storage: ToolStorageSettings | None = None
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "McpTransportLimits":
@@ -58,4 +60,5 @@ class McpTransportLimits:
             response_bytes=source.MCP_RESPONSE_MAX_BYTES,
             discovery_tools=source.MCP_DISCOVERY_MAX_TOOLS,
             discovery_bytes=source.MCP_DISCOVERY_MAX_BYTES,
+            storage=ToolStorageSettings.capture(source),
         )

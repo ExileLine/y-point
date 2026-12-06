@@ -173,4 +173,4 @@ Worker 可并发推进多个主对话的子 Run 和汇总，两个队列分别�
 
 - Anthropic 将按职责路由、独立任务并行和动态分工分别描述为适合不同任务结构的模式。本方案据此让明确的单部门请求走最短执行路径，让可独立取数的部门任务并行。[Building effective agents](https://www.anthropic.com/research/building-effective-agents)
 - LangChain 的 Router 模式支持将输入分给零个、一个或多个领域 Agent，并汇总多个结果。其多轮讨论强调显式管理历史和选择传给各方的上下文。本方案据此由主对话持有历史，每个子任务接收按需裁剪的输入。[Router](https://docs.langchain.com/oss/python/langchain/multi-agent/router)
-- 本项目的分工边界、编码和交付要求见[Agent 平台迭代清单](y-point-agent-platform-iteration-plan.md)、[后端编码规范](BACKEND_GUIDELINES.md)和[前端开发规范](FRONTEND_GUIDELINES.md)。
+- 本项目的分工边界、编码和交付要求见[优化清单](claude-optimization-plan.md)、[后端编码规范](BACKEND_GUIDELINES.md)和[前端开发规范](FRONTEND_GUIDELINES.md)。

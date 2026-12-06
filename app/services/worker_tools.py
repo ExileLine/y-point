@@ -48,7 +48,7 @@ from app.models.workspace_thread import WorkspaceDispatch
 from app.services.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES, extract_context_text
 from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact, render_text_artifact
-from app.services.artifact_store import artifact_read_max_bytes, artifact_root, can_access_result_source, stage_generated_artifact, storage_path
+from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact, storage_path
 from app.services.private_blob_store import read_blob, using_s3
 from app.services.tool_registry import ToolContext, ToolRegistry, ToolSource, ToolSourceContext, ToolSpec
 from app.services.user_tools import load_run_tools
@@ -145,10 +145,10 @@ def _read_text_artifact(context: ToolContext) -> BaseTool:
             key, filename, expected_hash = artifact.storage_key, artifact.filename, artifact.sha256
 
         try:
-            if using_s3():
-                content = await read_blob(artifact_root(), key, max_bytes=MAX_TOOL_TEXT_BYTES)
+            if using_s3(context.artifacts.storage):
+                content = await read_blob(artifact_root(context.artifacts.directory), key, max_bytes=MAX_TOOL_TEXT_BYTES, storage=context.artifacts.storage)
             else:
-                descriptor = os.open(storage_path(artifact_root(), key), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = os.open(storage_path(artifact_root(context.artifacts.directory), key), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 with os.fdopen(descriptor, "rb") as stream:
                     if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                         raise ValueError("文件不可用")
@@ -239,7 +239,7 @@ def _read_generated_artifact(context: ToolContext) -> BaseTool:
                     Artifact.status == 1,
                     Artifact.is_deleted == 0,
                     Artifact.media_type.in_(GENERATED_CONTEXT_MEDIA_TYPES),
-                    Artifact.byte_size <= artifact_read_max_bytes(),
+                    Artifact.byte_size <= context.artifacts.max_read_bytes,
                     scope,
                     AgentRun.owner_id == context.owner_id,
                     AgentRun.state == RunState.COMPLETED,
@@ -266,7 +266,9 @@ def _read_generated_artifact(context: ToolContext) -> BaseTool:
             key, filename, media_type = item.storage_key, item.filename, item.media_type
             byte_size, expected_hash = item.byte_size, item.sha256
         try:
-            content = await read_blob(artifact_root(), key, max_bytes=artifact_read_max_bytes())
+            content = await read_blob(
+                artifact_root(context.artifacts.directory), key, max_bytes=context.artifacts.max_read_bytes, storage=context.artifacts.storage,
+            )
             if len(content) != byte_size or hashlib.sha256(content).hexdigest() != expected_hash:
                 raise ValueError("产物不可读取")
             extracted = await asyncio.to_thread(extract_context_text, content, media_type)
@@ -331,7 +333,10 @@ def _create_text_artifact(context: ToolContext) -> BaseTool:
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda run: run.model_id is not None)
         data = render_text_artifact(filename, content)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
+        artifact = await stage_generated_artifact(
+            context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data,
+            artifact_root(context.artifacts.directory), settings=context.artifacts,
+        )
         return json.dumps(
             {
                 "artifact_id": artifact.id,
@@ -352,7 +357,10 @@ def _create_document_artifact(context: ToolContext) -> BaseTool:
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda run: run.model_id is not None)
         data = render_document_artifact(filename, content)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
+        artifact = await stage_generated_artifact(
+            context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data,
+            artifact_root(context.artifacts.directory), settings=context.artifacts,
+        )
         return json.dumps(
             {
                 "artifact_id": artifact.id,
@@ -375,7 +383,10 @@ def _create_spreadsheet_artifact(context: ToolContext) -> BaseTool:
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda run: run.model_id is not None)
         data = render_spreadsheet_artifact(sheets)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
+        artifact = await stage_generated_artifact(
+            context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data,
+            artifact_root(context.artifacts.directory), settings=context.artifacts,
+        )
         return json.dumps(
             {
                 "artifact_id": artifact.id,
@@ -405,7 +416,10 @@ def _create_presentation_artifact(context: ToolContext) -> BaseTool:
             data = await asyncio.to_thread(render_presentation_artifact, slides)
         except ValueError as exc:
             raise ToolException(str(exc)) from None
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
+        artifact = await stage_generated_artifact(
+            context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data,
+            artifact_root(context.artifacts.directory), settings=context.artifacts,
+        )
         return json.dumps(
             {
                 "artifact_id": artifact.id,
@@ -629,7 +643,8 @@ async def _invoke_script(context: ToolContext, tool_id: int, tool_name: str, arg
     async with prepare_fixed_tool(context, tool_id) as (db, run, selected, version):
         timeout = context.timeouts.effective(run.tool_timeout_seconds, kind=ToolKind.SCRIPT)
         validate_tool_arguments(version.input_schema, arguments)
-        environment = await require_script_environment(version)
+        storage = context.sandbox_limits.storage
+        environment = await require_script_environment(version, dependency_dir=storage.dependency_dir if storage is not None else None)
         cache = await script_result_cache(db, run, selected, version, arguments)
         options = {}
         if environment is not None:

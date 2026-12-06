@@ -15,6 +15,7 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
@@ -22,13 +23,13 @@ from app.models.artifact import Artifact
 from app.models.base import Base
 from app.services import message_attachments
 from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
-from app.services.artifact_store import save_upload
+from app.services.artifact_store import ArtifactSettings, save_upload
 from app.services.attachment_text import context_max_bytes, extract_context_text
 from app.services.message_attachments import load_message_artifacts, load_model_attachment_context, load_run_context_artifact_ids
 from app.services.run_manager import claim_run, complete_run, create_run
 
 
-def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_office_context_and_generated_artifact_sources(tmp_path: Path) -> None:
     """验证办公附件提取文本及生成产物的上下文来源引用。"""
 
     async def exercise() -> None:
@@ -37,7 +38,7 @@ def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypat
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(message_attachments, "artifact_root", lambda: root)
+        settings = ArtifactSettings.capture(get_config().model_copy(update={"ARTIFACT_STORAGE_DIR": str(root)}))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -72,7 +73,7 @@ def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypat
                     ],
                 )
             async with sessions() as db:
-                context = await load_model_attachment_context(db, run.id, 1)
+                context = await load_model_attachment_context(db, run.id, 1, artifacts=settings)
                 assert context is not None
                 for term in ("赤壁", "夷陵", "数据表", "222"):
                     assert term in context
@@ -142,18 +143,18 @@ def test_attachment_text_accepts_twenty_mib_and_rejects_overflow() -> None:
         extract_context_text(("中" * (limit // 3 + 1)).encode(), "text/plain")
 
 
-def test_attachment_context_budget_includes_metadata_and_all_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_attachment_context_budget_includes_metadata_and_all_files(tmp_path: Path) -> None:
     """单文件可读仍须累计 JSON 元信息和其他文件，超限不能静默截断。"""
 
     async def exercise() -> None:
         """使用真实私有文件验证 worker 与预检查共用的上下文组装逻辑。"""
-        monkeypatch.setattr(message_attachments, "artifact_root", lambda: tmp_path)
+        settings = ArtifactSettings.capture(get_config().model_copy(update={"ARTIFACT_STORAGE_DIR": str(tmp_path)}))
         payload = b"x" * (10 * 1024 * 1024)
         first, _ = await save_upload(UploadFile(file=io.BytesIO(payload), filename="first.txt"), 1, tmp_path)
         second, _ = await save_upload(UploadFile(file=io.BytesIO(payload), filename="second.txt"), 1, tmp_path)
-        context = await message_attachments.build_attachment_context([first])
+        context = await message_attachments.build_attachment_context([first], artifacts=settings)
         assert context is not None and len(context.encode()) > len(payload)
         with pytest.raises(message_attachments.AttachmentContextUnavailable, match="20 MiB"):
-            await message_attachments.build_attachment_context([first, second])
+            await message_attachments.build_attachment_context([first, second], artifacts=settings)
 
     asyncio.run(exercise())

@@ -667,7 +667,103 @@ def test_user_daily_model_budget_is_shared_between_runs_and_workspace(tmp_path, 
     asyncio.run(exercise())
 
 
-def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balance(tmp_path):
+def test_organization_daily_model_budget_is_atomic_and_keeps_original_billing_scope(tmp_path, monkeypatch):
+    """两个用户竞争组织余额，拒绝时回滚用户和整轮额度，跨日按原归属结算。"""
+    from datetime import datetime, timedelta
+
+    from app.core.config import ModelBillingOrganization, get_config
+    from app.models.workspace_thread import ModelOrganizationDailyBudget, ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
+    from app.services import workspace_budget
+    from app.services.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
+
+    config = get_config()
+    monkeypatch.setattr(config, "MODEL_CALL_USER_DAILY_MAX_TOKENS", 100)
+    monkeypatch.setattr(config, "MODEL_CALL_BILLING_ORGANIZATIONS", dict(
+        finance=ModelBillingOrganization(owner_ids=[1, 2], daily_max_tokens=100),
+        operations=ModelBillingOrganization(owner_ids=[3], daily_max_tokens=100),
+    ))
+    first_day = datetime(2026, 12, 6, 23, 59)
+    next_day = first_day + timedelta(days=1)
+    monkeypatch.setattr(workspace_budget, "shanghai_now", lambda **_: first_day)
+
+    async def exercise():
+        """使用独立事务核对两个账户、不同组织、用量重放与未知请求。"""
+        async with environment(tmp_path) as (sessions, client, headers):
+            _, thread_id = await create(client, headers)
+            identity = (thread_id, 1)
+            async with sessions.begin() as db:
+                assert await workspace_budget.initialize_workspace_budget(db, *identity, before_claim=True)
+                (await db.get(WorkspaceThread, thread_id)).budget_from_turn = 2
+                (await db.get(WorkspaceThread, thread_id)).version = 2
+                run = await claim_run(db, (await create_run(db, 2, input_text="同组织运行", agent_max_output_tokens=40)).id)
+                other = await claim_run(db, (await create_run(db, 3, input_text="不同组织运行", agent_max_output_tokens=40)).id)
+
+            async def reserve_run(target):
+                """提交普通 Run 的模型预留并返回结算函数。"""
+                async with sessions.begin() as db:
+                    (settle,) = await reserve_model_call(db, target.id, target.lease_token, estimated_input=30)
+                    return settle
+
+            async def reserve_workspace(input_tokens, *, turn=1, routing=False):
+                """提交工作区独立模型请求的预算预留。"""
+                async with sessions.begin() as db:
+                    return await workspace_budget.reserve_workspace_model(
+                        db, (thread_id, turn), None, routing=routing, estimated_input=input_tokens, max_output=20,
+                    )
+
+            results = await asyncio.gather(reserve_run(run), reserve_workspace(50), return_exceptions=True)
+            assert sum(isinstance(result, (ModelCallBudgetExceeded, workspace_budget.WorkspaceBudgetExceeded)) for result in results) == 1
+            run_won = callable(results[0])
+            assert run_won or isinstance(results[1], str)
+            with pytest.raises(workspace_budget.WorkspaceBudgetExceeded, match="组织当日"):
+                await reserve_workspace(20)
+            assert await reserve_run(other)
+            async with sessions() as db:
+                assert (await db.get(ModelOrganizationDailyBudget, ("finance", first_day.date()))).tokens == 70
+                assert (await db.get(ModelOrganizationDailyBudget, ("operations", first_day.date()))).tokens == 70
+                assert (await db.get(WorkspaceTurnBudget, identity)).calls == int(not run_won)
+                assert (await db.get(AgentRun, run.id)).model_call_count == int(run_won)
+                assert (await db.get(ModelUserDailyBudget, (1 if run_won else 2, first_day.date()))) is None
+
+            # 历史轮次没有整轮预算时，汇总仍预留共享额度。
+            async with sessions.begin() as db:
+                thread = await db.get(WorkspaceThread, thread_id)
+                thread.budget_from_turn = 3
+                thread.version = 3
+            pending = await reserve_workspace(5, turn=2)
+            monkeypatch.setattr(config, "MODEL_CALL_BILLING_ORGANIZATIONS", dict(
+                operations=ModelBillingOrganization(owner_ids=[1, 2, 3], daily_max_tokens=100),
+            ))
+            monkeypatch.setattr(workspace_budget, "shanghai_now", lambda **_: next_day)
+            async with sessions.begin() as db:
+                if run_won:
+                    await results[0](db, 30, 20, 10)
+                    await results[0](db, 10, 5, 5)
+                else:
+                    await workspace_budget.settle_workspace_model(db, 30, 20, 10, reservation_id=results[1])
+                    await workspace_budget.settle_workspace_model(db, 10, 5, 5, reservation_id=results[1])
+                assert await workspace_budget.initialize_workspace_budget(db, thread_id, 3, before_claim=True)
+
+            await reserve_workspace(50, turn=3, routing=True)
+            async with sessions.begin() as db:
+                assert await workspace_budget.close_unknown_workspace_model_calls(db) >= 1
+                await workspace_budget.settle_workspace_model(db, 1, 1, 0, reservation_id=pending)
+                charge = await db.get(WorkspaceModelReservation, pending)
+                assert (charge.billing_organization_id, charge.organization_budget_date, charge.tokens, charge.conservative) == (
+                    "finance",
+                    first_day.date(),
+                    25,
+                    True,
+                )
+                assert (await db.get(ModelOrganizationDailyBudget, ("finance", first_day.date()))).tokens == 55
+                assert (await db.get(ModelOrganizationDailyBudget, ("operations", first_day.date()))).tokens == 70
+                assert (await db.get(ModelOrganizationDailyBudget, ("operations", next_day.date()))).tokens == 70
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("catalog_model", [True, False])
+def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balance(tmp_path, catalog_model):
     """运行额度只允许一笔并发预留，实报后归还差额，未知结算仍保留占用。"""
     from app.models.model_catalog import ModelCatalog
     from app.models.workspace_thread import WorkspaceModelReservation
@@ -680,12 +776,15 @@ def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balan
             async with sessions.begin() as db:
                 model = await db.get(ModelCatalog, 1)
                 model.context_window = 4000
-                run = await create_run(db, 1, model_id=model.id, input_text="预算测试", max_total_tokens=1600, agent_max_output_tokens=None)
+                run = await create_run(
+                    db, 1, model_id=model.id if catalog_model else None, input_text="预算测试",
+                    max_total_tokens=1600, agent_max_output_tokens=None if catalog_model else 1000,
+                )
                 run = await claim_run(db, run.id)
                 await record_model_tokens(db, run.id, run.lease_token, 200)
 
             async def reserve():
-                """预估输入 200，按 4000 窗口的四分之一预留输出。"""
+                """预估输入 200，按显式上限或窗口四分之一预留输出 1000。"""
                 async with sessions.begin() as db:
                     (settle,) = await reserve_model_call(db, run.id, run.lease_token, estimated_input=200)
                     return settle

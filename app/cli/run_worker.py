@@ -15,6 +15,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -62,6 +63,7 @@ from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 from app.services.worker_tools import make_worker_tool_resolver
+from app.services.mcp_elicitation import prune_expired_forms
 from app.services.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
 from app.services.mcp_tool_provider import McpToolProvider
 from app.services.tool_environments import prepare_next_tool_environment
@@ -273,6 +275,8 @@ async def run_worker(
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
     config = config if config is not None else get_config()
     settings = RunExecutionSettings.capture(config)
+    if artifact_path is not None:
+        settings = replace(settings, artifacts=replace(settings.artifacts, directory=str(artifact_path)))
     async with open_async_checkpointer(checkpoint_path, settings.checkpoint) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
@@ -318,6 +322,8 @@ async def run_worker(
                     queue_expired = await expire_queued_runs(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
                     closed_budgets = await close_unknown_workspace_model_calls(db) if prune_due else 0
+                    if prune_due:
+                        await prune_expired_forms(db)
                 if prune_due:
                     last_prune_at = time.monotonic()
                 if recovered:

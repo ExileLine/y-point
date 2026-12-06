@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import ArtifactState, ToolKind, ToolResultDelivery, ToolResultScope
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact
+from app.services.artifact_store import ArtifactSettings, artifact_root, can_access_result_source, stage_generated_artifact
 from app.services.private_blob_store import read_blob
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext, ToolResultLimits
@@ -76,8 +76,11 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
             context.lease_token,
             f"{tool_kind}-result-{hashlib.sha256(call_id.encode()).hexdigest()[:24]}.json",
             data,
-            artifact_root(),
+            artifact_root(context.artifacts.directory),
+            settings=context.artifacts,
             tool_result=source,
+            result_retention_days=context.result_limits.retention_days,
+            result_max_per_run=context.result_limits.max_per_run,
         )
         result.update(
             {
@@ -150,7 +153,10 @@ async def _readable_result(db: AsyncSession, item: Artifact | None, owner_id: in
     )
 
 
-async def read_result_page(db: AsyncSession, artifact_id: str, owner_id: int, *, offset=0, expected_sha256=None, run_id=None):
+async def read_result_page(
+    db: AsyncSession, artifact_id: str, owner_id: int, *, offset=0, expected_sha256=None, run_id=None, limits: ToolResultLimits | None = None,
+    artifacts: ArtifactSettings | None = None,
+):
     """逐页校验同一不可变快照，按 Unicode 字符返回 JSON 文本片段。"""
     if type(offset) is not int or offset < 0:
         raise ValueError("结果偏移无效")
@@ -160,9 +166,11 @@ async def read_result_page(db: AsyncSession, artifact_id: str, owner_id: int, *,
     digest = item.sha256
     if expected_sha256 is not None and expected_sha256 != digest:
         raise ValueError("结果摘要不匹配，请重新获取引用")
-    max_bytes, preview_bytes = ToolResultLimits.capture().for_kind(item.tool_result.get("tool_kind"))
+    limits = limits if limits is not None else ToolResultLimits.capture()
+    max_bytes, preview_bytes = limits.for_kind(item.tool_result.get("tool_kind"))
     try:
-        content = await read_blob(artifact_root(), item.storage_key, max_bytes=max_bytes)
+        artifacts = artifacts if artifacts is not None else ArtifactSettings.capture()
+        content = await read_blob(artifact_root(artifacts.directory), item.storage_key, max_bytes=max_bytes, storage=artifacts.storage)
     except Exception:
         raise ValueError("结果正文不可用或超过当前读取预算，请重新核实引用") from None
     await db.refresh(item)
@@ -200,7 +208,10 @@ def result_reader_tool(context: ToolContext):
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda run: True)
             try:
-                result = await read_result_page(db, artifact_id, context.owner_id, offset=offset, expected_sha256=expected_sha256, run_id=context.run_id)
+                result = await read_result_page(
+                    db, artifact_id, context.owner_id, offset=offset, expected_sha256=expected_sha256, run_id=context.run_id,
+                    limits=context.result_limits, artifacts=context.artifacts,
+                )
             except ValueError as exc:
                 raise ToolException(str(exc) + "；请核对结果引用，不要重复执行原工具。") from None
             db.expire_all()
