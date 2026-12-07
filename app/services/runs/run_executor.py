@@ -144,7 +144,15 @@ from app.services.tools.script_sandbox import ScriptSandboxLimits
 from app.services.skills.skill_reports import activate_skill_report, required_report_delivered, required_report_skill_ids
 from app.services.runs.run_access_monitor import VerifiedRunResources, revalidate_run_access
 from app.services.skills.skills import load_run_skill_files, require_run_skill
-from app.services.tools.user_tools import load_run_tool, load_run_tools, model_tool_name, tool_display_name, skill_tool_catalog, tool_name_aliases
+from app.services.tools.user_tools import (
+    ScriptEnvironmentNotReady,
+    load_run_tool,
+    load_run_tools,
+    model_tool_name,
+    skill_tool_catalog,
+    tool_display_name,
+    tool_name_aliases,
+)
 from app.services.workspace.workspace_coordination import workspace_prompt_context
 from app.services.workspace.workspace_handoff import (
     WorkspaceHandoffUnavailable,
@@ -1450,7 +1458,7 @@ async def _prepare_run_context(
         try:
             skill_files = await load_run_skill_files(db, run_id, run.owner_id)
         except Exception:
-            return await fail_run(db, run_id, lease_token, "skill_access_revoked")
+            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.SKILL_ACCESS_REVOKED)
         input_text = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
         if input_text is None:
             return await fail_run(db, run_id, lease_token, "runtime_error")
@@ -1507,8 +1515,10 @@ async def _prepare_run_context(
                 return await fail_run(db, run_id, lease_token, "runtime_error")
         try:
             authorized_tools = await load_run_tools(db, run_id, run.owner_id, approval_settings=settings.mcp_approval())
+        except ScriptEnvironmentNotReady:
+            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.SCRIPT_ENVIRONMENT_NOT_READY)
         except Exception:
-            return await fail_run(db, run_id, lease_token, "tool_access_revoked")
+            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.TOOL_ACCESS_REVOKED)
         tools: list[BaseTool] = []
         interrupt_on: dict[str, bool] = {}
         execution = ToolContext(
@@ -1561,7 +1571,7 @@ async def _prepare_run_context(
         for tool in tools:
             declared_id = (tool.metadata or {}).get("fixed_tool_id")
             if declared_id is not None and fixed_tool_ids.get(tool.name) != declared_id:
-                return await fail_run(db, run_id, lease_token, "tool_access_revoked")
+                return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.TOOL_ACCESS_REVOKED)
         deferred_names = {name for name, item in fixed_tools.items() if item.kind == ToolKind.MCP}
         deferred_tools = (
             {tool.name: tool for tool in tools if tool.name in deferred_names} if settings.mcp_schema_mode == McpToolSchemaMode.DYNAMIC else {}

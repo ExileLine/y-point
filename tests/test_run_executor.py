@@ -43,6 +43,8 @@ from app.core.enums import (
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
+    ToolEffect,
+    ToolKind,
     UserRole,
     Visibility,
 )
@@ -64,6 +66,7 @@ from app.models.models.model_catalog import ModelCatalog
 from app.models.workspace.workspace_thread import WorkspaceModelReservation
 from app.models.models.provider_connection import ProviderConnection
 from app.models.skills.skill import RunSkill, Skill, SkillVersion
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion
 from app.cli import run_worker as run_worker_module
 from app.services.runs import run_executor as run_executor_module
 from app.services.tools import worker_tools as worker_tools_module
@@ -2859,6 +2862,73 @@ def test_missing_skill_file_does_not_abort_tool_calls_or_followup(tmp_path: Path
 def test_completed_run(tmp_path: Path) -> None:
     """运行持久化执行和多轮线程测试。"""
     asyncio.run(exercise_completed_run(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
+
+
+@pytest.mark.parametrize(
+    ("problem", "failure_code"),
+    [
+        ("unpinned_image", "script_environment_not_ready"),
+        ("disabled_tool", "tool_access_revoked"),
+        ("missing_skill", "skill_access_revoked"),
+    ],
+)
+def test_dispatch_records_preflight_failure(tmp_path: Path, problem: str, failure_code: str) -> None:
+    """运行准备拒绝固定资源后立即落库终态，释放租约且不调用模型。"""
+
+    async def resolve_model(db, run):
+        """提供本地模型，避免连接实际供应商。"""
+        return ScriptedModel(responses=[AIMessage(content="模型不应被调用")])
+
+    async def exercise() -> None:
+        """用已排队的 Run 和固定资源快照经过真实调度入口。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'runs.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="preflight-user", password="unused", role=UserRole.USER))
+                run = await create_run(db, 1, input_text="检查材料")
+                if problem == "missing_skill":
+                    db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1))
+                else:
+                    db.add(
+                        UserTool(
+                            id=1,
+                            owner_id=1,
+                            name="inspect_material",
+                            description="检查材料",
+                            kind=ToolKind.SCRIPT,
+                            visibility=Visibility.PRIVATE,
+                            enabled=problem != "disabled_tool",
+                        ),
+                    )
+                    db.add(
+                        UserToolVersion(
+                            tool_id=1,
+                            version=1,
+                            content_hash="a" * 64,
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.READ,
+                            requires_approval=False,
+                            verified=True,
+                        ),
+                    )
+                    db.add(RunTool(run_id=run.id, tool_id=1, tool_version=1, content_hash="a" * 64, requires_approval=False))
+            failed = await dispatch_run(sessions, tmp_path / "checkpoints.db", run.id, RunState.QUEUED, resolve_model=resolve_model)
+            assert failed is not None and failed.state == RunState.FAILED
+            async with sessions() as db:
+                saved = await get_owned_run(db, run.id, 1)
+                assert saved.failure_code == failure_code
+                assert saved.lease_token is None and saved.lease_expires_at is None
+                assert saved.model_call_count == saved.tool_call_count == 0
+                events = await replay_events(db, run.id, 1)
+                assert [event.state for event in events] == [RunState.QUEUED, RunState.RUNNING, RunState.FAILED]
+                assert events[-1].failure_code == failure_code
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 @asynccontextmanager

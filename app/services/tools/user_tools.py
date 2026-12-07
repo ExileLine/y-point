@@ -16,7 +16,18 @@ from jsonschema.exceptions import SchemaError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import McpTransport, RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
+from app.core.enums import (
+    McpTransport,
+    RecoveryPolicy,
+    RunState,
+    ScriptLanguage,
+    ToolApprovalMode,
+    ToolBlockReason,
+    ToolCallability,
+    ToolEffect,
+    ToolKind,
+    Visibility,
+)
 from app.core.custom_exception import CustomException
 from app.models.runs.agent_run import AgentRun
 from app.models.mcp.mcp_connection import AgentMcpTool, McpConnection
@@ -29,6 +40,10 @@ from app.services.tools.tool_environments import normalize_requirements
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_SOURCE_BYTES = 64 * 1024
 MAX_SCHEMA_BYTES = 16 * 1024
+
+
+class ScriptEnvironmentNotReady(CustomException):
+    """固定脚本版本的运行镜像或依赖环境尚未就绪。"""
 
 
 def tool_display_name(tool: UserTool) -> str:
@@ -451,7 +466,8 @@ async def _validate_run_tool(
         allow_unpinned_script=community_script and row.requires_approval is True,
     )
     if decision["status"] == ToolCallability.BLOCKED:
-        raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
+        error = ScriptEnvironmentNotReady if decision["reason"] == ToolBlockReason.ENVIRONMENT_NOT_READY else CustomException
+        raise error(status_code=409, custom_code=10005, detail=decision["message"])
     if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
     return tool, version
