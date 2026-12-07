@@ -138,6 +138,61 @@ async function withFixture(page, role) {
 }
 
 try {
+  const directory = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await withFixture(directory, "admin");
+  const agents = Array.from({ length: 42 }, (_, index) => ({
+    ...owned, id: index + 100, name: index === 21 ? "okc" : `Agent ${index + 1}`,
+  }));
+  agents[35].name = "监理";
+  const queries = [];
+  await directory.route(url => url.pathname === "/api/v1/agents", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const page = Number(params.get("page") ?? 1);
+    const pageSize = Number(params.get("page_size") ?? 20);
+    const query = (params.get("q") ?? "").toLowerCase();
+    queries.push(query);
+    const matches = agents.filter(agent => agent.name.toLowerCase().includes(query));
+    return route.fulfill({ json: envelope({
+      items: matches.slice((page - 1) * pageSize, page * pageSize),
+      total: matches.length, page, page_size: pageSize,
+    }) });
+  });
+  await directory.goto(`${baseURL}/agents?page=3`);
+  await directory.getByText("共 42 个", { exact: true }).waitFor();
+  const search = directory.getByRole("textbox", { name: "搜索 Agent" });
+  await search.fill("okc");
+  await directory.getByText("共 1 个", { exact: true }).waitFor({ timeout: 3000 });
+  await directory.locator(".agent-card").getByText("okc", { exact: true }).waitFor();
+  assert.equal(new URL(directory.url()).searchParams.has("page"), false);
+  assert.equal(await directory.locator(".resource-pagination").count(), 0);
+  await directory.getByText("表格", { exact: true }).click();
+  await directory.locator(".agent-table").getByText("okc", { exact: true }).waitFor();
+  assert.equal(await directory.locator(".agent-count").textContent(), "共 1 个");
+  assert.equal(await directory.locator(".resource-pagination").count(), 0);
+  await search.clear();
+  await directory.getByText("共 42 个", { exact: true }).waitFor();
+  await directory.locator('.resource-pagination [title="3"]').waitFor();
+  await directory.locator('.resource-pagination [title="3"]').click();
+  await directory.locator(".agent-table").getByText("Agent 42", { exact: true }).waitFor();
+  const beforeComposition = directory.url();
+  const requestsBeforeComposition = queries.length;
+  const keyboard = await directory.context().newCDPSession(directory);
+  await search.focus();
+  await keyboard.send("Input.imeSetComposition", { text: "jian", selectionStart: 4, selectionEnd: 4 });
+  assert.equal(await search.inputValue(), "jian");
+  assert.equal(directory.url(), beforeComposition, "Composition must leave the current search and page intact");
+  await keyboard.send("Input.imeSetComposition", { text: "监理", selectionStart: 2, selectionEnd: 2 });
+  assert.equal(await search.inputValue(), "监理");
+  assert.equal(directory.url(), beforeComposition);
+  assert.equal(queries.length, requestsBeforeComposition);
+  await keyboard.send("Input.insertText", { text: "监理" });
+  await directory.locator(".agent-table").getByText("监理", { exact: true }).waitFor();
+  assert.equal(new URL(directory.url()).searchParams.get("q"), "监理");
+  assert.equal(new URL(directory.url()).searchParams.has("page"), false);
+  assert.deepEqual(queries.slice(requestsBeforeComposition), ["监理"]);
+  console.log("directory: pagination, view switching and IME composition passed");
+  await directory.close();
+
   for (const [name, width, height] of [["desktop", 1280, 800], ["mobile", 375, 812]]) {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
     const errors = [];

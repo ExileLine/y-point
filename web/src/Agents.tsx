@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   App as AntApp,
   Alert,
@@ -41,6 +41,7 @@ import {
   type SharedAgent,
 } from "./api";
 import { EnabledStatus, PageHeader, ResourceCollection, ResourceEmpty } from "./components/ResourcePage";
+import { useResourceQuery } from "./hooks/useResourceQuery";
 import PromptHistory from "./components/PromptHistory";
 import "./styles/agents.css";
 import { AgentToolUpgrades } from "./McpToolSync";
@@ -166,12 +167,22 @@ export default function Agents() {
   const requestedPage = Number(searchParams.get("page"));
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const query = searchParams.get("q") ?? "";
+  const [compositionValue, setCompositionValue] = useState<string | null>(null);
+  const composing = useRef(false);
+  const ownedQuery = tab === "my" ? query.trim() : "";
+  const loadOwned = useCallback(async () => ({
+    query: ownedQuery,
+    page: await listAgents(page, ownedQuery),
+  }), [page, ownedQuery]);
+  const ownedDirectory = useResourceQuery(loadOwned, { query: "", page: { items: [], total: 0, page: 1, page_size: 20 } as AgentPage });
+  const sharedDirectory = useResourceQuery(listSharedAgents, []);
+  const owned = ownedDirectory.data.page;
+  const shared = sharedDirectory.data;
+  const ownedIsCurrent = ownedDirectory.data.query === ownedQuery && owned.page === page;
+  const loading = tab === "my" ? ownedDirectory.loading || (!ownedIsCurrent && !ownedDirectory.error) : sharedDirectory.loading;
+  const error = tab === "my" ? ownedDirectory.error : sharedDirectory.error;
   const [revision, setRevision] = useState(0);
-  const [owned, setOwned] = useState<AgentPage>({ items: [], total: 0, page: 1, page_size: 20 });
-  const [shared, setShared] = useState<SharedAgent[]>([]);
   const [models, setModels] = useState<AgentModelOption[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
   const [detail, setDetail] = useState<Detail | null>(null);
   const detailRequest = useRef(0);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -188,6 +199,10 @@ export default function Agents() {
     setSearchParams(next, { replace: true });
   }
 
+  function updateSearch(value: string) {
+    if (value !== query) updateDirectory({ q: value, page: "" });
+  }
+
   function openStudio(agentId?: number) {
     const path = agentId === undefined ? "/agents/new" : `/agents/${agentId}/studio`;
     navigate(path, { state: { agentDirectorySearch: location.search } });
@@ -198,27 +213,14 @@ export default function Agents() {
   }
 
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError("");
-    Promise.all([listAgents(page), listSharedAgents()])
-      .then(([mine, given]) => {
-        if (!active) return;
-        if (page > 1 && !mine.items.length && mine.total <= (page - 1) * mine.page_size) {
-          updateDirectory({ page: mine.total > mine.page_size ? String(Math.ceil(mine.total / mine.page_size)) : "" });
-          return;
-        }
-        setOwned(mine);
-        setShared(given);
-      })
-      .catch((failure) => {
-        if (active) setError(failure instanceof Error ? failure.message : "Agent 列表加载失败");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => { active = false; };
-  }, [page, revision]);
+    if (tab !== "my" || loading || error) return;
+    const lastPage = Math.max(1, Math.ceil(owned.total / owned.page_size));
+    if (page <= lastPage) return;
+    const next = new URLSearchParams(searchParams);
+    if (lastPage === 1) next.delete("page");
+    else next.set("page", String(lastPage));
+    setSearchParams(next, { replace: true });
+  }, [tab, loading, error, owned.total, owned.page_size, page, searchParams, setSearchParams]);
 
   useEffect(() => {
     let active = true;
@@ -226,12 +228,13 @@ export default function Agents() {
     return () => { active = false; };
   }, [revision]);
 
-  const items: DirectoryAgent[] = tab === "my" ? owned.items : shared;
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase();
-    if (!needle) return items;
-    return items.filter((agent) => `${agent.name} ${agent.description || ""}`.toLocaleLowerCase().includes(needle));
-  }, [items, query]);
+  const sharedMatches = useMemo(() => {
+    const needle = tab === "shared" ? query.trim().toLocaleLowerCase() : "";
+    if (!needle) return shared;
+    return shared.filter((agent) => `${agent.name} ${agent.description || ""}`.toLocaleLowerCase().includes(needle));
+  }, [tab, shared, query]);
+  const items: DirectoryAgent[] = tab === "my" ? owned.items : sharedMatches;
+  const total = tab === "my" ? owned.total : sharedMatches.length;
 
   function closeDetail() {
     detailRequest.current += 1;
@@ -257,6 +260,8 @@ export default function Agents() {
   }
 
   function refresh() {
+    void ownedDirectory.refresh();
+    void sharedDirectory.refresh();
     setRevision((value) => value + 1);
   }
 
@@ -324,15 +329,28 @@ export default function Agents() {
           ]}
         />
         <div className="agent-toolbar">
-          <div className="agent-count">{tab === "my" ? `共 ${owned.total} 个` : `共 ${shared.length} 个`}</div>
+          <div className="agent-count">{!loading && !error && `共 ${total} 个`}</div>
           <div className="agent-toolbar-actions">
             <Input
               className="agent-search"
               aria-label="搜索 Agent"
               prefix={<Search size={16} />}
-              placeholder={tab === "my" ? "筛选当前页" : "搜索共享 Agent"}
-              value={query}
-              onChange={(event) => updateDirectory({ q: event.target.value })}
+              placeholder={tab === "my" ? "搜索我的 Agent" : "搜索共享 Agent"}
+              value={compositionValue ?? query}
+              onCompositionStart={(event) => {
+                composing.current = true;
+                setCompositionValue(event.currentTarget.value);
+              }}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (composing.current) setCompositionValue(value);
+                else updateSearch(value);
+              }}
+              onCompositionEnd={(event) => {
+                composing.current = false;
+                setCompositionValue(null);
+                updateSearch(event.currentTarget.value);
+              }}
               allowClear
             />
             <Segmented
@@ -348,7 +366,7 @@ export default function Agents() {
         </div>
 
         <ResourceCollection className={view === "card" ? "agent-collection-cards" : "agent-table"} view={view === "card" ? "cards" : "table"}
-          items={filtered} rowKey="id" columns={columns} tableLayout="fixed" scrollX={false} paginateLocally={false}
+          items={items} rowKey="id" columns={columns} tableLayout="fixed" scrollX={false} paginateLocally={false}
           loading={loading} error={error} onRetry={refresh}
           empty={<ResourceEmpty description={query ? "没有符合条件的 Agent" : tab === "my" ? "还没有 Agent" : "还没有共享给你的 Agent"} />}
           serverPagination={!loading && !error && tab === "my" ? { current: page, pageSize: owned.page_size, total: owned.total,

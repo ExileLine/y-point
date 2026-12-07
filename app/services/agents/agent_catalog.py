@@ -101,9 +101,12 @@ async def create_agent(body: AgentCreateIn, actor: Admin, db: AsyncSession):
     return await _agent_data(db, agent)
 
 
-async def list_agents(page: int, page_size: int, actor: Admin, db: AsyncSession):
+async def list_agents(page: int, page_size: int, actor: Admin, db: AsyncSession, *, q: str | None = None):
     """仅分页展示当前用户未删除的 Agent 配置。"""
     condition = (AgentConfig.owner_id == actor.id, AgentConfig.is_deleted == 0)
+    if q and (term := q.strip()):
+        searchable = AgentConfig.name + " " + func.coalesce(AgentConfig.description, "")
+        condition += (searchable.icontains(term, autoescape=True),)
     total = await db.scalar(select(func.count()).select_from(AgentConfig).where(*condition))
     items = (await db.scalars(select(AgentConfig).where(*condition).order_by(AgentConfig.id.desc()).offset((page - 1) * page_size).limit(page_size))).all()
     result = AgentPageOut(items=[AgentOut.model_validate(item) for item in items], total=total or 0, page=page, page_size=page_size)

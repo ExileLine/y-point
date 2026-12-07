@@ -61,11 +61,12 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
 async def list_agents(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
+    q: str | None = Query(None, description="按名称和描述搜索，先筛选再分页"),
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """仅分页展示当前用户未删除的 Agent 配置。"""
-    return api_response(datetime_format=False, data=await agent_catalog.list_agents(page, page_size, actor, db))
+    return api_response(datetime_format=False, data=await agent_catalog.list_agents(page, page_size, actor, db, q=q))
 
 
 @router.get("/shared", summary="查询共享给我的智能体")

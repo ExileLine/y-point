@@ -329,6 +329,11 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                     assert updated.json()["data"]["version"] == 2
                     assert updated.json()["data"]["max_model_calls"] is None
                     assert updated.json()["data"]["max_total_tokens"] is None
+                    matches = (await client.get("/api/v1/agents", headers=alice, params={"q": " 新版描述 ", "page_size": 1})).json()["data"]
+                    assert matches["total"] == 1 and [item["id"] for item in matches["items"]] == [agent_id]
+                    no_matches = (await client.get("/api/v1/agents", headers=alice, params={"q": "%"})).json()["data"]
+                    assert no_matches["total"] == 0 and no_matches["items"] == []
+                    assert (await client.get("/api/v1/agents", headers=bob, params={"q": "新版描述"})).json()["data"]["total"] == 0
                     assert (
                         await client.put(
                             f"/api/v1/agents/{agent_id}",

@@ -9,7 +9,7 @@ Agent 目录包括「我的 Agent / 共享给我」、筛选、卡片和表格�
 | 页面操作 | 当前接口 | 权限与数据边界 |
 | --- | --- | --- |
 | 登录与恢复 | `POST /api/v1/auth/login`、`GET /api/v1/auth/me`、`POST /api/v1/auth/browser/refresh`、`POST /api/v1/auth/browser/logout` | 浏览器使用同源 HttpOnly Cookie 恢复保存在内存中的访问令牌。直接 API 调用方式见 [认证与授权](authentication-and-models.md)。 |
-| 我的 Agent | `GET /api/v1/agents?page=&page_size=20` | 只返回当前用户自己的配置，含分页总数和系统指令；本页搜索仅过滤当前页，明确标为“筛选当前页”。 |
+| 我的 Agent | `GET /api/v1/agents?page=&page_size=20&q=` | 只返回当前用户自己的配置，含系统指令。可选的 `q` 按名称和描述搜索，分页总数为匹配条数。 |
 | 共享给我 | `GET /api/v1/agents/shared` | 返回共享摘要数组，无系统指令、模型配置或所有者文件。 |
 | 详情 | `GET /api/v1/agents/{id}` 或 `GET /api/v1/agents/shared/{id}` | 打开抽屉时重新读取；共享详情仍只使用安全摘要。 |
 | 创建/编辑 | `POST /api/v1/agents`、`PUT /api/v1/agents/{id}` | 创建用已验证文本能力的模型；表单覆盖温度、输出上限、超时和每轮调用/Token/成本预算。编辑仅提交变更字段并带 `expected_version`，409 显示冲突。登录用户均可创建自己的 Agent。 |

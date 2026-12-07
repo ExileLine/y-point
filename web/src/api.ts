@@ -316,8 +316,10 @@ export async function changePassword(current: string, password: string): Promise
   sessionChannel.postMessage("logout");
 }
 
-export function listAgents(page: number): Promise<AgentPage> {
-  return request<AgentPage>(`/agents?page=${page}&page_size=20`);
+export function listAgents(page: number, query = ""): Promise<AgentPage> {
+  const params = new URLSearchParams({ page: String(page), page_size: "20" });
+  if (query) params.set("q", query);
+  return request<AgentPage>(`/agents?${params}`);
 }
 
 export function listSharedAgents(): Promise<SharedAgent[]> {
