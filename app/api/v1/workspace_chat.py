@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : workspace_chat.py
 
-"""工作区主对话、指定成员和单任务 AG-UI 提交。"""
+"""工作区主对话、任务派发与轮次观察。"""
 
 import asyncio
 import json
@@ -13,13 +13,11 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.ag_ui import submit_agent_input
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, stream_session_active
@@ -39,7 +37,6 @@ from app.services.workspace_threads import (
     list_workspace_threads,
     load_workspace_page,
     owned_thread,
-    prepare_workspace_agent_input,
     thread_header,
     update_workspace_thread,
     workspace_agent_catalog,
@@ -261,19 +258,6 @@ async def approve_workspace_run(
     """在所属主对话处理工具审批，由轮次状态流推送后续运行。"""
     await record_workspace_approval(db, thread_id, run_id, actor.id, body)
     return api_response(message="工具审批已记录")
-
-
-@router.post("/threads/{thread_id}/ag-ui", summary="向指定工作区成员提交本轮任务")
-async def submit_turn(
-    thread_id: UUID,
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    """原子占用主对话版本，建立子会话与正式 Run，并返回其公开协议流。"""
-    agent_id, child, source_ids = await prepare_workspace_agent_input(db, thread_id, body, actor)
-    return await submit_agent_input(agent_id, child, request, actor, db, workspace=True, workspace_source_ids=source_ids)
 
 
 @router.post("/threads/{thread_id}/dispatch", summary="识别工作区意图并派发本轮任务")

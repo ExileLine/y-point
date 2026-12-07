@@ -11,6 +11,7 @@ import {
   type AgUiStream, type RunCapabilitySelection, type SharedAgent, type SessionModelOption,
 } from "./api";
 import { MessageContent } from "./components/MessageContent";
+import WorkspaceReplyExcerpt, { type WorkspaceExcerptSelection } from "./components/WorkspaceReplyExcerpt";
 import MessageActions from "./components/MessageActions";
 import MessageFiles from "./components/MessageFiles";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
@@ -96,11 +97,12 @@ function PartialRunNotice({ state, failureCode }: { state?: string | null; failu
     description={<><span>以下为中断前生成的内容，尚未完成。</span>{failureCode && <details className="partial-failure-details"><summary>查看失败原因</summary><p>{failureLabels[failureCode] || "本轮未完成，请检查后重新发送。"}</p></details>}</>} />;
 }
 
-const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspectedRunId, streamCache, ownedAgent, onBranch, traceOrigin }: {
+const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspectedRunId, streamCache, ownedAgent, onBranch, traceOrigin, excerpt }: {
   onBranch?: (runId: string, artifactId?: string) => void;
   ownedAgent?: number;
   inspectedRunId?: string;
   traceOrigin?: { sessionOrigin: unknown; sessionSearch: string };
+  excerpt?: WorkspaceExcerptSelection;
   items: SessionMessage[]; pendingRunId: string | null; streamCache: React.MutableRefObject<{ runId: string; text: string } | null>;
 }) {
   const answered = new Set(items.filter(item => item.role === "assistant").map(item => item.run_id));
@@ -121,7 +123,11 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
       <div className="session-message-main">
         <div className="session-message-meta"><strong>{item.role === "assistant" ? "Agent" : "我"}</strong>{item.role === "assistant" && item.model_id && <Tooltip title={[item.provider_name, item.model_name || `模型 #${item.model_id}`].filter(Boolean).join(" · ")}><span className="session-message-model">{item.model_name || `模型 #${item.model_id}`}</span></Tooltip>}{item.inherited ? <small>继承自分支起点</small> : <time dateTime={item.create_time}>{displayTime(item.create_time)}</time>}</div>
         {item.role === "assistant" && !item.inherited && item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
-        <div className="session-message-content">{item.role === "assistant" ? streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} /> : <MessageContent text={item.content} runId={item.run_id} /> : item.content}</div>
+        <div className="session-message-content">{item.role === "assistant" ? (
+          excerpt?.source_id === item.run_id ? <WorkspaceReplyExcerpt text={item.content} selection={excerpt} />
+            : streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} />
+            : <MessageContent text={item.content} runId={item.run_id} />
+        ) : item.content}</div>
         <MessageActions text={item.content}
           onBranch={branchable ? () => branchable(item.run_id) : undefined}
           onReplay={branchable && replayFile ? () => branchable(item.run_id, replayFile.artifact_id) : undefined} />
@@ -149,6 +155,7 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
 type WorkspaceTask = {
   agentId: number; sessionId: string; workspacePath: string;
   observation?: WorkspaceRunObservation; onState: (runId: string, state: string) => void;
+  excerpt?: WorkspaceExcerptSelection;
 };
 
 export default function Sessions({ task }: { task?: WorkspaceTask }) {
@@ -948,7 +955,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               message={`已重读 ${selected.replayed_attachment.filename}（${selected.replayed_attachment.end} 字符）`} />}
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
-            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
+            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory excerpt={task?.excerpt} onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
             {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={currentProcess ?? emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "running" && currentProcess?.entries.some(entry => entry.kind === "call" && entry.call.kind === "mcp" && entry.call.status === "running")

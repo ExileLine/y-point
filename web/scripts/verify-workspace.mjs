@@ -9,9 +9,18 @@ const browser = await chromium.launch({
 const cursor = { updated_at: "2026-12-05T10:00:00.123456", id: "3968f1a3-2918-4816-a480-0ac857ac87cb" };
 const envelope = (data) => ({ code: 200, message: "操作成功", data });
 const thread = (id, title) => ({ id, title, archived: false, model_id: null, version: 1 });
+const answer = "📊 第一段是背景。\n退款金额已按财务台账核实。\n最后一段。";
+const quote = "退款金额已按财务台账核实。";
+const quoteStart = Array.from(answer.slice(0, answer.indexOf(quote))).length;
+const memberRun = "00000000-0000-0000-0000-000000000024";
+const memberSession = "00000000-0000-0000-0000-000000000011";
+const reasons = [
+  ["continuation", "续跑"], ["consult_all", "同题征询"], ["exact_mention", "点名命中"],
+  ["model_fallback", "普通模型回复"], ["agent_catalog", "目录查询"],
+];
 
 try {
-  for (const [width, height] of [[1440, 900], [1280, 800], [768, 1024], [390, 664], [375, 812]]) {
+  for (const [index, [width, height]] of [[1440, 900], [1280, 800], [768, 1024], [390, 664], [375, 812]].entries()) {
     const context = await browser.newContext({ viewport: { width, height }, reducedMotion: "reduce" });
     const page = await context.newPage();
     const errors = [];
@@ -22,7 +31,9 @@ try {
     });
     let failNext = true;
     let pageRequests = 0;
+    let revoked = false;
     const submissions = [];
+    const retiredSubmissions = [];
     await page.route("**/api/v1/**", route => {
       const { pathname, searchParams } = new URL(route.request().url());
       if (pathname === "/api/v1/auth/me") {
@@ -33,6 +44,18 @@ try {
       if (pathname.endsWith("/ag-ui/capabilities")) return route.fulfill({ json: { custom: { yPoint: { capabilitySelection: true } } } });
       if (pathname.endsWith("/mcp-connections/catalog")) return route.fulfill({ json: envelope([]) });
       if (pathname.endsWith("/skills")) return route.fulfill({ json: envelope([{ id: 12, name: "acceptance" }]) });
+      if (pathname === "/api/v1/agents/11") return route.fulfill({ json: envelope({ id: 11, name: "验收成员" }) });
+      if (pathname.endsWith(`/sessions/${memberSession}`)) return route.fulfill({ json: envelope({ ...thread(memberSession, "原始任务"), agent_id: 11 }) });
+      if (pathname.endsWith(`/sessions/${memberSession}/runs`)) return route.fulfill({ json: envelope({ items: [] }) });
+      if (pathname.endsWith(`/sessions/${memberSession}/models`)) return route.fulfill({ json: envelope([]) });
+      if (pathname.endsWith(`/ag-ui/threads/${memberSession}`)) return route.fulfill({ json: envelope({
+        messages: [{ id: "answer", role: "assistant", content: answer }],
+        messageDetails: { answer: { id: 1, run_id: memberRun, create_time: "2026-12-07T08:00:00", attachments: [], artifacts: [] } },
+      }) });
+      if (/^\/api\/v1\/workspace\/threads\/[^/]+\/ag-ui$/.test(pathname)) {
+        retiredSubmissions.push(pathname);
+        return route.fulfill({ status: 404 });
+      }
       if (pathname === `/api/v1/workspace/threads/${cursor.id}/dispatch`) {
         const input = route.request().postDataJSON();
         submissions.push(input);
@@ -44,11 +67,21 @@ try {
       if (pathname === `/api/v1/workspace/threads/${cursor.id}/stream`) {
         const before = Number(searchParams.get("before_turn")) || null;
         const turn = before ? 24 : 26;
+        const reasonType = before ? (index === 0 ? "manual_selection" : "semantic_match") : reasons[index][0];
+        const source = { run_id: memberRun, turn: 24, name: "验收成员", task: "复核退款", state: "completed" };
+        const summary = {
+          answer: revoked ? "" : `复核结果\n\n### 成员交付摘录\n\n[1]\n\n> ${quote}`,
+          sources: revoked ? [] : [source], missing: [],
+          excerpt_refs: revoked ? [] : [{ source_id: memberRun, start: quoteStart, end: quoteStart + Array.from(quote).length }],
+        };
         const snapshot = {
-          ...thread(cursor.id, "最新对话"), version: 27, turns: [], active_turn: 26, continuable_turns: [], uncovered: {},
-          next_before: before ? null : 26, before_turn: before, cursor: String(turn).repeat(32), page_turns: [turn],
+          ...thread(cursor.id, "最新对话"), version: 27,
+          turns: before && !revoked ? [{ ...source, agent_id: 11, session_id: memberSession, title: "原始任务" }] : [],
+          active_turn: 26, continuable_turns: [], uncovered: {},
+          next_before: before ? null : 26, before_turn: before, cursor: (revoked ? "a" : String(turn)).repeat(revoked ? 64 : 32), page_turns: [turn],
           resumed_from: before ? {} : { 26: 24 }, round_numbers: before ? { 24: 20 } : { 24: 20, 26: 21 },
-          coordination: { [turn]: { state: "completed", message: before ? "原始任务" : "继续原任务", mode: "auto", catalog: [] } },
+          routing: { [turn]: { reason_type: reasonType, reason: "依据本轮派发记录" } },
+          coordination: { [turn]: { state: "completed", message: before ? "原始任务" : "继续原任务", mode: "auto", summary: before ? null : summary } },
         };
         const last = route.request().headers()["last-event-id"];
         if (last === snapshot.cursor) return route.fulfill({ contentType: "text/event-stream", body: ": heartbeat\n\n" });
@@ -108,8 +141,16 @@ try {
     await latest.click();
     const currentRound = page.getByRole("article", { name: "第 21 轮", exact: true });
     await currentRound.getByText(/接续第 20 轮/).waitFor();
-    await page.getByRole("button", { name: "较早轮次" }).press("Enter");
-    await page.getByRole("article", { name: "第 20 轮", exact: true }).getByText("原始任务").waitFor();
+    await currentRound.getByText(reasons[index][1], { exact: true }).waitFor();
+    await currentRound.locator("blockquote").getByRole("button", { name: "定位验收成员的摘录" }).press("Enter");
+    const originalRound = page.getByRole("article", { name: "第 20 轮", exact: true });
+    await originalRound.getByText(index === 0 ? "用户指定" : "职责匹配", { exact: true }).waitFor();
+    const highlighted = originalRound.locator("mark");
+    await highlighted.waitFor();
+    assert.equal(await highlighted.textContent(), quote);
+    assert.equal(await highlighted.evaluate(node => document.activeElement === node), true);
+    revoked = true;
+    await highlighted.waitFor({ state: "detached" });
     await page.getByRole("combobox", { name: "Agent 协同模式" }).press("ArrowDown");
     await page.getByText("指定 Agent", { exact: true }).click();
     await page.getByRole("combobox", { name: "指定 Agent" }).click();
@@ -128,6 +169,7 @@ try {
     await page.getByRole("button", { name: "重试提交" }).click();
     await page.getByText("已定位当前轮次，可查看最新进度。").waitFor();
     assert.equal(await input.inputValue(), "");
+    assert.deepEqual(retiredSubmissions, [], "工作区发送和重试应使用派发接口");
     assert.equal(submissions.length, 2);
     assert.deepEqual(submissions[0], submissions[1]);
     assert.equal(submissions[0].mode, "manual");
@@ -139,7 +181,7 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     assert.deepEqual(errors, []);
     await context.close();
-    console.log(`Workspace directory, round numbering and dispatch retry passed at ${width}×${height} in both themes`);
+    console.log(`Workspace routing reasons, excerpt navigation, revocation and dispatch retry passed at ${width}×${height} in both themes`);
   }
 } finally {
   await browser.close();

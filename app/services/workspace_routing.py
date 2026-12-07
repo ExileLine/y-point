@@ -31,9 +31,12 @@ from app.services.model_stream import model_json_text
 from app.services.prompt_assembly import UNTRUSTED_DATA_RULE, wrap_prompt_data
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.workspace_budget import WorkspaceBudgetExceeded, call_with_workspace_budget, workspace_reply_usage
-from app.services.workspace_recall import recall_workspace_members, workspace_capability_notes
+from app.services.workspace_recall import keyword_workspace_members, recall_workspace_members, workspace_capability_notes
 
 BATCH_SIZE = 24
+FALLBACK_MAX_BATCHES = 8
+FALLBACK_MAX_CALLS = 24
+FALLBACK_QUESTION = "匹配范围过大，请缩小协作范围或在消息开头点名成员后再试。"
 ROUTING_MAX_OUTPUT_TOKENS = 4096
 CATALOG_REQUESTS = (
     re.compile(r"(?:我|我们|你|这里|平台|系统|工作区)?(?:里|上)?(?:都|还)?有(?:什么|哪些|多少)(?:可用的|我有权限的)?(?:agents?|智能体)(?:可用|呢|吗)?"),
@@ -130,6 +133,10 @@ class RoutingOutputError(ValueError):
     """供应商返回的计划违背本轮候选、阶段或引用约束。"""
 
 
+class RoutingFallbackLimit(Exception):
+    """分批回退用完固定的模型请求次数。"""
+
+
 def is_workspace_catalog_request(message: str) -> bool:
     """识别不带具体分工的目录问题，目录查询不依赖模型可用性。"""
     text = "".join(unicodedata.normalize("NFKC", message).casefold().split()).rstrip("?!.。！")
@@ -137,10 +144,14 @@ def is_workspace_catalog_request(message: str) -> bool:
 
 
 def exact_workspace_mention(message: str, members: list[dict]) -> Decision | None:
-    """仅处理开头明确指派的一个 @ 名称，省去相同角色的语义分类。"""
+    """匹配消息开头的完整名称或别名，保留显式 @ 指派的反馈。"""
     normalized = unicodedata.normalize("NFKC", message).strip().casefold()
-    mention = re.match(r"^@([^@\n:：]+?)\s*[:：]\s*\S", normalized)
-    if mention is None:
+    explicit = normalized.startswith("@")
+    if explicit:
+        mention = re.match(r"^@([^@\n:]+?)\s*:\s*\S", normalized)
+    else:
+        mention = re.match(r"^([^@\n:、,]+?)\s*[:、,]\s*\S", normalized)
+    if not mention:
         return None
     name = mention[1].strip()
     matches = [
@@ -152,6 +163,8 @@ def exact_workspace_mention(message: str, members: list[dict]) -> Decision | Non
     if matches:
         labels = "；".join(f"{item['name']}（#{item['id']}，{item['description'][:60] or '无职责描述'}）" for item in matches[:6])
         return Decision(assignments=[], question=f"「{name}」对应多位 Agent，请切换到指定 Agent 选择。{labels}"[:500])
+    if not explicit:
+        return None
     return Decision(assignments=[], question=f"没有找到「{name}」对应的可用 Agent，请核对名称或别名。"[:500])
 
 
@@ -188,9 +201,9 @@ async def plan_workspace_tasks(
     budget_identity: tuple[str, int] | None = None,
     preferred_model_id: int | None = None,
     actor_id: int | None = None,
-    allow_hybrid: bool = True,
+    enable_recall: bool = True,
 ) -> Decision:
-    """分批语义召回后选择成员，目录超过单次窗口时也覆盖全部候选。"""
+    """先确定候选范围，再按需调用语义路由模型。"""
     if not members:
         return Decision(assignments=[], question="")
     models = await workspace_text_models(db, preferred_model_id) if preferred_model_id is not None else []
@@ -204,21 +217,31 @@ async def plan_workspace_tasks(
     embedding_id = routing_config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID
     recall_top_k = routing_config.WORKSPACE_CHAT_ROUTING_TOP_K
     recall_members = members
-    if allow_hybrid and embedding_id is not None and mode == WorkspaceMode.AUTO and len(members) > BATCH_SIZE:
-        try:
-            embedding_pair = await load_embedding_model(db, embedding_id)
-        except KnowledgeProcessingError as exc:
-            logger.warning("workspace_routing outcome=embedding_unavailable model_id={} error_type={}", embedding_id, type(exc).__name__)
-        if embedding_pair is not None and actor_id is not None:
+    use_recall = enable_recall and len(members) > BATCH_SIZE
+    if use_recall:
+        if actor_id is not None:
             notes = await workspace_capability_notes(db, actor_id, [member["id"] for member in members])
             recall_members = [dict(member, capability_notes=notes.get(member["id"], [])) for member in members]
+        if embedding_id is not None:
+            try:
+                embedding_pair = await load_embedding_model(db, embedding_id)
+            except KnowledgeProcessingError as exc:
+                logger.warning("workspace_routing outcome=embedding_unavailable model_id={} error_type={}", embedding_id, type(exc).__name__)
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     catalog_size = len(members)
     model_calls = 0
     embedding_calls = 0
+    bounded_fallback = False
+    fallback_attempts = 0
 
     async def invoke(messages):
         """在路由额度内调用文本模型。"""
+        nonlocal fallback_attempts
+        if bounded_fallback:
+            if fallback_attempts >= FALLBACK_MAX_CALLS:
+                raise RoutingFallbackLimit
+            fallback_attempts += 1
+
         async def request():
             """在额度获准后计入实际尝试。"""
             nonlocal model_calls
@@ -345,6 +368,8 @@ async def plan_workspace_tasks(
                     jobs = [group.create_task(choose(batch, **options)) for batch in batches[start : start + 3]]
             except* WorkspaceBudgetExceeded as exc:
                 raise WorkspaceBudgetExceeded(str(exc.exceptions[0])) from exc
+            except* RoutingFallbackLimit:
+                raise RoutingFallbackLimit from None
             decisions.extend(job.result() for job in jobs)
         return decisions
 
@@ -393,7 +418,7 @@ async def plan_workspace_tasks(
             agent_catalog=not assignments and any(page.agent_catalog for page in pages),
         )
 
-    def record_recall(result: Decision, candidates: list[dict], *, hybrid: bool = False) -> Decision:
+    def record_recall(result: Decision, candidates: list[dict], *, strategy: str | None = None) -> Decision:
         """保存进入最终分工阶段的候选规模和实际请求数。"""
         result._recall = {
             "catalog_size": catalog_size,
@@ -401,11 +426,13 @@ async def plan_workspace_tasks(
             "shortlist_ids": [member["id"] for member in candidates[:BATCH_SIZE]],
             "model_calls": model_calls,
         }
+        if strategy is not None:
+            result._recall["strategy"] = strategy
         if embedding_pair is not None:
-            result._recall.update(embedding_calls=embedding_calls, hybrid=hybrid)
+            result._recall.update(embedding_calls=embedding_calls, hybrid=strategy == "hybrid")
         return result
 
-    async def select_members(candidates: list[dict], *, hybrid: bool = False) -> Decision:
+    async def select_members(candidates: list[dict], *, strategy: str | None = None) -> Decision:
         """选择成员并附加可审计的路由数据。"""
         if len(candidates) > BATCH_SIZE:
             result = await choose_wide(candidates)
@@ -413,7 +440,7 @@ async def plan_workspace_tasks(
             result = await choose(candidates)
         else:
             result = Decision(assignments=[], question="")
-        return record_recall(result, candidates, hybrid=hybrid)
+        return record_recall(result, candidates, strategy=strategy)
 
     # 模型推理只用已经授权的目录摘要，释放只读事务后再等待供应商。
     await db.commit()
@@ -435,8 +462,14 @@ async def plan_workspace_tasks(
                     recalled = None
                     logger.warning("workspace_routing outcome=embedding_fallback model_id={} error_type={}", embedding_id, type(exc).__name__)
                 if recalled:
-                    by_id = {member["id"]: member for member in members}
-                    return await select_members([by_id[member["id"]] for member in recalled], hybrid=True)
+                    return await select_members(recalled, strategy="hybrid")
+            if use_recall:
+                recalled = keyword_workspace_members(message, recall_members, actor_id=actor_id, top_k=recall_top_k)
+                if recalled:
+                    return await select_members(recalled, strategy="keyword")
+                if len(members) > BATCH_SIZE * FALLBACK_MAX_BATCHES:
+                    raise RoutingFallbackLimit
+                bounded_fallback = True
             if len(members) > BATCH_SIZE:
                 pages = await choose_pages(members, shortlist=True)
                 ids = {item.agent_id for page in pages for item in page.assignments}
@@ -444,7 +477,9 @@ async def plan_workspace_tasks(
                 if not ids and any(page.agent_catalog for page in pages):
                     return record_recall(Decision(assignments=[], question="", agent_catalog=True), [])
                 members = [member for member in members if member["id"] in ids]
-            return await select_members(members)
+            return await select_members(members, strategy="batched" if catalog_size > BATCH_SIZE else None)
+    except RoutingFallbackLimit:
+        return record_recall(Decision(assignments=[], question=FALLBACK_QUESTION), [], strategy="scope_required")
     except WorkspaceBudgetExceeded as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except Exception as exc:

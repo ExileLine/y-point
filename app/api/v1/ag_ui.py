@@ -123,26 +123,12 @@ async def run_agent(
     db: AsyncSession = Depends(get_db_session),
 ):
     """按可选会话版本或旧完整历史校验提交，继续由服务器管理执行上下文。"""
-    return await submit_agent_input(agent_id, body, request, actor, db)
-
-
-async def submit_agent_input(
-    agent_id: int,
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin,
-    db: AsyncSession,
-    *,
-    workspace: bool = False,
-    workspace_source_ids: list[str] | None = None,
-):
-    """校验协议输入并为指定作用域的会话提交正式运行。"""
     if body.protocol_version not in (None, "1.0"):
         raise protocol_conflict("当前只支持 AG-UI 1.0")
     if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
         raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
     session = await require_agent_session(db, agent_id, body.thread_id, actor.id)
-    if session.workspace_thread_id and not workspace and not body.resume:
+    if session.workspace_thread_id and not body.resume:
         raise protocol_conflict("请从所属工作区主对话提交新轮次")
     if body.resume:
         if getattr(request.state, "personal_api_key_id", None):
@@ -199,13 +185,9 @@ async def submit_agent_input(
         draft,
         actor,
         db,
-        commit=not workspace_source_ids,
         protocol_run_id=body.run_id,
         protocol_user_message_id=body.messages[-1].id,
     )
-    if workspace_source_ids:
-        run.workspace_source_ids = workspace_source_ids
-        await db.commit()
     business_run_id = run.id
     response = await build_run_stream(business_run_id, request, actor, db, stop_at_interrupt=True)
     response.headers["X-Y-Point-Run-ID"] = business_run_id

@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState, type ComponentPropsWithoutRef } from "react";
+import { memo, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { App as AntApp, Button, Tooltip } from "antd";
 import { Check, Copy } from "lucide-react";
 import Markdown from "react-markdown";
@@ -61,11 +61,17 @@ function formatSource(text: string, streaming: boolean): string {
   return `${fence}${language}\n${text}\n${fence}`;
 }
 
-export const MessageContent = memo(function MessageContent({ text, streaming = false, runId }: { text: string; streaming?: boolean; runId?: string }) {
+export const MessageContent = memo(function MessageContent({ text, streaming = false, runId, quoteAction }: {
+  text: string; streaming?: boolean; runId?: string; quoteAction?: (offset: number) => ReactNode;
+}) {
   const messageComponents = useMemo(() => ({
     ...components,
     span: ({ node: _node, ...props }: ComponentPropsWithoutRef<"span"> & { node?: unknown }) => props.className === "message-citation-marker" && runId
       ? <RunKnowledgeEvidence runId={runId} legacyCitation={props.title} /> : <span {...props} />,
-  }), [runId]);
+    blockquote: ({ node, children, ...props }: ComponentPropsWithoutRef<"blockquote"> & { node?: { position?: { start: { offset?: number } } } }) => {
+      const offset = node?.position?.start.offset;
+      return <blockquote {...props}>{children}{offset !== undefined && quoteAction?.(offset)}</blockquote>;
+    },
+  }), [runId, quoteAction]);
   return <div className="message-markdown"><Markdown remarkPlugins={runId ? [remarkGfm, [remarkLegacyCitation, { streaming }]] : [remarkGfm]} rehypePlugins={streaming ? [] : [rehypeHighlight]} components={messageComponents}>{formatSource(text, streaming)}</Markdown></div>;
 });

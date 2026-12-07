@@ -51,7 +51,7 @@ async def guard_workspace_model_call(db: AsyncSession, run: AgentRun, estimated_
             reservation_id = await reserve_run_model(db, run, estimated_input, model=model)
     except WorkspaceBudgetExceeded as exc:
         return str(exc)
-    return partial(settle_workspace_model, reservation_id=reservation_id)
+    return partial(settle_workspace_model, reservation_id=reservation_id) if reservation_id is not None else None
 
 
 async def cancel_workspace_successors(

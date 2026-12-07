@@ -35,7 +35,7 @@ _vectors: OrderedDict[tuple[str, bytes], array] = OrderedDict()
 def _terms(text: str) -> frozenset[str]:
     """统一大小写和全半角，提取英文词及中文二、三字组合。"""
     normalized = unicodedata.normalize("NFKC", text).casefold()
-    terms = set(re.findall(r"[a-z]+|\d+", normalized))
+    terms = set(re.findall(r"[a-z]+\d*", normalized))
     for section in re.findall(r"[\u3400-\u9fff]+", normalized):
         for size in (2, 3):
             terms.update(section[index:index + size] for index in range(len(section) - size + 1))
@@ -57,7 +57,6 @@ async def workspace_capability_notes(db: AsyncSession, actor_id: int, agent_ids:
         select(AgentSkill.agent_id, Skill.name.label("name"), Skill.description.label("description"))
         .join(Skill, Skill.id == AgentSkill.skill_id)
         .where(
-            AgentSkill.agent_id.in_(agent_ids),
             Skill.is_deleted == 0,
             Skill.enabled.is_(True),
             (Skill.owner_id == actor_id) | (Skill.visibility == Visibility.PUBLIC),
@@ -67,17 +66,24 @@ async def workspace_capability_notes(db: AsyncSession, actor_id: int, agent_ids:
         select(AgentTool.agent_id, func.coalesce(UserTool.display_name, UserTool.name), UserTool.description)
         .join(UserTool, UserTool.id == AgentTool.tool_id)
         .where(
-            AgentTool.agent_id.in_(agent_ids),
             UserTool.owner_id == actor_id,
             UserTool.is_deleted == 0,
             UserTool.enabled.is_(True),
         )
     )
-    rows = await db.execute(skills.union(tools).order_by("agent_id", "name", "description"))
     notes = defaultdict(list)
-    for agent_id, name, description in rows:
-        if len(notes[agent_id]) < 8:
-            notes[agent_id].append(f"{name} {(description or '')[:120]}")
+    # Both sides of the union bind the IDs, including on SQLite installations
+    # with a low bind parameter limit.
+    for start in range(0, len(agent_ids), 400):
+        batch = agent_ids[start:start + 400]
+        rows = await db.execute(
+            skills.where(AgentSkill.agent_id.in_(batch)).union(
+                tools.where(AgentTool.agent_id.in_(batch)),
+            ).order_by("agent_id", "name", "description"),
+        )
+        for agent_id, name, description in rows:
+            if len(notes[agent_id]) < 8:
+                notes[agent_id].append(f"{name} {(description or '')[:120]}")
     return dict(notes)
 
 
@@ -132,7 +138,7 @@ def _keyword_ranking(message: str, texts: list[str], members: list[dict], actor_
     lexical = defaultdict(float)
     for word in sorted(_terms(message)):
         ids = catalog.postings.get(word)
-        if ids:
+        if ids and len(ids) <= len(documents) * 0.75:
             weight = math.log((1 + len(members)) / (1 + len(ids)))
             if weight > 0:
                 for agent_id in ids:
@@ -186,3 +192,9 @@ async def recall_workspace_members(
     )[:top_k]
     indexes = list(dict.fromkeys([*semantic[:top_k - 2], *keyword[:2], *semantic]))[:top_k]
     return [members[index] for index in indexes]
+
+
+def keyword_workspace_members(message: str, members: list[dict], *, actor_id: int | None, top_k: int) -> list[dict]:
+    """从当前授权目录返回词法得分最高的候选。"""
+    ranking = _keyword_ranking(message, [_capability_text(member) for member in members], members, actor_id)
+    return [members[index] for index in ranking[:top_k]]

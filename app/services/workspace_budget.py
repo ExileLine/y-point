@@ -168,6 +168,16 @@ async def _reserve_shared_tokens(
     )
 
 
+def _has_shared_token_limit(owner_id: int | None) -> bool:
+    """判断调用者是否受共享额度约束。归属未读取时判断是否有任意配置。"""
+    config = get_config()
+    return (
+        config.MODEL_CALL_USER_DAILY_MAX_TOKENS is not None
+        or (owner_id in config.MODEL_CALL_USER_MONTHLY_MAX_TOKENS if owner_id is not None else bool(config.MODEL_CALL_USER_MONTHLY_MAX_TOKENS))
+        or any(owner_id is None or owner_id in entry.owner_ids for entry in config.MODEL_CALL_BILLING_ORGANIZATIONS.values())
+    )
+
+
 def _output_token_estimate(max_output: int | None, context_window: int | None) -> int | None:
     """优先采用显式上限，跟随供应商时按运行时使用的四分之一窗口估算。"""
     if max_output is not None:
@@ -248,6 +258,15 @@ async def reserve_workspace_model(
             ))
             return reservation_id
         raise WorkspaceBudgetExceeded("工作区整轮模型额度不可用")
+    owner_id = run.owner_id if run is not None else None
+    if owner_id is None and _has_shared_token_limit(None):
+        owner_id = await db.scalar(select(WorkspaceThread.owner_id).where(WorkspaceThread.id == identity[0]))
+    track_usage = (
+        budget.max_tokens is not None
+        or budget.max_cost is not None
+        or (run is not None and (run.max_total_tokens is not None or run.max_estimated_cost is not None))
+        or (owner_id is not None and _has_shared_token_limit(owner_id))
+    )
     window = model.context_window if model is not None else None
     input_tokens = estimated_input if estimated_input is not None else window
     output_tokens = _output_token_estimate(max_output, window)
@@ -256,7 +275,8 @@ async def reserve_workspace_model(
     input_price = output_price = None
     cost = Decimal(0)
     if (
-        model is not None
+        track_usage
+        and model is not None
         and model.price_currency == budget.currency
         and model.input_price is not None
         and (model.output_price is not None or max_output == 0)
@@ -265,7 +285,7 @@ async def reserve_workspace_model(
         cost = _estimated_cost(input_tokens or 0, output_tokens or 0, input_price, output_price)
     elif budget.max_cost is not None:
         raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的同币种价格")
-    tokens = (input_tokens or 0) + (output_tokens or 0)
+    tokens = (input_tokens or 0) + (output_tokens or 0) if track_usage else 0
     reserved_cost = WorkspaceTurnBudget.reserved_cost + cost
     if db.bind.dialect.name == "sqlite":
         # SQLite 以浮点存储 Numeric，按列精度归整后再比较，避免边界额度被浮点余量提前拒绝。
@@ -279,9 +299,9 @@ async def reserve_workspace_model(
     ]
     changes = {
         "calls": WorkspaceTurnBudget.calls + 1,
-        "reserved_tokens": WorkspaceTurnBudget.reserved_tokens + tokens,
-        "reserved_cost": reserved_cost,
     }
+    if track_usage:
+        changes.update(reserved_tokens=WorkspaceTurnBudget.reserved_tokens + tokens, reserved_cost=reserved_cost)
     if routing:
         conditions.append(or_(WorkspaceTurnBudget.max_routing_calls.is_(None), WorkspaceTurnBudget.routing_calls < WorkspaceTurnBudget.max_routing_calls))
         conditions.append(
@@ -304,8 +324,11 @@ async def reserve_workspace_model(
         if routing:
             raise WorkspaceBudgetExceeded("工作区路由或整轮模型额度已用完，或轮次已更新")
         raise WorkspaceBudgetExceeded("工作区整轮模型额度已用完或轮次已更新")
+    if not track_usage:
+        return None
+    if owner_id is None:
+        owner_id = await db.scalar(select(WorkspaceThread.owner_id).where(WorkspaceThread.id == identity[0]))
     reservation_id = str(uuid4())
-    owner_id = run.owner_id if run is not None else await db.scalar(select(WorkspaceThread.owner_id).where(WorkspaceThread.id == identity[0]))
     shared = await _reserve_shared_tokens(db, owner_id, input_tokens, output_tokens)
     db.add(WorkspaceModelReservation(
         id=reservation_id,
@@ -330,8 +353,10 @@ async def reserve_workspace_model(
     return reservation_id
 
 
-async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: int | None, *, model: ModelCatalog | None = None) -> str:
+async def reserve_run_model(db: AsyncSession, run: AgentRun, estimated_input: int | None, *, model: ModelCatalog | None = None) -> str | None:
     """将无工作区预算的运行请求写入同一账本，由运行租约关联回收。"""
+    if run.max_total_tokens is None and run.max_estimated_cost is None and not _has_shared_token_limit(run.owner_id):
+        return None
     context_window = model.context_window if model is not None else None
     input_tokens = estimated_input if estimated_input is not None else context_window
     output_tokens = _output_token_estimate(run.agent_max_output_tokens, context_window)

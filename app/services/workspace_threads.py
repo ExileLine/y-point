@@ -12,10 +12,8 @@ from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 from typing import NamedTuple
-from uuid import UUID, uuid4, uuid5
 from weakref import WeakKeyDictionary
 
-from ag_ui.core import RunAgentInput
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, func, null, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as insert_postgresql
@@ -29,7 +27,6 @@ from sqlalchemy.pool import StaticPool
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import AuditResourceType, RunState, WorkspaceCoordination
-from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
@@ -45,13 +42,11 @@ from app.models.workspace_thread import (
 )
 from app.schemas.workspace_chat import ThreadUpdateIn, WorkspaceApprovalIn
 from app.services.ag_ui_history import protocol_conflict
-from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, decide_approval, request_cancel
-from app.services.workspace_budget import initialize_workspace_budget
 from app.services.workspace_coordination import workspace_runs
-from app.services.workspace_handoff import accessible_agent_ids, visible_workspace_run_origins, workspace_history, workspace_run_visible
+from app.services.workspace_handoff import accessible_agent_ids, visible_workspace_run_origins, workspace_run_visible
 from app.services.workspace_routing import workspace_text_models
 
 WORKSPACE_HISTORY_PAGE_SIZE = 20
@@ -65,7 +60,7 @@ WORKSPACE_AUTHORIZATION_CACHE_AGENTS = 256
 WORKSPACE_PAGE_CACHE_ENTRIES = 32
 WORKSPACE_PAGE_CACHE_ENTRY_BYTES = 128 * 1024
 WORKSPACE_PAGE_PROJECTION_SLOTS = 8
-WORKSPACE_PAGE_PROJECTION_FORMAT = 1
+WORKSPACE_PAGE_PROJECTION_FORMAT = 2
 _workspace_authorizations: WeakKeyDictionary[Engine, OrderedDict[int, tuple[tuple[int, int], frozenset[int]]]] = WeakKeyDictionary()
 _workspace_pages: WeakKeyDictionary[Engine, OrderedDict[str, dict]] = WeakKeyDictionary()
 
@@ -279,6 +274,7 @@ async def workspace_snapshot(
     data["coordination"] = {}
     data["uncovered"] = {}
     data["resumed_from"] = {}
+    data["routing"] = {}
     visible = {row["run_id"] for row in turns}
     visible_turns = {row["turn"] for row in turns}
     active_turns = {row["turn"] for row in turns if row["state"] not in TERMINAL_STATES}
@@ -291,6 +287,11 @@ async def workspace_snapshot(
     catalog = None
     for dispatch in dispatches:
         routing = dispatch.routing or {}
+        if (dispatch.turn in visible_turns or routing.get("agent_catalog")) and routing.get("reason_type"):
+            data["routing"][dispatch.turn] = {
+                "reason_type": routing["reason_type"],
+                "reason": routing.get("reason", ""),
+            }
         if routing.get("resumed_from") is not None:
             data["resumed_from"][dispatch.turn] = routing["resumed_from"]
         if routing.get("missing") and dispatch.turn in visible_turns:
@@ -324,6 +325,7 @@ async def workspace_snapshot(
                 if item["turn"] not in page_turns and origins.get(item["run_id"]) == (thread.id, item["turn"])
             }
             sources = [item for item in summary["sources"] if item["run_id"] in allowed]
+            source_ids = {item["run_id"] for item in sources}
             missing = [item for item in summary["missing"] if item["run_id"] in allowed]
             all_sources_visible = len(sources) == len(summary["sources"]) and len(missing) == len(summary["missing"])
             summary = dict(
@@ -333,7 +335,10 @@ async def workspace_snapshot(
                 summary_status=summary.get("summary_status") if all_sources_visible else None,
                 failure_code=summary.get("failure_code") if all_sources_visible else None,
                 rejected_excerpts=summary.get("rejected_excerpts", 0) if all_sources_visible else 0,
-                excerpt_refs=summary.get("excerpt_refs", []) if all_sources_visible else [],
+                excerpt_refs=[
+                    ref for ref in summary.get("excerpt_refs", [])
+                    if ref.get("source_id") in source_ids
+                ] if all_sources_visible else [],
                 reconciliation=[item for item in summary.get("reconciliation", []) if item["run_id"] in allowed],
                 reconciliation_missing=summary.get("reconciliation_missing", []) if all_sources_visible else [],
                 followup_reason=summary.get("followup_reason") if followup else None,
@@ -699,7 +704,7 @@ async def load_workspace_page(db: AsyncSession, thread_id: str, owner_id: int, l
                 WorkspacePageProjection.fingerprint == revision.fingerprint,
             ))
             if payload is not None and revision == await _projection_revision(db, thread, limit, before_turn):
-                for name in ("coordination", "uncovered", "resumed_from", "round_numbers", "workflows"):
+                for name in ("coordination", "uncovered", "resumed_from", "round_numbers", "workflows", "routing"):
                     if name in payload:
                         payload[name] = {int(turn): value for turn, value in payload[name].items()}
                 pages[revision.fingerprint] = deepcopy(payload)
@@ -817,56 +822,3 @@ async def approve_workspace_run(db: AsyncSession, thread_id: str, run_id: str, o
     except (RunConflictError, ValueError):
         raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
     await db.commit()
-
-
-async def prepare_workspace_agent_input(db: AsyncSession, thread_id: UUID, body: RunAgentInput, actor: Admin) -> tuple[int, RunAgentInput, list[str] | None]:
-    """先占用主对话版本，再返回子会话协议输入供同一事务提交。"""
-    thread = await owned_thread(db, str(thread_id), actor.id)
-    require_active_thread(thread)
-    if body.thread_id != thread.id or body.resume or len(body.messages) != 1 or not isinstance(body.forwarded_props, dict):
-        raise protocol_conflict("工作区发言需要本轮用户消息、指定成员和主对话版本")
-    props = dict(body.forwarded_props)
-    agent_id = props.pop("agent_id", None)
-    version = props.pop("expected_thread_version", None)
-    if type(agent_id) is not int or agent_id < 1 or type(version) is not int or version < 1 or "expected_session_version" in props:
-        raise protocol_conflict("指定成员或主对话版本无效")
-    agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted or not await can_use_agent(db, agent_id, actor.id):
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    session_id = str(uuid5(thread_id, body.run_id))
-    source_ids = None
-    # 条件更新串行化同一主对话的创建；失败的校验随请求事务一起回滚。
-    claim = await claim_thread(db, thread, version)
-    session = await db.get(AgentSession, session_id)
-    if session is not None:
-        if claim or session.agent_id != agent_id or session.workspace_turn != version or session.workspace_thread_id != thread.id:
-            raise protocol_conflict("重复提交的轮次、成员或版本已变化")
-        await db.rollback()
-        await db.refresh(actor)
-    else:
-        require_workspace_dispatch()
-        if not claim:
-            raise protocol_conflict("主对话已更新，请刷新后提交")
-        await ensure_idle(db, thread)
-        await initialize_workspace_budget(db, thread.id, version)
-        content = body.messages[0].content
-        if not isinstance(content, str) or not content.strip():
-            raise protocol_conflict("请输入本轮任务")
-        title_from_first_message(thread, content.strip())
-        recent = await workspace_history(db, thread.id, actor.id, version)
-        source_ids = [item["run_id"] for item in recent if item["agent_id"] == agent_id][:1]
-        session = AgentSession(
-            id=session_id,
-            workspace_thread_id=thread.id,
-            workspace_turn=version,
-            owner_id=actor.id,
-            agent_id=agent_id,
-            thread_id=str(uuid4()),
-            title=content.strip()[:128],
-            model_id=agent.default_model_id,
-        )
-        db.add(session)
-        await db.flush()
-    props["expected_session_version"] = 1
-    child = body.model_copy(update=dict(thread_id=session_id, forwarded_props=props))
-    return agent_id, child, source_ids

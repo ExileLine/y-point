@@ -289,7 +289,6 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
     candidates, versions = await workspace_route_candidates(db, actor.id, agent_id=body.agent_id if manual else None, scope=scope)
     if scope and scope != versions.keys():
         raise protocol_conflict("协作范围内有成员当前不可用，请重新选择")
-    direct = exact_workspace_mention(body.message, candidates) if body.mode == WorkspaceMode.AUTO else None
     if source_ids_for_continue is not None:
         decision = Decision(assignments=[], question="", source_run_ids=source_ids_for_continue)
         reason_type, reason = WorkspaceRoutingReason.CONTINUATION, "依据最近可读对话或成员交付继续"
@@ -304,9 +303,9 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
     elif body.consult_all:
         decision = Decision(assignments=[Assignment(agent_id=agent_id, task="独立回答本轮问题") for agent_id in body.member_ids], question="")
         reason_type, reason = WorkspaceRoutingReason.CONSULT_ALL, "向用户选中的成员发起同题征询"
-    elif direct is not None:
+    elif (direct := exact_workspace_mention(body.message, candidates)) is not None:
         decision = direct
-        reason_type, reason = WorkspaceRoutingReason.EXACT_MENTION, "开头的 @ 提及与可用成员的名称或别名精确匹配"
+        reason_type, reason = WorkspaceRoutingReason.EXACT_MENTION, "消息开头与可用成员的名称或别名精确匹配"
     else:
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
         if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True):

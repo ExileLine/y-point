@@ -1,0 +1,16 @@
+$kind: http-request
+name: Recover the manually dispatched workspace turn
+order: 8200
+method: GET
+url: '{{baseUrl}}/workspace/threads/{{workspaceThreadId}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("The snapshot identifies the selected Agent and routing reason", () => {
+        pm.response.to.have.status(200);
+        const turn = Number(pm.variables.get("workspaceVersion"));
+        const data = pm.response.json().data;
+        pm.expect(data.turns.find(item => item.turn === turn).agent_id).to.equal(Number(pm.variables.get("agentId")));
+        pm.expect(data.routing[turn].reason_type).to.equal("manual_selection");
+      });

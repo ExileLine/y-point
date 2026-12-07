@@ -14,6 +14,7 @@ import { MessageContent } from "./components/MessageContent";
 import { mergeRunSnapshot, pollVisible, terminalRunStates } from "./run-diagnostics";
 import Sessions from "./Sessions";
 import WorkspaceModelReply from "./components/WorkspaceModelReply";
+import type { WorkspaceExcerpt, WorkspaceExcerptSelection } from "./components/WorkspaceReplyExcerpt";
 import { usePageLocation } from "./layout/page-location";
 import { positiveInteger, workspaceHistoryHref, workspaceRunHref } from "./runs/run-view";
 import "./styles/sessions.css";
@@ -22,11 +23,30 @@ type Thread = { id: string; title: string; version: number; archived: boolean; m
 type DirectoryCursor = { updated_at: string; id: string };
 type DirectoryPage = { items: Thread[]; next_before: DirectoryCursor | null };
 const modeLabels = { auto: "自动匹配", collaborate: "多方协作", manual: "指定 Agent" };
+const routingLabels: Record<string, string> = {
+  exact_mention: "点名命中", semantic_match: "职责匹配", manual_selection: "用户指定",
+  consult_all: "同题征询", model_fallback: "普通模型回复", continuation: "续跑", agent_catalog: "目录查询",
+};
 type Turn = {
   mode?: WorkspaceMode; message?: string; title: string; turn: number; agent_id: number | null; session_id: string | null;
   name: string; run_id: string; state: string; step?: number | null; waiting_for_predecessor?: boolean; failure_code?: string | null;
 };
 type SummarySource = { run_id: string; turn: number; name: string; task: string; state: string };
+function excerptQuoteOffsets(answer: string, sources: SummarySource[], references: WorkspaceExcerpt[]): Map<number, WorkspaceExcerpt> {
+  const heading = "\n### 成员交付摘录\n";
+  const headingStart = answer.lastIndexOf(heading);
+  const offsets = new Map<number, WorkspaceExcerpt>();
+  if (headingStart < 0 || !references.length) return offsets;
+  const start = headingStart + heading.length;
+  const quotes = Array.from(answer.slice(start).matchAll(/^\[(\d+)\]\n\n(?=> )/gm));
+  if (quotes.length !== references.length) return offsets;
+  for (const [index, quote] of quotes.entries()) {
+    const reference = references[index];
+    if (reference.source_id !== sources[Number(quote[1]) - 1]?.run_id) return new Map();
+    offsets.set(start + quote.index + quote[0].length, reference);
+  }
+  return offsets;
+}
 type Coordination = {
   state: "pending" | "completed" | "cancelled"; message: string; mode: WorkspaceMode;
   catalog?: (Member & { enabled: boolean })[];
@@ -34,11 +54,13 @@ type Coordination = {
   summary?: {
     answer: string; sources: SummarySource[]; missing: SummarySource[]; followup_reason?: string;
     summary_status?: "completed" | "failed" | "skipped" | null; rejected_excerpts?: number;
+    excerpt_refs?: WorkspaceExcerpt[];
   };
 };
 type Snapshot = Thread & {
   turns: Turn[]; coordination: Record<string, Coordination>;
   workflows?: Record<number, { id: number; name: string; version: number; steps: number }>;
+  routing?: Record<number, { reason_type: string; reason: string }>;
   active_turn: number | null; continuable_turns: number[];
   resumed_from: Record<number, number>; uncovered: Record<number, string[]>;
   round_numbers?: Record<number, number>;
@@ -71,6 +93,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [consultAll, setConsultAll] = useState(false);
   const [stopping, setStopping] = useState<number>();
   const [sourceTarget, setSourceTarget] = useState<string | undefined>(linkedRun);
+  const [excerpt, setExcerpt] = useState<WorkspaceExcerptSelection>();
   const [focusTurn, setFocusTurn] = useState<number>();
   const [content, setContent] = useState("");
   const [files, setFiles] = useState<ChatFile[]>([]);
@@ -219,11 +242,12 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     setFocusTurn(undefined);
   }, [focusTurn, id, visiblePage]);
 
-  function showSource(source: SummarySource) {
+  function showSource(source: SummarySource, reference?: WorkspaceExcerpt) {
     follow.current = false;
     if (!visiblePage?.page_turns.includes(source.turn)) setPageHistory([source.turn + 1]);
     setExpanded(items => items.includes(source.turn) ? items : [...items, source.turn]);
-    setSourceTarget(source.run_id);
+    setExcerpt(reference && { ...reference, dismiss: () => setExcerpt(undefined) });
+    setSourceTarget(reference ? undefined : source.run_id);
   }
 
   async function stopTurn(turn: number) {
@@ -354,6 +378,10 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         const coordination = snapshot?.coordination[number];
         const workflow = snapshot?.workflows?.[number];
         const summary = coordination?.summary;
+        const references = summary?.excerpt_refs ?? [];
+        const quoteOffsets = summary && excerptQuoteOffsets(summary.answer, summary.sources, references);
+        const routing = snapshot?.routing?.[number];
+        const routingLabel = routing && routingLabels[routing.reason_type];
         const catalog = coordination?.catalog;
         const followup = coordination?.followup;
         const turnMode = coordination?.mode ?? first?.mode;
@@ -381,7 +409,9 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
           {turnMode ? <div className="workspace-request">
             <small>{round !== undefined && `第 ${round} 轮 · `}{workflow ? <Link to={"/workflows/" + workflow.id}>{workflow.name} · v{workflow.version}</Link> : modeLabels[turnMode]}
               {first?.step != null && " · 依次执行"}
-              {resumedRound !== undefined && ` · 接续第 ${resumedRound} 轮`}</small><p>{turnMessage}</p>
+              {resumedRound !== undefined && ` · 接续第 ${resumedRound} 轮`}</small>
+            {routingLabel && <Tooltip title={routing.reason}><Tag className="workspace-routing-label" tabIndex={0}>{routingLabel}</Tag></Tooltip>}
+            <p>{turnMessage}</p>
           </div> : round !== undefined && <small className="trace-muted">第 {round} 轮</small>}
           {!latest && <button type="button" aria-expanded={open} aria-controls={panelId} className="workspace-turn-toggle"
             onClick={() => setExpanded(items => open ? items.filter(value => value !== number) : [...items, number])}>
@@ -421,20 +451,28 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
                   {turn.state === "queued" && turn.waiting_for_predecessor ? <p className="workspace-step-status">等待前序步骤完成</p>
                     : turn.failure_code === "workspace_dependency_failed" ? <p className="workspace-step-status">前序步骤未成功，本步骤已跳过</p>
                     : <Sessions task={{ agentId: turn.agent_id, sessionId: turn.session_id, workspacePath: path,
-                      observation: observations[turn.run_id], onState: reportState }} />}
+                      observation: observations[turn.run_id], onState: reportState,
+                      excerpt: excerpt?.source_id === turn.run_id ? excerpt : undefined }} />}
                 </> : <WorkspaceModelReply runId={turn.run_id} path={path} modelName={turn.name} state={turn.state}
-                  observation={observations[turn.run_id]} onState={reportState} />}
+                  observation={observations[turn.run_id]} onState={reportState} excerpt={excerpt?.source_id === turn.run_id ? excerpt : undefined} />}
               </div>)}
               {summary && <section className="workspace-round-result" aria-label="本轮汇总">
                 <strong>本轮汇总</strong>
                 {summary.summary_status === "failed" && <Alert type="warning" showIcon message="成员摘录未生成" />}
                 {!!summary.rejected_excerpts && <Alert type="warning" showIcon
                   message={`已剔除 ${new Intl.NumberFormat("zh-CN").format(summary.rejected_excerpts)} 条无法核实的摘录，可查看下方各成员原答。`} />}
-                {summary.answer ? <MessageContent text={summary.answer} /> : summary.sources.length > 0 && <p>可查看各成员已交付的结果。</p>}
+                {summary.answer ? <MessageContent text={summary.answer} quoteAction={quoteOffsets?.size ? offset => {
+                  const ref = quoteOffsets.get(offset);
+                  const source = ref && summary.sources.find(item => item.run_id === ref.source_id);
+                  return source && <Button type="link" onClick={() => showSource(source, ref)} aria-label={`定位${source.name}的摘录`}>定位原文</Button>;
+                } : undefined} /> : summary.sources.length > 0 && <p>可查看各成员已交付的结果。</p>}
                 {summary.sources.length > 0 && <ul>{summary.sources.map((source, sourceIndex) => <li key={source.run_id}>
                   <Button type="link" onClick={() => showSource(source)}>
                     [{sourceIndex + 1}] {source.name}{source.turn !== number && ` · 历史交付`}{source.task && ` · ${source.task}`}
                   </Button>
+                  {!quoteOffsets?.size && references.filter(ref => ref.source_id === source.run_id).map((ref, index) =>
+                    <Button key={`${ref.start}:${ref.end}`} className="workspace-excerpt-link" type="link" onClick={() => showSource(source, ref)}
+                      aria-label={`定位${source.name}的摘录 ${index + 1}`}>定位摘录 {index + 1}</Button>)}
                 </li>)}</ul>}
                 {summary.missing.length > 0 && <div><strong>未取得的结果</strong><ul>{summary.missing.map(source =>
                   <li key={source.run_id}>{source.name} · {source.task}</li>)}</ul></div>}

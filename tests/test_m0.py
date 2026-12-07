@@ -92,6 +92,10 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
     test_app = FastAPI()
     test_app.add_middleware(RequestLoggingMiddleware, log_body=debug, log_headers=debug)
     marker = "synthetic-chat-log-marker-8a142e"
+    chat_paths = (
+        "/api/v1/agents/1/ag-ui",
+        "/api/v1/workspace/threads/test/dispatch",
+    )
 
     @test_app.post("/{path:path}")
     async def receive(request: Request) -> dict:
@@ -100,13 +104,9 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
         return {"run_id": request.state.request_id}
 
     async def exercise():
-        """用同一个探针验证 Agent、工作区分发和工作区指定成员提交。"""
+        """用同一个探针验证 Agent 提交和工作区派发。"""
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
-            for index, path in enumerate((
-                "/api/v1/agents/1/ag-ui",
-                "/api/v1/workspace/threads/test/dispatch",
-                "/api/v1/workspace/threads/test/ag-ui",
-            )):
+            for index, path in enumerate(chat_paths):
                 request_id = f"chat-log-test-{index}"
                 response = await client.post(path, headers={"x-request-id": request_id}, json={"message": marker})
                 assert response.headers["x-request-id"] == response.json()["run_id"] == request_id
@@ -132,6 +132,6 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
         asyncio.run(exercise())
     finally:
         logger.remove(sink)
-    assert all(f"rid=chat-log-test-{index}" in "".join(logs) for index in range(3))
+    assert all(f"rid=chat-log-test-{index}" in "".join(logs) for index in range(len(chat_paths)))
     assert all(invalid not in "".join(logs) for invalid in ("bad id", "also invalid", "badÿ", "x" * 65))
     assert marker not in "".join(logs)

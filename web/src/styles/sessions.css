@@ -259,6 +259,13 @@
 .workspace-round-result { margin: var(--yp-space-3) 0; padding: var(--yp-space-3); border: 1px solid var(--yp-color-border-subtle); border-radius: 8px; overflow-wrap: anywhere; }
 .workspace-round-result .ant-btn-link { height: auto; padding-inline: 0; white-space: normal; text-align: left; }
 .workspace-round-result .ant-btn-link span { overflow-wrap: anywhere; }
+.workspace-routing-label, .workspace-excerpt-link.ant-btn-link { margin-inline-start: var(--yp-space-2); }
+.workspace-reply-source { white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-reply-source mark {
+  background: var(--yp-color-warning-bg);
+  color: var(--yp-color-text);
+  outline: 1px solid var(--yp-color-warning);
+}
 .workspace-run { scroll-margin-top: var(--yp-space-3); }
 .workspace-turn-state { margin-inline-start: auto; flex: none; color: var(--yp-color-text-secondary); font-size: var(--yp-font-size-xs); }
 

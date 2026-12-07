@@ -64,7 +64,7 @@ async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSam
                         [],
                         actor_id=owner_id,
                         preferred_model_id=model_id,
-                        allow_hybrid=not batched,
+                        enable_recall=not batched,
                     )
                 except CustomException as exc:
                     results.append(dict(label=sample.label, failed=True, status_code=exc.status_code, catalog_size=len(candidates)))
@@ -83,6 +83,7 @@ async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSam
                 clarification=bool(decision.question),
                 order_correct=order_correct,
                 hybrid=bool(recall.get("hybrid")),
+                strategy=recall.get("strategy", "single_batch"),
                 all_targets_recalled=expected <= set(recall.get("shortlist_ids", [])) if expected and recall.get("hybrid") else None,
                 text_calls=recall.get("model_calls", 0),
                 embedding_calls=recall.get("embedding_calls", 0),
@@ -99,10 +100,11 @@ async def evaluate(owner_id: int, model_id: int | None, samples: list[RoutingSam
     embedding_calls = sum(result["embedding_calls"] for result in successful)
     return dict(
         catalog_size=len(candidates),
-        routing_requested="batched" if batched or config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID is None else "hybrid",
+        routing_requested="batched" if batched else ("hybrid" if config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID is not None else "keyword"),
         requested_text_model_id=model_id,
         configured_embedding_model_id=None if batched else config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID,
-        configured_top_k=None if batched or config.WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID is None else config.WORKSPACE_CHAT_ROUTING_TOP_K,
+        configured_top_k=None if batched else config.WORKSPACE_CHAT_ROUTING_TOP_K,
+        keyword_samples=sum(result["strategy"] == "keyword" for result in successful),
         hybrid_samples=sum(result["hybrid"] for result in successful),
         samples=len(results),
         failed=len(results) - len(successful),
@@ -128,7 +130,7 @@ def main() -> None:
     parser.add_argument("--owner-id", required=True, type=int, help="拥有或共享目标目录的活跃账号 ID")
     parser.add_argument("--model-id", type=int, help="优先使用的文本模型 ID")
     parser.add_argument("--samples", required=True, type=Path, help="包含 label、message、expected_agent_ids 的 JSON 数组")
-    parser.add_argument("--batched", action="store_true", help="强制使用分批路由，即使当前环境已配置嵌入模型")
+    parser.add_argument("--batched", action="store_true", help="跳过候选召回，直接使用原分批路由基线")
     args = parser.parse_args()
     try:
         adapter = TypeAdapter(Annotated[list[RoutingSample], Field(min_length=1)])

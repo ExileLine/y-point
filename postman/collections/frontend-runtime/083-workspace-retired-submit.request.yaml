@@ -1,0 +1,31 @@
+$kind: http-request
+name: Confirm the retired workspace submit endpoint returns 404
+order: 8300
+method: POST
+url: '{{baseUrl}}/workspace/threads/{{workspaceThreadId}}/ag-ui'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |
+    {
+      "threadId": "{{workspaceThreadId}}",
+      "runId": "{{workspaceRequestId}}",
+      "messages": [
+        { "id": "refund-check", "role": "user", "content": "复核退款台账" }
+      ],
+      "forwardedProps": {
+        "agent_id": {{agentId}},
+        "expected_thread_version": {{workspaceVersion}}
+      }
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("The former route returns 404 without transitional headers", () => {
+        pm.response.to.have.status(404);
+        pm.expect(pm.response.headers.has("Deprecation")).to.equal(false);
+        pm.expect(pm.response.headers.has("Sunset")).to.equal(false);
+      });

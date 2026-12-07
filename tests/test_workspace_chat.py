@@ -7,7 +7,6 @@
 
 import asyncio
 import hashlib
-from copy import deepcopy
 from importlib import import_module
 from uuid import uuid4
 
@@ -24,6 +23,7 @@ from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
 from app.models.audit_event import AuditEvent
 from app.models.workspace_thread import WorkspaceDispatchProjection, WorkspaceMemberProjection, WorkspaceSnapshotRevision
+from app.services.run_manager import append_text_delta, claim_run, complete_run
 from app.services.workspace_threads import (
     WORKSPACE_CATALOG_REVISION_SCOPE,
     WORKSPACE_DISPATCH_PROJECTION_SCOPE,
@@ -32,7 +32,7 @@ from app.services.workspace_threads import (
     load_workspace_page,
 )
 from tests.test_ag_ui import environment
-from tests.test_ag_ui_version_history import complete_on_stream, request_body
+from tests.test_ag_ui_version_history import request_body
 
 
 async def enable_workspace_snapshot_revisions(sessions):
@@ -411,19 +411,21 @@ def test_workspace_directory_keyset_stays_stable_after_insert(tmp_path):
     asyncio.run(exercise())
 
 
-def test_workspace_round_numbers_skip_management_versions(tmp_path, monkeypatch):
+def test_workspace_round_numbers_skip_management_versions(tmp_path):
     """对话管理会推进版本，分页展示的发言序号仍连续。"""
 
     async def exercise():
         """通过指定成员提交两条消息，并在中间重命名、归档和恢复。"""
         async with environment(tmp_path) as (sessions, client, headers):
             await enable_workspace_snapshot_revisions(sessions)
-            complete_on_stream(monkeypatch, sessions)
-            url, identity = await create(client, headers)
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity))).status_code == 200
+            url, _ = await create(client, headers)
+            first = await client.post(url + "/dispatch", headers=headers, json=manual_task())
+            assert first.status_code == 201
+            run_id = (await client.get(url, headers=headers)).json()["data"]["turns"][0]["run_id"]
+            await finish_workspace_run(sessions, run_id)
             for version, updates in [(2, {"title": "新标题"}), (3, {"archived": True}), (4, {"archived": False})]:
                 assert (await client.put(url, headers=headers, json={"expected_version": version, **updates})).status_code == 200
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 5))).status_code == 200
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(5))).status_code == 201
             latest = (await client.get(url, headers=headers, params={"limit": 1})).json()["data"]
             assert latest["page_turns"] == [5] and latest["round_numbers"] == {"5": 2}
             earlier = (await client.get(url, headers=headers, params={"limit": 1, "before_turn": latest["next_before"]})).json()["data"]
@@ -432,7 +434,8 @@ def test_workspace_round_numbers_skip_management_versions(tmp_path, monkeypatch)
     asyncio.run(exercise())
 
 
-def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("mode", "prefix"), [("auto", "＠财务："), ("collaborate", "财务，")])
+def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch, mode, prefix):
     """开头匹配授权别名，正文邮箱和其他提及保持原样。"""
     from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
     from app.services.workspace_routing import exact_workspace_mention
@@ -441,7 +444,13 @@ def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch):
         """命中明确指派时跳过语义路由。"""
         pytest.fail("明确指派不得调用路由模型")
 
+    async def no_text_models(*args, **kwargs):
+        """模拟没有可用的语义路由模型。"""
+        return []
+
     monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", unexpected_model)
+    monkeypatch.setattr("app.services.workspace_threads.workspace_text_models", no_text_models)
+    monkeypatch.setattr("app.services.workspace_routing.workspace_text_models", no_text_models)
 
     async def exercise():
         """核对授权别名、歧义与派发记录中的服务端理由。"""
@@ -455,9 +464,11 @@ def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch):
             body = {"mode": "auto", "request_id": str(uuid4()), "expected_version": 1, "message": "@支持：核对台账"}
             ambiguous = await client.post(url + "/dispatch", headers=headers, json=body)
             assert ambiguous.status_code == 200 and "对应多位 Agent" in ambiguous.json()["data"]["question"]
-            body.update(request_id=str(uuid4()), message="＠财务：把最新口径发给 ops@example.com，抄送 @值班同学")
+            body.update(mode=mode, request_id=str(uuid4()), message=prefix + "把最新口径发给 ops@example.com，抄送 @值班同学")
             result = await client.post(url + "/dispatch", headers=headers, json=body)
             assert result.status_code == 201, result.text
+            snapshot = (await client.get(url, headers=headers)).json()["data"]
+            assert snapshot["routing"]["1"]["reason_type"] == "exact_mention"
             async with sessions() as db:
                 dispatch = await db.get(WorkspaceDispatch, (identity, 1))
                 assert dispatch.routing["reason_type"] == "exact_mention" and "名称或别名" in dispatch.routing["reason"]
@@ -466,6 +477,7 @@ def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch):
                 budget = await db.get(WorkspaceTurnBudget, (identity, 1))
                 assert budget.calls == 0
             assert exact_workspace_mention("请发给 ops@example.com，另请 @财务：确认", []) is None
+            assert exact_workspace_mention("请让财务，确认最新口径", [dict(id=1, name="财务")]) is None
 
     asyncio.run(exercise())
 
@@ -532,7 +544,7 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
             assert failed.failure_code == "model_call_budget_exceeded"
             async with sessions() as db:
                 budget = await db.get(WorkspaceTurnBudget, (identity, 1))
-                assert budget.calls == budget.max_calls == 2 and budget.reserved_tokens == 80
+                assert budget.calls == budget.max_calls == 2 and budget.reserved_tokens == 0
             worker_env = dict(
                 os.environ,
                 FAST_API_ENV="test",
@@ -562,6 +574,50 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
     asyncio.run(exercise())
 
 
+def test_model_calls_without_token_limits_skip_reservation_sql(tmp_path):
+    """核对默认调用的账本 SQL、实报用量及整轮调用次数。"""
+    from app.models.model_catalog import ModelCatalog
+    from app.services.run_manager import claim_run, create_run, record_model_tokens, reserve_model_call
+    from app.services.workspace_budget import call_with_workspace_budget, initialize_workspace_budget
+
+    async def reply():
+        return 30, 10, 20
+
+    async def exercise():
+        async with environment(tmp_path) as (sessions, client, headers):
+            _, thread_id = await create(client, headers)
+            async with sessions.begin() as db:
+                await initialize_workspace_budget(db, thread_id, 1)
+                run = await create_run(db, 1, model_id=1, input_text="预算探针")
+                run = await claim_run(db, run.id)
+                model = await db.get(ModelCatalog, 1)
+            statements = []
+
+            def observe(_conn, _cursor, statement, _params, _context, _many):
+                statements.append(statement.lower())
+
+            engine = sessions.kw["bind"].sync_engine
+            event.listen(engine, "before_cursor_execute", observe)
+            try:
+                async with sessions.begin() as db:
+                    assert await reserve_model_call(db, run.id, run.lease_token, estimated_input=100) == []
+                    await record_model_tokens(db, run.id, run.lease_token, 30)
+                assert not any("workspace_turn_budget" in sql for sql in statements)
+                assert await call_with_workspace_budget(
+                    sessions, (thread_id, 1), model, reply,
+                    input_tokens=100, output_tokens=20, usage=lambda result: result, routing=True,
+                ) == (30, 10, 20)
+            finally:
+                event.remove(engine, "before_cursor_execute", observe)
+            assert not any("workspace_model_reservation" in sql for sql in statements)
+            assert [sql.split()[0] for sql in statements if "workspace_turn_budget" in sql] == ["select", "update"]
+            async with sessions() as db:
+                stored = await db.get(AgentRun, run.id)
+                assert stored.model_call_count == 1 and stored.reported_total_tokens == 30
+
+    asyncio.run(exercise())
+
+
 def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path, monkeypatch):
     """多个路由调用原子地竞争子额度，成员仍可使用剩余整轮额度。"""
     from app.core.config import get_config
@@ -586,13 +642,13 @@ def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path, monkeypa
                     return await reserve_workspace_model(db, identity, None, routing=routing)
 
             results = await asyncio.gather(reserve(routing=True), reserve(routing=True), return_exceptions=True)
-            assert sum(isinstance(result, str) for result in results) == 1
+            assert results.count(None) == 1
             failure = next(result for result in results if isinstance(result, BaseException))
             assert isinstance(failure, WorkspaceBudgetExceeded) and "路由" in str(failure)
             with pytest.raises(WorkspaceBudgetExceeded, match="路由"):
                 await reserve(routing=True)
-            assert await reserve(routing=False)
-            assert await reserve(routing=False)
+            assert await reserve(routing=False) is None
+            assert await reserve(routing=False) is None
             with pytest.raises(WorkspaceBudgetExceeded, match="整轮"):
                 await reserve(routing=False)
             async with sessions() as db:
@@ -1033,15 +1089,23 @@ def test_workspace_reconciliation_normalizes_values_and_reports_missing():
     assert [item["metric"] for item in summary.reconciliation_missing[1:]] == ["项目 18", "项目 19"]
 
 
-def task(thread_id: str, version: int = 1) -> dict:
+def manual_task(version: int = 1) -> dict:
     """构造可重放的指定成员发言。"""
-    body = request_body(text="生成本月销售报表")
-    body["threadId"] = thread_id
-    body["forwardedProps"] = {
+    return {
+        "mode": "manual",
         "agent_id": 1,
-        "expected_thread_version": version,
+        "expected_version": version,
+        "request_id": str(uuid4()),
+        "message": "生成本月销售报表",
     }
-    return body
+
+
+async def finish_workspace_run(sessions, run_id: str):
+    """用执行器的领域操作完成排队运行，供历史和后续轮次测试读取。"""
+    async with sessions.begin() as db:
+        run = await claim_run(db, run_id)
+        await append_text_delta(db, run_id, run.lease_token, "服务器回答")
+        await complete_run(db, run_id, run.lease_token, final_text="服务器回答")
 
 
 async def create(client, headers):
@@ -1055,28 +1119,31 @@ async def create(client, headers):
     return f"{base}/{identity['id']}", identity["id"]
 
 
-def test_workspace_submit_and_recover(tmp_path, monkeypatch):
-    """覆盖父子关联、幂等、旧会话隔离、正文回读和多个轮次。"""
+def test_workspace_submit_and_recover(tmp_path):
+    """覆盖旧入口退役、派发幂等、会话隔离、正文回读和多个轮次。"""
 
     async def exercise():
         """在隔离 HTTP 服务中验证已提交的任务可恢复。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            complete_on_stream(monkeypatch, sessions)
             url, identity = await create(client, headers)
-            body = task(identity)
-            response = await client.post(url + "/ag-ui", headers=headers, json=body)
-            assert response.status_code == 200, response.text
-            assert "服务器回答" in response.text
-            replay = await client.post(url + "/ag-ui", headers=headers, json=body)
-            assert replay.headers["X-Y-Point-Run-ID"] == response.headers["X-Y-Point-Run-ID"]
-            changed = deepcopy(body)
-            changed["messages"][0]["content"] += "2"
-            assert (await client.post(url + "/ag-ui", headers=headers, json=changed)).status_code == 409
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity))).status_code == 409
+            body = manual_task()
+            legacy_body = request_body(text=body["message"])
+            legacy_body["threadId"] = identity
+            legacy_body["forwardedProps"] = dict(agent_id=1, expected_thread_version=1)
+            retired = await client.post(url + "/ag-ui", headers=headers, json=legacy_body)
+            assert retired.status_code == 404 and "Deprecation" not in retired.headers and "Sunset" not in retired.headers
+            response = await client.post(url + "/dispatch", headers=headers, json=body)
+            assert response.status_code == 201, response.text
+            replay = await client.post(url + "/dispatch", headers=headers, json=body)
+            assert replay.status_code == 200 and replay.json()["data"] == response.json()["data"] == dict(turn=1)
+            changed = dict(body, message=body["message"] + "2")
+            assert (await client.post(url + "/dispatch", headers=headers, json=changed)).status_code == 409
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task())).status_code == 409
             snapshot = (await client.get(url, headers=headers)).json()["data"]
-            assert snapshot["version"] == 2 and snapshot["title"] == body["messages"][0]["content"]
+            assert snapshot["version"] == 2 and snapshot["title"] == body["message"]
             (turn,) = snapshot["turns"]
-            assert turn["run_id"] == replay.headers["X-Y-Point-Run-ID"] and turn["state"] == RunState.COMPLETED
+            assert turn["state"] == RunState.QUEUED
+            await finish_workspace_run(sessions, turn["run_id"])
             agent_url = "/api/v1/agents/1"
             child = turn["session_id"]
             history = (await client.get(f"{agent_url}/ag-ui/threads/{child}", headers=headers)).json()["data"]
@@ -1084,9 +1151,9 @@ def test_workspace_submit_and_recover(tmp_path, monkeypatch):
             assert (await client.get(f"{agent_url}/sessions", headers=headers)).json()["data"]["total"] == 1
             direct = request_body(2)
             direct["threadId"] = child
-            assert (await client.post(f"{agent_url}/ag-ui", headers=headers, json=direct)).status_code == 409
-            second = task(identity, 2)
-            assert (await client.post(url + "/ag-ui", headers=headers, json=second)).status_code == 200
+            ordinary = await client.post(f"{agent_url}/ag-ui", headers=headers, json=direct)
+            assert ordinary.status_code == 409 and "Deprecation" not in ordinary.headers
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(2))).status_code == 201
             assert [t["turn"] for t in (await client.get(url, headers=headers)).json()["data"]["turns"]] == [1, 2]
             latest = (await client.get(url, headers=headers, params={"limit": 1})).json()["data"]
             assert [t["turn"] for t in latest["turns"]] == [2]
@@ -1166,23 +1233,23 @@ def test_workspace_manual_dispatch_preserves_attachments_and_latest_agent_delive
     asyncio.run(exercise())
 
 
-def test_workspace_concurrent_claim_and_revocation(tmp_path, monkeypatch):
+def test_workspace_concurrent_claim_and_revocation(tmp_path):
     """同一版本竞争仅产生一个 Run，撤权后历史与候选同时过滤。"""
 
     async def exercise():
         """以两个用户验证共享、竞争、回滚和隔离。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            complete_on_stream(monkeypatch, sessions)
             async with sessions.begin() as db:
                 (await db.get(AgentConfig, 1)).owner_id = 2
                 db.add(AgentShare(agent_id=1, user_id=1))
             url, identity = await create(client, headers)
-            malformed = task(identity)
-            malformed["forwardedProps"]["invalid"] = 1
-            assert (await client.post(url + "/ag-ui", headers=headers, json=malformed)).status_code == 409
+            malformed = dict(manual_task(), context_artifact_ids=[str(uuid4())])
+            assert (await client.post(url + "/dispatch", headers=headers, json=malformed)).status_code == 400
             assert [item["id"] for item in (await client.get("/api/v1/workspace/agents", headers=headers)).json()["data"]] == [1]
-            races = await asyncio.gather(*(client.post(url + "/ag-ui", headers=headers, json=task(identity)) for _ in range(2)))
-            assert sorted(item.status_code for item in races) == [200, 409]
+            races = await asyncio.gather(*(client.post(url + "/dispatch", headers=headers, json=manual_task()) for _ in range(2)))
+            assert sorted(item.status_code for item in races) == [201, 409]
+            run_id = (await client.get(url, headers=headers)).json()["data"]["turns"][0]["run_id"]
+            await finish_workspace_run(sessions, run_id)
             other = await client.post(
                 "/api/v1/auth/login",
                 json={
@@ -1199,7 +1266,7 @@ def test_workspace_concurrent_claim_and_revocation(tmp_path, monkeypatch):
                 await db.delete(await db.scalar(select(AgentShare).where(AgentShare.user_id == 1)))
             assert (await client.get(url, headers=headers)).json()["data"]["turns"] == []
             assert (await client.get("/api/v1/workspace/agents", headers=headers)).json()["data"] == []
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 2))).status_code == 404
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(2))).status_code == 404
 
     asyncio.run(exercise())
 
@@ -1211,7 +1278,6 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
     from openpyxl import load_workbook
 
-    from app.api.v1 import ag_ui
     from app.core.config import get_config
     from app.services.run_executor import execute_text_run
     from app.services.worker_tools import make_worker_tool_resolver
@@ -1222,7 +1288,6 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     async def exercise():
         """只替换供应商回复，其余走工作区正式 API 和文件存储。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            original_stream = ag_ui.build_run_stream
             sheet = {
                 "name": "本月",
                 "rows": [["部门", "销售额"], ["A销售部门", 1200]],
@@ -1237,19 +1302,14 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
             }
             model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="月报已完成")])
 
-            async def stream(run_id, request, actor, db, **kwargs):
-                """由生产执行器消费工作区生成的 Run，再连接真实公开事件流。"""
-                run = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoint.db", resolve_tools=make_worker_tool_resolver(sessions))
-                assert run.state == RunState.COMPLETED, run.failure_code
-                await db.rollback()
-                await db.refresh(actor)
-                return await original_stream(run_id, request, actor, db, **kwargs)
-
-            monkeypatch.setattr(ag_ui, "build_run_stream", stream)
-            url, identity = await create(client, headers)
-            response = await client.post(url + "/ag-ui", headers=headers, json=task(identity))
-            assert response.status_code == 200 and "create_spreadsheet_artifact" in response.text
+            url, _ = await create(client, headers)
+            response = await client.post(url + "/dispatch", headers=headers, json=manual_task())
+            assert response.status_code == 201, response.text
             turn = (await client.get(url, headers=headers)).json()["data"]["turns"][0]
+            run = await execute_text_run(sessions, turn["run_id"], model, tmp_path / "checkpoint.db", resolve_tools=make_worker_tool_resolver(sessions))
+            assert run.state == RunState.COMPLETED, run.failure_code
+            stream = await client.get(f"/api/v1/runs/{run.id}/stream", headers=headers)
+            assert stream.status_code == 200 and "create_spreadsheet_artifact" in stream.text
             history = (await client.get(f"/api/v1/agents/1/ag-ui/threads/{turn['session_id']}", headers=headers)).json()["data"]
             files = [file for item in history["messageDetails"].values() for file in item["artifacts"]]
             assert [file["filename"] for file in files] == ["销售月报.xlsx"]
@@ -1261,33 +1321,23 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_workspace_busy_cancel_and_duplicate_submit(tmp_path, monkeypatch):
+def test_workspace_busy_cancel_and_duplicate_submit(tmp_path):
     """并发重复提交复用同一在途任务，取消后可在原主对话继续。"""
-    from fastapi.responses import StreamingResponse
-
-    from app.api.v1 import ag_ui
-
-    async def pending_stream(*args, **kwargs):
-        """结束测试客户端的观察连接，让已提交的正式 Run 保持排队。"""
-        return StreamingResponse(iter(()), media_type="text/event-stream")
-
-    monkeypatch.setattr(ag_ui, "build_run_stream", pending_stream)
-
     async def exercise():
         """验证断线不取消任务以及主对话的忙碌边界。"""
         async with environment(tmp_path) as (_, client, headers):
-            url, identity = await create(client, headers)
-            original = task(identity)
-            first, second = await asyncio.gather(*(client.post(url + "/ag-ui", headers=headers, json=original) for _ in range(2)))
-            assert first.status_code == second.status_code == 200, (first.text, second.text)
-            run_id = first.headers["X-Y-Point-Run-ID"]
-            assert second.headers["X-Y-Point-Run-ID"] == run_id
+            url, _ = await create(client, headers)
+            original = manual_task()
+            first, second = await asyncio.gather(*(client.post(url + "/dispatch", headers=headers, json=original) for _ in range(2)))
+            assert sorted([first.status_code, second.status_code]) == [200, 201], (first.text, second.text)
+            assert first.json()["data"] == second.json()["data"] == dict(turn=1)
             snapshot = (await client.get(url, headers=headers)).json()["data"]
             assert len(snapshot["turns"]) == 1 and snapshot["turns"][0]["state"] == RunState.QUEUED
-            rejected = await client.post(url + "/ag-ui", headers=headers, json=task(identity, 2))
+            run_id = snapshot["turns"][0]["run_id"]
+            rejected = await client.post(url + "/dispatch", headers=headers, json=manual_task(2))
             assert rejected.status_code == 409
             assert (await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)).status_code == 200
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 2))).status_code == 200
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(2))).status_code == 201
 
     asyncio.run(exercise())
 
@@ -1377,6 +1427,43 @@ def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_workspace_keyword_routing_bounds_a_1200_member_catalog(tmp_path, monkeypatch):
+    """目录末尾的职责可以直接入围，完全没有命中时拒绝无界分批。"""
+    import json
+
+    from langchain_core.messages import AIMessage
+
+    from app.core.config import get_config
+    from app.core.enums import WorkspaceMode
+    from app.services import workspace_routing
+
+    class Router:
+        async def ainvoke(self, messages):
+            candidates = json.loads(messages[-1].content)["candidates"]
+            assert [member["id"] for member in candidates] == [1200]
+            assert candidates[0]["capability_notes"] == ["退款金额复核"]
+            return AIMessage(content='{"assignments":[{"agent_id":1200,"task":"核对退款"}],"question":""}')
+
+    async def notes(_db, actor_id, agent_ids):
+        assert actor_id == 1 and len(agent_ids) == 1200
+        return {1200: ["退款金额复核"]}
+
+    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID", None)
+    monkeypatch.setattr(workspace_routing, "workspace_capability_notes", notes)
+    monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: Router())
+
+    async def exercise():
+        async with environment(tmp_path) as (sessions, _, _), sessions() as db:
+            members = [dict(id=index, name=f"成员{index}", description="处理业务") for index in range(1, 1201)]
+            result = await workspace_routing.plan_workspace_tasks(db, WorkspaceMode.AUTO, "请复核退款金额", members, [], actor_id=1)
+            assert [item.agent_id for item in result.assignments] == [1200]
+            assert result.recall["strategy"] == "keyword" and result.recall["model_calls"] == 1
+            missed = await workspace_routing.plan_workspace_tasks(db, WorkspaceMode.COLLABORATE, "查天气", members, [], actor_id=1)
+            assert missed.question and not missed.assignments and missed.recall["model_calls"] == 0
+
+    asyncio.run(exercise())
+
+
 def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
     """验证远端页语义候选进入最终选择，伪造 ID 会阻止执行。"""
     import json
@@ -1420,6 +1507,7 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
                 "shortlist_size": 1,
                 "shortlist_ids": [100],
                 "model_calls": 6,
+                "strategy": "batched",
             }
             assert "recall" not in result.model_dump()
             router.invalid = True
@@ -1531,7 +1619,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
     async def exercise():
         """通过工作区 HTTP 入口、执行图及下载接口验证两轮普通对话。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            url, identity = await create(client, headers)
+            url, _ = await create(client, headers)
             selected = (await client.get("/api/v1/workspace/models", headers=headers)).json()["data"]
             assert [item["id"] for item in selected] == [1]
             body = dict(mode="auto", expected_version=1, request_id=str(uuid4()), message="在吗？")
@@ -1542,7 +1630,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
             (first,) = chat["turns"]
             assert first["agent_id"] is None and first["model_id"] == 1
             assert (await client.delete(url, headers=headers, params=dict(expected_version=2))).status_code == 409
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 2))).status_code == 409
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(2))).status_code == 409
             tools = make_worker_tool_resolver(sessions)
             checkpoint = tmp_path / "checkpoint.db"
             model = KnowledgeModel(responses=[AIMessage(content="在的，随时可以聊天。")])
@@ -1591,13 +1679,12 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_workspace_conversation_lifecycle(tmp_path, monkeypatch):
+def test_workspace_conversation_lifecycle(tmp_path):
     """会话管理受所有权和版本约束，归档可恢复，删除保留运行记录。"""
 
     async def exercise():
-        """验证归档列表、两种发送入口、恢复、删除及已命名首轮。"""
+        """验证归档列表、派发、恢复、删除及已命名首轮。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            complete_on_stream(monkeypatch, sessions)
             url, identity = await create(client, headers)
             sign_in = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
             foreign = {"Authorization": f"Bearer {sign_in.json()['data']['access_token']}"}
@@ -1612,13 +1699,14 @@ def test_workspace_conversation_lifecycle(tmp_path, monkeypatch):
             assert (await client.get(base + "?archived=true", headers=headers)).json()["data"][0]["id"] == identity
             dispatch = dict(mode="auto", expected_version=3, request_id=str(uuid4()), message="在吗？")
             assert (await client.post(url + "/dispatch", headers=headers, json=dispatch)).status_code == 409
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 3))).status_code == 409
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(3))).status_code == 409
             assert (await client.put(url, headers=headers, json=dict(expected_version=3, archived=False))).status_code == 200
-            assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 4))).status_code == 200
+            assert (await client.post(url + "/dispatch", headers=headers, json=manual_task(4))).status_code == 201
             snapshot = (await client.get(url, headers=headers)).json()["data"]
             assert snapshot["title"] == "业务记录"
             session_id = snapshot["turns"][0]["session_id"]
             run_id = snapshot["turns"][0]["run_id"]
+            await finish_workspace_run(sessions, run_id)
             assert (await client.delete(url, headers=headers, params=dict(expected_version=4))).status_code == 409
             assert (await client.delete(url, headers=headers, params=dict(expected_version=5))).status_code == 200
             assert (await client.get(url, headers=headers)).status_code == 404
@@ -1987,7 +2075,8 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             return super()._generate(messages, *args, **kwargs)
 
     monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", plan)
-    monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: None)
+    excerpt_reply = KnowledgeModel(responses=[AIMessage(content='[{"source":1,"quote":"销售额 STABLE-713"}]')])
+    monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: excerpt_reply)
 
     async def exercise():
         """执行两轮，验证当前和撤权后的主对话及直连运行接口。"""
@@ -2016,6 +2105,9 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             details = (await client.get(url, headers=headers)).json()["data"]["coordination"]["2"]["summary"]
             assert details["answer"] == projected_summary["answer"]
             assert {item["run_id"] for item in details["sources"]} == {initial["run_id"], current["run_id"]}
+            assert details["excerpt_refs"] == [
+                dict(source_id=initial["run_id"], start=0, end=len("销售额 STABLE-713")),
+            ]
             page = (await client.get(url, headers=headers, params={"limit": 1})).json()["data"]
             assert page["coordination"]["2"]["summary"] == details
             params = dict(limit=1, cursor=page["cursor"])
@@ -2050,6 +2142,8 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             redacted = (await client.get(url, headers=headers, params=dict(limit=1, cursor=restored["cursor"]))).json()["data"]
             assert redacted["version"] == page["version"] and redacted["cursor"] != page["cursor"]
             assert redacted["coordination"]["2"]["summary"]["sources"] == []
+            assert redacted["coordination"]["2"]["summary"]["excerpt_refs"] == []
+            assert redacted["routing"] == {}
             assert (await client.get(f"/api/v1/runs/{current['run_id']}", headers=headers)).status_code == 404
             assert (await client.get(f"/api/v1/agents/2/ag-ui/threads/{current['session_id']}", headers=headers)).status_code == 404
 

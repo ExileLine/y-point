@@ -12,10 +12,12 @@ import RunApproval from "./RunApproval";
 import RunDiagnosticStatus from "./RunDiagnosticStatus";
 import RunMetrics from "./RunMetrics";
 import StreamingMessage from "./StreamingMessage";
+import WorkspaceReplyExcerpt, { type WorkspaceExcerptSelection } from "./WorkspaceReplyExcerpt";
 
-export default function WorkspaceModelReply({ runId, path, modelName, state, observation, onState }: {
+export default function WorkspaceModelReply({ runId, path, modelName, state, observation, onState, excerpt }: {
   runId: string; path: string; modelName: string; state: string;
   observation?: WorkspaceRunObservation;
+  excerpt?: WorkspaceExcerptSelection;
   onState: (runId: string, state: string) => void;
 }) {
   const process = observation?.process ?? emptyProcess();
@@ -74,7 +76,9 @@ export default function WorkspaceModelReply({ runId, path, modelName, state, obs
           current === "cancelled" ? "本轮已取消" : current === "timed_out" ? "本轮运行超时" : "本轮回复未完成"
         } />}
         {text && <>
-          <div className="session-message-content">{live ? <StreamingMessage runId={runId} text={text} /> : <MessageContent text={text} runId={runId} />}</div>
+          <div className="session-message-content">{reply && excerpt
+            ? <WorkspaceReplyExcerpt text={reply.content} selection={excerpt} />
+            : live ? <StreamingMessage runId={runId} text={text} /> : <MessageContent text={text} runId={runId} />}</div>
           <MessageActions text={text} />
         </>}
         <MessageFiles files={reply?.artifacts ?? []} generated />
