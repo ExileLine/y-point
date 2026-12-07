@@ -41,18 +41,18 @@ from app.core.enums import ToolEnvironmentFailure, ToolEnvironmentState
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
 from app.models.base import Base, shanghai_now
-from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import tool_environments
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.user_tools import snapshot_run_tools
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.script_test_jobs import ScriptJobSettings, process_next_script_test
-from app.services.tool_environments import normalize_requirements, prepare_next_tool_environment, require_script_environment
+from app.models.tools.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.tools import tool_environments
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run
+from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tools.script_test_jobs import ScriptJobSettings, process_next_script_test
+from app.services.tools.tool_environments import normalize_requirements, prepare_next_tool_environment, require_script_environment
 
 
 class DependencyModel(FakeMessagesListChatModel):
@@ -653,7 +653,7 @@ def test_dependency_download_recovers_from_temporary_index_failure(tmp_path: Pat
         result = await asyncio.to_thread(subprocess.run, mapped, capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr.decode()
 
-    monkeypatch.setattr(tool_environments, "_package_network", local_network)
+    monkeypatch.setattr(tool_environments, "package_network", local_network)
     monkeypatch.setattr(tool_environments, "_run_preparer", local_preparer)
     try:
         settings = tool_environments.ToolEnvironmentSettings.capture(config)
@@ -713,7 +713,7 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
 
         async def prepare() -> None:
             """复用正式代理和准备容器，运行可被取消的受控等待。"""
-            async with tool_environments._package_network(image, settings=settings) as network:
+            async with tool_environments.package_network(image, settings=settings) as network:
                 networks.append(network)
                 await tool_environments._run_preparer(image, tmp_path, [], ["python", "-c", "import time; time.sleep(60)"], network, name, settings=settings)
 

@@ -99,11 +99,11 @@ sequenceDiagram
 | 阶段 | 核心代码 | 行为 |
 | --- | --- | --- |
 | 请求与授权 | [tools.py](../app/api/v1/tools.py)：`create_tool`、`update_tool`、`get_tool`；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 验证 Bearer、用户/登录会话及资源访问权；校验参数结构、Python 语法和依赖声明后，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
-| 后台领取 | [run_worker.py](../app/cli/run_worker.py)：`_tool_environment_loop`；[tool_environments.py](../app/services/tool_environments.py)：`prepare_next_tool_environment` | 独立异步任务扫描当前版本的 `pending` 记录，通过条件更新领取，保存租约和尝试次数，避免重复领取；异常退出后的过期租约标为 `failed/worker_interrupted`，由所有者重试。 |
-| 缓存与安装 | `tool_environments.py`：`_build_environment`、`_package_network`、`_run_preparer` | 按依赖声明、实际镜像 ID、CPU 架构和系统识别缓存，校验完整后复用；新环境先下载兼容 wheel，再在禁网容器中按完整版本与 SHA-256 锁安装，发布安装文件清单及独立缓存目录。 |
+| 后台领取 | [run_worker.py](../app/cli/run_worker.py)：`_tool_environment_loop`；[tool_environments.py](../app/services/tools/tool_environments.py)：`prepare_next_tool_environment` | 独立异步任务扫描当前版本的 `pending` 记录，通过条件更新领取，保存租约和尝试次数，避免重复领取；异常退出后的过期租约标为 `failed/worker_interrupted`，由所有者重试。 |
+| 缓存与安装 | `tool_environments.py`：`_build_environment`、`package_network`、`_run_preparer` | 按依赖声明、实际镜像 ID、CPU 架构和系统识别缓存，校验完整后复用；新环境先下载兼容 wheel，再在禁网容器中按完整版本与 SHA-256 锁安装，发布安装文件清单及独立缓存目录。 |
 | 试运行验证 | `tools.py`：`test_tool`；`tool_environments.py`：`require_script_environment`、`_verify_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态、固定镜像 ID 格式、目录和文件摘要；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
-| 沙箱与响应 | [script_sandbox.py](../app/services/script_sandbox.py)：`run_script` | 源码写入临时文件，Docker CLI 启动一次性容器，只读挂载源码和依赖目录；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
-| 正式对话 | [worker_tools.py](../app/services/worker_tools.py)：`make_worker_tool_resolver`；[run_executor.py](../app/services/run_executor.py)：`AuthorizedToolsMiddleware` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
+| 沙箱与响应 | [script_sandbox.py](../app/services/tools/script_sandbox.py)：`run_script` | 源码写入临时文件，Docker CLI 启动一次性容器，只读挂载源码和依赖目录；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
+| 正式对话 | [worker_tools.py](../app/services/tools/worker_tools.py)：`make_worker_tool_resolver`；[run_executor.py](../app/services/runs/run_executor.py)：`AuthorizedToolsMiddleware` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
 
 依赖环境由固定基础镜像中的 Python 解释器和独立安装目录组成。准备时，`pip download --only-binary=:all:` 获取直接及传递依赖，生成精确版本和 wheel 哈希锁；另一个禁网容器使用 `pip install --no-index --no-deps --ignore-installed --require-hashes --no-compile --target=/site` 安装。已安装文件发布到 `SCRIPT_DEPENDENCY_STORAGE_DIR/<environment_key>/`，版本记录保存依赖锁、镜像 ID 和文件清单。宽泛约束也会复用已有锁定缓存，需要不同版本时应修改约束；新版本不会覆盖旧版环境。
 
@@ -226,19 +226,15 @@ uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --us
 
 若频繁满额且目标主机仍有足够余量，先验证调整现有配额的效果。宿主资源持续争用或部署要求收回 Worker 的 Docker 管理权限时，进入独立执行服务验证。容器启动持续占主要耗时再评估预热。
 
-### 脚本结果复用率测量
+### 工具执行指标
 
-设置 `TOOL_REUSE_PROBE_HMAC_KEY` 后，自有私有只读脚本的成功沙箱执行会产生复用率样本。密钥至少 32 个字符，可用 `openssl rand -hex 32` 生成。同一部署参与测量的 Worker 使用相同密钥，并保持系统时钟同步。`tool_execution` 调试日志记录各类工具耗时与执行结果。
+设置 `TOOL_OTEL_METRICS_ENDPOINT` 为 OTLP/HTTP 完整地址（例如 `http://collector:4318/v1/metrics`），Worker 会在后台导出毫秒直方图 `ypoint.tool.execution.duration`。默认关闭导出，接收端请求头可通过 `OTEL_EXPORTER_OTLP_METRICS_HEADERS` 配置。计时从工具取得执行名额后开始，包含授权与结果交付。
 
-测量对象应对相同输入稳定返回相同结果。固定数据可内嵌在 Tool 版本中，也可作为明确的版本参数随调用传入。比如一个按地区汇总固定快照的脚本，可以在版本 1 内固定快照内容，更新快照时发布新 Tool 版本。脚本逻辑应与 JSON 对象字段顺序无关。采样覆盖正式 Run 中通过当前授权、参数和执行环境检查并顺利完成的沙箱执行。日志记录沙箱开始时间、耗时和 HMAC 指纹。指纹包含调用者、Agent、Tool 版本及摘要、镜像、依赖环境和规范化参数。原始参数和结果正文留在原有执行链路。采集结束后清空测量密钥配置并重启 Worker。
+- `tool.kind` 区分 `builtin`、`script`、`skill_script` 和 `mcp`。
+- `tool.cache.outcome` 记录 `hit`、`miss`、`invalidated`、`unavailable`。未取得缓存判定的调用记为 `not_applicable`。条目在读取后因撤权或作用域变化被拒绝交付时记为 `invalidated`，读写缓存故障记为 `unavailable`。
+- 对每类工具用同一时间窗口内的直方图计数增量计算命中率。分母为四种缓存结果之和，分子为 `hit`。例如 12 次命中、4 次未命中的脚本命中率为 75%。使用直方图桶可分开查看命中与未命中的 P50 和 P95 耗时。
 
-本地默认 Worker 日志位于 `.logs/worker.log`。容器部署可使用 `docker compose logs --no-color` 导出同一采样时间窗口内的 Worker 日志，再从仓库根目录运行汇总命令。可传入多个文件，重叠样本会去重。
-
-```bash
-uv run python -m scripts.report_tool_reuse --ttl-seconds 300 .logs/worker.log
-```
-
-报告给出成功样本数、潜在命中数、估算命中率、沙箱执行 P95 及潜在可省的累计沙箱耗时。估算从首次未命中执行成功完成时起算有效期。先于该完成时间发起的并发请求计为未命中，命中也不会延长有效期。报告范围是所给日志里的成功样本。以相同负载对比多个候选有效期时，使用同一组日志。启用缓存后，还应结合授权和读缓存的开销、整轮延迟评估实际收益。
+指标与 `tool_execution` 调试日志只采集低基数字段，不采集工具名、参数、结果或用户身份。旧版 `TOOL_REUSE_PROBE_HMAC_KEY` 不再产生新的脚本指纹样本，历史日志仍可用 `uv run python -m scripts.report_tool_reuse` 汇总。
 
 ### 启用只读工具结果缓存
 

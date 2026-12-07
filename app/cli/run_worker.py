@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.logging import configure_application_logging
 from app.core.worker_logging import WorkerLogCapture
+from app.core.workspace_settings import WorkspaceSettings
 
 
 def _exit_on_termination(signum: int, _frame: object) -> None:
@@ -52,29 +53,30 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.services.artifact_store import ArtifactSettings, artifact_root, prune_artifacts, publish_pending_answers
-from app.models.agent_run import AgentRun
-from app.services.run_dispatcher import QueuedRun, RunQueue, dispatch_next_run, dispatch_run
-from app.services.run_executor import RunExecutionSettings, ToolResolver
-from app.services.workspace_coordination import coordinate_workspace_turn
-from app.services.workspace_retention import prune_deleted_workspace_threads
-from app.services.run_pause import expire_human_pauses
-from app.services.run_manager import RunDefaults, expire_approvals, expire_queued_runs, recover_expired_runs
-from app.services.workspace_budget import close_unknown_workspace_model_calls
-from app.services.run_reconciler import reconcile_expired_runs
-from app.services.runtime_checkpoint import open_async_checkpointer, setup_async_checkpointer
-from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.mcp_elicitation import prune_expired_forms
-from app.services.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
-from app.services.mcp_tool_provider import McpToolProvider
-from app.services.script_test_jobs import ScriptJobSettings, process_next_script_test
-from app.services.tool_environments import ToolEnvironmentSettings, prepare_next_tool_environment
-from app.services.tool_resources import ToolResourceSettings, prune_tool_resources
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
-from app.services.memory_embeddings import process_next_memory_embedding
-from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
-from app.services.personal_memory import prune_inactive_memories
+from app.services.artifacts.artifact_store import ArtifactSettings, artifact_root, prune_artifacts, publish_pending_answers
+from app.models.runs.agent_run import AgentRun
+from app.services.runs.run_dispatcher import QueuedRun, RunQueue, dispatch_next_run, dispatch_run
+from app.services.runs.run_executor import RunExecutionSettings, ToolResolver
+from app.services.workspace.workspace_coordination import coordinate_workspace_turn
+from app.services.workspace.workspace_retention import prune_deleted_workspace_threads
+from app.services.runs.run_pause import expire_human_pauses
+from app.services.runs.run_manager import RunDefaults, expire_approvals, expire_queued_runs, recover_expired_runs
+from app.services.workspace.workspace_budget import close_unknown_workspace_model_calls
+from app.services.runs.run_reconciler import reconcile_expired_runs
+from app.services.runs.runtime_checkpoint import open_async_checkpointer, setup_async_checkpointer
+from app.services.runs.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.mcp.mcp_elicitation import prune_expired_forms
+from app.services.mcp.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
+from app.services.mcp.mcp_tool_provider import McpToolProvider
+from app.services.tools.script_test_jobs import ScriptJobSettings, process_next_script_test
+from app.services.tools.tool_environments import ToolEnvironmentSettings, prepare_next_tool_environment
+from app.services.tools.tool_resources import ToolResourceSettings, prune_tool_resources
+from app.services.knowledge.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
+from app.services.knowledge.knowledge_pdf import pdf_runtime_configuration
+from app.services.memory.memory_embeddings import process_next_memory_embedding
+from app.services.memory.memory_extraction import process_next_memory_job, prune_memory_job_metadata
+from app.services.memory.personal_memory import prune_inactive_memories
 
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 
@@ -171,7 +173,7 @@ async def _dispatch_runs(
     running: dict[asyncio.Task[AgentRun | None], QueuedRun] = {}
     deferred_ids: set[str] = set()
     retry_at = 0.0
-    queue = RunQueue(AsyncSessionLocal)
+    queue = RunQueue(AsyncSessionLocal, policies=settings.model_retry.run_policies)
     worker_shutdown = asyncio.Event()
     try:
         while not stop_dispatch.is_set():
@@ -278,7 +280,9 @@ async def run_worker(
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
     config = config if config is not None else get_config()
     settings = RunExecutionSettings.capture(config)
-    coordinate_turn = partial(coordinate_workspace_turn, defaults=RunDefaults.capture(config))
+    coordinate_turn = partial(coordinate_workspace_turn, defaults=RunDefaults.capture(config), settings=WorkspaceSettings.capture(config))
+    process_knowledge_job = partial(process_next_knowledge_job, settings=settings.retrieval, pdf_runtime=pdf_runtime_configuration(config))
+    process_memory_embedding = partial(process_next_memory_embedding, settings=settings.retrieval)
     process_script_job = partial(process_next_script_test, settings=ScriptJobSettings.capture(config))
     prepare_environment = partial(prepare_next_tool_environment, settings=ToolEnvironmentSettings.capture(config))
     if artifact_path is not None:
@@ -317,9 +321,9 @@ async def run_worker(
                     await prepare_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
                     await prune_stale_knowledge_indices(AsyncSessionLocal)
-                    await process_next_knowledge_job(AsyncSessionLocal)
+                    await process_knowledge_job(AsyncSessionLocal)
                     await process_next_memory_job(AsyncSessionLocal)
-                    await process_next_memory_embedding(AsyncSessionLocal)
+                    await process_memory_embedding(AsyncSessionLocal)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
                     await expire_mcp_owners(db)
@@ -385,12 +389,12 @@ async def run_worker(
                     queues = [
                         (coordinate_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
                         (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
-                        (process_next_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
+                        (process_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
                         (process_script_job, "脚本试运行", 1),
                         (prepare_environment, "依赖环境", config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY),
                     ]
                     if config.MEMORY_EMBEDDING_MODEL_ID is not None:
-                        queues.append((process_next_memory_embedding, "记忆向量补建", config.WORKER_MEMORY_EMBEDDING_CONCURRENCY))
+                        queues.append((process_memory_embedding, "记忆向量补建", config.WORKER_MEMORY_EMBEDDING_CONCURRENCY))
                     for process_job, job_name, concurrency in queues:
                         for _ in range(concurrency):
                             background_tasks.append(asyncio.create_task(_background_job_loop(process_job, job_name, idle_seconds)))

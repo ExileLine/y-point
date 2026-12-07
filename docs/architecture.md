@@ -39,42 +39,42 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、多方协作和指�
 | --- | --- |
 | `web/src/layout`、`web/src/agents`、`web/src/workflows`、`web/src/runs` | React 工作台的导航、Agent Studio、Workflow、执行历史与追踪。浏览器使用同源认证，访问令牌保存在内存中。设计与编码约定见 [前端设计规范](../FRONTEND_GUIDELINES.md)。 |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。路由只做参数转换、依赖注入和响应，业务事务在 `app/services`。 |
-| `app/api/v1/ag_ui.py`、`app/services/ag_ui_submission.py` | 对话提交、审批恢复、能力查询与会话公开历史；路由只负责协议转换和开启 SSE，提交与恢复事务在服务层。 |
-| `app/api/v1/agents.py`、`app/services/agent_catalog.py` | Agent 的创建、列表、共享与撤销、更新、历史版本查看与恢复、删除，以及固定工具版本的升级预览与确认。 |
-| `app/api/v1/agent_sessions.py`、`app/services/agent_sessions.py`、`session_runs.py` | 会话创建/编辑/删除、分支、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs` 在单一事务中校验会话提交并固定运行资源，供 AG-UI 和工作区共用。 |
+| `app/api/v1/ag_ui.py`、`app/services/ag_ui/ag_ui_submission.py` | 对话提交、审批恢复、能力查询与会话公开历史；路由只负责协议转换和开启 SSE，提交与恢复事务在服务层。 |
+| `app/api/v1/agents.py`、`app/services/agents/agent_catalog.py` | Agent 的创建、列表、共享与撤销、更新、历史版本查看与恢复、删除，以及固定工具版本的升级预览与确认。 |
+| `app/api/v1/agent_sessions.py`、`app/services/sessions/agent_sessions.py`、`session_runs.py` | 会话创建/编辑/删除、分支、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs` 在单一事务中校验会话提交并固定运行资源，供 AG-UI 和工作区共用。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区线程、派发、轮次状态流和历史查询，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_threads.py`、`workspace_dispatch.py`、`workspace_routing.py`、`workspace_recall.py`、`workspace_continuation.py` | 主对话生命周期与授权、轮次编号、路由理由与摘录区间投影；意图识别、名称精确匹配与派发事务；语义路由与有上限的分批回退；在授权目录内做关键词与可选向量召回；按原轮次续跑。 |
-| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_run_policy.py` | 成员汇总、补证与对账复算；整轮、用户日/月和组织日额度的预留与结算（普通 Run 共用同一账本，未配置任何额度时跳过）；前序交付读取与交接预算；以 Run 生命周期扩展管理整轮预算、并行槽和后继步骤。 |
-| `app/services/workspace_process_stream.py`、`workspace_retention.py` | 在同一条工作区连接上分页回放所选轮次的公开事件；按保留期清理已删除主对话的派发与额度记录。 |
-| `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py`、`run_access.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流；`run_access` 统一所有者与来源授权检查。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
-| `app/services/model_adapter.py`、`model_connection_retry.py`、`otel_model_calls.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型；按 SDK 状态码分类重试，并在首份数据前切换备用模型；可选导出模型调用 Span。 |
+| `app/services/workspace/workspace_threads.py`、`workspace_dispatch.py`、`workspace_routing.py`、`workspace_recall.py`、`workspace_continuation.py` | 主对话生命周期与授权、轮次编号、路由理由与摘录区间投影；意图识别、名称精确匹配与派发事务；语义路由与有上限的分批回退；在授权目录内做关键词与可选向量召回；按原轮次续跑。 |
+| `app/services/workspace/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_run_policy.py` | 成员汇总、补证与对账复算；整轮、用户日/月和组织日额度的预留与结算（普通 Run 共用同一账本，未配置任何额度时跳过）；前序交付读取与交接预算；以 Run 生命周期扩展管理整轮预算、并行槽和后继步骤。 |
+| `app/services/workspace/workspace_process_stream.py`、`workspace_retention.py` | 在同一条工作区连接上分页回放所选轮次的公开事件；按保留期清理已删除主对话的派发与额度记录。 |
+| `app/api/v1/runs.py`、`app/services/runs/platform_runs.py`、`run_model_calls.py`、`run_access.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流；`run_access` 统一所有者与来源授权检查。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
+| `app/services/models/model_adapter.py`、`model_connection_retry.py`、`otel_model_calls.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型；按 SDK 状态码分类重试，并在首份数据前切换备用模型；可选导出模型调用 Span。 |
 | `app/api/v1/personal_api_keys.py`、`app/core/security.py` | 个人 API Key 的签发、列表与吊销；访问令牌、浏览器会话与 API Key 的鉴权，以及 API Key 可访问的执行接口范围。 |
-| `app/services/agent_revisions.py`、`prompt_history.py` | Agent 配置历史与按期望版本恢复；系统指令版本、对照评测与私有评测数据集。 |
-| `app/services/run_pause.py`、`session_preflight.py`、`session_branches.py` | 安全节点的人工暂停、补充指示和 `ask_user` 答复；提交前上下文预检；会话分支与附件重读分支。 |
-| `app/services/run_manager.py`、`run_policies.py` | Run 状态、幂等键、租约、消息和事件的业务事务；`run_policies` 定义状态转换的扩展点，工作区等业务以注册策略接入，运行时不直接依赖工作区模块。 |
-| `app/services/run_event_cursor.py`、`app/db/run_event_notifications.py` | 在事件所属事务内分配连续序号；PostgreSQL 下用数据库通知唤醒同进程内的 Run 与工作区观察连接。 |
-| `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
-| `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py` | 独立 Worker 进程通过 `RunQueue` 领取任务并支持优雅退出。Run 执行器按准备上下文、核对检查点、执行循环、收尾分段驱动 DeepAgents，异常经统一映射进入终态。Worker 也负责知识索引、工具环境准备、脚本试运行、索引代回收和旧版本退役等后台任务；这些任务所需的时限、存储、并发和容器配置在 Worker 启动时组装一次后传入。 |
-| `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；把送给模型的外部资料编码为带来源的独立资料块。 |
-| `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
-| `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
-| `app/services/artifact_renderers.py`、`worker_tools.py`、`fixed_tools.py` | 生成常见格式文件，按会话授权列出或读取旧产物；`WorkerToolResolver` 按工具规格装配本轮已授权的工具，提供审批暂停与监视入口，并在执行和结果交付前核对固定版本与运行上下文。 |
-| `app/services/run_access_monitor.py` | Run 授权复核：执行中的租约监视和等待审批时的 MCP 会话保活共用同一实现，核对用户、Agent、模型和固定工具。 |
-| `app/services/user_tools.py`、`tool_environments.py`、`tool_resources.py` | Tool 定义、授权、版本快照、自然名称映射；依赖准备任务、锁和缓存校验；临时资源与依赖环境的到期回收。 |
-| `app/services/script_sandbox.py`、`mcp_tools.py`、`mcp_stdio.py` | 在 Docker 中执行脚本，按包哈希校验、落盘并挂载 Skill 包的本地只读副本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，统一处理协议与结果限额。 |
-| `app/services/mcp_connections.py`、`mcp_policy.py`、`session_approval.py` | 管理 MCP 连接、固定执行配置、凭据与撤权；计算分层审批及会话放行，Tool 与 Run 继续固定版本。 |
-| `app/services/mcp_oauth.py`、`mcp_elicitation.py` | MCP OAuth 授权发现、PKCE 授权码流程与按「用户 × 连接 × 版本」加密保存的令牌；工具执行中的表单询问与一次性答复投递。 |
-| `app/services/mcp_tool_provider.py`、`mcp_sessions.py`、`mcp_sdk.py` | 向执行器提供已授权的 MCP 工具与会话生命周期；管理 Run 内协议会话、无状态重建和工具目录缓存；隔离 SDK 的请求编号、取消通知与传输异常，并以锁定 SDK 版本的契约测试守护这些依赖。 |
-| `app/services/mcp_tool_search.py`、`mcp_results.py` | 在固定授权集合内搜索并加载 Schema；大结果私有快照与分段读取。 |
-| `app/services/outbound_http.py` | 校验 HTTP 出站端点，在线程中解析 DNS 并返回固定的连接地址，供 MCP 连接管理与执行共用。 |
-| `app/api/v1/skill_packages.py`、`app/services/skill_workspace.py` | Skill 包的创建、导入与替换，草稿编辑、文件上传与检查，包文件读取与预览，脚本试运行的准备与排队。 |
-| `app/services/skill_packages.py`、`skill_access.py`、`skill_publish.py` | Skill 文件包草稿、校验与资源；所有权、当前版本与字段投影；模板和文件资源的原子发布。 |
-| `app/services/skill_package_runtime.py`、`skill_discovery.py` | 本轮 Skill 的工具声明交集、标准脚本审批与复用；按需搜索和只读加载未绑定的 Skill。 |
-| `app/services/script_test_jobs.py`、`script_result_cache.py`、`tool_retirement.py` | Tool 与 Skill 脚本的异步试运行任务；独立脚本、Skill 脚本与 MCP 只读工具按版本声明的加密结果缓存；旧脚本版本退役与依赖回收。 |
-| `app/api/v1/knowledge.py`、`app/services/knowledge_management.py` | 知识库与共享、文档上传/预览/删除、重建索引、任务查询与重试、手动检索、引用、嵌入模型验证和 Run 检索记录的业务事务。 |
-| `app/services/knowledge.py`、`knowledge_jobs.py`、`knowledge_tool.py` | 知识库授权、完整索引代、检索审计，以及可恢复的后台解析和原子发布；Agent 的 `search_knowledge_base` 检索与 `read_knowledge_context` 前后文补读。 |
-| `app/services/knowledge_parser.py`、`knowledge_backend.py`、`embedding_adapter.py`、`knowledge_rerank.py` | 文档结构与偏移、原生全文/向量后端（含可选 pgvector HNSW）、独立嵌入协议和维度验证、按请求的模型重排。 |
-| `app/services/personal_memory.py`、`memory_extraction.py`、`memory_retrieval.py` | 个人记忆的版本、别名、冲突建议与导出；从对话提炼记忆；按范围、词项、别名与语义检索并注入。 |
+| `app/services/agents/agent_revisions.py`、`prompt_history.py` | Agent 配置历史与按期望版本恢复；系统指令版本、对照评测与私有评测数据集。 |
+| `app/services/runs/run_pause.py`、`app/services/sessions/session_preflight.py`、`session_branches.py` | 安全节点的人工暂停、补充指示和 `ask_user` 答复；提交前上下文预检；会话分支与附件重读分支。 |
+| `app/services/runs/run_manager.py`、`run_policies.py` | Run 状态、幂等键、租约、消息和事件的业务事务；`run_policies` 定义状态转换的扩展点，工作区等业务以注册策略接入，运行时不直接依赖工作区模块。 |
+| `app/services/runs/run_event_cursor.py`、`app/db/run_event_notifications.py` | 在事件所属事务内分配连续序号；PostgreSQL 下用数据库通知唤醒同进程内的 Run 与工作区观察连接。 |
+| `app/services/agents/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
+| `app/cli/run_worker.py`、`app/services/runs/run_dispatcher.py`、`run_executor.py` | 独立 Worker 进程通过 `RunQueue` 领取任务并支持优雅退出。Run 执行器按准备上下文、核对检查点、执行循环、收尾分段驱动 DeepAgents，异常经统一映射进入终态。Worker 也负责知识索引、工具环境准备、脚本试运行、索引代回收和旧版本退役等后台任务；这些任务所需的时限、存储、并发和容器配置在 Worker 启动时组装一次后传入。 |
+| `app/services/runs/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；把送给模型的外部资料编码为带来源的独立资料块。 |
+| `app/services/runs/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
+| `app/services/artifacts/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
+| `app/services/artifacts/artifact_renderers.py`、`app/services/tools/worker_tools.py`、`fixed_tools.py` | 生成常见格式文件，按会话授权列出或读取旧产物；`WorkerToolResolver` 按工具规格装配本轮已授权的工具，提供审批暂停与监视入口，并在执行和结果交付前核对固定版本与运行上下文。 |
+| `app/services/runs/run_access_monitor.py` | Run 授权复核：执行中的租约监视和等待审批时的 MCP 会话保活共用同一实现，核对用户、Agent、模型和固定工具。 |
+| `app/services/tools/user_tools.py`、`tool_environments.py`、`tool_resources.py` | Tool 定义、授权、版本快照、自然名称映射；依赖准备任务、锁和缓存校验；临时资源与依赖环境的到期回收。 |
+| `app/services/tools/script_sandbox.py`、`app/services/mcp/mcp_tools.py`、`mcp_stdio.py` | 在 Docker 中执行脚本，按包哈希校验、落盘并挂载 Skill 包的本地只读副本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，统一处理协议与结果限额。 |
+| `app/services/mcp/mcp_connections.py`、`mcp_policy.py`、`app/services/sessions/session_approval.py` | 管理 MCP 连接、固定执行配置、凭据与撤权；计算分层审批及会话放行，Tool 与 Run 继续固定版本。 |
+| `app/services/mcp/mcp_oauth.py`、`mcp_elicitation.py` | MCP OAuth 授权发现、PKCE 授权码流程与按「用户 × 连接 × 版本」加密保存的令牌；工具执行中的表单询问与一次性答复投递。 |
+| `app/services/mcp/mcp_tool_provider.py`、`mcp_sessions.py`、`mcp_sdk.py` | 向执行器提供已授权的 MCP 工具与会话生命周期；管理 Run 内协议会话、无状态重建和工具目录缓存；隔离 SDK 的请求编号、取消通知与传输异常，并以锁定 SDK 版本的契约测试守护这些依赖。 |
+| `app/services/mcp/mcp_tool_search.py`、`mcp_results.py` | 在固定授权集合内搜索并加载 Schema；大结果私有快照与分段读取。 |
+| `app/services/mcp/outbound_http.py` | 校验 HTTP 出站端点，在线程中解析 DNS 并返回固定的连接地址，供 MCP 连接管理与执行共用。 |
+| `app/api/v1/skill_packages.py`、`app/services/skills/skill_workspace.py` | Skill 包的创建、导入与替换，草稿编辑、文件上传与检查，包文件读取与预览，脚本试运行的准备与排队。 |
+| `app/services/skills/skill_packages.py`、`skill_access.py`、`skill_publish.py` | Skill 文件包草稿、校验与资源；所有权、当前版本与字段投影；模板和文件资源的原子发布。 |
+| `app/services/skills/skill_package_runtime.py`、`skill_discovery.py` | 本轮 Skill 的工具声明交集、标准脚本审批与复用；按需搜索和只读加载未绑定的 Skill。 |
+| `app/services/tools/script_test_jobs.py`、`script_result_cache.py`、`tool_retirement.py` | Tool 与 Skill 脚本的异步试运行任务；独立脚本、Skill 脚本与 MCP 只读工具按版本声明的加密结果缓存；旧脚本版本退役与依赖回收。 |
+| `app/api/v1/knowledge.py`、`app/services/knowledge/knowledge_management.py` | 知识库与共享、文档上传/预览/删除、重建索引、任务查询与重试、手动检索、引用、嵌入模型验证和 Run 检索记录的业务事务。 |
+| `app/services/knowledge/knowledge.py`、`knowledge_jobs.py`、`knowledge_tool.py` | 知识库授权、完整索引代、检索审计，以及可恢复的后台解析和原子发布；Agent 的 `search_knowledge_base` 检索与 `read_knowledge_context` 前后文补读。 |
+| `app/services/knowledge/knowledge_parser.py`、`knowledge_backend.py`、`app/services/models/embedding_adapter.py`、`app/services/knowledge/knowledge_rerank.py` | 文档结构与偏移、原生全文/向量后端（含可选 pgvector HNSW）、独立嵌入协议和维度验证、按请求的模型重排。 |
+| `app/services/memory/personal_memory.py`、`memory_extraction.py`、`memory_retrieval.py` | 个人记忆的版本、别名、冲突建议与导出；从对话提炼记忆；按范围、词项、别名与语义检索并注入。 |
 | `app/core/logging.py` | API 与 Worker 的应用日志格式（文本或 JSON 行）及请求 ID 关联字段。 |
 | `app/core/enums/` | 按领域维护跨模块业务枚举，统一通过 `app.core.enums` 导入。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发、部署检查、备份恢复和凭据主密钥轮换。入口与参数见[统一 CLI](cli.md)。 |

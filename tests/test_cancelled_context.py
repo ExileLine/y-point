@@ -18,13 +18,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import MessageRole, RunEventType, RunState, UserRole
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
 from app.models.base import Base
-from app.services import run_recovery as recovery_module
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import (
+from app.services.runs import run_recovery as recovery_module
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import (
     append_model_boundary,
     append_reasoning_delta,
     append_text_delta,
@@ -35,7 +35,7 @@ from app.services.run_manager import (
     request_cancel,
     acknowledge_cancel,
 )
-from app.services.run_recovery import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
+from app.services.runs.run_recovery import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
 from tests.test_run_executor import ScriptedModel
 
 

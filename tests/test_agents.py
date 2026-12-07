@@ -24,15 +24,15 @@ from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
 from app.core.config import get_config
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
-from app.models.audit_event import AuditEvent
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.agents.agent_share import AgentShare
+from app.models.identity.audit_event import AuditEvent
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
 
 
 def test_agent_config_migration(tmp_path: Path) -> None:
@@ -677,7 +677,7 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 ).status_code == 404
                 assert (await client.delete(f"{base}/shares/2", headers=owner)).status_code == 404
                 async with sessions() as db:
-                    from app.models.agent_run import AgentRun
+                    from app.models.runs.agent_run import AgentRun
 
                     assert (await db.get(AgentRun, run_id)).state == "cancelled"
                     assert (await db.scalars(select(AgentShare))).all() == []

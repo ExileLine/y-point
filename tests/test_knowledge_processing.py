@@ -23,13 +23,13 @@ from sqlalchemy import func, select
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, KnowledgeJobState
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEnrichmentCache, KnowledgeJob
-from app.models.model_catalog import ModelCatalog
-from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeDocumentOptions
-from app.services import knowledge_enrichment
-from app.services.knowledge_jobs import process_next_knowledge_job
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
-from app.services.knowledge_tables import XLSX_MEDIA_TYPE
+from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEnrichmentCache, KnowledgeJob
+from app.models.models.model_catalog import ModelCatalog
+from app.schemas.knowledge.knowledge import KnowledgeCreateIn, KnowledgeDocumentOptions
+from app.services.knowledge import knowledge_enrichment
+from app.services.knowledge.knowledge_jobs import process_next_knowledge_job
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
+from app.services.knowledge.knowledge_tables import XLSX_MEDIA_TYPE
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -61,8 +61,8 @@ def _workbook() -> bytes:
 def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """某用户的准备名额已满时，其他用户的排队索引仍可领取。"""
     from app.core.enums import ToolLeaseKind
-    from app.services import knowledge_jobs
-    from app.services.tool_execution import acquire_tool_slot, release_tool_slot
+    from app.services.knowledge import knowledge_jobs
+    from app.services.tools.tool_execution import acquire_tool_slot, release_tool_slot
 
     async def exercise() -> None:
         """使用真实数据库名额和队列领取，仅替换索引构建。"""
@@ -74,7 +74,7 @@ def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path,
                 held = await acquire_tool_slot(db, 1, None, ToolLeaseKind.PREPARATION, 180)
             built = []
 
-            async def build(_sessions, job_id, _lease):
+            async def build(_sessions, job_id, _lease, _settings, _pdf_runtime):
                 """记录领取的任务，保留真实的准备名额释放流程。"""
                 built.append(job_id)
 
@@ -514,8 +514,8 @@ def test_processing_retry_reuses_successful_batches_and_preserves_reservation(tm
 @pytest.mark.parametrize("action", ["cancel", "disable-owner", "supersede"])
 def test_processing_wait_obeys_cancel_user_and_revision(tmp_path, monkeypatch, action: str) -> None:
     """模型等待期间的取消、停用和新代都能终止任务，不保存半成品或泄露名额。"""
-    from app.models.admin import Admin
-    from app.models.tool_execution import ToolExecutionLease
+    from app.models.identity.admin import Admin
+    from app.models.tools.tool_execution import ToolExecutionLease
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
@@ -625,9 +625,9 @@ def test_processing_batches_fit_small_context_without_splitting_evidence() -> No
 
 def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkeypatch) -> None:
     """混合检索向量包含解释，引用仍是原始偏移，标准供应商不接收不支持的思考参数。"""
-    from app.services import knowledge as knowledge_service, knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
-    from app.services.model_adapter import thinking_request_options
+    from app.services.knowledge import knowledge as knowledge_service, knowledge_jobs
+    from app.services.models.embedding_adapter import EmbeddingResult
+    from app.services.models.model_adapter import thinking_request_options
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     explanations = TableExplanationModel()
@@ -670,8 +670,8 @@ def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkey
 @pytest.mark.parametrize("change", ["during-processing", "during-embedding", "reported-budget"])
 def test_processing_final_publication_rechecks_identity_and_actual_usage(tmp_path, monkeypatch, change: str) -> None:
     """加工或嵌入等待时修改模型、实际用量超预算，均禁止发布已失效构建。"""
-    from app.services import knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
+    from app.services.knowledge import knowledge_jobs
+    from app.services.models.embedding_adapter import EmbeddingResult
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
@@ -759,9 +759,9 @@ def test_optional_knowledge_budget_validation(field: str) -> None:
 )
 def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_path, monkeypatch, scenario: str) -> None:
     """通过正式路由及 worker 验证空额度超过旧默认仍发布，独立费用在请求前后均拦截。"""
-    from app.models.knowledge import KnowledgeBase, KnowledgeIndex
-    from app.services import knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
+    from app.models.knowledge.knowledge import KnowledgeBase, KnowledgeIndex
+    from app.services.knowledge import knowledge_jobs
+    from app.services.models.embedding_adapter import EmbeddingResult
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 

@@ -12,14 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import agent_runtime_settings, deployment_config
 from app.core.config import BaseConfig
 from app.schemas.runtime_limits import RuntimeLimitsOut
-from app.schemas.mcp_connection import AgentToolUpgradeIn
-from app.services.artifact_store import MAX_FILES
+from app.schemas.mcp.mcp_connection import AgentToolUpgradeIn
+from app.services.artifacts.artifact_store import MAX_FILES
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.services import agent_catalog
-from app.models.admin import Admin
-from app.schemas.agent import AgentCreateIn, AgentRestoreIn, AgentShareIn, AgentUpdateIn
+from app.services.agents import agent_catalog
+from app.models.identity.admin import Admin
+from app.schemas.agents.agent import AgentCreateIn, AgentRestoreIn, AgentShareIn, AgentUpdateIn
 
 
 

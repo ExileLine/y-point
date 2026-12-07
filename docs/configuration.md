@@ -235,7 +235,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | 历史 `timed_out / queue_timeout` | 对应 Run 保存的排队期限、Worker 在线状态及排队积压。 | 当前 AG-UI 入口不开放自定义排队预算；先核对历史运行和 Worker 状态。单次模型时限仅在模型调用时生效。 |
 | `execution_timeout` 或旧整轮超时记录 | 是否为历史记录、内部执行调用方显式传入的时限。 | 当前默认对话无整轮总倒计时，旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 不控制新对话；不要据此反复增加无效环境变量。 |
 
-当前可直接核对的实现位置：`app/core/config.py`、`app/schemas/agent.py`、`app/schemas/provider.py`、`app/schemas/runtime_limits.py`、`app/services/call_timeouts.py`、`app/services/model_adapter.py`、`app/services/session_models.py`、`app/services/run_manager.py` 与 `app/services/run_executor.py`。本文中的建议用于选择可解释的配置，不保证供应商、网络、工具契约或模型生成必定成功。
+当前可直接核对的实现位置：`app/core/config.py`、`app/schemas/agents/agent.py`、`app/schemas/models/provider.py`、`app/schemas/runtime_limits.py`、`app/services/tools/call_timeouts.py`、`app/services/models/model_adapter.py`、`app/services/sessions/session_models.py`、`app/services/runs/run_manager.py` 与 `app/services/runs/run_executor.py`。本文中的建议用于选择可解释的配置，不保证供应商、网络、工具契约或模型生成必定成功。
 
 ## 工作区整轮模型额度
 

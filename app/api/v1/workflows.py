@@ -15,23 +15,24 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.workspace_threads import require_workspace_dispatch
-from app.core.config import get_config
+from app.services.workspace.workspace_threads import require_workspace_dispatch
+from app.api.dependencies import run_defaults, workspace_settings
+from app.core.workspace_settings import WorkspaceSettings
 from app.core.custom_exception import CustomException
 from app.core.enums import AuditResourceType, WorkspaceCoordination, WorkspaceDeliveryContract, WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.workflow import Workflow
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
-from app.services.agent_access import can_use_agent
-from app.services.identity import audit
-from app.services.run_manager import RunConflictError
-from app.services.session_models import validate_session_model
-from app.services.workspace_budget import initialize_workspace_budget
-from app.services.workspace_coordination import MAX_MEMBER_MODEL_CALLS, create_workspace_run
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.workflows.workflow import Workflow
+from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.services.agents.agent_access import can_use_agent
+from app.services.identity.identity import audit
+from app.services.runs.run_manager import RunConflictError, RunDefaults
+from app.services.sessions.session_models import validate_session_model
+from app.services.workspace.workspace_budget import initialize_workspace_budget
+from app.services.workspace.workspace_coordination import MAX_MEMBER_MODEL_CALLS, create_workspace_run
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 
@@ -110,12 +111,11 @@ def _summary(workflow: Workflow) -> dict[str, object]:
     }
 
 
-def _detail(workflow: Workflow) -> dict[str, object]:
+def _detail(workflow: Workflow, settings: WorkspaceSettings) -> dict[str, object]:
     """在摘要上补充草稿步骤和当前发布快照。"""
     budget_warning = None
     if workflow.published:
-        config = get_config()
-        limit = config.WORKFLOW_MAX_MODEL_CALLS or config.WORKSPACE_CHAT_MAX_MODEL_CALLS
+        limit = settings.workflow_max_calls
         step_count = len(workflow.published["steps"])
         summary_calls = int(workflow.published.get("delivery_contract") == WorkspaceDeliveryContract.RECONCILIATION)
         upper_bound = step_count * MAX_MEMBER_MODEL_CALLS + summary_calls
@@ -183,13 +183,23 @@ async def list_workflows(
 
 
 @router.get("/{workflow_id}", summary="读取 Workflow 草稿和当前发布版本")
-async def read_workflow(workflow_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)) -> JSONResponse:
+async def read_workflow(
+    workflow_id: int,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
+) -> JSONResponse:
     """读取当前用户的工作流草稿和最新发布版本。"""
-    return _response(_detail(await _owned_workflow(db, workflow_id, actor.id)))
+    return _response(_detail(await _owned_workflow(db, workflow_id, actor.id), settings))
 
 
 @router.post("", summary="新建 Workflow 草稿")
-async def create_workflow(body: WorkflowDraftIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)) -> JSONResponse:
+async def create_workflow(
+    body: WorkflowDraftIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
+) -> JSONResponse:
     """验证步骤的智能体访问权限并创建初始草稿。"""
     data = body.model_dump()
     await _available_agents(db, actor.id, data["steps"])
@@ -199,7 +209,7 @@ async def create_workflow(body: WorkflowDraftIn, actor: Admin = Depends(get_curr
     audit(db, "workflow.create", actor_id=actor.id, resource_type=AuditResourceType.WORKFLOW, resource_id=str(workflow.id))
     await db.commit()
     await db.refresh(workflow)
-    return _response(_detail(workflow), created=True)
+    return _response(_detail(workflow, settings), created=True)
 
 
 @router.put("/{workflow_id}", summary="按草稿版本保存 Workflow")
@@ -208,13 +218,14 @@ async def update_workflow(
     body: WorkflowEditIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
 ) -> JSONResponse:
     """校验草稿预期版本及步骤权限，保存修改并推进草稿版本。"""
     workflow = await _owned_workflow(db, workflow_id, actor.id)
     data = body.model_dump(exclude={"expected_version"}, exclude_unset=True)
     await _available_agents(db, actor.id, data["steps"])
     await _update(db, workflow, body.expected_version, action="workflow.update", version=body.expected_version + 1, **data)
-    return _response(_detail(workflow))
+    return _response(_detail(workflow, settings))
 
 
 @router.post("/{workflow_id}/publish", summary="发布 Workflow 草稿")
@@ -223,6 +234,7 @@ async def publish_workflow(
     body: WorkflowVersionIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
 ) -> JSONResponse:
     """校验步骤可运行后，将指定草稿版本保存为发布快照。"""
     workflow = await _owned_workflow(db, workflow_id, actor.id)
@@ -236,7 +248,7 @@ async def publish_workflow(
         "delivery_contract": workflow.delivery_contract,
     }
     await _update(db, workflow, body.expected_version, action="workflow.publish", published=snapshot)
-    return _response(_detail(workflow))
+    return _response(_detail(workflow, settings))
 
 
 async def _existing_execution(db: AsyncSession, owner_id: int, thread_id: str, fingerprint: str) -> bool:
@@ -256,6 +268,8 @@ async def execute_workflow(
     body: WorkflowExecuteIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
+    defaults: RunDefaults = Depends(run_defaults),
 ) -> JSONResponse:
     """幂等派发指定的发布版本，并在同一事务中建立顺序依赖。"""
     owner_id = actor.id
@@ -269,7 +283,7 @@ async def execute_workflow(
     }
     if await _existing_execution(db, owner_id, thread_id, fingerprint):
         return _response(result)
-    require_workspace_dispatch()
+    require_workspace_dispatch(settings.dispatch_enabled)
     snapshot = workflow.published
     if snapshot is None or snapshot["version"] != body.published_version:
         raise _conflict("Workflow 发布版本已更新，请刷新后运行")
@@ -296,7 +310,7 @@ async def execute_workflow(
         )
         db.add(dispatch)
         await db.flush()
-        await initialize_workspace_budget(db, thread_id, 1, workflow=True)
+        await initialize_workspace_budget(db, thread_id, 1, workflow=True, settings=settings)
         agents = await _available_agents(db, owner_id, steps, runnable=True)
         assignments = [dict(step, workspace_ledger=agents[step["agent_id"]].workspace_ledger) for step in steps]
         dispatch.routing = dict(routing, assignments=assignments)
@@ -313,6 +327,7 @@ async def execute_workflow(
                 body.input,
                 workspace_ledger=step["workspace_ledger"],
                 bounded=True,
+                defaults=defaults,
             )
             run.workspace_step = position
             run.workspace_predecessor_id = predecessor_id

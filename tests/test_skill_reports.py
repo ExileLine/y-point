@@ -24,19 +24,21 @@ from app.core.password import hash_password
 from app.core.enums import ArtifactOrigin, ArtifactState, ModelCapability, ProviderKind, RunEventType, UserRole
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.skill import RunSkill
-from app.models.skill_template import SkillTemplate
-from app.services import skill_packages, skill_reports, message_attachments, worker_tools
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.skills.skill import RunSkill
+from app.models.skills.skill_template import SkillTemplate
+from app.services.skills import skill_packages, skill_reports
+from app.services.artifacts import message_attachments
+from app.services.tools import worker_tools
 from app.api.v1 import artifacts as artifact_api
-from app.services.skills import load_run_skill_files
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.skills.skills import load_run_skill_files
+from app.services.runs.run_executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_skills import SkillModel, create_skill_draft, save_and_publish_skill, skill_text
 
 SCHEMA = {
@@ -953,7 +955,7 @@ def test_single_template_accepts_omitted_or_blank_name(template_name: str | None
 @pytest.mark.parametrize("template_name", [None, "", " ", "missing.docx", "../outside.docx", "report.docx"])
 def test_report_template_selection_error_has_scoped_choices(template_name: str | None) -> None:
     """空名称、多模板重名和无效路径只反馈当前固定版本的可选项，不猜测模板或终止整轮。"""
-    from app.services.tool_arguments import ToolArgumentsError
+    from app.services.tools.tool_arguments import ToolArgumentsError
 
     async def exercise() -> None:
         """以真实多模板记录验证错误反馈范围，另一版本与另一个 Skill 的模板不能泄漏。"""

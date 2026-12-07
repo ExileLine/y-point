@@ -308,7 +308,7 @@ def test_worker_probe_rejects_own_stale_heartbeat_even_with_another_live_worker(
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.models.base import shanghai_now
-    from app.models.run_worker_heartbeat import RunWorkerHeartbeat
+    from app.models.runs.run_worker_heartbeat import RunWorkerHeartbeat
 
     database = tmp_path / "heartbeats.sqlite"
     marker = tmp_path / "worker-id"

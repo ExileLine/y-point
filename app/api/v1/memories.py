@@ -13,9 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.schemas.personal_memory import MemoryConflictReview, MemoryCorrection, MemoryExport, MemoryFields, MemoryPreferencesUpdate
-from app.services import personal_memory
+from app.models.identity.admin import Admin
+from app.schemas.memory.personal_memory import MemoryConflictReview, MemoryCorrection, MemoryExport, MemoryFields, MemoryPreferencesUpdate
+from app.services.memory import personal_memory
 
 router = APIRouter(prefix="/memories", tags=["个人记忆"])
 

@@ -27,19 +27,19 @@ from app.core.enums import ModelCapability, ProviderKind, SessionModelReason
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.schemas.agent import AgentCreateIn
-from app.services import model_adapter
-from app.services.model_adapter import build_chat_model
-from app.services.run_dispatcher import resolve_stored_model
-from app.services.run_manager import RunConflictError, create_run
-from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
-from app.services.session_models import model_issue
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.schemas.agents.agent import AgentCreateIn
+from app.services.models import model_adapter
+from app.services.models.model_adapter import build_chat_model
+from app.services.runs.run_dispatcher import resolve_stored_model
+from app.services.runs.run_manager import RunConflictError, create_run
+from app.services.runs.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
+from app.services.sessions.session_models import model_issue
 
 
 def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
@@ -358,7 +358,7 @@ def test_uncapped_output_still_reserves_complete_request_headroom() -> None:
     from langchain.agents.middleware.types import ModelRequest
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-    from app.services.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
+    from app.services.runs.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
     from tests.test_skills import SkillModel
 
     async def exercise() -> None:

@@ -13,14 +13,14 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.schemas.provider import DiscoveredModelOut, ModelDiscoveryOut, ProviderCreateIn, ProviderKindOut, ProviderOut, ProviderUpdateIn
-from app.services.catalog import commit_catalog, flush_catalog, get_provider_or_404, set_provider_credentials
-from app.services.identity import audit
-from app.services.provider_probe import normalize_base_url, probe_provider
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.schemas.models.provider import DiscoveredModelOut, ModelDiscoveryOut, ProviderCreateIn, ProviderKindOut, ProviderOut, ProviderUpdateIn
+from app.services.models.catalog import commit_catalog, flush_catalog, get_provider_or_404, set_provider_credentials
+from app.services.identity.identity import audit
+from app.services.models.provider_probe import normalize_base_url, probe_provider
 
 
 router = APIRouter(prefix="/providers", tags=["providers"])

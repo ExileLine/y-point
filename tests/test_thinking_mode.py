@@ -19,17 +19,17 @@ from app.core.enums import ModelThinkingMode, ProviderKind, SessionModelReason
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.skill import RunSkill
-from app.services.model_adapter import thinking_request_options
-from app.services.run_executor import _can_rewind_failed_run
-from app.services.session_models import model_issue
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.skills.skill import RunSkill
+from app.services.models.model_adapter import thinking_request_options
+from app.services.runs.run_executor import _can_rewind_failed_run
+from app.services.sessions.session_models import model_issue
 
 
 @pytest.mark.parametrize("kind", [kind for kind in ProviderKind if kind != ProviderKind.OPENAI_COMPATIBLE])

@@ -132,14 +132,14 @@ assert 'Noto' in font
     if args.sandbox:
         script = """
 import asyncio, json
-from app.core.config import get_config
-from app.services.script_sandbox import run_script
-from app.services.tool_environments import _package_network
+from app.services.tools.script_sandbox import run_script
+from app.services.tools.tool_environments import ToolEnvironmentSettings, package_network
 async def exercise():
     source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
     result = await run_script('python', source, {'value': 41}, 10)
     assert json.loads(result) == {'answer': 42}
-    async with _package_network(get_config().SCRIPT_SANDBOX_IMAGE) as network:
+    settings = ToolEnvironmentSettings.capture()
+    async with package_network(settings.image, settings=settings) as network:
         assert network.startswith('yp-deps-net-')
 asyncio.run(exercise())
 """

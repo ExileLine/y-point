@@ -16,10 +16,10 @@ from app.core.response import api_response
 from app.core.security import ACCESS_TOKEN_SECONDS, BROWSER_ACCESS_TOKEN_SECONDS, REFRESH_DAYS
 from app.core.security import get_current_admin, make_access_token, utc_now
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.auth_session import AuthSession
-from app.schemas.auth import LoginIn, PasswordChangeIn, ProfileUpdateIn, RefreshIn, TokenOut, UserOut
-from app.services.identity import (
+from app.models.identity.admin import Admin
+from app.models.identity.auth_session import AuthSession
+from app.schemas.identity.auth import LoginIn, PasswordChangeIn, ProfileUpdateIn, RefreshIn, TokenOut, UserOut
+from app.services.identity.identity import (
     REFRESH_ROTATION_GRACE,
     audit,
     check_login_limit,

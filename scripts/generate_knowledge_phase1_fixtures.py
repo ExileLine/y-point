@@ -14,8 +14,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
 from app.core.enums import KnowledgeFailure
-from app.services.artifact_store import ArtifactValidationError, validate_file
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge
+from app.services.artifacts.artifact_store import ArtifactValidationError, validate_file
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "docs" / "knowledge-phase1-manual"

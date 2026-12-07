@@ -18,16 +18,17 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.api.v1 import artifacts as artifact_api
-from app.services import message_attachments, worker_tools
-from app.services.artifact_intent import requested_artifact_suffixes
-from app.services.artifact_preview import build_artifact_preview
-from app.services.artifact_store import ArtifactValidationError, validate_file
-from app.services.attachment_text import extract_context_text
-from app.services.knowledge_formats import PPTX_MEDIA_TYPE
-from app.services.presentation_artifacts import ArtifactSlide, ArtifactSlideTable, render_presentation_artifact
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import get_owned_messages
-from app.models.artifact import Artifact
+from app.services.artifacts import message_attachments
+from app.services.tools import worker_tools
+from app.services.artifacts.artifact_intent import requested_artifact_suffixes
+from app.services.artifacts.artifact_preview import build_artifact_preview
+from app.services.artifacts.artifact_store import ArtifactValidationError, validate_file
+from app.services.artifacts.attachment_text import extract_context_text
+from app.services.knowledge.knowledge_formats import PPTX_MEDIA_TYPE
+from app.services.artifacts.presentation_artifacts import ArtifactSlide, ArtifactSlideTable, render_presentation_artifact
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import get_owned_messages
+from app.models.artifacts.artifact import Artifact
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 from tests.test_run_executor import ScriptedModel
@@ -99,7 +100,7 @@ def test_presentation_excludes_hidden_content_and_external_links() -> None:
 
 def test_presentation_bounds_and_invalid_input(tmp_path: Path, monkeypatch) -> None:
     """过密版面、过多页、结构错误及预览截断均有明确结果，不伪造成功文件。"""
-    from app.services import artifact_preview, attachment_text
+    from app.services.artifacts import artifact_preview, attachment_text
 
     with pytest.raises(ValueError, match="1 至"):
         render_presentation_artifact([])
@@ -242,8 +243,8 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                     "request_key": "pptx-read",
                 },
             )
-            from app.models.agent_run import AgentRun
-            from app.services.run_manager import claim_run
+            from app.models.runs.agent_run import AgentRun
+            from app.services.runs.run_manager import claim_run
 
             async with sessions.begin() as db:
                 run = await claim_run(db, next_run.json()["data"]["id"])

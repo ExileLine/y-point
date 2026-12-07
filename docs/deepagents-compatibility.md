@@ -8,11 +8,11 @@
 
 | 入口 | 当前职责 |
 | --- | --- |
-| `app/services/model_adapter.py` | 根据启用的供应商与模型构造 LangChain 模型，应用连接配置、供应商超时与模型能力边界。 |
-| `app/services/runtime_adapter.py` | 创建 DeepAgents 图，配置平台工具、Skill、上下文预算和摘要；通过 LangGraph 读取状态、处理审批恢复与消费事件。 |
-| `app/services/runtime_checkpoint.py` | 按配置打开文件 SQLite 或独立 DSN 的 PostgreSQL Checkpointer，并管理连接生命周期。 |
-| `app/services/run_executor.py`、`run_manager.py` | 在独立 Worker 中执行任务，管理业务事务、租约、授权、预算、取消、审批及最终交付。 |
-| `app/services/ag_ui_projection.py` | 从持久化业务事件生成 AG-UI 消息与活动；公开协议不直接读取私有检查点。 |
+| `app/services/models/model_adapter.py` | 根据启用的供应商与模型构造 LangChain 模型，应用连接配置、供应商超时与模型能力边界。 |
+| `app/services/runs/runtime_adapter.py` | 创建 DeepAgents 图，配置平台工具、Skill、上下文预算和摘要；通过 LangGraph 读取状态、处理审批恢复与消费事件。 |
+| `app/services/runs/runtime_checkpoint.py` | 按配置打开文件 SQLite 或独立 DSN 的 PostgreSQL Checkpointer，并管理连接生命周期。 |
+| `app/services/runs/run_executor.py`、`run_manager.py` | 在独立 Worker 中执行任务，管理业务事务、租约、授权、预算、取消、审批及最终交付。 |
+| `app/services/ag_ui/ag_ui_projection.py` | 从持久化业务事件生成 AG-UI 消息与活动；公开协议不直接读取私有检查点。 |
 
 ## 模型、工具与 Skill
 

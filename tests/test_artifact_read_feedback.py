@@ -18,20 +18,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import ModelCapability, ProviderKind, RunEventType, RunState, UserRole
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.sessions.agent_session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_artifact_read import RunArtifactRead
-from app.services import message_attachments, worker_tools
-from app.services.artifact_store import save_upload
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run, decide_approval
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.artifacts.run_artifact_read import RunArtifactRead
+from app.services.artifacts import message_attachments
+from app.services.tools import worker_tools
+from app.services.artifacts.artifact_store import save_upload
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run, decide_approval
 
 
 class AttachmentReaderModel(FakeMessagesListChatModel):

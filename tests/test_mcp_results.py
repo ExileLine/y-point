@@ -28,20 +28,20 @@ from app.core.config import get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
-from app.services import mcp_tools
-from app.services.artifact_store import ArtifactSettings
-from app.services.mcp_results import deliver_mcp_result, redact_result
-from app.services.provider_credentials import encrypt_credentials
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_manager import create_run, decide_approval, request_cancel
-from app.services.tool_execution import CURRENT_TOOL_CALL_ID
-from app.services.tool_registry import ToolContext, ToolResultLimits
-from app.services.tool_results import read_result_page, result_reader_tool
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
+from app.services.mcp import mcp_tools
+from app.services.artifacts.artifact_store import ArtifactSettings
+from app.services.mcp.mcp_results import deliver_mcp_result, redact_result
+from app.services.models.provider_credentials import encrypt_credentials
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.run_manager import create_run, decide_approval, request_cancel
+from app.services.tools.tool_execution import CURRENT_TOOL_CALL_ID
+from app.services.tools.tool_registry import ToolContext, ToolResultLimits
+from app.services.tools.tool_results import read_result_page, result_reader_tool
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
 
@@ -121,7 +121,7 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                 """只模拟存储故障，不替换远端成功响应。"""
                 raise OSError("private-storage-error")
 
-            monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", broken)
+            monkeypatch.setattr("app.services.tools.tool_results.stage_generated_artifact", broken)
         async with database(tmp_path / "results.db") as sessions:
             run = await running(sessions)
             context = ToolContext(sessions, run.id, 1, run.lease_token)
@@ -343,7 +343,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 """远端已成功，随后结果文件暂存超过外层工具时限。"""
                 await asyncio.sleep(5)
 
-            monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", slow_storage)
+            monkeypatch.setattr("app.services.tools.tool_results.stage_generated_artifact", slow_storage)
         async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
             remote = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]
             async with sessions.begin() as db:
@@ -403,7 +403,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 assert not items
             elif mode == "delivery_timeout":
                 assert result.state == "completed" and invocation.state == "completed" and invocation.failure_code is None
-                from app.services.run_calls import load_run_calls
+                from app.services.runs.run_calls import load_run_calls
 
                 async with sessions() as db:
                     public_calls = (await load_run_calls(db, 1, [run.id]))[run.id]
@@ -421,14 +421,14 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
     """并发结果不能突破每 Run 配额；到期后沿用产物清理删除私有正文。"""
 
     async def exercise():
-        from app.services.artifact_store import artifact_root, prune_artifacts
+        from app.services.artifacts.artifact_store import artifact_root, prune_artifacts
 
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
         monkeypatch.setattr(get_config(), "MCP_RESULT_MAX_PER_RUN", 1)
         s3 = None
         if backend == "s3":
             from tests.test_private_blob_store import MemoryS3
-            from app.services import private_blob_store
+            from app.services.artifacts import private_blob_store
 
             s3 = MemoryS3()
             monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_BACKEND", "s3")

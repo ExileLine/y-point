@@ -23,12 +23,12 @@ from app.core.config import get_config
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 
 @pytest.mark.skipif(os.environ.get("YPOINT_TEST_OLLAMA_M4") != "1", reason="Requires local Ollama")

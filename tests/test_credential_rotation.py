@@ -14,13 +14,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import BaseConfig, get_config
 from app.models.base import Base, shanghai_now
-from app.models.mcp_connection import McpConnection, McpOAuthGrant
-from app.models.provider_connection import ProviderConnection
-from app.models.run_mcp_resource import RunMcpSessionLease
-from app.models.tool import UserToolVersion
-from app.services.mcp_policy import mcp_definition_fingerprint
-from app.services.mcp_sessions import _cipher as cleanup_cipher
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.models.mcp.mcp_connection import McpConnection, McpOAuthGrant
+from app.models.models.provider_connection import ProviderConnection
+from app.models.runs.run_mcp_resource import RunMcpSessionLease
+from app.models.tools.tool import UserToolVersion
+from app.services.mcp.mcp_policy import mcp_definition_fingerprint
+from app.services.mcp.mcp_sessions import _cipher as cleanup_cipher
+from app.services.models.provider_credentials import decrypt_credentials, encrypt_credentials
 from ypoint_cli.rotate_credentials import rotate_credentials
 
 

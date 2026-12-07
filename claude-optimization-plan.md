@@ -92,7 +92,7 @@
 | **B8 治理与观测** | 审计、密钥、执行面、记忆、日志 | SEC-06、SEC-07、MCP-08、SKL-07、MEM-01、MEM-02、MEM-03、OBS-01、OBS-02、KB-05、OPS-03、SEC-11、KB-08、RT-13 |
 | **B9 能力扩展**（按 D0 立项） | issue 提出的新功能与业界常见能力 | SKL-06、SKL-08、SKL-09、MCP-07、PRD-01–PRD-10、AG-01、WF-02–WF-05、MDL-01–MDL-03、KB-06、MEM-04、FE-03、FE-04、OBS-03、OBS-04、OPS-01、OPS-02、OPS-04、SKL-05、ARCH-07、RT-11、RT-12、SKL-10、OBS-05、FE-07、PRD-11 |
 | 持续（尽早开始） | 文档同步；收集决定后续优先级的实测数据 | DOC-01、DOC-02、DOC-03、VAL-01、VAL-02、VAL-03、VAL-04、OPS-05 |
-| **B10 未关闭 issue 收尾**（2026-12-07 补入） | 原条目已完成、但 issue 中仍有未满足的建议或验收项；以及新开的 #68 | WS-23、SKL-11、WS-19、WS-20、MCP-09、ARCH-09、ARCH-10、ARCH-11、SKL-12、KB-09、WS-21、WS-22 |
+| **B10 未关闭 issue 收尾**（2026-12-07 补入） | 原条目已完成、但 issue 中仍有未满足的建议或验收项；以及新开的 #68 | WS-23、SKL-11、WS-19、WS-20、MCP-09、ARCH-09、ARCH-10、ARCH-11、SKL-12、KB-09、WS-21、WS-22、SKL-13 |
 
 **排序理由**：
 
@@ -113,7 +113,7 @@
   - `_change_state` 在终态时级联取消工作区后继步骤；
   - `run_dispatcher.py` 的领取 SQL 内嵌了工作区并行上限。
 - **方案**：
-  1. 把 `create_session_run` 的建 Run 事务下沉到 `services/session_runs.py`，路由和 coordination 都调用它；
+  1. 把 `create_session_run` 的建 Run 事务下沉到 `services/sessions/session_runs.py`，路由和 coordination 都调用它；
   2. `reserve_model_call` 改为依次调用已注册的 `ModelCallGuard`，工作区预算作为其中一个实现注册；
   3. 终态级联改为状态变更事件，由工作区模块订阅；运行时只暴露“依赖已完成”这一个通用谓词；
   4. 领取 SQL 中的工作区约束改为可注入的调度策略（与 RT-05 一起做）。
@@ -170,7 +170,7 @@
   - Skill 路由之间互相引用私有函数（`skill_packages.py:25`、`skill_templates.py:15`、`skills.py:192`），发布事务写在路由层；
   - `workspace_chat.py:22` 导入了 `agent_sessions` 的私有函数（#54）。
 - **方案**：
-  1. 抽出 `services/skill_publish.py`、`services/skill_access.py`，附件校验下沉到 `message_attachments.py`；
+  1. 抽出 `services/skills/skill_publish.py`、`services/skills/skill_access.py`，附件校验下沉到 `message_attachments.py`；
   2. 路由只做 DTO 转换、依赖注入和响应；
   3. 先处理 workspace_chat、agent_sessions 和 skill 三组路由。
 - **验收**：路由文件之间没有 `from app.api.v1.xxx import _yyy` 形式的引用；发布逻辑可以从服务层直接测试。
@@ -208,14 +208,14 @@
   3. 模型和 Schema 中的默认值改为由入口注入，不在校验阶段读取全局配置；
   4. `get_config()` 只保留在入口和组装根（API 依赖、Worker 启动、CLI），其余位置列入白名单并注明原因。
 - **验收**：`get_config()` 的调用位置都在入口或白名单内；涉及模块的测试不再修改全局配置。
-- **2026-12-07 配置读取复核**：`app/services/` 仍有 42 个文件共 69 处 `get_config()`。Agent、Run ORM 和 Agent、Provider Schema 已转由 API 依赖与 Worker 入口注入。剩余位置按用途核对如下。
+- **2026-12-07 配置读取复核**：按 Python 调用节点计数，`app/` 从 120 处降至 78 处，`app/services/` 从上次的 69 处降至 53 处（31 个文件）。Agent 和 Provider 校验、工作区路由与预算、Workflow、会话提交与重演、知识检索与 OCR、记忆向量及模型重试遥测已接入 API 或 Worker 的配置。旧索引任务继续优先使用已保存的 OCR 快照，缺少该快照时才用 Worker 启动时取得的配置。
 
 | 用途 | 位置和处理 |
 | --- | --- |
-| 组装入口 | `app/api/dependencies.py:17` 由 FastAPI 取得部署配置，`app/cli/run_worker.py:279` 组装 Worker，`app/main.py`、`app/core/lifespan.py`、`app/db/session.py` 与 `app/db/redis_client.py` 负责应用与连接资源初始化。 |
-| 兼容回退 | `current_agent_runtime_settings` 保留独立构建 Schema 或 ORM 的动态默认值。`RunDefaults.capture`、`RunExecutionSettings.capture`、`ArtifactSettings.capture`、`ScriptJobSettings.capture`、`ToolEnvironmentSettings.capture`、`ToolStorageSettings.capture`、`ToolResourceSettings.capture` 等在直接调用省略设置时采用部署默认值。`complete_run`、`create_approval_request`、`reserve_workspace_slot`、`workspace_dispatch_eligible`、`prune_deleted_workspace_threads`、`retire_script_versions` 采用同样约定，正式 Worker 已传入对应设置。 |
-| 执行时策略与密钥 | `RunExecutionSettings.capture` 提供 MCP 审批策略读取回调，`RunMcpSessions.sweep` 用当前策略复核待处理交互。会话授权与连接校验仍有独立读取，后续可从入口传入策略读取器并保留执行时复核。JWT 签验、供应商凭据加解密需在应用或 Worker 组装密钥材料，避免把密钥写进 Run 快照。 |
-| 待注入的业务读取 | `initialize_workspace_budget`、`_has_shared_token_limit`、`_reserve_shared_tokens` 读取计次及共享额度。`require_workspace_dispatch`、`plan_workspace_tasks`、`workspace_text_models`、`dispatch_workspace_turn` 读取启用开关与路由阈值。`create_agent_session_branch`、`check_session_request` 读取检查点与上下文策略。`search_knowledge`、`keyword_candidates`、`_build_knowledge_index`、`embed_texts`、`pdf_runtime_configuration`、`memory_embedding_model`、`process_next_memory_embedding`、`_semantic_rank`、`invoke_model_with_connection_retry` 等仍读取检索、向量后端或遥测配置。待入口注入和逐调用点确认后整理最终白名单。 |
+| 组装入口 | `app/api/dependencies.py` 取得部署配置，`app/cli/run_worker.py` 组装 Worker，`app/main.py`、`app/core/lifespan.py`、`app/db/session.py` 与 `app/db/redis_client.py` 初始化应用和连接资源。 |
+| 兼容回退 | `current_agent_runtime_settings` 支持独立构建 Schema 或 ORM。`capture()`、工作区并发策略、会话分支、关键词候选、嵌入时限、PDF 解析、产物保留和资源回收接受显式设置，直接调用缺少参数时读取部署默认值。 |
+| 执行时策略与密钥 | MCP 恢复与回收需要执行时复核审批，连接和 OAuth 也在执行时校验配置。后续需核对并允许有理由的策略读取，凭据加解密则由组装入口提供密钥材料，避免把密钥写进 Run 快照。 |
+| 待继续收敛 | MCP 工具发现与 OAuth 的时限、脚本及 MCP 结果缓存的运行配置仍有服务内读取。剩余调用需要按函数确认保留理由并纳入白名单，仍修改全局配置的相关回归需要改为入口注入。 |
 
 ### ARCH-11 剩余路由事务下沉 · P2 · #32 · `[x]`
 
@@ -517,7 +517,7 @@
 ### MCP-08 MCP 小缺口 · P2 · 无 issue · `[x]`
 
 - **方案**：
-  1. 在保存与出站阶段限制带凭据的 HTTP。静态凭据可用于管理员登记的私有网段或回环地址，OAuth 要求 HTTPS（`app/services/mcp_auth.py`）；
+  1. 在保存与出站阶段限制带凭据的 HTTP。静态凭据可用于管理员登记的私有网段或回环地址，OAuth 要求 HTTPS（`app/services/mcp/mcp_auth.py`）；
   2. 同步差异中展示远端描述的变化（`mcp_sync.py:98-110`）；
   3. `destructiveHint=true` 时在审批卡片上提示。
 
@@ -644,6 +644,26 @@
   2. MCP 工具：不依据远端的 `readOnlyHint` 开启缓存（设计不变量：不信任 MCP 工具注解），只有连接所有者在固定的工具版本上显式声明才缓存；缓存键加入连接版本和凭据归属（共享凭据与个人 OAuth 令牌分开）；
   3. 命中与未命中走同一个授权阶段（#36 建议），动手前先核对当前命中路径是否还有单独的复核。
 - **验收**：Skill 脚本和声明了缓存的 MCP 工具可以命中；撤权、升级版本或更换凭据后不再命中；未声明的 MCP 工具始终不缓存。
+- **后续**：方案第 3 步（命中与未命中走同一个授权阶段）未落地，与 #36 的通用执行指标一起见 SKL-13。
+
+### SKL-13 缓存命中单次授权与通用工具执行指标 · P3 · #36 · `[x]`
+
+- **说明**：SKL-05、SKL-12 已完成缓存声明、删除单目标试点，并覆盖 Skill 脚本与 MCP 只读工具。#36 还有两条建议未满足：命中时不再单独完整复核授权；`tool_reuse_probe` 改为由可观测性模块采集的通用工具执行指标。本项在 2026-12-07 复核 issue 时补入。
+- **现状（2026-12-07 核实，`4a87107`）**：
+  - 脚本：`worker_tools.py:592` 在 `prepare_fixed_tool` 中完成授权、生成缓存键后退出会话；`:601` 读取 Redis，命中时 `:603-605` 再执行一遍 `prepare_fixed_tool` 和 `script_result_cache`，比较缓存键后才交付。
+  - MCP：`mcp_tool_provider.py:79-82` 命中后再次调用 `_prepare`，重新读取 OAuth 令牌、校验参数并组装凭据。
+  - 结果：每次命中都要做两轮授权查询。
+  - 指标：`measure_tool_execution`（`run_executor.py:613`）只用 debug 日志记录耗时和异常；脚本缓存结果只写 `script_result_cache outcome=` 的 info 日志（`worker_tools.py:629`），MCP 命中不记录；`measure_script_reuse`（`tool_reuse_probe.py:43`）仍只采样私有、非 Skill 的独立脚本。OTel 只导出模型调用 Span（`otel_model_calls.py`），没有命中率和耗时分布。
+- **方案**：
+  1. 在首次授权所在的阶段内读取缓存（在 `prepare_fixed_tool` 的上下文内读取，或由执行管线在授权完成后直接查缓存），命中时不再重新授权。授权和读取之间不插入外部等待；缓存键仍包含固定版本、包哈希和凭据归属。
+  2. 如果评估后仍需保留命中后的复核（例如为了覆盖读取 Redis 期间发生的撤权），在 §12.3 记为与 #36 的差异，并写明实测的额外 SQL 次数和耗时。
+  3. 在 `measure_tool_execution` 中统一记录工具类别、缓存结果（`hit`、`miss`、`invalidated`、`unavailable`）和耗时，按 OBS-03 的方式可选导出，不包含参数和结果。`measure_script_reuse` 并入这套记录或删除，Skill 脚本和 MCP 工具一并覆盖。
+- **验收**：
+  - 命中时授权相关的 SQL 次数与未命中路径的授权阶段相同（测试中断言）。
+  - 撤权、升级版本或更换凭据后仍不命中。
+  - 开启导出时可以按工具类别读到命中率和耗时分布；关闭时没有额外的导出开销。
+- **实施**：统一从 Run 工具入口记录耗时和缓存结果。命中后仍用独立数据库会话复核，覆盖读取 Redis 期间撤权的竞态。实测开销和前后对比见 §12.3、§13.2。
+- **依赖**：SKL-12、OBS-03。
 
 ---
 
@@ -910,9 +930,11 @@
   1. 先测量默认配置下每次模型调用的账本 SQL 数和锁等待，作为基线；
   2. 本次调用涉及的维度都没有上限时（Run `max_total_tokens`、整轮 Token/成本、用户日/月、组织日都为空），跳过预留和结算写入；用量统计由 `AgentRun.reported_*` 和模型调用记录承担；
   3. 任一维度配置了上限时，保持现有的“预留 → 结算 → 未知结果保留”语义，不倒退；
-  4. 确认没有部署使用整轮 Token/成本上限后，按 #68 删除这一维度：`WorkspaceTurnBudget` 表、`WORKSPACE_CHAT_MAX_RESERVED_*` 和 `WORKSPACE_CHAT_BUDGET_CURRENCY` 配置及相关初始化；`ModelCallGuard` 保留，供其他额度维度使用；
+  4. 确认没有部署使用整轮 Token/成本上限后，按 #68 删除这一维度及工作区预算相关配置。`WorkspaceTurnBudget` 继续保存整轮及路由调用次数，`ModelCallGuard` 和预留明细继续支持 Run、用户日、个人 API Key 月和组织日额度；
   5. 防失控仍由单 Run 限额和编排硬约束（并发槽、单次补证、单次汇总、路由重试）承担，这一点与 #68 一致。
 - **验收**：默认配置下，模型调用不再写账本（测试中断言查询次数）；配置任一上限时，WS-03 和 MDL-03 的回归全部通过；删除整轮维度时迁移提供 downgrade。
+- **部署盘点**。在部署实际环境中用相同进程配置运行 `uv run python -m scripts.audit_workspace_budget`。脚本只输出配置开关及快照计数。若部署使用未包含 `scripts/` 的镜像，在部署目录将此脚本通过标准输入交给 API 容器里的 Python，使其读取实际环境变量和数据库。删除前确认 API 与 Worker 均未启用整轮上限，且带上限的旧轮次没有活跃 Run、待协调派发或待结算预留。本机 SQLite 的 40 条快照中有 2 条历史 Token 上限，以上活跃计数均为 0。本机 Compose PostgreSQL 有 0 条快照。两种本地部署的当前配置均无整轮上限。
+- **迁移方案待验证**。暂停派发并排空在途结算后，用 `(thread_id, turn)` 归档历史 `max_tokens`、`reserved_tokens`、`max_cost`、`reserved_cost` 与 `currency`，再移除整轮预算表的这五个字段。保留计次字段、共享账本和原预留明细。降级时先还原字段和默认值，再按同一主键恢复归档值。升级后新增的轮次使用空 Token/成本上限、零预留和旧版默认币种，保留期间已累积的调用次数。先在两种数据库分别验证正向迁移和降级，再应用到已完成盘点的部署。
 - **关联**：WS-03、MDL-03、RT-01。
 
 ---
@@ -1076,7 +1098,7 @@
 | #12 | MCP-02 | #33 | PRD-04 | #54 | ARCH-06 |
 | #13 | MCP-01 | #34 | ARCH-08 | #55 | WS-16 |
 | #14 | SKL-01 | #35 | PRD-04、PRD-05 | #56 | WS-17 |
-| #15 | RT-09 | #36 | SKL-05、SKL-12 | #57 | WS-18 |
+| #15 | RT-09 | #36 | SKL-05、SKL-12、SKL-13 | #57 | WS-18 |
 | #16 | SKL-03、SKL-11 | #37 | ARCH-07 | #58 | WS-11、WS-03 |
 | #17 | ARCH-02 | #38 | SEC-10 | #59 | WS-11 |
 | #18 | ARCH-01 | #39 | SEC-10、WS-04 | #60 | PRD-06 |
@@ -1120,6 +1142,7 @@
 | #44 | 拆成两步：B1 先修“全有或全无”和吞异常，结构化区间放到 B7 | 前者改动小，收益立即可见 |
 | #68 | 不整体删除预算账本，改为“未配置上限时跳过账本读写”；整轮 Token/成本维度在确认无部署使用后再删除（D13、WS-23） | 账本已同时承载 Run 级预留、用户日额度、个人 API Key 月度额度和组织日额度，整体删除会移除这些已发布的能力 |
 | #36 | MCP 工具的缓存只认连接所有者在固定版本上的显式声明，不依据远端 `readOnlyHint`（SKL-12） | 设计不变量：不信任 MCP 工具注解 |
+| #36 | SKL-13 按方案第 2 步保留命中后的授权复核。隔离 SQLite 中，私有脚本和 Bearer MCP 未命中均为 7 条授权 `SELECT`，命中均为 7 + 7 条。本次单次复核耗时分别为 20.45 ms、2.35 ms | 回归在从 Redis 读到结果后、交付前撤权，两条执行链均拒绝交付。首次授权发生在外部 Redis 等待之前 |
 | #66 | 知识库“父子分段”先以按 `position` 读取相邻片段的工具替代（KB-09） | 不改索引结构，改动小；父子分块仍按 §12.8 暂不处理 |
 
 ---
@@ -1276,34 +1299,31 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 
 ### 12.11 未关闭 issue 的剩余工作（2026-12-07）
 
-2026-12-07 在 `ffa3697` 上逐一核对仍未关闭的 21 个 issue。已经实现或修复的部分不再新增条目，只把仍未满足的建议或验收项补成 B10 条目，或指向已有条目。
+- **首轮**：2026-12-07 在 `ffa3697` 上逐一核对当时仍未关闭的 21 个 issue。已经实现或修复的部分不再新增条目，只把仍未满足的建议或验收项补成 B10 条目，或指向已有条目。
+- **已关闭**：B10 条目完成后，#16、#27、#30、#32、#44、#46、#50、#53 已于当天附说明关闭。
+- **复核**：同日在 `4a87107` 上复核剩余的 13 个 issue，没有新开的 issue。#36 的剩余建议补为 SKL-13；其余 issue 的剩余部分已有条目，不重复立项。
 
 | Issue | 已完成的条目 | 仍未满足的部分 | 去向 |
 | --- | --- | --- | --- |
-| #16 | SKL-03 | 每次调用读取整个 Skill 包；容器预热池 | SKL-11；预热池 → PRD-03 |
-| #27 | MCP-06 | 函数属性传参、SDK 适配层缺升级回归、授权复核两套实现 | MCP-09 |
-| #30 | ARCH-05 | 两处跨模块私有引用，17 处延迟导入 | ARCH-09 |
-| #31 | ARCH-04 | 服务层 120 处 `get_config()` | ARCH-10 |
-| #32 | ARCH-06 | `agents`、`knowledge`、`ag_ui`、`skill_packages` 路由中的事务 | ARCH-11 |
-| #36 | SKL-05 | Skill 脚本和 MCP 只读工具不缓存 | SKL-12 |
-| #44 | WS-02 | 前端按偏移高亮原文 | WS-19 |
-| #46 | WS-10 | 未配置嵌入模型时仍按全目录分批交给模型 | WS-20 |
-| #50 | WS-07 | 旧 `/workspace/threads/{id}/ag-ui` 提交入口仍注册 | WS-21 |
-| #53 | WS-14 | 路由理由不返回、不展示；名称快捷匹配只在 AUTO 模式 | WS-22 |
-| #68 | —（新开） | 默认部署每次调用的账本开销；整轮预算维度去留 | WS-23、D13 |
-| #66 | SKL-08（工具清理与合并、`tool_search` 累加、`read_tool_result`、`ask_user`、能力开关、目录一致）、SKL-09（`search_skills`/`load_skill`） | 删除 4 个 `create_*_artifact`（D8：等沙箱代码执行默认可用）；沙箱代码执行与 `/output` 产物发布；`update_task_list`；知识库前后文读取；联网搜索与网页读取；`request_workspace_evidence` 泛化为子任务委派；协作空间中关闭个人记忆 | PRD-03 与 D8；PRD-02；KB-09；PRD-04；PRD-05、PRD-08；PRD-09 |
+| #31 | ARCH-04；ARCH-10 部分完成 | 工作区路由与额度、Workflow、会话及知识与记忆已接入配置注入。`app/` 的直接读取降至 78 处，服务层降至 53 处。MCP 发现、OAuth 和结果缓存仍有业务配置读取，最终白名单及余下测试注入待完成。 | ARCH-10 |
+| #36 | SKL-05、SKL-12、SKL-13 | 工具命中率和耗时分布已可导出。读取后授权复核按 §12.3 保留 | SKL-13 已完成，变更待合入 |
+| #68 | WS-23 部分完成（无上限时跳过额度预留与结算） | 本地盘点和历史快照回归已完成，已记录可逆迁移方案。需取得其他部署的盘点结果后再实现及验证迁移。 | WS-23、D13 |
+| #66 | SKL-08（工具清理与合并、`tool_search` 累加、`read_tool_result`、`ask_user`、能力开关、目录一致）、SKL-09（`search_skills`/`load_skill`）、KB-09（知识片段前后文） | 删除 4 个 `create_*_artifact`（D8：等沙箱代码执行默认可用）；沙箱代码执行与 `/output` 产物发布；`update_task_list`；联网搜索与网页读取；`request_workspace_evidence` 泛化为子任务委派；协作空间中关闭个人记忆 | PRD-03 与 D8；PRD-02；PRD-04；PRD-05、PRD-08；PRD-09 |
 | #67 | SKL-04、SKL-07、SKL-10 | 独立沙箱服务、双模隔离、国产芯片、预热池、`/output` 回收 | PRD-03 |
-| #5 | — | 可见范围与按单位授权 | PRD-01 |
+| #5 | — | Agent 仍没有 `visibility` 字段，只能逐个用户共享；三类资源都没有单位授权和单位目录 | PRD-01 |
 | #33 | — | Extension 打包单元与 Hook | PRD-04 |
 | #35 | — | Hook 扩展点；单轮子 Agent | PRD-04、PRD-05 |
 | #60 | — | 编排者循环 | PRD-06 |
 | #61 | — | A2A 协议互通 | PRD-07 |
 | #63 | — | 多 Agent 长期路线（总纲） | PRD-08 |
-| #64 | — | 运行期 TaskList | PRD-02 |
+| #64 | — | 运行期 TaskList（`write_todos` 仍在保留工具名中禁用，没有 `update_task_list`） | PRD-02 |
 | #65 | — | 多人多 Agent 协作空间 | PRD-09（需 D0） |
 
-- 关闭建议：B10 条目完成后关闭对应 issue。只映射到 PRD 的 issue 保持打开，作为立项讨论入口；#66 待 PRD-03 和 D8 收尾后关闭，或改为只跟踪剩余项。
-- 已在 2026-12 关闭的 issue（如 #43、#58）不在本表中。
+- **关闭建议**：
+  - ARCH-10、SKL-13、WS-23 完成后，分别关闭 #31、#36、#68。
+  - 只映射到 PRD 的 issue 保持打开，作为立项讨论入口。
+  - #66 待 PRD-03 和 D8 收尾后关闭，或改为只跟踪剩余项。
+- 更早关闭的 issue（如 #43、#58）不在本表中。
 
 ---
 
@@ -1331,22 +1351,22 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | B8 治理与观测 | 14 | 13 | 1：KB-05 | — |
 | B9 能力扩展 | 28 | 23 | 1：FE-07 | 4 |
 | 持续 | 8 | 6 | 2：VAL-03、VAL-04 | — |
-| B10 未关闭 issue 收尾 | 12 | 10 | 2：WS-23、ARCH-10 | — |
-| **合计** | **117** | **107** | **6** | **4** |
+| B10 未关闭 issue 收尾 | 13 | 11 | 2：WS-23、ARCH-10 | — |
+| **合计** | **118** | **108** | **6** | **4** |
 
 - PRD-01 至 PRD-11 按 D0 单独立项，不计入本表。
 - RT-11、RT-12、RT-13、SEC-11、SKL-10、KB-08、OBS-05、FE-07、OPS-05 是删除早期计划文档时补入的条目（见 §12.10）。
-- B10 的 12 个条目是 2026-12-07 按未关闭 issue 补入的剩余工作（见 §12.11）。
+- B10 的 13 个条目是 2026-12-07 按未关闭 issue 补入的剩余工作（见 §12.11），其中 SKL-13 是同日复核时补入的。
 
-### 13.2 已完成（107）
+### 13.2 已完成（108）
 
 「与方案的差异」只记录实际做法和方案写法不同、但满足验收标准的地方，以及遗留的小问题。
 
 | 条目 | Issue | 实现要点与代码位置 | 迁移 | 与方案的差异 / 待验收 |
 | --- | --- | --- | --- | --- |
-| ARCH-01 | #18 | 会话建 Run 的事务下沉到 `session_runs`，路由与工作区共用。预算守卫、终态级联、领取筛选改成可注册的策略，默认由 `run_policies` 装配工作区实现。`app/services/session_runs.py:110`、`run_policies.py:43-48`、`run_manager.py:325,551` | — | `app/services` 中已没有 `app.api` 导入 |
+| ARCH-01 | #18 | 会话建 Run 的事务下沉到 `session_runs`，路由与工作区共用。预算守卫、终态级联、领取筛选改成可注册的策略，默认由 `run_policies` 装配工作区实现。`app/services/sessions/session_runs.py:110`、`run_policies.py:43-48`、`run_manager.py:325,551` | — | `app/services` 中已没有 `app.api` 导入 |
 | ARCH-02 | #17 | `ToolSpec` 带来源函数 `ToolSource`。各来源经 `ToolRegistry.register` 统一校验写工具策略，MCP 由 `McpToolProvider.specs` 接入，提示词按工具 metadata 拼装。`tool_registry.py:103,132,142`、`worker_tools.py:727-750`、`runtime_adapter.py:292-302` | — | `ToolSource` 是返回 spec 列表的函数类型，authorize/invoke/record_invocation 不是协议成员。执行器里按工具名分支只剩 `read_file`，属于验收允许的例外 |
-| ARCH-03 | #19 | 准备阶段配置 `RunAnswerPolicy` 和 `ArtifactDelivery`。以前执行循环和终态各自判断严格知识库模式。现在空草稿交给选定的复核器，严格模式交付证据不足提示，普通对话写入 `empty_response`。产物补救最多重试一次，审批暂停和恢复沿用检查点。四阶段与异常映射各有定向测试，固定比对公开事件顺序、终态和失败码。见 `app/services/run_executor.py:1311,1359,1591,1784,1881`、`tests/test_run_executor.py:2883` | — | `uv run --with pytest-xdist pytest -q -n 6 --dist=loadfile --tb=short` 得到 1289 通过、35 跳过。另跑真实 Ollama `llama3.2:1b` 持久化测试 1 通过 |
+| ARCH-03 | #19 | 准备阶段配置 `RunAnswerPolicy` 和 `ArtifactDelivery`。以前执行循环和终态各自判断严格知识库模式。现在空草稿交给选定的复核器，严格模式交付证据不足提示，普通对话写入 `empty_response`。产物补救最多重试一次，审批暂停和恢复沿用检查点。四阶段与异常映射各有定向测试，固定比对公开事件顺序、终态和失败码。见 `app/services/runs/run_executor.py:1311,1359,1591,1784,1881`、`tests/test_run_executor.py:2883` | — | `uv run --with pytest-xdist pytest -q -n 6 --dist=loadfile --tb=short` 得到 1289 通过、35 跳过。另跑真实 Ollama `llama3.2:1b` 持久化测试 1 通过 |
 | ARCH-04 | #31 | 中间件从不可变 RunContext 取得租约、预算、时限及授权快照，构造参数 18 → 3。以前创建 DOCX、读取附件和渲染报告模板分别读取全局存储目录和后端。现在可为一次 Run 注入私有目录、对象存储、扫描及配额，同轮附件读取、产物暂存和失败清理使用同一份配置。测试运行把 DOCX 和 PDF 写到各自隔离目录，取消后仅清理当前运行的暂存文件。私有工具结果的 7 天保留期和单轮 1 份上限也可按运行注入，第二次远端业务仍成功并返回结果不可用提示。见 `run_executor.py:1206`、`artifact_store.py:254`、`tool_registry.py:58`、`app/cli/run_worker.py:275`。附件、报告及执行器定向复测 22 项通过、2 项跳过 | — | 运行权限和撤销状态在调用时复核，部署口径的 API 和维护任务仍从入口读取配置 |
 | ARCH-05 | #30 | 以前 PDF、表格、HTML 等解析器反向引用解析入口，入口运行时再导入各实现。现在各解析器共用 `knowledge_content.py:17` 中的错误类型与原文结构，损坏文件的失败类别仍可跨子进程传回。会话审批直接引用 `run_errors.py:9`。`knowledge_parser.py:19`、`session_approval.py:20`。按 `app/` 中函数内 `from app.*` 语句统计，本批 24 → 14。`uvx --from import-linter==2.5.2 lint-imports --no-cache` 得到 1 kept、0 broken | — | 剩余 14 处包括 Skill/工具的现存循环依赖及沙箱 CLI 按需初始化数据库。GitHub Actions 的分层工作流显示 0 次运行，待远端 CI 验收 |
 | ARCH-06 | #32、#29、#54 | 新增 `skill_publish`、`skill_access`、`message_attachments` 服务。路由之间已没有 `from app.api.v1.x import _y`，发布逻辑由服务层直接测试。`skill_publish.py:26`、`tests/test_skill_packages.py:199` | — | 方案中的「路由只做 DTO 转换」：`workspace_chat.py` 和 `agent_sessions.py` 已做到；`ag_ui.py:146-276` 仍有 6 处 `select(`、4 处 commit，`skill_packages.py:165-477` 仍有 8 处 `select(`、4 处 commit |
@@ -1368,7 +1388,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | SEC-04 | — | 已跟踪的 `.env.*` 中 `SECRET_KEY` 都是占位值。`yp dev` 首次启动时生成随机密钥，写入被 Git 忽略的 `.env.development.local`。生产和预发布拒绝短密钥和已泄露的开发密钥。`ypoint_cli/dev.py:158-167`、`lifespan.py:80-84` | — | Git 历史中的旧密钥，需要在用过它的环境轮换 |
 | SEC-05 | — | 默认 `DEBUG=False`、`DOCS_ENABLE=False`、`ALLOW_ORIGINS=[]`，由开发和测试配置显式开启。生产环境开启调试或接口文档时启动失败。`config.py:102,109,114`、`lifespan.py:85-86` | — | 预发布环境不做该校验（方案只要求生产） |
 | SEC-06 | — | 审计增加 ip、request_id、resource_type、resource_id 字段，并补齐 workflow、刷新重放、审批过期和整轮取消事件。管理端支持过滤和游标分页。`identity.py:38-60`、`users.py:33-61` | 105 | 新增字段没有索引，数据量大时过滤会全表扫描 |
-| SEC-10 | #39、#38、#51 | 统一封装工具结果、知识、记忆、附件、路由分工、前序交付和补证。以前知识库目录的描述以裸 JSON 进入系统提示。现在 `knowledge_scope` 带随机边界、来源和 Run ID，文档名仍可供模型选库。补证请求按指标、期间、口径、缺失项传递。见 `app/services/prompt_assembly.py:15`、`app/services/runtime_adapter.py:306`、`tests/test_prompt_assembly.py:38` | — | `uv run pytest -q tests/{test_prompt_assembly,test_runtime_checkpoint,test_knowledge_answer_policy,test_workspace_chat,test_mcp_results,test_image_context,test_memory_retrieval}.py` 得到 88 通过、4 跳过。真实模型对照见 §13.5 |
+| SEC-10 | #39、#38、#51 | 统一封装工具结果、知识、记忆、附件、路由分工、前序交付和补证。以前知识库目录的描述以裸 JSON 进入系统提示。现在 `knowledge_scope` 带随机边界、来源和 Run ID，文档名仍可供模型选库。补证请求按指标、期间、口径、缺失项传递。见 `app/services/runs/prompt_assembly.py:15`、`app/services/runs/runtime_adapter.py:306`、`tests/test_prompt_assembly.py:38` | — | `uv run pytest -q tests/{test_prompt_assembly,test_runtime_checkpoint,test_knowledge_answer_policy,test_workspace_chat,test_mcp_results,test_image_context,test_memory_retrieval}.py` 得到 88 通过、4 跳过。真实模型对照见 §13.5 |
 | MCP-01 | #13 | 统一函数 `connection_valid` 检查删除、启用、归属、版本绑定和撤权代次。目录预检、执行策略、同步、共享、凭据借用都调用它，`require_connection` 已删除。`mcp_access.py:17`、`mcp_policy.py:157`、`mcp_sync.py:109` | — | 共享状态由调用方在其后检查，效果等价 |
 | MCP-02 | #12 | 工具目录按会话缓存，收到 `list_changed` 或传输异常时失效；服务端不支持该通知时，每次调用都重新拉取。每次调用只做一次 UPDATE。`mcp_tools.py:35-89`、`mcp_sessions.py:97-148` | — | 缓存的是完整目录而不是指纹，效果等价 |
 | MCP-03 | #11 | 连接配置有 `stateful` 标记，无状态连接过期后透明重建。收到 404 时，只读调用或尚未发出的调用重试一次；单次超时不销毁会话。`mcp_connections.py:72-96`、`mcp_sessions.py:180-263` | — | **待验收**：真实远端服务的 400 s 空闲场景 |
@@ -1376,7 +1396,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | MCP-05 | #26 | 删除 `/tools/mcp/discover`，旧的 `mcp_url` 工具迁移为独立连接，Tool 入参不再接受 URL 或 bearer，两条执行路径都经 `deliver_mcp_result` 输出。`089_mcp_legacy_connections.py`、`mcp_results.py:59` | 089 | 为了重算历史审批签名，保留了 `UserToolVersion.mcp_url` 列。只读远端错误分支另有一段 8 KiB 截断。旧字段被拒时返回 422 |
 | MCP-06 | #27 | 新增 `McpToolProvider`，由 Worker 装配，执行器不再直接依赖会话池；SDK 私有字段集中在 `mcp_sdk` 适配层。`mcp_tool_provider.py:22`、`run_executor.py:1056-1100`、`mcp_sdk.py:27-71` | — | Run 在等待审批或排队时，会话清扫仍自行做授权核查。没有专门的 SDK 升级回归用例，目前锁定在 mcp 1.30.0 |
 | MCP-07 | #24 | 支持目录变更、结构化输出校验、请求级进度和会话租约。以前 401 只能提示需要 OAuth，服务器在工具中询问目的地时无法收集答复。现在 HTTPS 连接发现受保护资源及配置的发行方，使用预注册公共客户端执行授权码与 S256 PKCE。测试中两个用户的密文各自绑定连接与版本，重复回调返回 409，撤销第二个用户后第一个用户仍可发现工具。真实 MCP SSE 用例覆盖填写「上海」、拒绝、取消和超时，四种情况均只发出一次工具调用。见 `mcp_oauth.py`、`mcp_elicitation.py`、`mcp_tools.py`、`web/src/McpConnections.tsx`。可用 `uv run pytest -q tests/test_mcp_connections.py -k oauth` 与 `uv run pytest -q tests/test_mcp_run_sessions.py -k form_response` 复测 | 115 | 支持表单模式和预注册公共客户端，过期后重新授权。实际目标发行方、回调域名与线上网络仍待验收。SQLite 的 114 ↔ 115 与 `alembic check` 已通过，MCP 联合回归 80 项通过、7 项跳过，桌面和移动端连接浏览器回归 144 项断言通过 |
-| MCP-08 | — | 以前管理员给 `http://127.0.0.1:8000/mcp` 填写 API Key 也会收到 HTTPS 错误。现在管理员可直接保存该地址及静态凭据，发现和 Worker 调用固定到登记 IP。带静态凭据的公网 HTTP 仍会被拒绝，OAuth 要求 HTTPS。工具描述从「按编号查询」改成「按工单编号查询负责人」时，同步展示并发布脱敏差异。`destructiveHint=true` 在审批卡片提示。见 `app/services/mcp_auth.py`、`app/services/mcp_sync.py`、`app/services/run_approval_policy.py`、`web/src/components/RunApproval.tsx` | 124（本次 HTTP 兼容无需新迁移） | 回环 MCP 验证 Bearer、API Key、敏感 Header 的保存、发现、发布、实际调用和结果脱敏，Worker 用例覆盖带凭据的跨审批运行。公网、DNS 变化、部署登记混合公网和回环、OAuth HTTP 均被拒绝。定向回归 8 项通过。联合回归 197 项通过、8 项跳过，另有 1 项 Docker 资源回收测试因缺少 `settings` 参数失败。审批及同步浏览器脚本先前已通过。第三方 MCP 实际行为随目标服务验收。 |
+| MCP-08 | — | 以前管理员给 `http://127.0.0.1:8000/mcp` 填写 API Key 也会收到 HTTPS 错误。现在管理员可直接保存该地址及静态凭据，发现和 Worker 调用固定到登记 IP。带静态凭据的公网 HTTP 仍会被拒绝，OAuth 要求 HTTPS。工具描述从「按编号查询」改成「按工单编号查询负责人」时，同步展示并发布脱敏差异。`destructiveHint=true` 在审批卡片提示。见 `app/services/mcp/mcp_auth.py`、`app/services/mcp/mcp_sync.py`、`app/services/runs/run_approval_policy.py`、`web/src/components/RunApproval.tsx` | 124（本次 HTTP 兼容无需新迁移） | 回环 MCP 验证 Bearer、API Key、敏感 Header 的保存、发现、发布、实际调用和结果脱敏，Worker 用例覆盖带凭据的跨审批运行。公网、DNS 变化、部署登记混合公网和回环、OAuth HTTP 均被拒绝。定向回归 8 项通过。联合回归 197 项通过、8 项跳过，另有 1 项 Docker 资源回收测试因缺少 `settings` 参数失败。审批及同步浏览器脚本先前已通过。第三方 MCP 实际行为随目标服务验收。 |
 | SKL-01 | #14 | 旧的 import/create/update 接口和 `skill_templates` 路由已删除，旧版 Skill 迁移成 package 格式，ZIP 由 `skill_packages` 统一解析。`skills.py:28-89`、`skill_publish.py:51,70` | 088 | 无 |
 | SKL-03 | #16 | 环境校验结果按路径做 LRU 缓存，签名包含 inode、size、mtime 和 ctime。包资源放在内容寻址的只读目录，阻塞 IO 移到线程执行。`tool_environments.py:180-213`、`script_sandbox.py:164-235` | — | **待验收**：原记录中事件循环延迟从 148 ms 降到 5.8 ms，这个探针没有固化成测试 |
 | SKL-04 | #67 第 4 点 | 每个目录按各自的 deadline 和所属 Run 独立回收。历史版本的依赖目录超过 7 天淘汰，磁盘有压力时按最久未用的顺序回收。`tool_resources.py:200-300`、`config.py:305` | — | 无 |
@@ -1393,12 +1413,12 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | MEM-04 | — | 以前只能在页面分页查看记忆。现在点击「导出记忆」下载本账号全部有效记忆的 `personal-memories.json`。例如更正「周报格式」后，下载包含当前 v2 与别名。删除该条后再下载，文件不再包含它。见 `memories.py:78`、`personal_memory.py:239`、`Memories.tsx:364` | — | 采用带格式版本的 JSON，范围为当前记忆，排除历史、待确认内容、向量及来源 Run ID。开发服务、两个临时账号的 Postman 请求共 4 个断言通过，隔离测试覆盖未登录、跨账号、更正和删除，浏览器验证文件名和 JSON 内容。复跑请求为 `postman/collections/frontend-runtime/120-export-personal-memories.request.yaml`。 |
 | WS-01 | — | 新增枚举 `WorkspaceDeliveryContract`；契约为 RECONCILIATION 时才注入对账指令并执行复算，Workflow 表也增加了同名列。`enums/workspace.py:38`、`workspace_coordination.py:293,336,611` | 093 | 无 |
 | WS-02 | #44 | 摘录逐条剔除并计数，支持结构化原文区间；供应商异常分为 timeout、upstream、invalid_response，卡片显示失败提示和剔除条数。`workspace_coordination.py:561-699`、`WorkspaceChat.tsx:424-426` | — | 无 |
-| WS-03 | #43、#58 | 普通 Run、工作区成员、路由和汇总共用预留与结算账本。以前同组织的两位用户各有 100 Token 用户额度，分别预留 70 时可同时发出请求。设置组织日上限 100 后，并发只放行一笔，另一笔同步回滚用户和整轮占用。实报 30 时释放 40，成员转组后跨日结算仍调整原组织原日期，结果未知时保留原预留。见 `app/services/workspace_budget.py:98,184,338`、`tests/test_workspace_chat.py:670` | 096、097、107、111、114、116 | `uv run pytest -q tests/test_workspace_chat.py -k 'daily_model_budget or run_budget_reserves_before_concurrent or workspace_budget_settlement or router_large_catalog'`，6 项通过。SQLite、PostgreSQL、MySQL 的 115 ↔ 116 通过，SQLite 与 PostgreSQL 的 `alembic check` 通过。隔离开发库使用真实 DeepSeek，组织上限 3000，首个用户预留 2169、结算 1697，同组织第二个用户被拦截，发给供应商的请求数为 0 |
+| WS-03 | #43、#58 | 普通 Run、工作区成员、路由和汇总共用预留与结算账本。以前同组织的两位用户各有 100 Token 用户额度，分别预留 70 时可同时发出请求。设置组织日上限 100 后，并发只放行一笔，另一笔同步回滚用户和整轮占用。实报 30 时释放 40，成员转组后跨日结算仍调整原组织原日期，结果未知时保留原预留。见 `app/services/workspace/workspace_budget.py:98,184,338`、`tests/test_workspace_chat.py:670` | 096、097、107、111、114、116 | `uv run pytest -q tests/test_workspace_chat.py -k 'daily_model_budget or run_budget_reserves_before_concurrent or workspace_budget_settlement or router_large_catalog'`，6 项通过。SQLite、PostgreSQL、MySQL 的 115 ↔ 116 通过，SQLite 与 PostgreSQL 的 `alembic check` 通过。隔离开发库使用真实 DeepSeek，组织上限 3000，首个用户预留 2169、结算 1697，同组织第二个用户被拦截，发给供应商的请求数为 0 |
 | WS-04 | #47 | 交接资料总量上限 24576 字符：直接前序最多 16384 字符，更早的步骤只给前缀加来源，原文用 `read_workspace_delivery` 分页读取。首次执行和续跑走同一个函数，内容统一封装为不可信数据。`workspace_handoff.py:25-28,217-327` | — | 更早步骤给的是原文前 1200 字，不是摘要 |
 | WS-06 | #40、#49 | 止血部分：默认 20 条、上限 50；「继续」只查未完成的轮次；批量预取；先比较游标再决定是否投影。第二步：轮次、派发、成员三张投影表由数据库触发器维护，另有分页内容投影和授权修订号，测试断言了 SQL 条数。`workspace_threads.py:405-755`、`tests/test_workspace_chat.py:64-130` | 102、104、106、108、109、112、113 | 投影和修订号只在 PG 和 SQLite 上生效，MySQL 仍比较内容哈希。增量更新用的是触发器而不是领域事件 |
 | WS-07 | #50、#45 | 三种模式都经 `/dispatch` 提交，按请求幂等。新增轮次级 SSE `/threads/{id}/stream`，支持 Last-Event-ID 续传；前端只保留一条连接。`workspace_chat.py:134-279`、`WorkspaceChat.tsx:140-175` | 100 | 旧的 `/ag-ui` 接口保留 |
 | WS-08 | #48 | 新增两个复合索引，主目录改为按 `(updated_at, id)` 的游标分页，旧的 offset 接口保留。`098_workspace_history_indexes.py:17-20`、`workspace_threads.py:482-502` | 098 | 无 |
-| WS-10 | #46 | 为路由设独立预算，按当前授权目录增量更新进程内关键词索引，复用向量，记录入围成员和最终分工。过去候选上限固定为 8，现通过 `WORKSPACE_CHAT_ROUTING_TOP_K` 调整，默认 8。100 位候选设为 4 后仍只发 1 次文本请求并选出两位核账成员。`app/core/config.py:339`、`app/services/workspace_recall.py:143`、`app/services/workspace_routing.py:202` | 103 | `uv run pytest -q tests/test_workspace_chat.py -k router_large_catalog_and_unknown_candidates` 通过。混合模式需配置嵌入模型。本地验收支持继续使用 Top-8，小目录直接选择，召回不可用时保留分批回退，见 §13.5 |
+| WS-10 | #46 | 为路由设独立预算，按当前授权目录增量更新进程内关键词索引，复用向量，记录入围成员和最终分工。过去候选上限固定为 8，现通过 `WORKSPACE_CHAT_ROUTING_TOP_K` 调整，默认 8。100 位候选设为 4 后仍只发 1 次文本请求并选出两位核账成员。`app/core/config.py:339`、`app/services/workspace/workspace_recall.py:143`、`app/services/workspace/workspace_routing.py:202` | 103 | `uv run pytest -q tests/test_workspace_chat.py -k router_large_catalog_and_unknown_candidates` 通过。混合模式需配置嵌入模型。本地验收支持继续使用 Top-8，小目录直接选择，召回不可用时保留分批回退，见 §13.5 |
 | WS-11 | #41、#58、#59 | 期间、币种、千分位、万/亿和百分比统一规范为 Decimal；解析失败的记录列入缺项；支持 N 方比对，差额保留符号。`workspace_coordination.py:63-110,447-548` | 094 | 六列格式的历史记录由迁移转成结构化快照，另存一列，运行时代码已删除六列解析 |
 | WS-12 | #42 | 新增字段 `AgentConfig.workspace_ledger`，派发时绑定，补证和续跑沿用原绑定；复算按绑定校验来源。`agent_config.py:30`、`workspace_dispatch.py:388,401`、`workspace_coordination.py:472-484` | 095 | 无 |
 | WS-14 | #53 | 只解析消息开头的一个 @名称，同名时要求澄清；派发记录保存 `reason_type` 和理由。`workspace_routing.py:138-155`、`workspace_dispatch.py:287-354` | — | @名称后必须带冒号（「@财务：…」），没有冒号时回到语义路由 |
@@ -1406,10 +1426,10 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | WS-16 | #55 | 服务端用 row_number 计算连续轮次序号，返回 `round_numbers`。`workspace_threads.py:649,758-765` | 106 | 序号实时计算，不落库 |
 | WS-17 | #56 | 删除的对话超过 `WORKSPACE_DELETED_THREAD_RETENTION_DAYS`（默认 30 天）后，由 Worker 批量物理删除相关数据。`workspace_retention.py:30-70`、`run_worker.py:146` | 099 | 无 |
 | WS-18 | #57 | 停止整轮时写审计 `workspace.turn_cancelled`。`workspace_threads.py:782`、`tests/test_workspace_chat.py:1940` | — | 无 |
-| WS-19 | #44 | 以前点来源只展开整篇答复。现在点汇总引文旁的「定位原文」，可跨页展开来源成员并高亮服务端校验的区间。例如第一行有 📊 时，仍只标出「退款金额已按财务台账核实。」。快照和轮次 SSE 返回授权来源的 Unicode 码点区间，旧分页投影随格式版本失效。见 `app/services/workspace_threads.py:343`、`web/src/WorkspaceChat.tsx:464` | — | 后端验证历史来源、分页缓存与撤权。前端 `typecheck`、`build`、`verify:workspace` 通过。浏览器用受控事件流验证历史原答、emoji 位置、键盘焦点和撤权，覆盖 5 种尺寸与浅色、深色主题。 |
-| WS-20 | #46 | 以前 1200 位候选按每批 24 位初筛，需约 50 次文本请求。现在默认按名称、别名、描述和授权能力摘要召回，默认 Top-8，可叠加嵌入。退款能力位于第 1200 位时，受控测试中 1 次文本请求即命中。无关键词命中且超过 8 批时返回缩小范围或点名提示，发出 0 次文本请求。可回退的目录最多尝试 24 次文本请求。见 `app/services/workspace_routing.py:194` | — | §13.6 的真实模型独立样本复测覆盖 33 位候选。关键词 12/12、混合 12/12、原分批 11/12。原分批在「临时供电改写」多派一位成员。 |
+| WS-19 | #44 | 以前点来源只展开整篇答复。现在点汇总引文旁的「定位原文」，可跨页展开来源成员并高亮服务端校验的区间。例如第一行有 📊 时，仍只标出「退款金额已按财务台账核实。」。快照和轮次 SSE 返回授权来源的 Unicode 码点区间，旧分页投影随格式版本失效。见 `app/services/workspace/workspace_threads.py:343`、`web/src/WorkspaceChat.tsx:464` | — | 后端验证历史来源、分页缓存与撤权。前端 `typecheck`、`build`、`verify:workspace` 通过。浏览器用受控事件流验证历史原答、emoji 位置、键盘焦点和撤权，覆盖 5 种尺寸与浅色、深色主题。 |
+| WS-20 | #46 | 以前 1200 位候选按每批 24 位初筛，需约 50 次文本请求。现在默认按名称、别名、描述和授权能力摘要召回，默认 Top-8，可叠加嵌入。退款能力位于第 1200 位时，受控测试中 1 次文本请求即命中。无关键词命中且超过 8 批时返回缩小范围或点名提示，发出 0 次文本请求。可回退的目录最多尝试 24 次文本请求。见 `app/services/workspace/workspace_routing.py:194` | — | §13.6 的真实模型独立样本复测覆盖 33 位候选。关键词 12/12、混合 12/12、原分批 11/12。原分批在「临时供电改写」多派一位成员。 |
 | WS-21 | #50 | 以前指定财务成员「复核退款台账」可向旧工作区 `/ag-ui` 发请求并直接收 SSE。现在旧地址返回 404，`/dispatch` 的 `mode=manual` 首次返回 201 和轮次编号，同一请求重试返回 200 和原轮次，客户端通过快照与轮次 SSE 观察进度。开发实例 OpenAPI 已移除旧路由。Postman 3 项通过，覆盖手动派发、快照定位和旧地址 404。后端回归 206 通过、2 跳过，覆盖历史读取、并发幂等和轮次 SSE 恢复。前端类型检查与构建通过，浏览器在 5 种视口验证发送与重试。见 `app/api/v1/workspace_chat.py:264`、`tests/test_workspace_chat.py:1122`、`docs/ag-ui.md:196`。 | — | 按 2026-12-07 的确认直接退役，删除专用提交逻辑和弃用响应头及日志。 |
-| WS-22 | #53 | 以前语义协作中的「财务，核对退款」依赖路由模型。现在获授权的完整名称或别名在句首命中即可派发，快照返回简短理由，页面显示「点名命中」。正文提及不触发精确匹配，指定和征询仍采用用户选择。见 `app/services/workspace_routing.py:146`、`app/services/workspace_threads.py:296` | — | 后端覆盖路由模型不可用、全角分隔符和正文提及。浏览器检查全部 7 类理由标签。 |
+| WS-22 | #53 | 以前语义协作中的「财务，核对退款」依赖路由模型。现在获授权的完整名称或别名在句首命中即可派发，快照返回简短理由，页面显示「点名命中」。正文提及不触发精确匹配，指定和征询仍采用用户选择。见 `app/services/workspace/workspace_routing.py:146`、`app/services/workspace/workspace_threads.py:296` | — | 后端覆盖路由模型不可用、全角分隔符和正文提及。浏览器检查全部 7 类理由标签。 |
 | WF-01 | — | 新增 `WORKFLOW_MAX_MODEL_CALLS`。发布和读取详情时估算「步数 × 12 + 汇总」，超过上限返回 `budget_warning`，编辑器显示警告。`config.py:341`、`workflows.py:115-122`、`WorkflowEditor.tsx:168` | — | 无 |
 | MDL-01 | — | 以前主模型连续 503 会让当前 Run 失败。现在配置 `MODEL_FALLBACK_IDS` 后，首份数据前的可重试故障耗尽主模型尝试时，Worker 可在同一预算内使用能力匹配的备用模型。使用本地故障主连接和真实 DeepSeek 验证，Run `6183d2f3-7a96-4061-bdf4-13b9d1ec015a` 的 Trace 依次记录 #8 失败、#8 失败、#9 成功。收到空正文、正文或工具数据后停止降级。见 `model_connection_retry.py:166`、`run_executor.py:443`、`run_model_calls.py:48` | — | 按目录模型 ID 配置，首期接入普通生成节点。备用模型使用独立连接，窗口、单价及币种与主模型一致，以复用现有预算和计量。回归见 `tests/test_model_connection_retry.py`。 |
 | MDL-02 | — | 以前 Gemini 和 Bedrock 模型通过文本目录录入后，独立嵌入验证仍会返回模型不可用。现在 Gemini 批量响应 `[3, 4]` 按输入顺序归一为 `[0.6, 0.8]`，用量保留未知。Bedrock Titan Text Embeddings V2 返回两条 1024 维向量和输入用量 4、5 时，合计 9 Token。两者经原有嵌入验证后可用于混合索引。见 `embedding_adapter.py:175`、`provider_probe.py:155` | — | Gemini 使用 Developer API，Bedrock 首期支持 `amazon.titan-embed-text-v2:0`。HTTP 协议回归和 Boto SDK 参数回归通过。**待验收**：本地配置没有 Gemini 或 AWS 凭据，部署后用目标账号复跑实际嵌入验证及混合索引。 |
@@ -1426,31 +1446,32 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | DOC-01 | — | 两份计划补了 12-03 和 12-04 的记录，按 D0 更新了非目标。`y-point-workspace-chat-plan.md:99,141,155`；iteration-plan 已删除，有效内容并入本文件（§12.10） | — | 无 |
 | DOC-02 | — | 指向被 Git 忽略文件的链接都已清除 | — | ARCH-07 和 OPS-01 删除文件后，`codex-analyze.md` 留下 2 处失效链接 |
 | DOC-03 | — | README 中 pgvector 和预算的表述与代码一致。`README.md:19,21` | — | 持续项。README 写了「CI 回归检索质量」，对应的 workflow 文件还没有提交 |
-| VAL-01 | #46 | 本地 Compose PostgreSQL 有 1 个活跃账号、1 位可路由成员。按实际目录标注 4 条样本，再用部署已配置的 Qwen 运行。修正前，季度财务复核误派给唯一的通用测试成员。明确区分点名与按职责选派后，原样本 4/4 精确，误派及漏派均为 0，每轮 1 次文本调用。开发目录 32 位候选的 12 条新样本用真实 DeepSeek 和 Ollama 对照，分批和混合 Top-8 同为 12/12，文本调用 34 → 12，混合另有 14 次嵌入。代码见 `app/services/workspace_routing.py:52`，标注文件和命令见 §13.6 | — | 本次以可用的本地 Compose 为部署验收目标。开发目录补测混合召回。预发布和生产环境需按各自目录和模型复跑。工作区回归 38 项通过 |
+| VAL-01 | #46 | 本地 Compose PostgreSQL 有 1 个活跃账号、1 位可路由成员。按实际目录标注 4 条样本，再用部署已配置的 Qwen 运行。修正前，季度财务复核误派给唯一的通用测试成员。明确区分点名与按职责选派后，原样本 4/4 精确，误派及漏派均为 0，每轮 1 次文本调用。开发目录 32 位候选的 12 条新样本用真实 DeepSeek 和 Ollama 对照，分批和混合 Top-8 同为 12/12，文本调用 34 → 12，混合另有 14 次嵌入。代码见 `app/services/workspace/workspace_routing.py:52`，标注文件和命令见 §13.6 | — | 本次以可用的本地 Compose 为部署验收目标。开发目录补测混合召回。预发布和生产环境需按各自目录和模型复跑。工作区回归 38 项通过 |
 | VAL-02 | — | 真实嵌入评测：16 条固定样本，原周报规则基线及用户别名对照。`tests/test_memory_embeddings.py:227-260`（需 `IT06_LIVE_EMBEDDING=1`） | — | 结论见 13.5 |
-| AG-01 | — | 原先保存后只能看到当前配置，Run 只固定提交时的快照。现在所有者能查看配置历史并按期望版本回滚。例如 `v2` 将温度从 0.30 改到 0.70，恢复 `v1` 生成 `v3` 并恢复 0.30，已排队的 Run 仍读取原配置和原系统指令。历史同时保存固定的 Skill、工具、MCP 和知识库关联，恢复时重新核对授权。见 `app/api/v1/agents.py:428`、`app/services/agent_revisions.py:18`、`tests/test_prompt_history.py:112` | 120 | 当前通过所有者 API 操作。迁移为已有 Agent 回填当时的配置，SQLite 与 PostgreSQL 迁移及结构检查通过。 |
-| OBS-03 | — | 原先逐次模型尝试只留在平台 Trace。设置 `GENAI_OTEL_TRACES_ENDPOINT` 后，1 次成功和 1 次失败分别形成 Span，本地 OTLP/HTTP 接收端读到模型、Token、Run ID 与失败类别，私有请求、响应和错误正文均未出现在 protobuf 中。见 `app/services/otel_model_calls.py:42`、`tests/test_model_connection_retry.py:337` | — | 默认关闭。现场 Collector 的接收、认证和保留策略由部署验收覆盖。 |
-| OBS-05 | — | 原先最多对比两条临时样本，回答含有 `APPROVED` 就能通过子串检查。现在所有者可通过 API 复用私有数据集，检查完整答案与 JSON 对象键，并比较每版覆盖率、通过率、失败数、耗时与 Token。用真实 DeepSeek Flash 对照 3 条审批格式样本，基线 1/3、候选 3/3，平均耗时 1881.3 → 674.0 ms，报告 Token 1090 → 273。见 `app/api/v1/prompt_history.py:120`、`app/services/prompt_history.py:33` | 121 | 两版使用同一 Agent 默认模型。评测围绕固定指令和样本直接调用模型。原有临时样本、人工复核和历史报告可继续使用。 |
+| AG-01 | — | 原先保存后只能看到当前配置，Run 只固定提交时的快照。现在所有者能查看配置历史并按期望版本回滚。例如 `v2` 将温度从 0.30 改到 0.70，恢复 `v1` 生成 `v3` 并恢复 0.30，已排队的 Run 仍读取原配置和原系统指令。历史同时保存固定的 Skill、工具、MCP 和知识库关联，恢复时重新核对授权。见 `app/api/v1/agents.py:428`、`app/services/agents/agent_revisions.py:18`、`tests/test_prompt_history.py:112` | 120 | 当前通过所有者 API 操作。迁移为已有 Agent 回填当时的配置，SQLite 与 PostgreSQL 迁移及结构检查通过。 |
+| OBS-03 | — | 原先逐次模型尝试只留在平台 Trace。设置 `GENAI_OTEL_TRACES_ENDPOINT` 后，1 次成功和 1 次失败分别形成 Span，本地 OTLP/HTTP 接收端读到模型、Token、Run ID 与失败类别，私有请求、响应和错误正文均未出现在 protobuf 中。见 `app/services/models/otel_model_calls.py:42`、`tests/test_model_connection_retry.py:337` | — | 默认关闭。现场 Collector 的接收、认证和保留策略由部署验收覆盖。 |
+| OBS-05 | — | 原先最多对比两条临时样本，回答含有 `APPROVED` 就能通过子串检查。现在所有者可通过 API 复用私有数据集，检查完整答案与 JSON 对象键，并比较每版覆盖率、通过率、失败数、耗时与 Token。用真实 DeepSeek Flash 对照 3 条审批格式样本，基线 1/3、候选 3/3，平均耗时 1881.3 → 674.0 ms，报告 Token 1090 → 273。见 `app/api/v1/prompt_history.py:120`、`app/services/agents/prompt_history.py:33` | 121 | 两版使用同一 Agent 默认模型。评测围绕固定指令和样本直接调用模型。原有临时样本、人工复核和历史报告可继续使用。 |
 | OPS-02 | — | 原先需分别手工导出 PostgreSQL 和复制文件。现在 `yp backup` 在同一停写窗口收集 PostgreSQL、Redis 卷、私有配置、文件和启用的 TLS 证书，`yp restore --verify` 还原到独立项目并校验。2026-12-06 按本地真实 Compose 数据完成恢复，迁移 084、69 张表的行数一致，包含 178 条检查点记录，2/2 历史产物通过数据库摘要核对，Redis 启动返回 PONG，归档 SHA-256 一致。见 `ypoint_cli/backup.py:91,201`、`docs/deployment.md` | — | 正式切流前，在目标环境核对历史下载、审批续跑和撤权，外部存储与镜像按现场部署核对。 |
-| OPS-04 | — | 原先只核对多 Worker 不重复领取。选定本地 PostgreSQL 16、2 个 API、2 个 Worker、16 个并发 Run、32 个 SSE 观察端后编写脚本。首轮并发启动暴露检查点建表冲突，串行化初始化后复跑，16 次模型请求同时在途，各 Run 领取一次，32 条 SSE 均结束，P95 3.338 秒，最大 3.343 秒。见 `scripts/benchmark_run_workers.py`、`app/services/runtime_checkpoint.py:62`、`docs/testing.md` | — | 模型输出由本地受控 HTTP 服务提供。本次 P95 包含 Worker 启动时间，验收门槛为 15 秒。 |
+| OPS-04 | — | 原先只核对多 Worker 不重复领取。选定本地 PostgreSQL 16、2 个 API、2 个 Worker、16 个并发 Run、32 个 SSE 观察端后编写脚本。首轮并发启动暴露检查点建表冲突，串行化初始化后复跑，16 次模型请求同时在途，各 Run 领取一次，32 条 SSE 均结束，P95 3.338 秒，最大 3.343 秒。见 `scripts/benchmark_run_workers.py`、`app/services/runs/runtime_checkpoint.py:62`、`docs/testing.md` | — | 模型输出由本地受控 HTTP 服务提供。本次 P95 包含 Worker 启动时间，验收门槛为 15 秒。 |
 | OPS-05 | — | 早期记录出现 SQLite `database is locked`。把知识任务跨进程争抢、同 Worker 并行会话及工作区并行运行放在一起连续跑 10 轮，共 40 次通过，锁错误 0 次。复跑用例为 `tests/test_knowledge_lifecycle.py::test_worker_process_restart_and_concurrent_claim`、`tests/test_run_executor.py::test_worker_runs_independent_conversations_concurrently`、`tests/test_workspace_chat.py::test_worker_coordinates_independent_workspace_turns_concurrently` | — | 按当前复跑结果保留 SQLite 实现。 |
-| RT-11 | — | 以前只能等待运行结束、取消或回答工具审批。现在可在模型请求前暂停，刷新后补充指示并以原 Run 继续。390 px 浏览器实测暂停前模型调用为 0，刷新后补充关键词，真实 Ollama `llama3.2:1b` 返回 `cedar`。模型已返回工具计划时，可撤下待派发批次并要求重新规划，测试原批次调用数为 0。已开始的只读工具完成后在下一模型节点暂停。定向测试覆盖确认竞争、接续 Worker、撤权、取消及超期。见 `app/services/run_pause.py:28,87,175`、`web/src/components/RunPause.tsx`、`tests/test_run_interactions.py` | 122 | 首版入口用于普通会话，沿用现有工具审批、MCP 会话归属和等待期限。 |
-| RT-12 | — | 以前含附件的终态轮次无法分支。现在可显式重读唯一一份以内联正文发送的上传文本附件并建分支。分支继承原问答，记录新线程、来源 Run、检查点、文件 SHA-256 和覆盖范围。四字符「首版方案」记录 `[0,4)`。版本变化、来源清理、未知副作用和审计缺口均拒绝。390 px 浏览器实测从真实 Ollama 终态回复重读 `seed.txt`，新分支显示重读结果。见 `app/services/session_branches.py:99`、`app/services/agent_sessions.py:91`、`tests/test_run_interactions.py`、`tests/test_session_branches.py` | 122 | 首批只读样本选择上传文本，外部工具、产物、审批和无法验证全文的检查点转人工核对。旧附件仍可查看历史并下载有效文件。 |
-| RT-13 | — | 以前短问题配超长系统指令可提交，直到 Worker 才报超窗。现在提交估算系统提示、Skill 目录、工具、用户输入、附件和输出预留。真实开发 API 在入队前返回 HTTP 413 和占用分解。回归验证拒绝时未创建 Run，会话版本保持原值。9600 字符附件的受控模型测试记录 `[5,14)`。为真实 DeepSeek 测试配置 8192 Token 窗口，模型实际调用 `read_attachment_page`，Trace 记录 `[0,12)`。17 个短描述 Skill 按实际目录计入预算，按轮选择能力回归通过。见 `app/services/session_preflight.py:41`、`app/services/session_runs.py:220`、`app/services/worker_tools.py:459`、`app/services/run_calls.py:150` | 122 | 历史摘要、动态工具及供应商实际用量由执行期核对。分页由模型选择，本地 `llama3.2:1b` 实测把调用写进了回复正文。 |
-| SEC-07 | — | 以前只有一把 Fernet 密钥，直接换钥后旧 Provider 密文无法解密。现在用新主密钥加密并接受旧密钥解密，`yp rotate-credentials` 默认预检，`--apply` 原子轮换 Provider、MCP、Tool 历史版本、OAuth 和回收凭单内层。SQLite 隔离测试验证了 6 个字段、坏凭单整批回滚和只读确认延续。PostgreSQL 16 迁移 122 实跑，预检 1 个、写入 1 个、仅新主复验 0 个。见 `app/services/provider_credentials.py:14`、`ypoint_cli/rotate_credentials.py:29`、`docs/deployment.md` | — | 开发 SQLite 五类记录预检均为 0。目标部署按维护窗口执行，并实测使用保存凭据的模型与 MCP 连接。 |
+| RT-11 | — | 以前只能等待运行结束、取消或回答工具审批。现在可在模型请求前暂停，刷新后补充指示并以原 Run 继续。390 px 浏览器实测暂停前模型调用为 0，刷新后补充关键词，真实 Ollama `llama3.2:1b` 返回 `cedar`。模型已返回工具计划时，可撤下待派发批次并要求重新规划，测试原批次调用数为 0。已开始的只读工具完成后在下一模型节点暂停。定向测试覆盖确认竞争、接续 Worker、撤权、取消及超期。见 `app/services/runs/run_pause.py:28,87,175`、`web/src/components/RunPause.tsx`、`tests/test_run_interactions.py` | 122 | 首版入口用于普通会话，沿用现有工具审批、MCP 会话归属和等待期限。 |
+| RT-12 | — | 以前含附件的终态轮次无法分支。现在可显式重读唯一一份以内联正文发送的上传文本附件并建分支。分支继承原问答，记录新线程、来源 Run、检查点、文件 SHA-256 和覆盖范围。四字符「首版方案」记录 `[0,4)`。版本变化、来源清理、未知副作用和审计缺口均拒绝。390 px 浏览器实测从真实 Ollama 终态回复重读 `seed.txt`，新分支显示重读结果。见 `app/services/sessions/session_branches.py:99`、`app/services/sessions/agent_sessions.py:91`、`tests/test_run_interactions.py`、`tests/test_session_branches.py` | 122 | 首批只读样本选择上传文本，外部工具、产物、审批和无法验证全文的检查点转人工核对。旧附件仍可查看历史并下载有效文件。 |
+| RT-13 | — | 以前短问题配超长系统指令可提交，直到 Worker 才报超窗。现在提交估算系统提示、Skill 目录、工具、用户输入、附件和输出预留。真实开发 API 在入队前返回 HTTP 413 和占用分解。回归验证拒绝时未创建 Run，会话版本保持原值。9600 字符附件的受控模型测试记录 `[5,14)`。为真实 DeepSeek 测试配置 8192 Token 窗口，模型实际调用 `read_attachment_page`，Trace 记录 `[0,12)`。17 个短描述 Skill 按实际目录计入预算，按轮选择能力回归通过。见 `app/services/sessions/session_preflight.py:41`、`app/services/sessions/session_runs.py:220`、`app/services/tools/worker_tools.py:459`、`app/services/runs/run_calls.py:150` | 122 | 历史摘要、动态工具及供应商实际用量由执行期核对。分页由模型选择，本地 `llama3.2:1b` 实测把调用写进了回复正文。 |
+| SEC-07 | — | 以前只有一把 Fernet 密钥，直接换钥后旧 Provider 密文无法解密。现在用新主密钥加密并接受旧密钥解密，`yp rotate-credentials` 默认预检，`--apply` 原子轮换 Provider、MCP、Tool 历史版本、OAuth 和回收凭单内层。SQLite 隔离测试验证了 6 个字段、坏凭单整批回滚和只读确认延续。PostgreSQL 16 迁移 122 实跑，预检 1 个、写入 1 个、仅新主复验 0 个。见 `app/services/models/provider_credentials.py:14`、`ypoint_cli/rotate_credentials.py:29`、`docs/deployment.md` | — | 开发 SQLite 五类记录预检均为 0。目标部署按维护窗口执行，并实测使用保存凭据的模型与 MCP 连接。 |
 | SEC-11 | — | API 登录与刷新从 7 天缩短为 15 分钟，历史 JWT 也按签发时间限制为 900 秒。开发 API 登录与 Postman 刷新均返回 `expires_in=900`，刷新令牌轮换，`me/logout/me` 依次返回 200、200、401。定向用例覆盖已过期及历史长效 JWT。见 `app/core/security.py:27,120`、`tests/test_auth.py`、`docs/authentication-and-models.md` | — | 升级后，签发已超过 15 分钟的访问令牌需要刷新。长期程序化执行使用个人 API Key。 |
-| KB-06 | — | 以前出现任意一个查询词就进入关键词候选，重排只能按词项覆盖。现在默认要求 5% 词项覆盖，22 个不同词项至少命中 2 个才进入关键词通道。手动检索可显式选择 `rerank=model`。真实 DeepSeek-V4.1-Flash 把仅重复退款标题的片段从第一位移到第二位，将写明退款上限 50 美元的政策片段提到第一位并保留引用，Postman 本地 HTTP 断言 1/1 通过。KB-07 默认关键词及混合 Recall@5 均为 0.8958、MRR 均为 0.8819，向量均为 0.1250，与基线一致。见 `app/services/knowledge_backend.py:80`、`app/services/knowledge_rerank.py:28`、`tests/test_knowledge.py:626` | — | 模型重排按请求开启。5% 是保持固定集基线的默认值，15% 实测召回下降到 0.7083。 |
-| KB-08 | — | 以前改一份文档仍会对整代分块，只能复用旧向量。现在用文档版本及处理指纹复用其他文档的原文片段、向量和来源，仍在同一事务切换活动代。两份文档中把送货通知改为周三时，只分块并嵌入这份通知，仓库 CSV 的片段直接进入新代，两代原文及位置一致。隔离 SQLite 和 PostgreSQL 验证通过，KB-07 三路基线持平。见 `app/services/knowledge_jobs.py:192`、`tests/test_knowledge.py:555` | — | 无指纹旧代在下一次重建补齐，处理或嵌入身份变化会重新处理对应输入。 |
-| SKL-07 | — | 以前试运行请求等待 Docker 执行结束。现在 Tool 和 Skill 立即返回 202 与任务 ID，Worker 按固定版本或草稿修订及全包摘要执行，前端轮询结果。本地 Postman 在真实 Docker 上提交 21 并轮询取得 42，两个断言通过。回归覆盖其他用户查询返回 404、试运行失败后 Tool 保持未验证。独立 PostgreSQL 16 验证四个 Worker 并发领取四个不同任务。见 `app/services/script_test_jobs.py:38`、`docker-compose.sandbox.yml:16`。 | 125、126 | Compose 展开确认 socket 只挂载到 Worker。受管 MCP stdio 管理接口仍同步返回工具目录，Worker 使用测试镜像发现 `echo` 和 `lookup`。待核对目标环境配置的 stdio profile。 |
-| SKL-05 | #36 | 以前一个部署只能指定一个缓存工具版本。现在私有独立脚本版本可分别声明 `cache_ttl_seconds`，ToolSpec 携带策略，Worker 记录通用工具执行指标。真实 Redis 和 Docker 测试中，16 次固定快照查询的脚本执行从 16 次降到 4 次，另一个工具也可独立填充并命中自己的结果。命中时仍核对固定绑定及权限，结果加密并按 TTL 到期。见 `app/services/script_result_cache.py:76`、`tests/test_user_tools.py:845`。 | 125 | 历史 Tool 版本默认关闭。原部署试点需要在相应工具版本保存缓存声明。目标环境命中率和整轮耗时由 VAL-04 验收。 |
-| SKL-08 | #66 | 以前文件列表可枚举账号上传。现在列表汇总本会话上传引用和生成文件，正文审批后分页读取。回归中 `owned text` 第一页返回 `owned` 和偏移 5，其他会话文件无法读取。连续查两个 MCP 工具会保留两个 Schema，累计上限为 20。大结果可省略摘要参数，底层继续校验完整性。Agent 可控制四类文件生成，目录取自运行时工厂。本地真实模型询问「要核对哪个月份」，用户回答「十一月」后，同一个 Run 恢复并回复「已选择：十一月」。见 `app/services/worker_tools.py:155`、`app/services/run_pause.py:193`。 | 125 | 模型提问用于普通会话，按单次工具调用发问。遗留工具名仅用于恢复对应的检查点。回归验证了旧名 `read_text_artifact` 的待审批检查点可在升级后恢复。线上存量检查点待目标环境验收。 |
-| SKL-10 | — | 以前脚本旧版本长期占用镜像和依赖目录。现在 Worker 对超过保留期且解除引用的版本标记退役。回归中 Agent、在途 Run、草稿和试运行各保留一个版本。解除这四处引用后，四个版本退役，共享镜像才退出保留列表，历史源码和执行审计仍可查。见 `app/services/tool_retirement.py:25`、`app/cli/sandbox_images.py:27`。 | 125 | Worker 回收依赖目录，受管镜像标签沿用部署清理入口按跨部署引用处理。恢复旧 Skill 草稿会创建新的脚本执行版本。待验收目标环境多部署的清理窗口。 |
-| ARCH-09 | #30 | 以前 MCP OAuth 发现借用 `_mcp_http_client`，Run 暂停过期直接调用 `_change_state`。现在分别调用公开的 `mcp_http_client` 和 `change_run_state`。17 处应用内延迟导入移出 8 处，余下 9 处已标明循环依赖。例如 Skill 运行器导入 Skill 服务，后者只在解析可见 Skill 时延迟导入运行器。见 `app/services/mcp_oauth.py`、`app/services/run_pause.py`、`scripts/check_app_imports.py`。 | — | 现有 import-linter 继续检查分层，CI 另用 AST 检查私有名称导入与应用内延迟导入说明。两项检查均通过。 |
-| ARCH-11 | #32 | 以前 Agent 恢复历史版本、知识库删除文档、AG-UI 提交和 Skill 工作区写入由路由查询并提交。现在分别由 `app/services/agent_catalog.py`、`knowledge_management.py`、`ag_ui_submission.py`、`skill_workspace.py` 处理。例如知识文档删除时旧索引任务的取消和删除状态一起保存。AG-UI 路由根据服务返回的 Run 与游标开始 SSE。 | — | 四组路由均无直接 `commit`、`rollback`、`refresh` 或 `flush`。本地开发 OpenAPI 154 条路径的 JSON 逐字节一致。 |
-| SKL-11 | #16 | 以前每次执行都从资源存储读取整包，例如包含 `references/policy.md` 的校验脚本。现在每次复核授权和固定版本，然后按包哈希校验并挂载本地只读副本。两个并发冷调用合计读取一遍源文件，热调用新增 0 次源文件读取，篡改同长度文件后再读取一遍并恢复。正式 Worker 的 Docker 用例仍用固定包计算 `21 × 2 = 42`。见 `app/services/script_sandbox.py`、`skill_package_runtime.py`、`tests/test_skill_packages.py`。 | — | 落盘在单个 Worker 内去重。磁盘配额不足或其他进程持有损坏目录时，本轮可使用临时挂载。容器预热另见 PRD-03。 |
-| SKL-12 | #36 | 以前同参数的 Skill 脚本与 MCP 查询每次执行。现在 Skill 可在 `y-point.yaml` 为脚本设 60 秒 TTL，两次计算 `21 × 2` 只启动一个真实 Docker 容器。MCP 所有者明确提交 60 秒 TTL 后，两个相同查询只产生一个远端业务请求。未声明的同一 MCP 工具连续两次均访问远端。凭据变化或升级工具版本后重新访问远端，撤权后拒绝调用。见 `app/services/script_result_cache.py`、`mcp_tool_provider.py`、`docs/tools.md`。 | — | MCP 范围为无状态 Streamable HTTP 只读工具。回环 HTTPS 验证实际协议，新增用例使用 Redis 测试替身，独立脚本回归使用隔离 Redis。目标部署命中率及整轮收益见 VAL-04。 |
-| MCP-09 | #27 | 以前 Worker 把会话暂停及监视方法挂在函数属性上，等待审批的保活与运行监视各查一遍授权。现在 `WorkerToolResolver` 提供显式方法，两种状态共用 `revalidate_run_access`。锁定 SDK 1.30.0 的协议回归核对取消通知携带真实请求 ID、错误结构化输出被拒绝，以及初始化只协商表单并在同一请求中继续。见 `app/services/worker_tools.py`、`run_access_monitor.py`、`tests/test_mcp_run_sessions.py`。 | — | 旧会话清理用例使用回环 HTTPS 传递 Bearer 凭据，覆盖原有的兼容回收。下次升级 SDK 时运行 `pytest tests/test_mcp_run_sessions.py -k mcp_sdk_contract`。 |
-| KB-09 | #66 | 以前只命中「差旅报销期限为十五个工作日」时，取不到后面的「逾期须由财务主管补签」。现在一次检索加一次 `read_knowledge_context` 取回固定文档版本的邻段，严格知识模式核验后可引用后半条。其他文档的未命中 ID 被拒绝，退役代提示「引用所在版本已更新」，撤销共享后读取失败。见 `app/services/knowledge.py`、`knowledge_tool.py`、`tests/test_knowledge_answer_policy.py`。 | — | 补读正文最多 12,000 字符。KB-07 基准检查通过，混合检索 Recall@5 为 0.8958、MRR 为 0.8819。 |
+| KB-06 | — | 以前出现任意一个查询词就进入关键词候选，重排只能按词项覆盖。现在默认要求 5% 词项覆盖，22 个不同词项至少命中 2 个才进入关键词通道。手动检索可显式选择 `rerank=model`。真实 DeepSeek-V4.1-Flash 把仅重复退款标题的片段从第一位移到第二位，将写明退款上限 50 美元的政策片段提到第一位并保留引用，Postman 本地 HTTP 断言 1/1 通过。KB-07 默认关键词及混合 Recall@5 均为 0.8958、MRR 均为 0.8819，向量均为 0.1250，与基线一致。见 `app/services/knowledge/knowledge_backend.py:80`、`app/services/knowledge/knowledge_rerank.py:28`、`tests/test_knowledge.py:626` | — | 模型重排按请求开启。5% 是保持固定集基线的默认值，15% 实测召回下降到 0.7083。 |
+| KB-08 | — | 以前改一份文档仍会对整代分块，只能复用旧向量。现在用文档版本及处理指纹复用其他文档的原文片段、向量和来源，仍在同一事务切换活动代。两份文档中把送货通知改为周三时，只分块并嵌入这份通知，仓库 CSV 的片段直接进入新代，两代原文及位置一致。隔离 SQLite 和 PostgreSQL 验证通过，KB-07 三路基线持平。见 `app/services/knowledge/knowledge_jobs.py:192`、`tests/test_knowledge.py:555` | — | 无指纹旧代在下一次重建补齐，处理或嵌入身份变化会重新处理对应输入。 |
+| SKL-07 | — | 以前试运行请求等待 Docker 执行结束。现在 Tool 和 Skill 立即返回 202 与任务 ID，Worker 按固定版本或草稿修订及全包摘要执行，前端轮询结果。本地 Postman 在真实 Docker 上提交 21 并轮询取得 42，两个断言通过。回归覆盖其他用户查询返回 404、试运行失败后 Tool 保持未验证。独立 PostgreSQL 16 验证四个 Worker 并发领取四个不同任务。见 `app/services/tools/script_test_jobs.py:38`、`docker-compose.sandbox.yml:16`。 | 125、126 | Compose 展开确认 socket 只挂载到 Worker。受管 MCP stdio 管理接口仍同步返回工具目录，Worker 使用测试镜像发现 `echo` 和 `lookup`。待核对目标环境配置的 stdio profile。 |
+| SKL-05 | #36 | 以前一个部署只能指定一个缓存工具版本。现在私有独立脚本版本可分别声明 `cache_ttl_seconds`，ToolSpec 携带策略，Worker 记录通用工具执行指标。真实 Redis 和 Docker 测试中，16 次固定快照查询的脚本执行从 16 次降到 4 次，另一个工具也可独立填充并命中自己的结果。命中时仍核对固定绑定及权限，结果加密并按 TTL 到期。见 `app/services/tools/script_result_cache.py:76`、`tests/test_user_tools.py:845`。 | 125 | 历史 Tool 版本默认关闭。原部署试点需要在相应工具版本保存缓存声明。目标环境命中率和整轮耗时由 VAL-04 验收。 |
+| SKL-08 | #66 | 以前文件列表可枚举账号上传。现在列表汇总本会话上传引用和生成文件，正文审批后分页读取。回归中 `owned text` 第一页返回 `owned` 和偏移 5，其他会话文件无法读取。连续查两个 MCP 工具会保留两个 Schema，累计上限为 20。大结果可省略摘要参数，底层继续校验完整性。Agent 可控制四类文件生成，目录取自运行时工厂。本地真实模型询问「要核对哪个月份」，用户回答「十一月」后，同一个 Run 恢复并回复「已选择：十一月」。见 `app/services/tools/worker_tools.py:155`、`app/services/runs/run_pause.py:193`。 | 125 | 模型提问用于普通会话，按单次工具调用发问。遗留工具名仅用于恢复对应的检查点。回归验证了旧名 `read_text_artifact` 的待审批检查点可在升级后恢复。线上存量检查点待目标环境验收。 |
+| SKL-10 | — | 以前脚本旧版本长期占用镜像和依赖目录。现在 Worker 对超过保留期且解除引用的版本标记退役。回归中 Agent、在途 Run、草稿和试运行各保留一个版本。解除这四处引用后，四个版本退役，共享镜像才退出保留列表，历史源码和执行审计仍可查。见 `app/services/tools/tool_retirement.py:25`、`app/cli/sandbox_images.py:27`。 | 125 | Worker 回收依赖目录，受管镜像标签沿用部署清理入口按跨部署引用处理。恢复旧 Skill 草稿会创建新的脚本执行版本。待验收目标环境多部署的清理窗口。 |
+| ARCH-09 | #30 | 以前 MCP OAuth 发现借用 `_mcp_http_client`，Run 暂停过期直接调用 `_change_state`。现在分别调用公开的 `mcp_http_client` 和 `change_run_state`。17 处应用内延迟导入移出 8 处，余下 9 处已标明循环依赖。例如 Skill 运行器导入 Skill 服务，后者只在解析可见 Skill 时延迟导入运行器。见 `app/services/mcp/mcp_oauth.py`、`app/services/runs/run_pause.py`、`scripts/check_app_imports.py`。 | — | 现有 import-linter 继续检查分层，CI 另用 AST 检查私有名称导入与应用内延迟导入说明。两项检查均通过。 |
+| ARCH-11 | #32 | 以前 Agent 恢复历史版本、知识库删除文档、AG-UI 提交和 Skill 工作区写入由路由查询并提交。现在分别由 `app/services/agents/agent_catalog.py`、`knowledge_management.py`、`ag_ui_submission.py`、`skill_workspace.py` 处理。例如知识文档删除时旧索引任务的取消和删除状态一起保存。AG-UI 路由根据服务返回的 Run 与游标开始 SSE。 | — | 四组路由均无直接 `commit`、`rollback`、`refresh` 或 `flush`。本地开发 OpenAPI 154 条路径的 JSON 逐字节一致。 |
+| SKL-11 | #16 | 以前每次执行都从资源存储读取整包，例如包含 `references/policy.md` 的校验脚本。现在每次复核授权和固定版本，然后按包哈希校验并挂载本地只读副本。两个并发冷调用合计读取一遍源文件，热调用新增 0 次源文件读取，篡改同长度文件后再读取一遍并恢复。正式 Worker 的 Docker 用例仍用固定包计算 `21 × 2 = 42`。见 `app/services/tools/script_sandbox.py`、`skill_package_runtime.py`、`tests/test_skill_packages.py`。 | — | 落盘在单个 Worker 内去重。磁盘配额不足或其他进程持有损坏目录时，本轮可使用临时挂载。容器预热另见 PRD-03。 |
+| SKL-12 | #36 | 以前同参数的 Skill 脚本与 MCP 查询每次执行。现在 Skill 可在 `y-point.yaml` 为脚本设 60 秒 TTL，两次计算 `21 × 2` 只启动一个真实 Docker 容器。MCP 所有者明确提交 60 秒 TTL 后，两个相同查询只产生一个远端业务请求。未声明的同一 MCP 工具连续两次均访问远端。凭据变化或升级工具版本后重新访问远端，撤权后拒绝调用。见 `app/services/tools/script_result_cache.py`、`mcp_tool_provider.py`、`docs/tools.md`。 | — | MCP 范围为无状态 Streamable HTTP 只读工具。回环 HTTPS 验证实际协议，新增用例使用 Redis 测试替身，独立脚本回归使用隔离 Redis。目标部署命中率及整轮收益见 VAL-04。 |
+| SKL-13 | #36 | 以前私有脚本需开启指纹采样，MCP 命中缺少统一计数。现在内置、独立脚本、Skill 脚本及 MCP 共用 OTLP 耗时直方图，可用计数增量算命中率。真实 Redis 和 Docker 中 16 次固定快照查询得到 12 次命中、4 次未命中，命中率为 75%。Skill 包内两次计算 `21 × 2` 记录一次未命中、一次命中。回环 HTTPS 的 MCP 凭据轮换或发布新版后重新访问远端。真实 OTLP/HTTP 接收测试验证直方图桶、字段和关闭导出时无 Provider 或请求。见 `app/services/tools/tool_observability.py:42`、`tests/test_tool_observability.py:52`。 | — | 保留读缓存后的授权复核，两条链路均回归验证 Redis 返回期间撤权后拒绝交付。两者命中均额外执行 7 条 `SELECT`，实测耗时见 §12.3。默认关闭指标导出，配置详见 `docs/tools.md`。 |
+| MCP-09 | #27 | 以前 Worker 把会话暂停及监视方法挂在函数属性上，等待审批的保活与运行监视各查一遍授权。现在 `WorkerToolResolver` 提供显式方法，两种状态共用 `revalidate_run_access`。锁定 SDK 1.30.0 的协议回归核对取消通知携带真实请求 ID、错误结构化输出被拒绝，以及初始化只协商表单并在同一请求中继续。见 `app/services/tools/worker_tools.py`、`run_access_monitor.py`、`tests/test_mcp_run_sessions.py`。 | — | 旧会话清理用例使用回环 HTTPS 传递 Bearer 凭据，覆盖原有的兼容回收。下次升级 SDK 时运行 `pytest tests/test_mcp_run_sessions.py -k mcp_sdk_contract`。 |
+| KB-09 | #66 | 以前只命中「差旅报销期限为十五个工作日」时，取不到后面的「逾期须由财务主管补签」。现在一次检索加一次 `read_knowledge_context` 取回固定文档版本的邻段，严格知识模式核验后可引用后半条。其他文档的未命中 ID 被拒绝，退役代提示「引用所在版本已更新」，撤销共享后读取失败。见 `app/services/knowledge/knowledge.py`、`knowledge_tool.py`、`tests/test_knowledge_answer_policy.py`。 | — | 补读正文最多 12,000 字符。KB-07 基准检查通过，混合检索 Recall@5 为 0.8958、MRR 为 0.8819。 |
 
 2026-12-07 后端定向回归 354 通过、11 跳过。Ruff、应用导入检查和 import-linter 通过。重启本地开发服务后，API、Worker 和 Web 探针通过。
 
@@ -1458,11 +1479,11 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 
 | 条目 | 批次 | 实现要点与验证 | 待验收 |
 | --- | --- | --- | --- |
-| KB-05 | B8 | 以前 PG 逐条把 JSON 向量转为原生向量再做精确排序。现已支持发布事务双写，按维度建 HNSW，旧代和稀疏授权候选有精确回退。隔离 PostgreSQL 16、pgvector 0.8.7 验证了上传、Worker 发布、复制、检索和 `alembic check`。8000 条 64 维合成数据的 HNSW 查询中位 5.48 ms，旧路径 27.94 ms，Top-80 重合 79 条。见 `app/services/knowledge_backend.py:151`、`docs/knowledge-base.md` | 用目标嵌入维度、真实业务文档和上游模型延迟验证整轮构建与召回，再调高当前每代 2000 片段、180 秒上限。 |
+| KB-05 | B8 | 以前 PG 逐条把 JSON 向量转为原生向量再做精确排序。现已支持发布事务双写，按维度建 HNSW，旧代和稀疏授权候选有精确回退。隔离 PostgreSQL 16、pgvector 0.8.7 验证了上传、Worker 发布、复制、检索和 `alembic check`。8000 条 64 维合成数据的 HNSW 查询中位 5.48 ms，旧路径 27.94 ms，Top-80 重合 79 条。见 `app/services/knowledge/knowledge_backend.py:151`、`docs/knowledge-base.md` | 用目标嵌入维度、真实业务文档和上游模型延迟验证整轮构建与召回，再调高当前每代 2000 片段、180 秒上限。 |
 | VAL-03 | 持续 | 以前只有开启补证的历史轮次，无法配对比较。新增 `scripts/evaluate_workspace_followup.py:42`，核对两组首轮分工与成员模型配置，统计结论变化、正确率、补证率和成员成本。真实 DeepSeek 跑两组模拟对账，两组开启侧均派发了补证及复核。销售 100 元、净收入 80 元的可判读样本，两侧均为 `GAP`，成员调用 3→8 次，供应商报告 Token 10,342→39,901。另一组关闭侧交付互相矛盾且开启侧汇总上游失败，标为无法判读。评测文件格式见 `docs/testing.md`「工作区补证对照」 | 同一批真实部门样本的开关配对、人工标注和成本复核。 |
 | VAL-04 | 持续 | 以前只有目标验收清单。现在逐项记录本机证据与待测条件。PDF 和扫描件可经上传、索引、检索返回引用，Ollama `gemma4:31b-cloud` 的 M4 文档任务在上游失败。现有 Compose 的 HTTP/SPA、API、Worker、Redis 探针通过，迁移 084 有结构差异，隔离 PostgreSQL 16 完成迁移 122。当前定向回归合计 183 通过、3 跳过。八类结果见 §13.7 | 目标环境供应商、第三方 MCP 与方言、S3、ClamAV、真实业务文档和记忆样本、运行诊断、真实容量与缓存、历史库升级及故障演练。 |
-| WS-23 | B10 | 默认普通 Run 的账本 SQL 从 5 条降到 0 条，工作区路由从 8 条降到 2 条，后者读预算快照并更新调用次数。隔离 SQLite 中并发事务持锁 100 ms 时，原结算耗时 118.42 ms，默认路径跳过结算，耗时低于 0.01 ms。本轮复验无额度路径和历史成本快照。配置 0.0048 USD 后创建轮次，再清空部署上限，旧轮次仍容许三次各 0.0016 USD 的预留，拒绝第四次。只读盘点显示本机 SQLite 40 条快照有 2 条旧上限，关联的非终态 Run 和待结算预留均为 0。Compose PostgreSQL 没有带上限的快照，本机两种部署均未设置整轮 Token 或成本上限。见 `tests/test_workspace_chat.py:577`、`tests/test_workspace_chat.py:885`。 | D13 要求确认其他部署的整轮 Token 或成本上限均未使用。删除维度前须确定历史快照的升级与降级处理，并为整轮及路由调用次数保留持久化计数，为 Run、用户日、个人 API Key 月和组织日额度保留预留与结算。 |
-| ARCH-10 | B10 | 以前 Agent、Provider 校验和 ORM 默认值各自取全局配置。现在 API 在校验前绑定设置，AG-UI、工作区和 Worker 注入 `RunDefaults`。例如默认 83 秒时，创建 Agent 省略字段得 83 秒，显式 `null` 关闭平台倒计时，省略更新保留原值，超过 100 秒仍返回 HTTP 400 及原字段错误。两轮并发、第三轮补位的回归直接核对 Worker 注入的设置。工作区回收也由 Worker 启动时传入保留天数。以 30 天为例，清理 32 天前的已删除派发，保留刚满 30 天的快照和原有文件授权。此前脚本与依赖环境的注入已用 Docker 回归验证，同一脚本换依赖后输出由 42 变为 90。见 `app/api/dependencies.py:22`、`app/cli/run_worker.py:281`。 | 已盘点服务层 69 处读取，见正文 ARCH-10。工作区路由与额度、知识与记忆等配置仍需注入，最终白名单仍需逐调用点确认。 |
+| WS-23 | B10 | 默认普通 Run 的账本 SQL 从 5 条降到 0 条，工作区路由从 8 条降到 2 条，剩余两条负责读取轮次快照及更新调用次数。隔离 SQLite 中并发事务持锁 100 ms 时，原结算耗时 118.42 ms，默认路径跳过结算，耗时低于 0.01 ms。本轮复验历史成本边界。用 0.0048 USD 上限创建轮次后移除部署上限，旧轮次仍接受三笔 0.0016 USD，拒绝第四笔。新增只读盘点，本机 SQLite 的 40 条快照有 2 条历史 Token 上限，活跃轮次和待结算预留均为 0。Compose PostgreSQL 有 0 条快照，API 和 Worker 都未设置整轮上限。预算与并发定向回归 12 项通过。见 `tests/test_workspace_chat.py:577`、`tests/test_workspace_chat.py:901`、`scripts/audit_workspace_budget.py:22`。 | 其他部署须按 D13 盘点实际配置和旧轮次，再按正文的归档方案验证升级与降级。整轮 Token/成本维度的删除尚未实施。 |
+| ARCH-10 | B10 | 工作区与 Workflow、会话提交与重演、知识检索与 OCR、记忆向量及模型重试，改由 API 或 Worker 组装配置。以前关键词过滤测试要改全局设置，现在通过 API 注入 50% 阈值，四词查询排除只命中一词的文档，显式模型重排仍只改变现有候选的次序。同一请求注入 144 DPI，索引快照保存 144。服务层 `get_config()` 从 69 处降至 53 处。主回归 344 通过、7 跳过。随后复跑知识、MCP 与会话、工作区相关回归，分别为 157 通过、1 跳过和 47 通过。见 `app/api/dependencies.py:36`、`app/services/runs/run_policies.py:54`、`tests/test_knowledge.py:628`。 | MCP 发现与 OAuth、结果缓存仍需注入配置。最终白名单需逐调用点验收，余下依赖全局设置的回归需改用入口注入。 |
 | FE-07 | B9 | 以前单会话 Run 状态依赖视觉标签。现在预先挂载一个状态区域，从空状态更新到「运行中」和「已完成」，流式正文独立标记忙碌。Chrome 通过 148 项对话断言，验证同一状态节点贯穿流式到最终回复。审批回归改用 Enter 提交，在 Chrome 158.0.8127.108、Playwright WebKit 27.2 和 Linux Firefox 157.0 通过。三个引擎也已有 22 条导航路由及工作区五种视口双主题的通过记录，含移动端 Enter 打开导航、Escape 后恢复焦点。浏览器脚本拦截后端响应。见 `web/src/Sessions.tsx:974`、`web/scripts/verify-approvals.mjs:122`。 | Firefox 验证在 Linux Playwright 容器运行。原始品牌图标及字标矢量待提供，随后替换两个 PNG。原生 Safari 的 WebDriver 要求先启用远程自动化，原生 Safari 与 VoiceOver 的登录、导航、流式回复和审批待实机验收，发布支持矩阵待确认。 |
 
 前一轮后端定向回归为 388 通过、5 跳过，涵盖四组路由、脚本试运行与依赖环境、工具回收和文件存储。本轮 Agent、Provider、AG-UI、工作区、Run 与 Worker 回归 241 通过、4 跳过。最后定向复验 5 项通过。前端类型检查和生产构建通过。
@@ -1572,7 +1593,7 @@ WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID=3 WORKSPACE_CHAT_ROUTING_TOP_K=8 uv ru
 ### 13.8 提交前注意
 
 - **回归结果**。本轮 `uv run --with pytest-xdist pytest -q -n 6 --dist loadfile` 通过 1302 项、跳过 35 项。开发库已升级到 116，`uv run yp dev` 启动后 API 和 Worker 健康检查均返回 200。此前全量并行首轮 1287 项通过、35 项跳过、14 项失败。修正旧文件目录与 MCP 会话测试替身后，覆盖其中 11 个失败场景的回归 25 项通过。其余 3 个 Worker 并发与进程中断场景单独复跑均通过。MCP 联合回归 80 项通过、7 项跳过，预算定向回归 6 项通过。前端生产构建、桌面与移动端 MCP 浏览器回归 144 项断言、Ruff、import-linter 和 `git diff --check` 均通过。首轮结果保留为全量记录。
-- **本轮新增文件**包括 `app/models/mcp_elicitation.py`、`app/services/mcp_oauth.py`、`app/services/mcp_elicitation.py`、`migrations/versions/115_mcp_oauth_grant.py` 和 `web/src/components/RunMcpForms.tsx`、`migrations/versions/116_model_organization_daily_budget.py`。按条目提交时一并加入。
+- **本轮新增文件**包括 `app/models/mcp/mcp_elicitation.py`、`app/services/mcp/mcp_oauth.py`、`app/services/mcp/mcp_elicitation.py`、`migrations/versions/115_mcp_oauth_grant.py` 和 `web/src/components/RunMcpForms.tsx`、`migrations/versions/116_model_organization_daily_budget.py`。按条目提交时一并加入。
 - **部署顺序**：部署前先升级到迁移 116，再启动 API 和 Worker。OAuth 连接需要为预注册公共客户端设置 `MCP_OAUTH_REDIRECT_URI`，指向当前站点的 HTTPS `/mcp-connections` 页面。
 - **失效链接**：`codex-analyze.md` 中有 2 处，分别指向已删除的 `app/core/enums.py` 和 `app/tasks/scheduler.py`。
 

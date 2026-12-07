@@ -25,11 +25,11 @@ from app.core.security import ACCESS_TOKEN_SECONDS
 from app.db.session import get_db_session
 from app.main import app
 from app.models import Admin, AuthAttempt
-from app.models.auth_session import AuthSession
-from app.models.audit_event import AuditEvent
+from app.models.identity.auth_session import AuthSession
+from app.models.identity.audit_event import AuditEvent
 from app.models.base import Base
-from app.services import identity
-from app.schemas.auth import (
+from app.services.identity import identity
+from app.schemas.identity.auth import (
     AuditOut,
     LoginIn,
     PasswordChangeIn,
@@ -444,7 +444,7 @@ def test_login_checks_password_for_missing_and_existing_users(monkeypatch: pytes
 def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path, expired_rotation: bool) -> None:
     """验证 HTTPS Cookie 属性、跨源拒绝、并发恢复、令牌期限及已签发票据的撤销。"""
     from app.core.security import BROWSER_ACCESS_TOKEN_SECONDS
-    from app.services.run_manager import create_run
+    from app.services.runs.run_manager import create_run
     from tests.test_m51_governance import _database, _http_platform
 
     async def exercise() -> None:

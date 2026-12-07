@@ -10,21 +10,23 @@ import asyncio
 import gzip
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import KnowledgeIndexState, KnowledgeSearchMode, KnowledgeVectorBackend, ModelCapability, ProviderKind
-from app.models.admin import Admin
+from app.core.retrieval_settings import RetrievalSettings
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.schemas.knowledge import KnowledgeSearchIn
-from app.services.embedding_adapter import EMBEDDING_BATCH_SIZE, EmbeddingResult, embed_texts, embedding_identity
-from app.services.knowledge import search_knowledge
-from app.services.knowledge_backend import knowledge_tokens, vector_candidates, write_keyword_rows
+from app.models.knowledge.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.schemas.knowledge.knowledge import KnowledgeSearchIn
+from app.services.models.embedding_adapter import EMBEDDING_BATCH_SIZE, EmbeddingResult, embed_texts, embedding_identity
+from app.services.knowledge.knowledge import search_knowledge
+from app.services.knowledge.knowledge_backend import knowledge_tokens, vector_candidates, write_keyword_rows
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
@@ -89,7 +91,7 @@ async def evaluate(refresh_vectors: bool) -> dict:
         """按精确输入摘要读取真实模型的固定向量。"""
         return fixture["vectors"][hashlib.sha256(item.encode()).hexdigest()]
 
-    async def recorded_embedding(_model, _provider, texts, *, dimensions):
+    async def recorded_embedding(_model, _provider, texts, *, dimensions, timeout_limit=None):
         """从夹具返回同一嵌入响应，保证评测不依赖实时供应商。"""
         assert dimensions == DIMENSIONS
         return EmbeddingResult([vector_for(item) for item in texts], tokens=None, cost=None)
@@ -99,6 +101,7 @@ async def evaluate(refresh_vectors: bool) -> dict:
     modes = ("keyword", "vector", "hybrid")
     scores = {mode: [] for mode in modes}
     no_answer = {mode: [] for mode in modes}
+    settings = replace(RetrievalSettings.capture(), vector_backend=KnowledgeVectorBackend.EXACT)
     try:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
@@ -154,15 +157,20 @@ async def evaluate(refresh_vectors: bool) -> dict:
             db.add_all(chunks)
             await db.flush()
             await write_keyword_rows(db, chunks)
-        with patch("app.services.knowledge.embed_texts", recorded_embedding), patch("app.services.knowledge.get_config") as config:
-            config.return_value.KNOWLEDGE_VECTOR_BACKEND = KnowledgeVectorBackend.EXACT
+        with patch("app.services.knowledge.knowledge.embed_texts", recorded_embedding):
             for question in questions:
                 query = question["query"]
                 expected = set(question["documents"])
                 async with sessions() as db:
                     vectors = await vector_candidates(db, [index.id], vector_for(query), TOP_K, 0.7, KnowledgeVectorBackend.EXACT)
-                keyword = await search_knowledge(sessions, OWNER_ID, [index.id], KnowledgeSearchIn(query=query, top_k=TOP_K, keyword_only=True))
-                hybrid = await search_knowledge(sessions, OWNER_ID, [index.id], KnowledgeSearchIn(query=query, top_k=TOP_K))
+                keyword = await search_knowledge(
+                    sessions,
+                    OWNER_ID,
+                    [index.id],
+                    KnowledgeSearchIn(query=query, top_k=TOP_K, keyword_only=True),
+                    settings=settings,
+                )
+                hybrid = await search_knowledge(sessions, OWNER_ID, [index.id], KnowledgeSearchIn(query=query, top_k=TOP_K), settings=settings)
                 ranked = (
                     [hit["filename"] for hit in keyword["hits"]],
                     [names[identifier - 1] for identifier, _ in vectors],

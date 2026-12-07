@@ -305,15 +305,15 @@ def test_retirement_keeps_agent_draft_and_in_flight_versions(tmp_path, monkeypat
 
     from app.cli import sandbox_images
     from app.core.config import get_config
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_run import AgentRun
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.runs.agent_run import AgentRun
     from app.models.base import Base
-    from app.models.script_test_job import ScriptTestJob
-    from app.models.skill import Skill
-    from app.models.skill_package import SkillDraft, SkillScript
-    from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-    from app.services.skill_packages import package_digest
-    from app.services.tool_retirement import retire_script_versions
+    from app.models.tools.script_test_job import ScriptTestJob
+    from app.models.skills.skill import Skill
+    from app.models.skills.skill_package import SkillDraft, SkillScript
+    from app.models.tools.tool import AgentTool, RunTool, UserTool, UserToolVersion
+    from app.services.skills.skill_packages import package_digest
+    from app.services.tools.tool_retirement import retire_script_versions
 
     async def exercise():
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retirement.db'}")

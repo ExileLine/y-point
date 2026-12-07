@@ -62,7 +62,7 @@ def make_pdf_fixture(kind: str) -> bytes:
     canvas.save()
     content = output.getvalue()
     if kind in {"scan", "mixed", "chinese-scan"}:
-        from app.services.knowledge_pdf import render_pdf_page
+        from app.services.knowledge.knowledge_pdf import render_pdf_page
 
         image = Image.open(io.BytesIO(render_pdf_page(content, 1)))
         scanned = io.BytesIO()

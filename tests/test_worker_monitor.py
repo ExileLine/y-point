@@ -25,17 +25,17 @@ from app.core.enums import RunDiagnosticPhase, RunEventType
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_worker_heartbeat import RunWorkerHeartbeat
-from app.services.runtime_checkpoint import CheckpointSettings
-from app.services.run_diagnostics import read_run_diagnostics
-from app.services.run_manager import claim_run, create_run, replay_events
-from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.runs.run_worker_heartbeat import RunWorkerHeartbeat
+from app.services.runs.runtime_checkpoint import CheckpointSettings
+from app.services.runs.run_diagnostics import read_run_diagnostics
+from app.services.runs.run_manager import claim_run, create_run, replay_events
+from app.services.runs.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 
 
 def test_worker_does_not_recover_leases_when_checkpoint_store_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

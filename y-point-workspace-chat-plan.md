@@ -56,8 +56,8 @@
 | 现有事实 | 接入决定 |
 | --- | --- |
 | 立项时工作区的「对话」菜单禁用，现有会话路由需要 agentId。[页面入口](web/src/App.tsx) | 新增主对话路由，抽取原会话可复用的回答、过程、文件与审批组件。 |
-| AgentSession 的 agent_id 非空，thread_id 唯一，并持有模型、版本和 MCP 会话审批策略。[会话模型](app/models/agent_session.py) | 主对话单独建模。每个子任务创建专属 AgentSession 和正式 AgentRun，复用现有运行时、工具、Skill、知识检索、数据库队列和检查点。 |
-| 已有 Agent 名称、描述、配置版本及预算；可访问检查区分所有者和指定共享。[Agent 配置](app/models/agent_config.py) · [授权](app/services/agent_access.py) | 候选预筛、正式执行、查看结果分别检查。冻结任务选定的配置版本，配置变化时依既有策略拒绝或要求重新分发，保留实际执行版本。 |
+| AgentSession 的 agent_id 非空，thread_id 唯一，并持有模型、版本和 MCP 会话审批策略。[会话模型](app/models/sessions/agent_session.py) | 主对话单独建模。每个子任务创建专属 AgentSession 和正式 AgentRun，复用现有运行时、工具、Skill、知识检索、数据库队列和检查点。 |
+| 已有 Agent 名称、描述、配置版本及预算；可访问检查区分所有者和指定共享。[Agent 配置](app/models/agents/agent_config.py) · [授权](app/services/agents/agent_access.py) | 候选预筛、正式执行、查看结果分别检查。冻结任务选定的配置版本，配置变化时依既有策略拒绝或要求重新分发，保留实际执行版本。 |
 | 当前 AG-UI 提交绑定 Agent 与会话，拒绝客户端 parentRunId，审批恢复也有独立的协议 attempt。[提交实现](app/api/v1/ag_ui.py) · [协议契约](docs/ag-ui.md) | 新增具有主对话作用域的提交与观察协议。父子映射由服务端建立，子执行复用既有运行服务，浏览器只需订阅一条主流。 |
 
 ### 建议的数据和接口契约

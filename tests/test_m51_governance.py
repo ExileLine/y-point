@@ -28,21 +28,21 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests.mcp_helpers import http_snapshot, save_http_connection
 
 from app.core.config import get_config
-from app.services.call_timeouts import McpTransportLimits
+from app.services.tools.call_timeouts import McpTransportLimits
 from app.core.enums import RecoveryPolicy, RunState, ToolEffect, ToolKind, ToolLeaseKind, UserRole, Visibility
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
-from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
-from app.services.run_manager import claim_run, create_approval_request, create_run, decide_approval
-from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
-from app.services.tool_resources import (
+from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.tools.tool_execution import ToolExecutionLease
+from app.services.models.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.services.mcp.mcp_tools import _PinnedMcpTransport, _discover_session
+from app.services.runs.run_manager import claim_run, create_approval_request, create_run, decide_approval
+from app.services.tools.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
+from app.services.tools.tool_resources import (
     BUILD_RESERVATION_BYTES,
     ToolStorageCapacityError,
     managed_workspace,
@@ -51,9 +51,9 @@ from app.services.tool_resources import (
     resource_scope,
     storage_status,
 )
-from app.services.user_tools import load_run_tools
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.tools.user_tools import load_run_tools
+from app.services.runs.run_executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
@@ -230,7 +230,7 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
     """轮换及清除撤销历史凭据，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
@@ -493,7 +493,7 @@ def test_multiple_processes_do_not_oversell_and_expired_slot_is_reclaimed(tmp_pa
     script = """
 import asyncio, sys
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
+from app.services.tools.tool_execution import acquire_tool_slot, ToolCapacityError
 from app.core.enums import ToolLeaseKind
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''
@@ -641,7 +641,7 @@ def test_resource_retention_and_lru_with_active_workspace(tmp_path, monkeypatch)
         """隔离真实容器清理测试，专测共享工作目录和数据库引用。"""
         return b""
 
-    monkeypatch.setattr("app.services.tool_resources._docker_metadata", empty_docker)
+    monkeypatch.setattr("app.services.tools.tool_resources._docker_metadata", empty_docker)
     now = int(time.time())
     keys = [letter * 64 for letter in "abcde"]
     root.mkdir()
@@ -719,7 +719,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
             raise TimeoutError("remote result lost")
         return '{"created": true}'
 
-    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", remote)
+    monkeypatch.setattr("app.services.mcp.mcp_tool_provider.invoke_mcp_tool", remote)
 
     async def exercise():
         """依次提交、审批、执行和恢复，核对实际调用次数及审计状态。"""
@@ -800,7 +800,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
 
 def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """提供真实 API 所需的只读工具发现信息。"""
@@ -871,7 +871,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
 
 def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_path, monkeypatch) -> None:
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
 
     async def discover(url, token):
         """发现具有明确字符串幂等键的外部写工具。"""
@@ -958,7 +958,7 @@ def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path
     async def exercise():
         """占满实际用户名额后通过 HTTP 发起发现请求。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
-            from app.models.mcp_connection import McpConnection
+            from app.models.mcp.mcp_connection import McpConnection
 
             async with sessions.begin() as db:
                 db.add(McpConnection(id=7, owner_id=1, name="限流测试", config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}))
@@ -977,18 +977,18 @@ def test_sigkill_host_reclaims_real_container_proxy_network_and_directory(tmp_pa
     root = tmp_path / "kill-environments"
     monkeypatch.setattr(config, "SCRIPT_DEPENDENCY_STORAGE_DIR", str(root))
     monkeypatch.setattr(config, "TOOL_STORAGE_MIN_FREE_BYTES", 0)
-    monkeypatch.setattr("app.services.tool_resources.BASE_DIR", tmp_path)
+    monkeypatch.setattr("app.services.tools.tool_resources.BASE_DIR", tmp_path)
     script = """
 import asyncio, os
-from app.services import script_sandbox
-from app.services.tool_environments import _package_network
-from app.services.tool_resources import managed_workspace, dependency_root
-from app.core.config import get_config
+from app.services.tools import script_sandbox
+from app.services.tools.tool_environments import ToolEnvironmentSettings, package_network
+from app.services.tools.tool_resources import managed_workspace
 async def exercise():
     '''创建真实资源后等待父进程强杀宿主。'''
     if os.environ["YPOINT_KILL_PREPARATION"] == "1":
-        with managed_workspace(dependency_root(), "build-", 60):
-            async with _package_network(get_config().SCRIPT_SANDBOX_IMAGE):
+        settings = ToolEnvironmentSettings.capture()
+        with managed_workspace(settings.storage.dependency_root, "build-", 60, storage=settings.storage):
+            async with package_network(settings.image, settings=settings):
                 print("READY", flush=True)
                 await asyncio.Event().wait()
     else:
@@ -1027,7 +1027,7 @@ asyncio.run(exercise())
         await asyncio.to_thread(process.wait, timeout=10)
         assert docker("ps", "-q"), "强杀后应存在待核对的容器"
         now = time.time()
-        monkeypatch.setattr("app.services.tool_resources.time.time", lambda: now + 1000)
+        monkeypatch.setattr("app.services.tools.tool_resources.time.time", lambda: now + 1000)
         async with _database(tmp_path) as sessions:
             result = await prune_tool_resources(sessions)
             assert result["containers"] == 1
@@ -1055,7 +1055,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
     from mcp.types import ToolAnnotations
     from starlette.responses import PlainTextResponse
 
-    from app.services import mcp_tools
+    from app.services.mcp import mcp_tools
 
     server = FastMCP(
         "governance-auth",
@@ -1095,7 +1095,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         self.transport = httpx.ASGITransport(app=authenticated)
 
     monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():

@@ -51,7 +51,7 @@ def test_run_session_approval_migration_roundtrip(tmp_path):
     async def add_owner():
         """用正式模型写入归属审计，验证回退不能丢失它。"""
         from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-        from app.services.run_manager import create_run
+        from app.services.runs.run_manager import create_run
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
         try:

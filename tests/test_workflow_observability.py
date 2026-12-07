@@ -13,16 +13,16 @@ from sqlalchemy import func, select
 
 from app.core.config import get_config
 from app.core.enums import AuditResourceType, PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState, UpstreamRetryOperation, UserRole
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
-from app.models.audit_event import AuditEvent
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.sessions.agent_session import AgentSession
+from app.models.agents.agent_share import AgentShare
+from app.models.identity.audit_event import AuditEvent
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceTurnBudget
-from app.services.run_manager import append_model_attempt, claim_run, complete_run, create_run, reserve_model_call
-from app.services.workspace_handoff import workspace_handoff_text
+from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceTurnBudget
+from app.services.runs.run_manager import append_model_attempt, claim_run, complete_run, create_run, reserve_model_call
+from app.services.workspace.workspace_handoff import workspace_handoff_text
 from tests.test_ag_ui import environment
 
 
@@ -41,7 +41,7 @@ async def login(client, username):
 
 def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypatch):
     """验证发布快照、并发派发去重、顺序交付以及共享撤销。"""
-    from app.services.workspace_coordination import RECONCILIATION_INSTRUCTION, workspace_prompt_context
+    from app.services.workspace.workspace_coordination import RECONCILIATION_INSTRUCTION, workspace_prompt_context
 
     monkeypatch.setattr(get_config(), "WORKFLOW_MAX_MODEL_CALLS", 24)
 

@@ -29,17 +29,17 @@ from app.core.enums import (
     UserRole,
     Visibility,
 )
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_event import AgentRunEvent
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import Base
-from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import worker_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run, decide_approval
-from app.services.script_sandbox import run_script
-from app.services.tool_environments import docker_output
-from app.services.user_tools import snapshot_run_tools
+from app.models.tools.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.tools import worker_tools
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run, decide_approval
+from app.services.tools.script_sandbox import run_script
+from app.services.tools.tool_environments import docker_output
+from app.services.tools.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys
 payload = json.load(sys.stdin)

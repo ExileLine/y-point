@@ -25,24 +25,24 @@ from app.core.password import hash_password
 from app.api.v1 import artifacts as artifact_api
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_session import AgentSession
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+from app.models.sessions.agent_session import AgentSession
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
-from app.services.artifact_store import publish_pending_answers
-from app.services.run_dispatcher import dispatch_next_run
-from app.services import runtime_adapter as runtime_adapter_module
-from app.services import run_dispatcher as run_dispatcher_module
-from app.services import message_attachments as message_attachments_module
-from app.services import worker_tools as worker_tools_module
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import decide_approval
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.artifacts.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
+from app.services.artifacts.artifact_store import publish_pending_answers
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs import runtime_adapter as runtime_adapter_module
+from app.services.runs import run_dispatcher as run_dispatcher_module
+from app.services.artifacts import message_attachments as message_attachments_module
+from app.services.tools import worker_tools as worker_tools_module
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import decide_approval
 
 
 class SessionModel(FakeMessagesListChatModel):

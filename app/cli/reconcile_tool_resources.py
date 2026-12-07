@@ -9,7 +9,7 @@ import asyncio
 import json
 
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.tool_resources import prune_tool_resources
+from app.services.tools.tool_resources import prune_tool_resources
 
 
 async def reconcile() -> dict:

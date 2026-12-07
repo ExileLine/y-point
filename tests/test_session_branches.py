@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.core.config import get_config
-from app.models.agent_run import AgentRun
+from app.models.runs.agent_run import AgentRun
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 from tests.test_memory_extraction import complete_turn
@@ -77,10 +77,10 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
     from sqlalchemy import delete, func, select
 
     from app.core.enums import RunCallFailure, RunEventType
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_run_event import AgentRunEvent
-    from app.models.agent_session import AgentSession
-    from app.models.agent_share import AgentShare
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.runs.agent_run_event import AgentRunEvent
+    from app.models.sessions.agent_session import AgentSession
+    from app.models.agents.agent_share import AgentShare
 
     checkpoint = tmp_path / "worker.sqlite"
     monkeypatch.setattr(get_config(), "CHECKPOINT_SQLITE_PATH", checkpoint)

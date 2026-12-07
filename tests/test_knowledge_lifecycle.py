@@ -23,13 +23,13 @@ from sqlalchemy import func, select, update
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState, UpstreamRetryOperation
 from app.models.base import shanghai_now
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.models.tool_execution import ToolExecutionLease
-from app.services import knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_jobs import process_next_knowledge_job
+from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
+from app.models.models.provider_connection import ProviderConnection
+from app.models.models.provider_retry_cooldown import ProviderRetryCooldown
+from app.models.tools.tool_execution import ToolExecutionLease
+from app.services.knowledge import knowledge_jobs
+from app.services.models.embedding_adapter import EmbeddingResult
+from app.services.knowledge.knowledge_jobs import process_next_knowledge_job
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -274,7 +274,7 @@ def test_worker_process_restart_and_concurrent_claim(tmp_path, monkeypatch):
                 [
                     "import asyncio",
                     "from pathlib import Path",
-                    "from app.services import knowledge_jobs",
+                    "from app.services.knowledge import knowledge_jobs",
                     "from app.cli.run_worker import run_worker",
                     "async def waiting(*args):",
                     '    """模拟进程在解析阶段中断。"""',
@@ -342,12 +342,12 @@ def test_worker_process_restart_and_concurrent_claim(tmp_path, monkeypatch):
 
 def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeypatch):
     """并发旧版本拒绝、无长度上传有界、嵌入探测仅管理员且失败撤销验证。"""
-    from app.services import knowledge_management
+    from app.services.knowledge import knowledge_management
     from app.core.enums import ModelCapability, UserRole
-    from app.models.admin import Admin
-    from app.models.artifact import Artifact
-    from app.models.model_catalog import ModelCatalog
-    from app.services.knowledge_parser import KnowledgeProcessingError
+    from app.models.identity.admin import Admin
+    from app.models.artifacts.artifact import Artifact
+    from app.models.models.model_catalog import ModelCatalog
+    from app.services.knowledge.knowledge_parser import KnowledgeProcessingError
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 

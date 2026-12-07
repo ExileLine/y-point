@@ -20,15 +20,15 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import ModelThinkingMode, RunModelFailureReason, RunCallKind, RunEventType, RunState, ToolKind, Visibility
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import Base, shanghai_now
-from app.models.tool import RunTool, UserTool
-from app.services.model_stream import ReasoningChatOpenAI, public_reasoning_text
-from app.services.run_calls import load_run_calls
-from app.services.run_executor import _stream_model_text
-from app.services.run_manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
-from app.services.run_presentation import load_run_presentation
+from app.models.tools.tool import RunTool, UserTool
+from app.services.models.model_stream import ReasoningChatOpenAI, public_reasoning_text
+from app.services.runs.run_calls import load_run_calls
+from app.services.runs.run_executor import _stream_model_text
+from app.services.runs.run_manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
+from app.services.runs.run_presentation import load_run_presentation
 
 
 @pytest.mark.parametrize("wait_for_commit", [False, True])
@@ -357,12 +357,12 @@ def test_session_http_restores_failed_text_from_public_events(tmp_path: Path) ->
     """正式历史接口在用户消息上附带未完成正文，刷新可恢复且不伪造助手消息或跨用户访问。"""
     from decimal import Decimal
 
-    from app.core.security import get_current_admin
+    from app.core.security import get_execution_admin
     from app.db.session import get_db_session
     from app.main import app
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_session import AgentSession
-    from app.services.run_manager import fail_run
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.sessions.agent_session import AgentSession
+    from app.services.runs.run_manager import fail_run
 
     async def exercise() -> None:
         """使用隔离身份依赖和数据库验证 HTTP 契约、游标及权限，不读取生产数据。"""
@@ -402,7 +402,7 @@ def test_session_http_restores_failed_text_from_public_events(tmp_path: Path) ->
                 await append_text_delta(db, run.id, run.lease_token, "此前公开的分析，尚未完成。")
                 await fail_run(db, run.id, run.lease_token, RunModelFailureReason.OUTPUT_LIMIT)
             app.dependency_overrides[get_db_session] = database
-            app.dependency_overrides[get_current_admin] = current_actor
+            app.dependency_overrides[get_execution_admin] = current_actor
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 path = "/api/v1/agents/11/sessions/partial-http/messages"
                 response = await read_thread_messages(client, path)
@@ -417,7 +417,7 @@ def test_session_http_restores_failed_text_from_public_events(tmp_path: Path) ->
                 assert (await read_thread_messages(client, path)).status_code == 404
         finally:
             app.dependency_overrides.pop(get_db_session, None)
-            app.dependency_overrides.pop(get_current_admin, None)
+            app.dependency_overrides.pop(get_execution_admin, None)
             await engine.dispose()
 
     asyncio.run(exercise())

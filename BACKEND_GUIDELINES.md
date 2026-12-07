@@ -13,6 +13,7 @@
 6. [业务枚举](#6-业务枚举)
 7. [文档字符串与注释](#7-文档字符串与注释)
 8. [代码排版](#8-代码排版)
+9. [服务模块组织](#9-服务模块组织)
 
 ---
 
@@ -76,12 +77,27 @@ class Admin(CustomBaseModel):
 
 一对多、多对多的关联只保存关联 ID 或关联表记录，不设置数据库外键约束；业务层负责关联存在性、权限与清理校验。
 
+### 3.4 ORM 模型目录
+
+- `app/models/` 顶层保留 `__init__.py` 和 `base.py`。业务模型放入 `app/models/<领域>/<模型文件>.py`，优先沿用第 9 节中的领域名称。定时任务和独立工作流分别放在 `scheduler` 和 `workflows`。
+- 按表记录的业务状态确定归属。比如 `AgentSession` 属于 `sessions`，`AgentRun` 和 `ModelCallRecord` 属于 `runs`。调用方从定义模型的文件导入，如 `from app.models.runs.agent_run import AgentRun`。
+- 新增 ORM 模型时，在 `app/models/__init__.py` 显式导入并更新 `__all__`，确保 Alembic 和应用数据库入口执行 `import app.models` 时能够注册模型。领域包的 `__init__.py` 保持轻量。
+- 移动模型文件时同步更新历史迁移里的 Python 导入，保留迁移执行逻辑。用 `alembic upgrade head` 和 `alembic check` 核对迁移与 ORM 元数据。
+
 ---
 
 ## 4. Schema
 
 - 每个 Schema 字段都用 `Field` 提供中文 `description` 和与字段类型、约束一致的 `examples`，供 OpenAPI 文档展示。
 - `model_config` 仅在需要额外校验或对象转换等行为时配置。
+- 业务请求和响应放入 `app/schemas/<领域>/<契约文件>.py`，按 API 契约的业务归属命名。例如 `SessionRunCreateIn` 由会话接口接收，放在 `sessions/agent_session.py`，`RunOut` 放在 `runs/run.py`。
+- 顶层保留 `__init__.py`、通用字段和分页契约 `common.py` 与 `pagination.py`，以及 Agent 与供应商共用的 `runtime_limits.py`。调用方直接从契约定义文件导入。
+- 移动 Schema 时对比生成的 OpenAPI，包括组件名、字段和 `$ref`。`scripts/check_app_imports.py` 在 CI 检查模型和 Schema 的顶层文件布局。
+
+| 示例 | 调整前 | 调整后 |
+| --- | --- | --- |
+| 查找 Run 持久化定义 | `app/models/agent_run.py` | `app/models/runs/agent_run.py`，可在同目录找到 Run 事件、消息和审批模型 |
+| 查找会话创建 Run 的请求结构 | `app/schemas/agent_session.py` | `app/schemas/sessions/agent_session.py`，和会话创建、分支及消息响应契约一起维护 |
 
 ---
 
@@ -90,7 +106,7 @@ class Admin(CustomBaseModel):
 - 每个新路由写中文 `summary` 和中文函数文档字符串。
 - 成功响应使用 `api_response`，业务异常使用 `CustomException`，并保持 HTTP 状态和业务码语义一致。
 - 路由优先使用 `GET`、`POST`、`PUT`、`DELETE`；只有明确的业务场景需要其他 HTTP 方法时才使用，并记录原因。
-- 路由只做参数转换、依赖注入和响应，查询与事务放在 `app/services` 的对应模块（如 `agent_catalog`、`knowledge_management`、`skill_workspace`），路由中不直接 `commit`、`rollback`、`refresh` 或 `flush`。
+- 路由只做参数转换、依赖注入和响应，查询与事务放在 `app/services` 下所属领域的模块中（如 `agents/agent_catalog.py`、`knowledge/knowledge_management.py`、`skills/skill_workspace.py`），路由中不直接 `commit`、`rollback`、`refresh` 或 `flush`。
 
 ---
 
@@ -98,7 +114,9 @@ class Admin(CustomBaseModel):
 
 **有限业务取值必须使用统一枚举。**
 
-- 跨模块复用的类型、状态、角色、可见性、能力、策略等，在 `app/core/enums/` 中按业务领域定义，字符串值使用 `StrEnum`。统一从 `app.core.enums` 导入，新增枚举时同步更新包入口的显式导出。
+- 跨模块复用的类型、状态、角色、可见性、能力、策略等，在 `app/core/enums/<领域>.py` 中定义，字符串值使用 `StrEnum`。
+- 按枚举描述的业务对象确定归属，优先复用现有领域文件。例如 `RunState` 放在 `run.py`，`ToolInvocationState` 放在 `tool.py`，`SessionApprovalMode` 放在 `session.py`。独立领域需要新增文件时，沿用现有的小写下划线命名。
+- 调用方统一从 `app.core.enums` 导入，例如 `from app.core.enums import RunState`。新增公开枚举时，在 `app/core/enums/__init__.py` 从所属领域文件显式导入，并同步更新 `__all__`。
 - Schema 类型与默认值、服务分支、授权判断、状态转换及 ORM 默认值引用枚举成员，禁止新增 `kind == "mcp"`、`visibility == "public"` 等散落的业务字符串。
 - 新增取值先修改枚举及对应验证/分支，再补兼容性验证。
 - 不同业务领域即使值相同（如 Run 和 ToolInvocation 的 `running`）也分别建模。
@@ -198,3 +216,28 @@ def b():
         v2=long_value_2,
     )
 ```
+
+---
+
+## 9. 服务模块组织
+
+- `app/services/` 顶层只保留 `__init__.py` 和领域子包。新增服务文件按其负责的业务状态、规则或协议放入现有子包。新领域有独立、可描述的职责时，使用小写下划线命名创建子包，并在下表登记职责。
+- 每个领域子包通过 `__init__.py` 声明用途。将实现放在具体文件中，调用方直接从所属子包导入公开符号，例如 `from app.services.runs.run_manager import create_run`。领域包的 `__init__.py` 保持轻量，避免导入或初始化其他领域的实现。
+- 跨领域操作调用负责该业务规则的模块。例如，会话提交由 `sessions` 处理，创建 Run 交给 `runs`，附件读取交给 `artifacts`。导入保持 `.importlinter` 定义的 API、服务和基础层方向，并遵守第 7 节的私有符号和延迟导入约定。
+- 移动文件时同步检查 API、Worker、CLI、历史迁移、脚本、测试补丁目标和子进程模块入口。运行 `python scripts/check_app_imports.py` 与受影响路径的回归测试。CI 会检查 `app/services/` 顶层的 Python 文件布局。
+
+| 领域子包 | 职责 |
+| --- | --- |
+| `ag_ui` | AG-UI 协议的提交、历史和事件投影 |
+| `agents` | 智能体目录、版本、访问和资源绑定 |
+| `artifacts` | 产物、消息附件、预览、文本提取和存储 |
+| `identity` | 账户、认证和审计 |
+| `knowledge` | 知识库、文档解析、索引、检索和引用 |
+| `mcp` | MCP 连接、认证、协议会话和工具发现 |
+| `memory` | 个人记忆的提炼、向量任务和检索 |
+| `models` | 模型与供应商目录、能力探测、客户端适配和请求重试 |
+| `runs` | Run 生命周期、执行调度、模型调用、事件和运行时检查点 |
+| `sessions` | 对话会话、消息提交、分支和会话级审批 |
+| `skills` | Skill 工作区、版本发布、资源和运行时挂载 |
+| `tools` | 工具注册、调用、脚本沙箱、试运行和执行资源 |
+| `workspace` | 工作区对话、路由、派发、轮次协调和额度 |

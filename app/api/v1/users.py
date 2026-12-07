@@ -13,10 +13,10 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.audit_event import AuditEvent
-from app.schemas.auth import AuditOut, AuditPage, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
-from app.services.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
+from app.models.identity.admin import Admin
+from app.models.identity.audit_event import AuditEvent
+from app.schemas.identity.auth import AuditOut, AuditPage, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
+from app.services.identity.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
 
 
 router = APIRouter(prefix="/users", tags=["users"])

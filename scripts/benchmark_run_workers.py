@@ -26,10 +26,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import ModelCapability, ProviderKind, RunEventType, RunState
 from app.core.password import hash_password
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_COUNT = 16

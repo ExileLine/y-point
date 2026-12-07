@@ -22,17 +22,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import RunModelFailureReason, RunState, RunTimeoutReason
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.sessions.agent_session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.run_executor import execute_text_run
-from app.services.model_adapter import build_chat_model
-from app.services.run_manager import create_run
-from app.services.runtime_adapter import RuntimeRunConfig
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.runs.run_executor import execute_text_run
+from app.services.models.model_adapter import build_chat_model
+from app.services.runs.run_manager import create_run
+from app.services.runs.runtime_adapter import RuntimeRunConfig
 
 
 class TrackingModel(FakeMessagesListChatModel):
@@ -880,7 +880,7 @@ def test_summarized_source_can_be_read_from_current_thread(tmp_path: Path, monke
 @pytest.mark.parametrize("window", [65536, None])
 def test_catalog_window_reaches_runtime_model_profile(window: int | None) -> None:
     """目录中的实际部署窗口必须交给运行时检查完整请求，未设置时保留原有能力信息。"""
-    from app.services.runtime_adapter import DeepAgentsRuntimeAdapter
+    from app.services.runs.runtime_adapter import DeepAgentsRuntimeAdapter
 
     model = TrackingModel(responses=[AIMessage(content="unused")])
     model.profile = {
@@ -911,7 +911,7 @@ def test_runtime_read_schema_replaces_warm_media_schema() -> None:
     from langchain_core.messages import HumanMessage
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from app.services.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
+    from app.services.runs.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
 
     async def exercise() -> None:
         """经过真实摘要包装层，检查请求工具契约及原工具对象均符合预期。"""
@@ -965,7 +965,7 @@ def test_complete_request_budget_reserves_output_and_counts_system_and_tools() -
     from langchain_core.messages import HumanMessage, SystemMessage
     from unittest.mock import AsyncMock
 
-    from app.services.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
+    from app.services.runs.runtime_adapter import RuntimeSummarizationMiddleware, count_context_tokens
 
     async def exercise() -> None:
         """以不可压缩的单条消息和完整请求开销检验真正生效的预算保护。"""

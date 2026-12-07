@@ -3,70 +3,9 @@
 # @Author  : yangyuexiong
 # @File    : test_tool_reuse_probe.py
 
-"""验证脚本复用测量的观察范围、指纹和统计口径。"""
+"""验证历史脚本复用样本的统计口径。"""
 
-import pytest
-from loguru import logger
-from pydantic import SecretStr
-
-from app.core.config import get_config
-from app.core.enums import ToolEffect, ToolKind, Visibility
-from app.models.agent_run import AgentRun
-from app.models.tool import UserTool, UserToolVersion
-from app.services.tool_reuse_probe import measure_script_reuse
 from scripts.report_tool_reuse import Sample, read_samples, report
-
-
-def test_probe_partitions_samples_and_skips_ineligible_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """同一授权与规范化参数可比较，失败、共享和跨所有者调用不产生样本。"""
-    config = get_config()
-    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr(""))
-    run = AgentRun(owner_id=1, agent_id=2)
-    tool = UserTool(id=3, owner_id=1, kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE)
-    version = UserToolVersion(tool_id=3, version=1, effect=ToolEffect.READ, content_hash="1" * 64)
-    arguments = {
-        "region": "PRIVATE-REGION",
-        "snapshot": "PRIVATE-SNAPSHOT",
-    }
-
-    logs = []
-    sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tool_reuse_probe")
-    try:
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("isolated-test-key" * 4))
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        with measure_script_reuse(run, tool, version, dict(reversed(list(arguments.items())))):
-            pass
-        run.agent_id = 4
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        run.agent_id = 2
-        with measure_script_reuse(run, tool, version, dict(arguments, snapshot="NEW-SNAPSHOT")):
-            pass
-        with pytest.raises(RuntimeError, match="failed"):
-            with measure_script_reuse(run, tool, version, arguments):
-                raise RuntimeError("failed")
-        for key, value, entity in (
-            ("visibility", Visibility.PUBLIC, tool),
-            ("skill_id", 9, tool),
-            ("owner_id", 99, run),
-            ("effect", ToolEffect.WRITE, version),
-            ("TOOL_REUSE_PROBE_HMAC_KEY", SecretStr(""), config),
-        ):
-            with monkeypatch.context() as overrides:
-                overrides.setattr(entity, key, value)
-                with measure_script_reuse(run, tool, version, arguments):
-                    pass
-    finally:
-        logger.remove(sink)
-
-    fingerprints = [next(iter(read_samples([line]))).fingerprint for line in logs]
-    assert len(fingerprints) == 4
-    assert fingerprints[0] == fingerprints[1]
-    assert len(set(fingerprints)) == 3
-    assert all("PRIVATE-" not in line and "NEW-SNAPSHOT" not in line and "sample-key" not in line for line in logs)
 
 
 def test_report_uses_available_results_and_fixed_expiration() -> None:

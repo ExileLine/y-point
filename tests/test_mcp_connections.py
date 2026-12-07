@@ -24,16 +24,16 @@ from app.core.middleware import _mask_fields
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
-from app.models.tool import UserTool, UserToolVersion, RunTool
-from app.services import mcp_stdio, mcp_tools
-from app.services.mcp_connections import connection_config
-from app.services.mcp_policy import tool_callability
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
-from app.services.run_manager import create_run
-from app.services.user_tools import load_run_tools
+from app.models.mcp.mcp_connection import McpConnection
+from app.models.tools.tool import UserTool, UserToolVersion, RunTool
+from app.services.mcp import mcp_stdio, mcp_tools
+from app.services.mcp.mcp_connections import connection_config
+from app.services.mcp.mcp_policy import tool_callability
+from app.services.models.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.services.runs.run_manager import create_run
+from app.services.tools.user_tools import load_run_tools
 from tests.mcp_helpers import http_snapshot
 
 PROFILE = {
@@ -288,7 +288,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="1.1.1.1"))
     received = []
 
     async def discover(target, secret):
@@ -487,7 +487,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
                 async with sessions() as db:
                     with pytest.raises(CustomException):
                         await load_run_tools(db, run_id, 1)
-                    from app.models.agent_run import AgentRun
+                    from app.models.runs.agent_run import AgentRun
 
                     assert (await db.get(AgentRun, run_id)).state == "cancelled"
                 # 保存新 Tool 版本后恢复授权，禁用和删除仍会阻止执行。
@@ -590,7 +590,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 expected_read_only=True,
             )
             assert "中文内容" in result
-            from app.services.tool_arguments import MCPReadToolError
+            from app.services.tools.tool_arguments import MCPReadToolError
 
             with pytest.raises(MCPReadToolError):
                 await mcp_tools.invoke_mcp_tool(
@@ -700,9 +700,9 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
     """实际 DeepAgents 图经 Worker 读取固定连接配置，保留审批和调用审计。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
-    from app.models.tool import ToolInvocation
+    from app.services.runs.run_executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.models.tools.tool import ToolInvocation
 
     observed = []
     config = (
@@ -734,7 +734,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
         )
         return "工具执行成功"
 
-    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.mcp_tool_provider.invoke_mcp_tool", invoke)
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -822,9 +822,9 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 assert invocation.state == "completed"
-                from app.models.agent_run_event import AgentRunEvent
+                from app.models.runs.agent_run_event import AgentRunEvent
                 from app.core.enums import RunEventType
-                from app.services.run_calls import load_run_calls
+                from app.services.runs.run_calls import load_run_calls
 
                 event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.event_type == RunEventType.TOOL_STARTED))
                 assert event.tool_name == "user_tool_3_reader"
@@ -879,7 +879,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
     async def discover_through_worker():
         """保存受管连接，通过 API 提交发现任务，并让 Worker 使用真实 Docker 发现。"""
         from app.api.v1 import mcp_connections as api
-        from app.services.script_test_jobs import process_next_script_test
+        from app.services.tools.script_test_jobs import process_next_script_test
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stdio-worker.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -966,8 +966,8 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
 
 def test_connection_revocation_only_cancels_matching_run_versions(tmp_path: Path) -> None:
     """同一 Tool 改绑连接后，撤销旧连接不能取消已采用新连接的运行。"""
-    from app.models.agent_run import AgentRun
-    from app.services.mcp_connections import cancel_connection_runs
+    from app.models.runs.agent_run import AgentRun
+    from app.services.mcp.mcp_connections import cancel_connection_runs
 
     async def exercise():
         """按 Run 固定的 Tool 版本筛选，分别验证所有者及借用者的取消范围。"""
@@ -1039,8 +1039,8 @@ def test_oauth_authorization_isolated_and_single_use(tmp_path, monkeypatch):
     import hashlib
     from urllib.parse import parse_qs, urlsplit
 
-    from app.models.mcp_connection import McpConnectionShare, McpOAuthGrant
-    from app.services import mcp_connections, mcp_oauth
+    from app.models.mcp.mcp_connection import McpConnectionShare, McpOAuthGrant
+    from app.services.mcp import mcp_connections, mcp_oauth
 
     resource = "https://mcp.example.com/mcp"
     issuer = "https://auth.example.com/oauth"

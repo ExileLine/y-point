@@ -13,10 +13,10 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from app.core.enums import ModelCapability, ModelProbeFailure, ProviderKind
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.model_probe import probe_model
-from app.services.model_stream import ReasoningChatOpenAI, public_reasoning_text
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models.model_probe import probe_model
+from app.services.models.model_stream import ReasoningChatOpenAI, public_reasoning_text
 
 
 def completion(reasoning_field="reasoning_content"):
@@ -225,12 +225,12 @@ def test_provider_update_preserves_unchanged_connection_verification(changes, ex
     import app.api.v1.providers as providers_api
     from cryptography.fernet import Fernet
     from app.core.config import get_config
-    from app.services.provider_credentials import encrypt_credentials
+    from app.services.models.provider_credentials import encrypt_credentials
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     from app.models import Admin
     from app.models.base import Base
-    from app.schemas.provider import ProviderUpdateIn
+    from app.schemas.models.provider import ProviderUpdateIn
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     async def exercise():
@@ -276,7 +276,7 @@ def test_provider_update_preserves_unchanged_connection_verification(changes, ex
                 db.add_all([actor, provider, model])
                 await db.commit()
                 if linked:
-                    from app.models.agent_config import AgentConfig
+                    from app.models.agents.agent_config import AgentConfig
 
                     db.add(AgentConfig(id=1, owner_id=1, name="audit agent", default_model_id=1, is_deleted=0))
                     await db.commit()
@@ -302,7 +302,7 @@ def test_unsupported_summary_preserves_text_and_agent_selection():
     import app.api.v1.models as models_api
     from app.models import Admin
     from app.models.base import Base
-    from app.schemas.provider import CapabilityTestIn
+    from app.schemas.models.provider import CapabilityTestIn
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     async def exercise():
@@ -472,7 +472,7 @@ def test_reasoning_alias_precedence(field_value, expected):
 )
 def test_probe_output_limit_is_inconclusive_without_retry(capability):
     """输出预算耗尽单独分类、保留用量且不自动追加付费请求。"""
-    from app.services.capability_probe import probe_capability
+    from app.services.models.capability_probe import probe_capability
 
     async def exercise():
         """真实 SDK 回放最终答案尚未生成的推理预算耗尽响应。"""
@@ -514,7 +514,7 @@ def test_probe_output_limit_is_inconclusive_without_retry(capability):
 
 def test_reasoning_probe_budget_allows_final_text():
     """需要先生成推理的受控模型在新预算下能够产出最终正文。"""
-    from app.services.capability_probe import probe_capability
+    from app.services.models.capability_probe import probe_capability
 
     async def exercise():
         """通过真实 SDK 检查预算提升的实际请求与成功结果。"""
@@ -537,14 +537,14 @@ def test_reasoning_probe_budget_allows_final_text():
 
 def test_responses_output_limit_retains_usage(monkeypatch):
     """Responses 明确报告预算耗尽时记录无法判定与用量，不误报不支持摘要。"""
-    import app.services.capability_probe as probe_module
+    import app.services.models.capability_probe as probe_module
 
     def headers(provider):
         """隔离凭据配置，不改变真实 Responses 请求及响应解析。"""
         return {}
 
     monkeypatch.setattr(probe_module, "provider_request_headers", headers)
-    from app.services.capability_probe import probe_capability
+    from app.services.models.capability_probe import probe_capability
 
     async def exercise():
         """回放 Responses 的 incomplete 终态，避免真实上游费用。"""
@@ -579,7 +579,7 @@ def test_responses_output_limit_retains_usage(monkeypatch):
 @pytest.mark.parametrize("capability", [ModelCapability.TOOLS, ModelCapability.STRUCTURED_OUTPUT])
 def test_prefixed_completion_supports_capability_tools(capability):
     """兼容封装仍通过真实工具与结构化解析，结构化请求确实带有预算。"""
-    from app.services.capability_probe import probe_capability
+    from app.services.models.capability_probe import probe_capability
 
     async def exercise():
         """使用真实 SDK 的函数调用解析完成验证。"""
@@ -632,8 +632,8 @@ def test_inconclusive_probe_preserves_previous_capability_evidence(monkeypatch, 
     import app.api.v1.models as models_api
     from app.models import Admin
     from app.models.base import Base
-    from app.models.model_call_record import ModelCallRecord
-    from app.schemas.provider import CapabilityTestIn, ModelTestOut
+    from app.models.runs.model_call_record import ModelCallRecord
+    from app.schemas.models.provider import CapabilityTestIn, ModelTestOut
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -729,7 +729,7 @@ def test_native_structured_output_keeps_sdk_validation(prefixed, content_type):
 
 def test_multiple_complete_events_are_rejected():
     """即使首条事件是完整且有效的回答，也不能截取它并丢弃后续事件。"""
-    from app.services.model_stream import completion_response_json
+    from app.services.models.model_stream import completion_response_json
 
     event = "data: " + json.dumps(completion())
     with pytest.raises(ValueError):

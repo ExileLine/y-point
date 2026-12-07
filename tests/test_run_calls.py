@@ -15,19 +15,19 @@ import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import RunCallStatus, RunEventType, RunState
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.sessions.agent_session import AgentSession
+from app.models.agents.agent_share import AgentShare
 from app.models.base import Base
-from app.models.knowledge import KnowledgeBase, KnowledgeShare, RunKnowledgeBase
-from app.services.run_calls import load_run_calls
-from app.services.run_event_cursor import reserve_event_sequences
-from app.services.run_manager import create_run, claim_run, complete_run
+from app.models.knowledge.knowledge import KnowledgeBase, KnowledgeShare, RunKnowledgeBase
+from app.services.runs.run_calls import load_run_calls
+from app.services.runs.run_event_cursor import reserve_event_sequences
+from app.services.runs.run_manager import create_run, claim_run, complete_run
 
 
 async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) -> None:
@@ -191,6 +191,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
 
             monkeypatch.setitem(app.dependency_overrides, get_db_session, database)
             monkeypatch.setitem(app.dependency_overrides, get_current_admin, actor)
+            monkeypatch.setitem(app.dependency_overrides, get_execution_admin, actor)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 response = await client.get(f"/api/v1/runs/{run.id}/calls")
                 assert response.status_code == 200, response.text
@@ -208,7 +209,9 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                     "elapsed_ms",
                     "failure_code",
                     "failure_reason",
+                    "attachment_range",
                 }
+                assert row["attachment_range"] is None
                 history = await read_thread_messages(client, f"/api/v1/agents/1/sessions/{session.id}/messages")
                 assert history.status_code == 200, history.text
                 messages = history.json()["data"]

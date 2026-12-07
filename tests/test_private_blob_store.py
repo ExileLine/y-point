@@ -19,14 +19,14 @@ from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import artifacts as artifact_api
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.artifact import Artifact
-from app.services import private_blob_store
-from app.services import artifact_store
-from app.services.artifact_migration import migrate_local_artifacts_to_s3
-from app.services.artifact_store import prune_artifacts, publish_generated_artifact, save_upload
-from app.services.run_manager import claim_run, complete_run, create_run
+from app.models.artifacts.artifact import Artifact
+from app.services.artifacts import private_blob_store
+from app.services.artifacts import artifact_store
+from app.services.artifacts.artifact_migration import migrate_local_artifacts_to_s3
+from app.services.artifacts.artifact_store import prune_artifacts, publish_generated_artifact, save_upload
+from app.services.runs.run_manager import claim_run, complete_run, create_run
 
 
 class MemoryS3:

@@ -9,6 +9,6 @@
 - [DeepAgents 兼容说明](deepagents-compatibility.md)：平台与框架的职责边界。
 - [协议与 SDK 参考](ag-ui-protocol-research-20261117.md)：规范来源及集成约束。
 
-API 入口为 `app/api/v1/ag_ui.py`，事件投影为 `app/services/ag_ui_projection.py`，前端协议处理为 `web/src/ag-ui.ts`，过程组件为 `web/src/components/RunActivity.tsx`。API 提交并观察持久化事件，独立 Worker 执行 DeepAgents；标准 POST 与恢复观察共用同一协议投影。数据库升级和验证入口见[数据库迁移与测试](testing.md)。
+API 入口为 `app/api/v1/ag_ui.py`，事件投影为 `app/services/ag_ui/ag_ui_projection.py`，前端协议处理为 `web/src/ag-ui.ts`，过程组件为 `web/src/components/RunActivity.tsx`。API 提交并观察持久化事件，独立 Worker 执行 DeepAgents；标准 POST 与恢复观察共用同一协议投影。数据库升级和验证入口见[数据库迁移与测试](testing.md)。
 
 [返回文档总览](README.md)

@@ -3,12 +3,17 @@
 # @Author  : yangyuexiong
 # @File    : check_app_imports.py
 
-"""检查应用模块的私有导入与延迟导入说明。"""
+"""检查业务目录结构、应用内私有导入与延迟导入说明。"""
 
 import ast
 from pathlib import Path
 
 APP_ROOT = Path(__file__).resolve().parents[1] / "app"
+SHARED_ROOT_FILES = {
+    "models": {"__init__.py", "base.py"},
+    "schemas": {"__init__.py", "common.py", "pagination.py", "runtime_limits.py"},
+    "services": {"__init__.py"},
+}
 
 
 def check_imports(path: Path) -> list[str]:
@@ -37,10 +42,16 @@ def check_imports(path: Path) -> list[str]:
 def main() -> None:
     """输出按路径排序的违规位置，有违规时让 CI 失败。"""
     errors = [
+        f"app/{path.relative_to(APP_ROOT)}: 业务文件须放在所属领域的 Python 包内"
+        for directory, shared_files in SHARED_ROOT_FILES.items()
+        for path in sorted((APP_ROOT / directory).glob("*.py"))
+        if path.name not in shared_files
+    ]
+    errors.extend(
         f"app/{path.relative_to(APP_ROOT)}:{error}"
         for path in sorted(APP_ROOT.rglob("*.py"))
         for error in check_imports(path)
-    ]
+    )
     for error in errors:
         print(error)
     if errors:

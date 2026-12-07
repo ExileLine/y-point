@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import WorkspaceExecution, WorkspaceMode
-from app.models.admin import Admin
-from app.services.workspace_dispatch import workspace_route_candidates
-from app.services.workspace_routing import plan_workspace_tasks, workspace_text_models
+from app.models.identity.admin import Admin
+from app.services.workspace.workspace_dispatch import workspace_route_candidates
+from app.services.workspace.workspace_routing import plan_workspace_tasks, workspace_text_models
 
 
 class RoutingSample(BaseModel):

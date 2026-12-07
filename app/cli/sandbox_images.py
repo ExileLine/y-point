@@ -17,12 +17,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.db.session import AsyncSessionLocal, close_db
 from app.core.config import get_config
 from app.core.enums import RunState, SandboxJobState, ToolEnvironmentState, ToolKind
-from app.models.agent_run import AgentRun
-from app.models.script_test_job import ScriptTestJob
+from app.models.runs.agent_run import AgentRun
+from app.models.tools.script_test_job import ScriptTestJob
 from app.models.base import shanghai_now
-from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
-from app.services.tool_environments import docker_output
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion
+from app.models.tools.tool_execution import ToolExecutionLease
+from app.services.tools.tool_environments import docker_output
 
 
 async def image_references(sessions: async_sessionmaker) -> dict:

@@ -317,8 +317,12 @@ class BaseConfig(BaseSettings):
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
     TOOL_ENVIRONMENT_RETENTION_SECONDS: int = Field(default=7 * 86400, ge=0, description="无活动引用的依赖缓存保留秒数", examples=[604800])
-    TOOL_REUSE_PROBE_HMAC_KEY: SecretStr = Field(default=SecretStr(""), description="调用指纹专用随机密钥，至少 32 个字符，留空关闭")
     TOOL_RESULT_CACHE_KEY: SecretStr = Field(default=SecretStr(""), description="结果缓存使用的独立 32 字节随机密钥，以 64 个十六进制字符表示")
+    TOOL_OTEL_METRICS_ENDPOINT: HttpUrl | None = Field(
+        default=None,
+        description="可选 OTLP/HTTP metrics 完整地址，留空关闭工具执行指标导出",
+        examples=["http://collector:4318/v1/metrics"],
+    )
 
     # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
@@ -371,15 +375,15 @@ class BaseConfig(BaseSettings):
         default=None, description="可选 OTLP/HTTP traces 完整地址，留空关闭模型元数据导出", examples=["http://collector:4318/v1/traces"]
     )
 
-    @field_validator("GENAI_OTEL_TRACES_ENDPOINT", mode="before")
+    @field_validator("GENAI_OTEL_TRACES_ENDPOINT", "TOOL_OTEL_METRICS_ENDPOINT", mode="before")
     @classmethod
-    def normalize_genai_otel_endpoint(cls, value):
+    def normalize_otel_endpoint(cls, value):
         """将空的遥测接收地址解释为关闭导出。"""
         return None if isinstance(value, str) and not value.strip() else value
 
-    @field_validator("GENAI_OTEL_TRACES_ENDPOINT")
+    @field_validator("GENAI_OTEL_TRACES_ENDPOINT", "TOOL_OTEL_METRICS_ENDPOINT")
     @classmethod
-    def validate_genai_otel_endpoint(cls, value: HttpUrl | None) -> HttpUrl | None:
+    def validate_otel_endpoint(cls, value: HttpUrl | None) -> HttpUrl | None:
         """凭据从 OTLP 请求头传入，避免敏感信息进入 URL 日志。"""
         if value is not None and (value.username or value.password or value.query or value.fragment):
             raise ValueError("遥测地址不能包含用户信息、查询参数或片段")

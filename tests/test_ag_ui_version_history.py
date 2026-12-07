@@ -14,13 +14,13 @@ from sqlalchemy import func, select, update
 
 from app.api.v1 import ag_ui as endpoint
 from app.core.enums import AgUiConflictReason, ApprovalDecision, MessageRole, RunState, SessionModelReason, SessionSubmissionReason
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_run_public_history import AgentRunPublicHistory
-from app.models.agent_session import AgentSession
-from app.services import ag_ui_history as history
-from app.services import ag_ui_submission
-from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.runs.agent_run_public_history import AgentRunPublicHistory
+from app.models.sessions.agent_session import AgentSession
+from app.services.ag_ui import ag_ui_history as history
+from app.services.ag_ui import ag_ui_submission
+from app.services.runs.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -305,7 +305,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
             async with sessions.begin() as db:
                 assert await db.get(AgentRunPublicHistory, run_id) is None
                 # 状态恢复沿用正式审批事务。
-                from app.services.run_manager import decide_approval
+                from app.services.runs.run_manager import decide_approval
 
                 await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
                 resumed = await resume_approved_run(db, run_id)
@@ -324,7 +324,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
 def test_many_runs_warm_history_does_not_replay_events(tmp_path, monkeypatch):
     """多轮历史首次按 Run 重建，后续新数据库会话直接复用持久化公开消息。"""
     from time import perf_counter
-    from app.services.run_manager import create_run
+    from app.services.runs.run_manager import create_run
 
     async def exercise():
         """在隔离数据库和 HTTP 客户端中执行本场景的回归断言。"""
@@ -395,10 +395,10 @@ def test_capability_selection_is_per_run_and_shared_selection_is_bounded(tmp_pat
     """验证 AG-UI 与工作区按轮快照、幂等、所有者临时挂载及共享授权。"""
     from sqlalchemy import select
 
-    from app.models.agent_share import AgentShare
-    from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
-    from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-    from app.models.tool import RunTool, UserTool, UserToolVersion
+    from app.models.agents.agent_share import AgentShare
+    from app.models.mcp.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
+    from app.models.skills.skill import AgentSkill, RunSkill, Skill, SkillVersion
+    from app.models.tools.tool import RunTool, UserTool, UserToolVersion
     from tests.test_skills import skill_text
 
     async def exercise():

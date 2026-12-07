@@ -23,13 +23,13 @@ from tests.mcp_helpers import http_snapshot, save_http_connection
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
-from app.models.tool import UserTool, UserToolVersion
-from app.services import mcp_tools
-from app.services.mcp_policy import McpApprovalSettings, approval_policy
-from app.services.tool_delivery import ToolNotSentError
+from app.models.mcp.mcp_connection import McpConnection
+from app.models.tools.tool import UserTool, UserToolVersion
+from app.services.mcp import mcp_tools
+from app.services.mcp.mcp_policy import McpApprovalSettings, approval_policy
+from app.services.tools.tool_delivery import ToolNotSentError
 
 
 @pytest.mark.parametrize(
@@ -127,7 +127,7 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
         return [remote]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
 
     async def exercise() -> None:
         """私有库中执行真实接口，保留版本历史和按使用者过滤的目录。"""
@@ -253,11 +253,11 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
                 )
                 assert forbidden.status_code == 400 and "不能" in forbidden.text
                 # 按连接继承的策略通过正式接口收紧，并保留旧 Run 的审批事实。
-                from app.models.agent_config import AgentConfig
-                from app.models.agent_run import AgentRun
-                from app.models.tool import AgentTool, RunTool
-                from app.services.run_manager import create_run
-                from app.services.user_tools import snapshot_run_tools
+                from app.models.agents.agent_config import AgentConfig
+                from app.models.runs.agent_run import AgentRun
+                from app.models.tools.tool import AgentTool, RunTool
+                from app.services.runs.run_manager import create_run
+                from app.services.tools.user_tools import snapshot_run_tools
 
                 remote["read_only"] = True
                 connection_draft = {
@@ -440,7 +440,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 
-    from app.services.tool_delivery import request_not_sent
+    from app.services.tools.tool_delivery import request_not_sent
 
     server = FastMCP(
         "ticket-delivery",
@@ -531,11 +531,11 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
 
 def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path: Path) -> None:
     """旧快照为空时不因当前版本放宽而自动批准，也不被无关更新误取消。"""
-    from app.models.agent_run import AgentRun
-    from app.models.tool import RunTool
-    from app.services.mcp_policy import cancel_tightened_tool_runs
-    from app.services.run_manager import claim_run, create_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.runs.agent_run import AgentRun
+    from app.models.tools.tool import RunTool
+    from app.services.mcp.mcp_policy import cancel_tightened_tool_runs
+    from app.services.runs.run_manager import claim_run, create_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     async def exercise() -> None:
         """真实解析固定旧版本及当前发布策略，验证历史待审批语义。"""
@@ -580,7 +580,7 @@ def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path
 
 def test_outer_timeout_keeps_preflight_not_sent_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """正式执行器的 wait_for 在握手阶段取消时，未发送证据不会丢失。"""
-    from app.services.tool_delivery import request_not_sent
+    from app.services.tools.tool_delivery import request_not_sent
 
     class SlowSession:
         """在握手处等待取消，不能发送业务请求。"""

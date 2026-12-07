@@ -26,15 +26,15 @@ from app.core.config import get_config
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.artifact import Artifact
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
-from app.services.artifact_store import ArtifactValidationError, artifact_root, storage_path, validate_file
-from app.services.run_executor import _summary_messages_without_images
+from app.models.artifacts.artifact import Artifact
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
+from app.services.artifacts.artifact_store import ArtifactValidationError, artifact_root, storage_path, validate_file
+from app.services.runs.run_executor import _summary_messages_without_images
 
 
 class VisionModel(FakeMessagesListChatModel):

@@ -15,13 +15,13 @@ from sqlalchemy import func, select
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ArtifactState, KnowledgeIndexState, KnowledgeJobState, KnowledgeProcessingMode, KnowledgeSearchMode
-from app.models.artifact import Artifact
-from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services import knowledge as knowledge_service, knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.models.artifacts.artifact import Artifact
+from app.models.knowledge.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.knowledge import knowledge as knowledge_service, knowledge_jobs
+from app.services.models.embedding_adapter import EmbeddingResult
+from app.services.knowledge.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -51,7 +51,7 @@ def test_document_deletion_ignores_disabled_processing_model(tmp_path, monkeypat
     asyncio.run(exercise())
 
 
-async def _fixed_embeddings(model, provider, texts, *, dimensions) -> EmbeddingResult:
+async def _fixed_embeddings(model, provider, texts, *, dimensions, timeout_limit=None) -> EmbeddingResult:
     """用确定性单位向量验证索引事务，不请求真实供应商。"""
     assert dimensions == 2
     return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)

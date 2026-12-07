@@ -18,19 +18,20 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import run_defaults
+from app.api.dependencies import run_defaults, workspace_settings
 from app.core.custom_exception import CustomException
+from app.core.workspace_settings import WorkspaceSettings
 from app.core.response import api_response
 from app.core.security import get_current_admin, stream_session_active
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.schemas.workspace_chat import DispatchIn, ThreadCreateIn, ThreadUpdateIn, WorkspaceApprovalIn
-from app.services.run_manager import RunDefaults
-from app.services.workspace_dispatch import dispatch_workspace_turn
-from app.services.workspace_handoff import visible_workspace_run_origins
-from app.services.workspace_process_stream import WorkspaceProcessStream
-from app.services.workspace_routing import workspace_text_models
-from app.services.workspace_threads import (
+from app.models.identity.admin import Admin
+from app.schemas.workspace.workspace_chat import DispatchIn, ThreadCreateIn, ThreadUpdateIn, WorkspaceApprovalIn
+from app.services.runs.run_manager import RunDefaults
+from app.services.workspace.workspace_dispatch import dispatch_workspace_turn
+from app.services.workspace.workspace_handoff import visible_workspace_run_origins
+from app.services.workspace.workspace_process_stream import WorkspaceProcessStream
+from app.services.workspace.workspace_routing import workspace_text_models
+from app.services.workspace.workspace_threads import (
     WORKSPACE_HISTORY_PAGE_SIZE,
     approve_workspace_run as record_workspace_approval,
     cancel_workspace_turn as request_workspace_turn_cancellation,
@@ -80,9 +81,13 @@ async def list_threads(
 
 
 @router.get("/models", summary="查询工作区普通对话可用模型")
-async def list_workspace_models(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def list_workspace_models(
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
+):
     """返回模型标识、供应商名称及已经验证的能力。"""
-    models = await workspace_text_models(db)
+    models = await workspace_text_models(db, settings=settings)
     return api_response(
         data=[
             {
@@ -98,9 +103,15 @@ async def list_workspace_models(actor: Admin = Depends(get_current_admin), db: A
 
 
 @router.put("/threads/{thread_id}", summary="重命名、归档、恢复或切换主对话模型")
-async def update_thread(thread_id: str, body: ThreadUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def update_thread(
+    thread_id: str,
+    body: ThreadUpdateIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    settings: WorkspaceSettings = Depends(workspace_settings),
+):
     """按版本保存会话属性，切换模型仅影响后续普通对话。"""
-    thread = await update_workspace_thread(db, thread_id, actor.id, body)
+    thread = await update_workspace_thread(db, thread_id, actor.id, body, settings=settings)
     return api_response(data=thread_header(thread))
 
 
@@ -269,8 +280,9 @@ async def route_turn(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
     defaults: RunDefaults = Depends(run_defaults),
+    settings: WorkspaceSettings = Depends(workspace_settings),
 ):
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
-    data, created = await dispatch_workspace_turn(db, thread_id, actor, body, defaults=defaults)
+    data, created = await dispatch_workspace_turn(db, thread_id, actor, body, defaults=defaults, settings=settings)
     status = 201 if created else 200
     return api_response(http_code=status, code=status, data=data)

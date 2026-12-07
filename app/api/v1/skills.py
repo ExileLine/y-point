@@ -15,14 +15,14 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.skill import AgentSkill, Skill
-from app.services.agent_access import can_use_agent
-from app.services.identity import audit
-from app.services.skill_access import require_owned_skill, load_current_skill_version, skill_output
-from app.services.skill_packages import export_skill_version
-from app.services.skills import TEMPLATE, export_zip
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.skills.skill import AgentSkill, Skill
+from app.services.agents.agent_access import can_use_agent
+from app.services.identity.identity import audit
+from app.services.skills.skill_access import require_owned_skill, load_current_skill_version, skill_output
+from app.services.skills.skill_packages import export_skill_version
+from app.services.skills.skills import TEMPLATE, export_zip
 
 router = APIRouter(prefix="/skills", tags=["skills"])
 

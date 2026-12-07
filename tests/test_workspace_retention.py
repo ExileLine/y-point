@@ -12,12 +12,12 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from app.core.enums import ArtifactOrigin, ArtifactState, RunState, WorkspaceMode
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.artifact import Artifact
+from app.models.runs.agent_run import AgentRun
+from app.models.sessions.agent_session import AgentSession
+from app.models.artifacts.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceModelReservation, WorkspaceSnapshotRevision, WorkspaceThread, WorkspaceTurnBudget
-from app.services import workspace_retention
+from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceModelReservation, WorkspaceSnapshotRevision, WorkspaceThread, WorkspaceTurnBudget
+from app.services.workspace import workspace_retention
 from tests.test_ag_ui import environment
 from tests.test_workspace_chat import enable_workspace_snapshot_revisions
 

@@ -18,12 +18,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.enums import RunEventType
 
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.run_approval import RunApproval
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.runs.run_approval import RunApproval
 from app.models.base import Base, shanghai_now
-from app.services import run_manager as run_manager_module
-from app.services.run_manager import (
+from app.services.runs import run_manager as run_manager_module
+from app.services.runs.run_manager import (
     RunConflictError,
     RunNotFoundError,
     acknowledge_cancel,
@@ -435,7 +435,7 @@ def test_concurrent_tool_events(tmp_path: Path) -> None:
 
 async def exercise_approval_expiry(database_path: Path) -> None:
     """验证默认限期、到期审计、公开事件及运行线程释放。"""
-    from app.models.audit_event import AuditEvent
+    from app.models.identity.audit_event import AuditEvent
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)

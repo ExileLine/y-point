@@ -33,15 +33,15 @@ from app.core.enums import (
     ToolKind,
     Visibility,
 )
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.mcp_connection import McpConnection
-from app.models.model_catalog import ModelCatalog
-from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import decide_approval
-from app.services.session_approval import allowed_session_tools
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.mcp.mcp_connection import McpConnection
+from app.models.models.model_catalog import ModelCatalog
+from app.models.tools.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import decide_approval
+from app.services.sessions.session_approval import allowed_session_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.mcp_helpers import http_snapshot
 from tests.test_ag_ui import environment
 
@@ -165,7 +165,7 @@ def local_stream(monkeypatch, calls, lost=False):
         return "操作完成"
 
     monkeypatch.setattr(endpoint, "build_run_stream", stream)
-    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.mcp_tool_provider.invoke_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
 
@@ -427,8 +427,8 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
 
 def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_path, monkeypatch):
     """模型前读到的放行若在工具执行前撤销，不得据旧内存集合执行副作用。"""
-    from app.models.agent_session import AgentSession
-    from app.services.session_approval import revoke_session_grants
+    from app.models.sessions.agent_session import AgentSession
+    from app.services.sessions.session_approval import revoke_session_grants
 
     calls = []
     local_stream(monkeypatch, calls)

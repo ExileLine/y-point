@@ -208,7 +208,7 @@ Agent 目录默认显示可扫描的列表，保留卡片切换。「我的 Agen
 | 成功率 | 成员可看「所选会话最近 20 轮」的样本成功率。复用最近执行列表，按业务 Run 去重，以完成数除以完成、失败和超时数之和，同时显示分子与分母。管理员另有「全平台最近 15 分钟」窗口，用 `1 − run_failure_rate`、`run_sample_count` 和窗口起止时间。两处均排除取消和进行中。 | 分母为 0 显示「暂无可计算样本」，请求失败显示局部重试。会话的样本和管理员的时间窗单独标注范围。 |
 | 最近执行 | 明确标为「此会话最近执行」，使用 `S/runs` 首页面按创建时间倒序的记录，条目进入 Trace。在主对话中则呈现选定线程已授权的最近轮次。 | 未选会话时显示选择入口。 |
 
-统计定义见 [Agent 查询排序](app/api/v1/agents.py#L169) · [Agent 响应](app/schemas/agent.py#L143) · [会话 Run 列表](app/api/v1/agent_sessions.py#L638) · [会话统计](app/schemas/agent_session.py#L118) · [窗口样本定义](app/services/worker_monitor.py#L113)。
+统计定义见 [Agent 查询排序](app/api/v1/agents.py#L169) · [Agent 响应](app/schemas/agents/agent.py#L143) · [会话 Run 列表](app/api/v1/agent_sessions.py#L638) · [会话统计](app/schemas/sessions/agent_session.py#L118) · [窗口样本定义](app/services/runs/worker_monitor.py#L113)。
 
 ### Agent Studio
 
@@ -254,7 +254,7 @@ Agent 目录默认显示可扫描的列表，保留卡片切换。「我的 Agen
 | 输入、输出、用量和异常 | `R/messages` 提供用户输入与可见回复。审批仅展示服务端提供的摘要或哈希。工具参数如标记 redacted，保留脱敏标记。工具输出从有权访问的 artifact 打开。Token 标「已报告」，上下文估算、预留、估算费用／币种分别注明。错误显示受控码、可见说明和可执行的重试路径，禁止以浏览器重新执行工具作为刷新。 |
 | 长任务与历史 | `event_seq` 及快照游标负责排序和去重，复用已有观察者。孤立历史 Run 可按需回放。等待审批、断线恢复、权限撤销、结果未确认都有独立状态。页面离开只释放订阅，服务端取消须明确触发。 |
 
-追踪字段见 [Run DTO 与调用字段](app/schemas/run.py) · [阶段时间来源](app/services/run_diagnostics.py#L71) · [公开事件及脱敏参数](app/services/ag_ui_projection.py) · [按模型查询的管理员接口](app/api/v1/models.py#L256) · [工作区关联](app/api/v1/workspace_chat.py#L316)。
+追踪字段见 [Run DTO 与调用字段](app/schemas/runs/run.py) · [阶段时间来源](app/services/runs/run_diagnostics.py#L71) · [公开事件及脱敏参数](app/services/ag_ui/ag_ui_projection.py) · [按模型查询的管理员接口](app/api/v1/models.py#L256) · [工作区关联](app/api/v1/workspace_chat.py#L316)。
 
 ### 资源、管理与个人页面
 
@@ -307,7 +307,7 @@ Agent 目录默认显示可扫描的列表，保留卡片切换。「我的 Agen
 
 实现时用浏览器网络记录比对路由切换前后的 HTTP 方法、路径、请求体、版本、授权结果和请求次数。会话统计读取第 10 节列出的接口。Workflow、平台历史和逐次模型调用的兼容接口已实现，契约与验证结果见第 16 节。[兼容新增接口的实施契约](#兼容新增接口的实施契约)
 
-核对入口见 [请求、类型与流响应头](web/src/api.ts)、[提交与审批恢复](web/src/Sessions.tsx#L644)、[线程分发](web/src/WorkspaceChat.tsx#L241)、[快照合并](web/src/run-diagnostics.ts#L6)、[文件结果分页](web/src/components/ToolResultPreview.tsx) 和 [服务端 Run 类型](app/schemas/run.py#L39)。
+核对入口见 [请求、类型与流响应头](web/src/api.ts)、[提交与审批恢复](web/src/Sessions.tsx#L644)、[线程分发](web/src/WorkspaceChat.tsx#L241)、[快照合并](web/src/run-diagnostics.ts#L6)、[文件结果分页](web/src/components/ToolResultPreview.tsx) 和 [服务端 Run 类型](app/schemas/runs/run.py#L39)。
 
 ## 13. Implementation Roadmap
 

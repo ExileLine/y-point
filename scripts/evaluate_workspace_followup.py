@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums import RunState, WorkspaceCoordination, WorkspaceFollowup, WorkspaceSummaryStatus
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
-from app.services.workspace_coordination import workspace_runs
+from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.services.workspace.workspace_coordination import workspace_runs
 
 
 class FollowupPair(BaseModel):

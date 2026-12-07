@@ -14,10 +14,10 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import PERSONAL_API_KEY_PREFIX, get_current_admin, new_refresh_token
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import shanghai_now
-from app.models.personal_api_key import PersonalApiKey
-from app.schemas.personal_api_key import (
+from app.models.identity.personal_api_key import PersonalApiKey
+from app.schemas.identity.personal_api_key import (
     PersonalApiKeyCreate,
     PersonalApiKeyIssued,
     PersonalApiKeyIssuedResponse,
@@ -25,7 +25,7 @@ from app.schemas.personal_api_key import (
     PersonalApiKeyOut,
     PersonalApiKeyPage,
 )
-from app.services.identity import audit
+from app.services.identity.identity import audit
 
 router = APIRouter(prefix="/auth/api-keys", tags=["个人 API Key"])
 

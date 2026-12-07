@@ -19,17 +19,19 @@ from mcp.types import ErrorData
 
 from tests.mcp_helpers import http_snapshot
 
-from app.services import knowledge_management
+from app.services.knowledge import knowledge_management
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolKind
-from app.schemas.knowledge import KnowledgeSearchIn
-from app.services import knowledge_tool, mcp_tools
-from app.services.call_timeouts import ToolTimeouts
-from app.services.embedding_adapter import embed_texts
-from app.services.knowledge_parser import KnowledgeProcessingError
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.core.retrieval_settings import RetrievalSettings
+from app.schemas.knowledge.knowledge import KnowledgeSearchIn
+from app.services.knowledge import knowledge_tool
+from app.services.mcp import mcp_tools
+from app.services.tools.call_timeouts import ToolTimeouts
+from app.services.models.embedding_adapter import embed_texts
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
 from app.core.enums import KnowledgeFailure, ProviderKind
 
 
@@ -176,6 +178,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
 def test_knowledge_management_and_agent_use_configured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """HTTP 知识检索和 Agent 检索使用同一部署限额，并取消慢调用。"""
     monkeypatch.setattr(get_config(), "KNOWLEDGE_SEARCH_TIMEOUT_SECONDS", 0.03)
+    settings = RetrievalSettings.capture()
     stopped = []
     leases = []
 
@@ -226,6 +229,7 @@ def test_knowledge_management_and_agent_use_configured_timeout(monkeypatch: pyte
             run_id="run-id",
             owner_id=1,
             timeouts=ToolTimeouts(mcp_seconds=120, script_seconds=30, knowledge_seconds=0.03),
+            retrieval=settings,
             require_active=AsyncMock(return_value=SimpleNamespace(tool_timeout_seconds=1)),
         )
         search = knowledge_tool.knowledge_search_tool(context)

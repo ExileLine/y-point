@@ -7,7 +7,7 @@
 
 import pytest
 
-from app.schemas.tool import ToolCreateIn, ToolUpdateIn
+from app.schemas.tools.tool import ToolCreateIn, ToolUpdateIn
 
 
 @pytest.mark.parametrize("kind", ["script", "mcp"])
@@ -55,9 +55,9 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
     from app.core.security import get_current_admin
     from app.db.session import get_db_session
     from app.main import app
-    from app.models.admin import Admin
+    from app.models.identity.admin import Admin
     from app.models.base import Base
-    from app.models.tool import UserTool, UserToolVersion
+    from app.models.tools.tool import UserTool, UserToolVersion
 
     remote_name = "Get-Weather.v2"
     discovered = []
@@ -260,15 +260,15 @@ def test_skill_dependencies_use_stable_calling_identity(monkeypatch) -> None:
     import asyncio
 
     from app.core.custom_exception import CustomException
-    from app.models.skill import SkillVersion
-    from app.models.tool import UserTool
-    from app.services.skill_package_runtime import require_dependencies
-    from app.services.user_tools import model_tool_name
+    from app.models.skills.skill import SkillVersion
+    from app.models.tools.tool import UserTool
+    from app.services.skills.skill_package_runtime import require_dependencies
+    from app.services.tools.user_tools import model_tool_name
 
     definition = UserTool(id=1, owner_id=1, name="tool_abc", display_name="天气查询")
     required = model_tool_name(definition)
     monkeypatch.setattr(
-        "app.services.skill_package_runtime.execution_config",
+        "app.services.skills.skill_package_runtime.execution_config",
         lambda files: {
             "required_tools": [required],
         },

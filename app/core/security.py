@@ -18,10 +18,10 @@ from app.core.enums import UserRole
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.auth_session import AuthSession
+from app.models.identity.admin import Admin
+from app.models.identity.auth_session import AuthSession
 from app.models.base import shanghai_now
-from app.models.personal_api_key import PersonalApiKey
+from app.models.identity.personal_api_key import PersonalApiKey
 
 
 ACCESS_TOKEN_SECONDS = 15 * 60

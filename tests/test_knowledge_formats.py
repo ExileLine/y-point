@@ -16,11 +16,11 @@ from sqlalchemy import select
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeJobState, KnowledgeSourceKind
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
-from app.services import knowledge_enrichment, knowledge_jobs
-from app.services.artifact_store import ArtifactValidationError, validate_file
-from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
+from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
+from app.services.knowledge import knowledge_enrichment, knowledge_jobs
+from app.services.artifacts.artifact_store import ArtifactValidationError, validate_file
+from app.services.knowledge.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
 from scripts.generate_knowledge_phase3_fixtures import phase3_fixtures
 from tests.test_knowledge import _create_kb, _drain, _search, _upload
 from tests.test_knowledge_processing import TableExplanationModel, _configure_model

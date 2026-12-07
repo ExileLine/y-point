@@ -19,12 +19,12 @@ from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 from app.core.enums import ToolBlockReason, ToolKind, Visibility
-from app.models.mcp_connection import McpConnection
-from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-from app.services.mcp_access import can_borrow_credentials, connection_valid
-from app.services.mcp_auth import assemble_headers
-from app.services.provider_credentials import encrypt_credentials
-from app.services.run_approval_policy import bind_actions
+from app.models.mcp.mcp_connection import McpConnection
+from app.models.tools.tool import AgentTool, RunTool, UserTool, UserToolVersion
+from app.services.mcp.mcp_access import can_borrow_credentials, connection_valid
+from app.services.mcp.mcp_auth import assemble_headers
+from app.services.models.provider_credentials import encrypt_credentials
+from app.services.runs.run_approval_policy import bind_actions
 
 
 def test_mcp_connection_migration_roundtrip(tmp_path: Path) -> None:

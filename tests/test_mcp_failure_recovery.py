@@ -15,15 +15,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests.mcp_helpers import http_snapshot
 
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import Base
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import mcp_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.run_calls import load_run_calls
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.mcp import mcp_tools
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run
+from app.services.runs.run_calls import load_run_calls
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 SCHEMA = {
     "type": "object",
@@ -177,7 +177,7 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
 
     async def exercise():
         """只读反馈保持有界，写工具沿用终止语义。"""
-        from app.services.tool_arguments import MCPReadToolError
+        from app.services.tools.tool_arguments import MCPReadToolError
 
         with pytest.raises(MCPReadToolError if read_only else ValueError) as failure:
             await mcp_tools.invoke_mcp_tool(

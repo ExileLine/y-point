@@ -16,8 +16,8 @@ from app.api.v1.runs import stream_events
 from app.core.config import get_config
 from app.core.security import STREAM_COOKIE_NAME
 from app.main import app
-from app.models.admin import Admin
-from app.services.run_manager import append_text_delta, claim_run, complete_run, create_run
+from app.models.identity.admin import Admin
+from app.services.runs.run_manager import append_text_delta, claim_run, complete_run, create_run
 from tests.test_ag_ui import environment, sse_events
 
 

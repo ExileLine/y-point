@@ -17,21 +17,21 @@ from langchain_core.messages import ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import RunCallFailure, RunEventType, RunState
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
-from app.services.mcp_policy import McpApprovalSettings
-from app.services.run_call_failures import call_failure_message, tool_exception_failure, tool_result_failure
-from app.services.run_calls import load_run_calls
-from app.services.tool_registry import ToolContext
-from app.services.run_executor import AuthorizedToolsMiddleware, RunContext
-from app.services.run_manager import append_tool_event, claim_run, create_run
-from app.services import run_presentation
-from app.services.run_presentation import load_session_metrics
-from app.services.script_sandbox import SandboxConfigurationError
-from app.services.tool_arguments import ToolArgumentsError
+from app.services.mcp.mcp_policy import McpApprovalSettings
+from app.services.runs.run_call_failures import call_failure_message, tool_exception_failure, tool_result_failure
+from app.services.runs.run_calls import load_run_calls
+from app.services.tools.tool_registry import ToolContext
+from app.services.runs.run_executor import AuthorizedToolsMiddleware, RunContext
+from app.services.runs.run_manager import append_tool_event, claim_run, create_run
+from app.services.runs import run_presentation
+from app.services.runs.run_presentation import load_session_metrics
+from app.services.tools.script_sandbox import SandboxConfigurationError
+from app.services.tools.tool_arguments import ToolArgumentsError
 
 
 @pytest.mark.parametrize(

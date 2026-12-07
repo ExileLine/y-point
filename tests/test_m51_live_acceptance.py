@@ -20,10 +20,10 @@ from tests.mcp_helpers import save_http_connection
 
 from app.core.config import get_config
 from app.core.enums import ModelCapability, ProviderKind, UserRole
-from app.models.admin import Admin
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.tool_environments import prepare_next_tool_environment
+from app.models.identity.admin import Admin
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.tools.tool_environments import prepare_next_tool_environment
 from tests.test_m51_governance import _database, _http_platform
 from tests.test_skills import create_skill_draft, save_and_publish_skill
 from tests.test_tool_environments import _wheel

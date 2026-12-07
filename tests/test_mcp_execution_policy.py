@@ -19,12 +19,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests.mcp_helpers import http_snapshot
 
 from app.main import app  # noqa: F401
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run, decide_approval
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run, decide_approval
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 
 class TicketModel(FakeMessagesListChatModel):
@@ -50,7 +50,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
         else:
             assert set(arguments) == {"title", "request_id"} and arguments["request_id"]
         if outcome == "not_sent":
-            from app.services.tool_delivery import ToolNotSentError
+            from app.services.tools.tool_delivery import ToolNotSentError
 
             raise ToolNotSentError("业务调用尚未发送")
         calls.append(dict(arguments))
@@ -58,7 +58,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
             raise ConnectionError("private upstream connection closed")
         return '{"ticket_id": "T-1"}'
 
-    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.mcp_tool_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
         """创建隔离数据库，经过申请审批、批准和检查点恢复执行。"""

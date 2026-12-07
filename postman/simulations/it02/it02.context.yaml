@@ -14,7 +14,7 @@ assumptions:
     claim: 目标环境的兼容供应商以相同状态及 Retry-After 表达限流。
     reason: 替身按照项目适配器的请求和响应形状编写。
     verification: CLI 未登录，跳过供应商已发布替身的查找。目标供应商联调待完成。
-    source: app/services/model_adapter.py
+    source: app/services/models/model_adapter.py
     updated_at: "2026-12-01"
 fingerprints:
   - id: it02-local

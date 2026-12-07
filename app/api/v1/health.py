@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
 from app.db.session import get_db_session
-from app.services.worker_monitor import worker_available
+from app.services.runs.worker_monitor import worker_available
 
 router = APIRouter(tags=["health"])
 

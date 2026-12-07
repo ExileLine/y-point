@@ -21,12 +21,12 @@ from app.cli.sandbox_images import image_references
 from app.core.config import get_config
 from app.core.enums import RunCallFailure, ScriptLanguage, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
 from app.models.base import Base, shanghai_now
-from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
-from app.services import script_sandbox, tool_environments
-from app.services.tool_resources import ToolStorageSettings, lock_resource_directory
-from app.services.run_call_failures import tool_exception_failure
-from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, ScriptSandboxLimits, run_script
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion
+from app.models.tools.tool_execution import ToolExecutionLease
+from app.services.tools import script_sandbox, tool_environments
+from app.services.tools.tool_resources import ToolStorageSettings, lock_resource_directory
+from app.services.runs.run_call_failures import tool_exception_failure
+from app.services.tools.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, ScriptSandboxLimits, run_script
 from ypoint_cli import deploy
 
 CURRENT = "sha256:" + "a" * 64
@@ -484,8 +484,8 @@ def test_legacy_verified_version_requires_new_version_instead_of_rewriting_histo
 def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, language: ScriptLanguage) -> None:
     """旧版无镜像绑定时允许准备新版，旧版验证与镜像记录保持原样。"""
     from app.api.v1.tools import retry_tool_environment
-    from app.models.admin import Admin
-    from app.schemas.tool import ToolEnvironmentRetryIn
+    from app.models.identity.admin import Admin
+    from app.schemas.tools.tool import ToolEnvironmentRetryIn
 
     docker = AsyncMock()
     monkeypatch.setattr(tool_environments, "docker_output", docker)

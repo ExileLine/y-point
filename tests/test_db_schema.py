@@ -34,15 +34,15 @@ from app.core.password import hash_password
 from app.db.session import check_mapped_schema
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
-from app.services.run_manager import (
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.runtime_checkpoint import CheckpointSettings, open_async_checkpointer
+from app.services.runs.run_manager import (
     RunConflictError,
     acknowledge_cancel,
     claim_run,
@@ -139,7 +139,7 @@ async def _assert_tool_slot_processes(url: URL) -> None:
 import asyncio, os
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from app.core.enums import ToolLeaseKind
-from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
+from app.services.tools.tool_execution import acquire_tool_slot, ToolCapacityError
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''
     engine = create_async_engine(os.environ["YPOINT_SLOT_TEST_URL"])

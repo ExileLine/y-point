@@ -10,11 +10,13 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import deployment_config
+from app.core.config import BaseConfig
 from app.core.response import api_response
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.services.agent_sessions import (
+from app.models.identity.admin import Admin
+from app.services.sessions.agent_sessions import (
     check_session_attachments,
     create_agent_session,
     create_agent_session_branch,
@@ -25,19 +27,19 @@ from app.services.agent_sessions import (
     session_output,
     update_agent_session,
 )
-from app.schemas.agent_session import (
+from app.schemas.sessions.agent_session import (
     SessionCreateIn,
     SessionBranchIn,
     SessionAttachmentCheckIn,
     SessionUpdateIn,
 )
-from app.services.session_approval import session_policy_output
-from app.services.session_runs import (
+from app.services.sessions.session_approval import session_policy_output
+from app.services.sessions.session_runs import (
     require_agent_session,
     require_session_agent,
 )
-from app.services.run_presentation import load_session_metrics
-from app.services.session_models import session_model_options
+from app.services.runs.run_presentation import load_session_metrics
+from app.services.sessions.session_models import session_model_options
 
 
 router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"])
@@ -81,9 +83,19 @@ async def create_branch(
     body: SessionBranchIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
+    config: BaseConfig = Depends(deployment_config),
 ):
     """按客户端分支 ID 幂等创建新会话，固定来源与可公开的完整问答。"""
-    branch, created = await create_agent_session_branch(db, agent_id, session_id, run_id, actor.id, str(body.branch_id), body.replay_artifact_id)
+    branch, created = await create_agent_session_branch(
+        db,
+        agent_id,
+        session_id,
+        run_id,
+        actor.id,
+        str(body.branch_id),
+        body.replay_artifact_id,
+        config=config,
+    )
     status = 201 if created else 200
     return api_response(http_code=status, code=status, data=(await session_output(db, branch)).model_dump(mode="json"), datetime_format=False)
 
@@ -146,9 +158,10 @@ async def check_attachments(
     body: SessionAttachmentCheckIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
+    config: BaseConfig = Depends(deployment_config),
 ):
     """检查所有权、有效期、提取预算和视觉能力，不创建 Run 或调用模型。"""
-    data = await check_session_attachments(db, agent_id, session_id, actor.id, body)
+    data = await check_session_attachments(db, agent_id, session_id, actor.id, body, max_bytes=config.ATTACHMENT_CONTEXT_MAX_BYTES)
     return api_response(data=data)
 
 

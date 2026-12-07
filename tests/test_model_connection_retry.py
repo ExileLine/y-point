@@ -30,16 +30,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums import RunEventType, UpstreamRetryOperation
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.services.model_adapter import build_chat_model
-from app.services.model_connection_retry import ModelFallback, invoke_model_with_connection_retry, model_retry_hint
-from app.services.provider_retry_cooldown import UpstreamCoolingDown
-from app.services.run_manager import claim_run, create_run, replay_events
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.models.provider_retry_cooldown import ProviderRetryCooldown
+from app.services.models.model_adapter import build_chat_model
+from app.services.models.model_connection_retry import ModelFallback, invoke_model_with_connection_retry, model_retry_hint
+from app.services.models.provider_retry_cooldown import UpstreamCoolingDown
+from app.services.runs.run_manager import claim_run, create_run, replay_events
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "httpx", "httpx2", "bedrock", "gemini", "google-api-core"])

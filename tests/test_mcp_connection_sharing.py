@@ -23,19 +23,19 @@ from app.core.response import api_response
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base
-from app.models.mcp_connection import AgentMcpTool, McpConnection
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.skill import AgentSkill, Skill, SkillVersion
-from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-from app.services.mcp_access import tool_share
-from app.services.mcp_policy import tool_callability
-from app.services.session_models import requires_tools
-from app.services.run_manager import create_run
-from app.services.user_tools import load_run_tools, snapshot_run_tools
+from app.models.mcp.mcp_connection import AgentMcpTool, McpConnection
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.skills.skill import AgentSkill, Skill, SkillVersion
+from app.models.tools.tool import AgentTool, RunTool, UserTool, UserToolVersion
+from app.services.mcp.mcp_access import tool_share
+from app.services.mcp.mcp_policy import tool_callability
+from app.services.sessions.session_models import requires_tools
+from app.services.runs.run_manager import create_run
+from app.services.tools.user_tools import load_run_tools, snapshot_run_tools
 
 
 @pytest.mark.parametrize("transport", ["streamable_http", "stdio"])
@@ -53,7 +53,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
             },
         },
     )
-    monkeypatch.setattr("app.services.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
+    monkeypatch.setattr("app.services.mcp.mcp_connections.validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     definitions = [
         {
             "name": f"search_{index}",

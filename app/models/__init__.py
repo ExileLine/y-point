@@ -4,7 +4,7 @@
 # @File    : __init__.py
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
-from app.models.workspace_thread import (
+from app.models.workspace.workspace_thread import (
     ModelOrganizationDailyBudget,
     ModelUserDailyBudget,
     ModelUserMonthlyBudget,
@@ -17,44 +17,44 @@ from app.models.workspace_thread import (
     WorkspaceTurnBudget,
     WorkspaceTurnProjection,
 )
-from app.models.workflow import Workflow
-from app.models.admin import Admin
-from app.models.aps_task import ApsTask
-from app.models.auth_session import AuthSession
-from app.models.personal_api_key import PersonalApiKey
-from app.models.auth_attempt import AuthAttempt
-from app.models.audit_event import AuditEvent
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.models.personal_memory import MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryConflict, PersonalMemoryVersion
-from app.models.model_catalog import ModelCatalog
-from app.models.model_call_record import ModelCallRecord
-from app.models.agent_run_public_history import AgentRunPublicHistory
-from app.models.agent_run import AgentRun
-from app.models.agent_config import AgentConfig
-from app.models.agent_revision import AgentRevision
-from app.models.prompt_history import PromptDataset, PromptEvaluation, PromptVersion
-from app.models.agent_share import AgentShare
-from app.models.agent_session import AgentSession
-from app.models.agent_run_event import AgentRunEvent
-from app.models.run_event_cursor import RunEventCursor
-from app.models.run_authorization import RunAuthorizationRevision
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.run_approval import RunApproval
-from app.models.run_mcp_resource import RunMcpSessionLease
-from app.models.run_worker_heartbeat import RunWorkerHeartbeat
-from app.models.artifact import Artifact
-from app.models.artifact_source import ArtifactSource
-from app.models.run_artifact_read import RunArtifactRead
-from app.models.skill import Skill, SkillVersion, AgentSkill, RunSkill
-from app.models.script_test_job import ScriptTestJob
-from app.models.skill_template import SkillTemplate
-from app.models.skill_package import SkillDraft, SkillVersionFile, SkillScript
-from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
-from app.models.mcp_elicitation import McpElicitation
-from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare, McpOAuthGrant, McpOperation
-from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
+from app.models.workflows.workflow import Workflow
+from app.models.identity.admin import Admin
+from app.models.scheduler.aps_task import ApsTask
+from app.models.identity.auth_session import AuthSession
+from app.models.identity.personal_api_key import PersonalApiKey
+from app.models.identity.auth_attempt import AuthAttempt
+from app.models.identity.audit_event import AuditEvent
+from app.models.models.provider_connection import ProviderConnection
+from app.models.models.provider_retry_cooldown import ProviderRetryCooldown
+from app.models.memory.personal_memory import MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryConflict, PersonalMemoryVersion
+from app.models.models.model_catalog import ModelCatalog
+from app.models.runs.model_call_record import ModelCallRecord
+from app.models.runs.agent_run_public_history import AgentRunPublicHistory
+from app.models.runs.agent_run import AgentRun
+from app.models.agents.agent_config import AgentConfig
+from app.models.agents.agent_revision import AgentRevision
+from app.models.agents.prompt_history import PromptDataset, PromptEvaluation, PromptVersion
+from app.models.agents.agent_share import AgentShare
+from app.models.sessions.agent_session import AgentSession
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.runs.run_event_cursor import RunEventCursor
+from app.models.runs.run_authorization import RunAuthorizationRevision
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+from app.models.runs.run_approval import RunApproval
+from app.models.runs.run_mcp_resource import RunMcpSessionLease
+from app.models.runs.run_worker_heartbeat import RunWorkerHeartbeat
+from app.models.artifacts.artifact import Artifact
+from app.models.artifacts.artifact_source import ArtifactSource
+from app.models.artifacts.run_artifact_read import RunArtifactRead
+from app.models.skills.skill import Skill, SkillVersion, AgentSkill, RunSkill
+from app.models.tools.script_test_job import ScriptTestJob
+from app.models.skills.skill_template import SkillTemplate
+from app.models.skills.skill_package import SkillDraft, SkillVersionFile, SkillScript
+from app.models.tools.tool_execution import ToolExecutionGate, ToolExecutionLease
+from app.models.mcp.mcp_elicitation import McpElicitation
+from app.models.mcp.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare, McpOAuthGrant, McpOperation
+from app.models.tools.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
 
 __all__ = [
     "WorkspaceThread",
@@ -128,7 +128,7 @@ __all__ = [
     "ToolExecutionLease",
 ]
 
-from app.models.knowledge import (
+from app.models.knowledge.knowledge import (
     KnowledgeBase,
     KnowledgeShare,
     KnowledgeDocument,

@@ -29,12 +29,12 @@ from langgraph.types import Command
 
 from app.core.enums import ProviderKind
 from app.db.session import AsyncSessionLocal, close_db
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.model_adapter import build_chat_model
-from app.services.run_executor import _reported_cache_read
-from app.services.runtime_checkpoint import CheckpointSettings, open_async_checkpointer, open_async_sqlite_checkpointer
-from app.services import runtime_adapter
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models.model_adapter import build_chat_model
+from app.services.runs.run_executor import _reported_cache_read
+from app.services.runs.runtime_checkpoint import CheckpointSettings, open_async_checkpointer, open_async_sqlite_checkpointer
+from app.services.runs import runtime_adapter
 
 
 def test_anthropic_prompt_cache_keeps_dynamic_context_after_breakpoint(monkeypatch):

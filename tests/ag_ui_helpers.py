@@ -10,8 +10,8 @@ from ag_ui.encoder import EventEncoder
 from fastapi.responses import StreamingResponse
 
 from app.api.v1 import ag_ui
-from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection
-from app.services.run_access import require_readable_run
+from app.services.ag_ui.ag_ui_projection import EVENT_ADAPTER, load_projection
+from app.services.runs.run_access import require_readable_run
 
 
 async def _submission_stream(run_id, request, actor, db, **kwargs):

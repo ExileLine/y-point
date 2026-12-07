@@ -21,17 +21,17 @@ from app.api.v1 import ag_ui as ag_ui_api
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.sessions.agent_session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services import ag_ui_submission
-from app.services.ag_ui_projection import RunProjection, load_projection
-from app.services.run_manager import (
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.ag_ui import ag_ui_submission
+from app.services.ag_ui.ag_ui_projection import RunProjection, load_projection
+from app.services.runs.run_manager import (
     append_model_boundary,
     append_reasoning_delta,
     append_text_delta,
@@ -451,7 +451,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
-    from app.services.run_executor import execute_text_run
+    from app.services.runs.run_executor import execute_text_run
 
     class Model(FakeMessagesListChatModel):
         """提供无网络、无付费调用的模型响应。"""
@@ -489,7 +489,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
 def test_unknown_external_write_and_cancellation(tmp_path: Path) -> None:
     """外部写入未确认和取消均不伪造成功结果，参数生成结束不决定执行状态。"""
     from app.core.enums import RunCallFailure, RunCallKind
-    from app.services.run_manager import acknowledge_cancel, request_cancel
+    from app.services.runs.run_manager import acknowledge_cancel, request_cancel
 
     async def exercise() -> None:
         """在两个真实调用跨度中验证未知结果及被取消的在途工具。"""
@@ -535,7 +535,7 @@ def test_unknown_external_write_and_cancellation(tmp_path: Path) -> None:
 
 def test_partial_answer_keeps_only_last_model_segment(tmp_path: Path) -> None:
     """失败历史将中间说明留在过程内，仅把最后模型片段作为未完成回答。"""
-    from app.services.run_presentation import load_run_presentation
+    from app.services.runs.run_presentation import load_run_presentation
 
     async def exercise() -> None:
         """跨工具和模型边界写入公开文本，验证历史不会再次拼接全部中间说明。"""
@@ -621,7 +621,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
 def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path, monkeypatch) -> None:
     """唯一协议入口在创建事务冲突后返回原运行，不重复保存用户消息或递增会话版本。"""
     from sqlalchemy.exc import IntegrityError
-    from app.services import session_runs
+    from app.services.sessions import session_runs
     from tests.ag_ui_helpers import submit_agent_run
 
     async def exercise() -> None:
@@ -681,7 +681,7 @@ def test_personal_api_key_execution_scope_and_revocation(tmp_path: Path) -> None
     from datetime import timedelta
 
     from app.models.base import shanghai_now
-    from app.models.personal_api_key import PersonalApiKey
+    from app.models.identity.personal_api_key import PersonalApiKey
 
     async def exercise():
         """从真实路由签发并使用独立的机器凭据。"""

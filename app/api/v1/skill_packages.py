@@ -15,13 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.services import skill_workspace
-from app.models.admin import Admin
-from app.schemas.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
-from app.services.skill_packages import (
+from app.services.skills import skill_workspace
+from app.models.identity.admin import Admin
+from app.schemas.skills.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
+from app.services.skills.skill_packages import (
     export_skill_version,
 )
-from app.services.skill_publish import publish_skill_draft
+from app.services.skills.skill_publish import publish_skill_draft
 
 router = APIRouter(prefix="/skills", tags=["skill-packages"])
 

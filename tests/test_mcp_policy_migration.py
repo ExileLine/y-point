@@ -14,7 +14,7 @@ import sys
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.services.run_manager import create_run
+from app.services.runs.run_manager import create_run
 
 
 def test_mcp_policy_migration_preserves_legacy_and_roundtrip(tmp_path: Path) -> None:

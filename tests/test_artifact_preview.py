@@ -24,12 +24,12 @@ from app.core.enums import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.services import artifact_preview as preview_service
-from app.services.artifact_preview import DOCX_MEDIA_TYPE, XLSX_MEDIA_TYPE, build_artifact_preview
-from app.services.artifact_renderers import render_document_artifact
+from app.services.artifacts import artifact_preview as preview_service
+from app.services.artifacts.artifact_preview import DOCX_MEDIA_TYPE, XLSX_MEDIA_TYPE, build_artifact_preview
+from app.services.artifacts.artifact_renderers import render_document_artifact
 
 
 def test_text_preview_formats_and_html_isolation() -> None:

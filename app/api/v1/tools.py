@@ -20,23 +20,23 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.tool import ToolInvocation, UserTool, UserToolVersion
-from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
-from app.schemas.tool import ToolWriteContractVerifyIn
-from app.services.identity import audit
-from app.services.mcp_oauth import oauth_token
-from app.services.mcp_tools import discover_mcp_tools
-from app.services.mcp_access import can_access_tool, shared_tool_ids
-from app.services.mcp_connections import bind_connection
-from app.services.script_test_jobs import discover_stdio_on_worker, script_test_status, submit_script_test
-from app.services.tool_environments import environment_output, initial_environment_fields
-from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
-from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.tools.tool import ToolInvocation, UserTool, UserToolVersion
+from app.schemas.tools.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
+from app.schemas.tools.tool import ToolWriteContractVerifyIn
+from app.services.identity.identity import audit
+from app.services.mcp.mcp_oauth import oauth_token
+from app.services.mcp.mcp_tools import discover_mcp_tools
+from app.services.mcp.mcp_access import can_access_tool, shared_tool_ids
+from app.services.mcp.mcp_connections import bind_connection
+from app.services.tools.script_test_jobs import discover_stdio_on_worker, script_test_status, submit_script_test
+from app.services.tools.tool_environments import environment_output, initial_environment_fields
+from app.services.tools.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
+from app.services.tools.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.mcp.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
 
-from app.services.worker_tools import builtin_tool_catalog
+from app.services.tools.worker_tools import builtin_tool_catalog
 
 router = APIRouter(prefix="/tools", tags=["tools"])
 

@@ -25,19 +25,19 @@ from tests.mcp_helpers import http_snapshot
 from app.core.custom_exception import CustomException
 from app.core.config import get_config
 from app.core.enums import McpToolSchemaMode, RunState
-from app.models.agent_run import AgentRun
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_authorization import RunAuthorizationRevision
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.mcp_policy import McpApprovalSettings
-from app.services.mcp_tool_search import merge_selection, search_score, selected_mcp_tools
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_executor import RunExecutionSettings, execute_text_run
-from app.services.run_manager import create_run, decide_approval
-from app.services.user_tools import load_run_tools
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services import mcp_tools
+from app.models.runs.agent_run import AgentRun
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.runs.run_authorization import RunAuthorizationRevision
+from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.mcp.mcp_policy import McpApprovalSettings
+from app.services.mcp.mcp_tool_search import merge_selection, search_score, selected_mcp_tools
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.run_executor import RunExecutionSettings, execute_text_run
+from app.services.runs.run_manager import create_run, decide_approval
+from app.services.tools.user_tools import load_run_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.mcp import mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database
 
@@ -425,9 +425,9 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
 def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, monkeypatch):
     """同名工具按 ID 区分，只返回 Run v1；分页不泄露未授权工具，撤权后拒绝搜索。"""
     from langchain.tools import ToolRuntime
-    from app.services import mcp_tool_search
-    from app.services.tool_registry import ToolContext
-    from app.services.user_tools import load_run_tools
+    from app.services.mcp import mcp_tool_search
+    from app.services.tools.tool_registry import ToolContext
+    from app.services.tools.user_tools import load_run_tools
     from tests.test_mcp_run_sessions import running
 
     async def exercise():
@@ -575,10 +575,10 @@ def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path):
 @pytest.mark.parametrize("kind", ["openai", "openai_compatible", "ollama", "anthropic", "azure_openai", "gemini", "bedrock"])
 def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     """实际 SDK 仅构造并序列化普通函数声明，不发送付费或真实云请求。"""
-    from app.services.model_adapter import build_chat_model
-    from app.services.mcp_tool_search import make_tool_search
-    from app.services.provider_credentials import encrypt_credentials
-    from app.services.tool_registry import ToolContext
+    from app.services.models.model_adapter import build_chat_model
+    from app.services.mcp.mcp_tool_search import make_tool_search
+    from app.services.models.provider_credentials import encrypt_credentials
+    from app.services.tools.tool_registry import ToolContext
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-only")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-only")

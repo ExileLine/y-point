@@ -22,15 +22,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.skill import AgentSkill, RunSkill
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services import skill_packages
-from app.services.skill_packages import MAX_RESOURCE_BYTES, unpack_package
-from app.services.skills import export_zip, load_run_skill_files, snapshot_run_skills
-from app.services.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
+from app.models.skills.skill import AgentSkill, RunSkill
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.skills import skill_packages
+from app.services.skills.skill_packages import MAX_RESOURCE_BYTES, unpack_package
+from app.services.skills.skills import export_zip, load_run_skill_files, snapshot_run_skills
+from app.services.runs.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
 from deepagents.backends.utils import create_file_data
 
 
@@ -330,7 +330,7 @@ def test_skill_metadata_budget_keeps_names_without_body():
 
     from deepagents.backends import StateBackend
 
-    from app.services.runtime_adapter import RunSkillsMiddleware
+    from app.services.runs.runtime_adapter import RunSkillsMiddleware
 
     skills = [dict(name=f"skill-{index}", description="完整描述" * 180) for index in range(24)]
     middleware = RunSkillsMiddleware(backend=StateBackend(), sources=["/skills/"])
@@ -346,11 +346,11 @@ def test_discovered_skill_pins_only_body_and_rechecks_visibility(tmp_path):
 
     from sqlalchemy import select
 
-    from app.models.skill import Skill, SkillVersion
-    from app.models.skill_template import SkillTemplate
-    from app.services.run_manager import claim_run, create_run
-    from app.services.skill_discovery import skill_discovery_specs
-    from app.services.tool_registry import ToolContext, ToolSourceContext
+    from app.models.skills.skill import Skill, SkillVersion
+    from app.models.skills.skill_template import SkillTemplate
+    from app.services.runs.run_manager import claim_run, create_run
+    from app.services.skills.skill_discovery import skill_discovery_specs
+    from app.services.tools.tool_registry import ToolContext, ToolSourceContext
     from tests.test_ag_ui import environment
 
     async def exercise():

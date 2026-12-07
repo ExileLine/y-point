@@ -19,15 +19,15 @@ from app.core.config import BaseConfig, get_config
 from app.core.middleware import ArtifactUploadLimitMiddleware
 from app.core.security import get_current_admin
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
 from app.models.base import Base
-from app.schemas.agent import AgentCreateIn, AgentUpdateIn
-from app.schemas.provider import ProviderUpdateIn
-from app.services import message_attachments
-from app.services.artifact_store import ArtifactValidationError, save_upload
-from app.services.attachment_text import extract_context_text
-from app.services.run_manager import create_run
+from app.schemas.agents.agent import AgentCreateIn, AgentUpdateIn
+from app.schemas.models.provider import ProviderUpdateIn
+from app.services.artifacts import message_attachments
+from app.services.artifacts.artifact_store import ArtifactValidationError, save_upload
+from app.services.artifacts.attachment_text import extract_context_text
+from app.services.runs.run_manager import create_run
 
 
 def test_environment_limits_and_default_consistency(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,7 +12,7 @@ from contextlib import aclosing, nullcontext
 
 from ag_ui.encoder import EventEncoder
 
-from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection
+from app.services.ag_ui.ag_ui_projection import EVENT_ADAPTER, load_projection
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -34,11 +34,11 @@ from app.core.security import (
     stream_session_active,
 )
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
 from app.models.base import shanghai_now
-from app.services.agent_access import can_access_run_agent
-from app.schemas.run import (
+from app.services.agents.agent_access import can_access_run_agent
+from app.schemas.runs.run import (
     ApprovalOut,
     HumanPauseResumeIn,
     McpElicitationAnswerIn,
@@ -50,11 +50,11 @@ from app.schemas.run import (
     WorkerStatusOut,
     WorkerStatusResponse,
 )
-from app.schemas.personal_memory import MemoryRetrievalResponse
-from app.services.mcp_elicitation import answer_form, pending_forms
-from app.services.memory_retrieval import list_memory_retrievals
-from app.services.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.run_manager import (
+from app.schemas.memory.personal_memory import MemoryRetrievalResponse
+from app.services.mcp.mcp_elicitation import answer_form, pending_forms
+from app.services.memory.memory_retrieval import list_memory_retrievals
+from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.runs.run_manager import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
@@ -64,15 +64,15 @@ from app.services.run_manager import (
     replay_events,
     request_cancel,
 )
-from app.services.worker_monitor import inspect_worker_status
-from app.services.run_pause import update_human_pause
-from app.services.run_access import require_readable_run
-from app.services.run_calls import load_run_calls
-from app.services.run_model_calls import list_run_model_calls
-from app.services.platform_runs import list_platform_runs
-from app.services.run_diagnostics import read_run_diagnostics
-from app.services.workspace_handoff import can_read_workspace_sources
-from app.services.session_approval import prepare_session_grant
+from app.services.runs.worker_monitor import inspect_worker_status
+from app.services.runs.run_pause import update_human_pause
+from app.services.runs.run_access import require_readable_run
+from app.services.runs.run_calls import load_run_calls
+from app.services.runs.run_model_calls import list_run_model_calls
+from app.services.runs.platform_runs import list_platform_runs
+from app.services.runs.run_diagnostics import read_run_diagnostics
+from app.services.workspace.workspace_handoff import can_read_workspace_sources
+from app.services.sessions.session_approval import prepare_session_grant
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 

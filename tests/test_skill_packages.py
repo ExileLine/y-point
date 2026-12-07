@@ -13,31 +13,31 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.services import script_test_jobs
+from app.services.tools import script_test_jobs
 from app.core.enums import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.identity.admin import Admin
 from app.models.base import Base
-from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.skill_package import SkillDraft, SkillVersionFile
-from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services import skill_packages as packages, skill_publish
-from app.services.script_sandbox import _script_mount
-from app.services.tool_resources import ToolStorageSettings
-from app.services.artifact_store import ArtifactValidationError
-from app.services.skill_package_runtime import managed_script_resources, snapshot_skill_scripts
-from app.services.skill_reports import template_for_version
-from app.services.skills import load_run_skill_files
+from app.models.skills.skill import AgentSkill, RunSkill, Skill, SkillVersion
+from app.models.skills.skill_package import SkillDraft, SkillVersionFile
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion
+from app.services.skills import skill_packages as packages, skill_publish
+from app.services.tools.script_sandbox import _script_mount
+from app.services.tools.tool_resources import ToolStorageSettings
+from app.services.artifacts.artifact_store import ArtifactValidationError
+from app.services.skills.skill_package_runtime import managed_script_resources, snapshot_skill_scripts
+from app.services.skills.skill_reports import template_for_version
+from app.services.skills.skills import load_run_skill_files
 from tests.test_skill_reports import SCHEMA, template_bytes
 from tests.test_skills import skill_text
 
@@ -315,7 +315,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 assert (await db.scalar(select(RunTool))).content_hash == version.content_hash
                 tool_id = tool.id
             storage = replace(ToolStorageSettings.capture(), sandbox_root=tmp_path / "sandbox", dependency_root=tmp_path / "packages")
-            from app.services import skill_package_runtime
+            from app.services.skills import skill_package_runtime
 
             read_resource = skill_package_runtime.read_resource
             reads = []
@@ -516,16 +516,16 @@ def test_skill_upload_limit_precedes_multipart_parsing() -> None:
 def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp_path, monkeypatch) -> None:
     """受控模型在真实 Docker 沙箱读取固定包资料并调用脚本，留下调用与版本证据。"""
     from langchain_core.messages import AIMessage
-    from app.models.agent_config import AgentConfig
-    from app.models.tool import ToolInvocation
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.tools.tool import ToolInvocation
     from app.core.config import get_config
-    from app.services import script_result_cache
-    from app.services.run_calls import load_run_calls
-    from app.services.run_executor import execute_text_run
-    from app.services.run_manager import create_run
-    from app.services.skills import snapshot_run_skills
-    from app.services.worker_tools import make_worker_tool_resolver
-    from app.services.user_tools import model_tool_name
+    from app.services.tools import script_result_cache, tool_observability
+    from app.services.runs.run_calls import load_run_calls
+    from app.services.runs.run_executor import execute_text_run
+    from app.services.runs.run_manager import create_run
+    from app.services.skills.skills import snapshot_run_skills
+    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.tools.user_tools import model_tool_name
     from tests.test_skills import SkillModel
 
     async def exercise():
@@ -533,6 +533,11 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
         config = get_config()
         monkeypatch.setattr(config, "REDIS_ENABLED", True)
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("c1" * 32))
+        endpoint = "http://127.0.0.1:4318/v1/metrics"
+        histogram = Mock()
+        histogram_factory = Mock(return_value=histogram)
+        monkeypatch.setattr(config, "TOOL_OTEL_METRICS_ENDPOINT", HttpUrl(endpoint))
+        monkeypatch.setattr(tool_observability, "tool_duration_histogram", histogram_factory)
         redis = AsyncMock()
         redis.get.return_value = None
 
@@ -639,7 +644,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            from app.services import worker_tools
+            from app.services.tools import worker_tools
 
             runtime_results = []
             sandbox = worker_tools.run_script
@@ -667,6 +672,13 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                 },
             ]
             assert redis.get.await_count == 2 and redis.set.await_count == 1
+            assert histogram_factory.call_count == 3
+            assert all(call.args == (endpoint,) for call in histogram_factory.call_args_list)
+            assert [call.args[1] for call in histogram.record.call_args_list] == [
+                {"tool.kind": "builtin", "tool.cache.outcome": "not_applicable"},
+                {"tool.kind": "skill_script", "tool.cache.outcome": "miss"},
+                {"tool.kind": "skill_script", "tool.cache.outcome": "hit"},
+            ]
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
                 assert [invocation.state for invocation in invocations] == ["completed", "completed"]
@@ -679,7 +691,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
 def test_required_tools_are_explicit_and_unambiguous() -> None:
     """声明工具不会授权新能力，缺失与重名都阻止关联。"""
     from app.core.custom_exception import CustomException
-    from app.services.skill_package_runtime import require_dependencies
+    from app.services.skills.skill_package_runtime import require_dependencies
 
     async def exercise():
         """直接检查发布包与可授权工具集合的匹配关系。"""
@@ -755,13 +767,13 @@ def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch
     from langchain_core.messages import AIMessage
 
     from app.core.enums import ApprovalDecision, RunState
-    from app.models.agent_config import AgentConfig
-    from app.models.tool import ToolInvocation
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.run_manager import create_run, decide_approval, get_owned_approval
-    from app.services.skills import snapshot_run_skills
-    from app.services.user_tools import model_tool_name
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.tools.tool import ToolInvocation
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.runs.run_manager import create_run, decide_approval, get_owned_approval
+    from app.services.skills.skills import snapshot_run_skills
+    from app.services.tools.user_tools import model_tool_name
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
     async def exercise():
@@ -821,7 +833,7 @@ def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch
                 """按调度阶段返回预置模型响应。"""
                 return SkillModel(responses=[next(responses)])
 
-            from app.services import worker_tools
+            from app.services.tools import worker_tools
 
             sandbox = worker_tools.run_script
             outputs = []
@@ -879,8 +891,8 @@ def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch
 def test_skill_allowed_tools_filters_authorized_snapshot(tmp_path, monkeypatch) -> None:
     """仅保留已授权与 frontmatter 声明的交集，拒绝歧义名称和主机 Bash。"""
     from app.core.enums import ToolKind
-    from app.services.run_manager import create_run
-    from app.services.skill_package_runtime import restrict_external_tools
+    from app.services.runs.run_manager import create_run
+    from app.services.skills.skill_package_runtime import restrict_external_tools
 
     async def exercise():
         """对照提交之前与提交之后的 RunTool 快照。"""

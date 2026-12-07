@@ -16,14 +16,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, create_run, decide_approval, get_owned_approval
-from app.services.run_approval_policy import approval_preview
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import RunConflictError, create_run, decide_approval, get_owned_approval
+from app.services.runs.run_approval_policy import approval_preview
 
 
 class Model(FakeMessagesListChatModel):
@@ -188,7 +188,7 @@ def test_batch_stop_and_invalid_binding_execute_nothing(tmp_path):
     """整批出现 stop 优先终止；错序、缺项、过期不能变成隐式批准。"""
 
     async def exercise():
-        from app.services.run_manager import claim_run, create_approval_request
+        from app.services.runs.run_manager import claim_run, create_approval_request
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)

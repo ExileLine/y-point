@@ -17,16 +17,16 @@ from sqlalchemy import func, select, text, update
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeVectorBackend, UserRole
-from app.models.admin import Admin
-from app.models.agent_run_message import AgentRunMessage
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeRetrieval
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.knowledge_backend import vector_candidates
-from app.services.knowledge_jobs import prune_deleted_knowledge_blobs
-from app.services.model_adapter import build_chat_model
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeRetrieval
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.knowledge.knowledge_backend import vector_candidates
+from app.services.knowledge.knowledge_jobs import prune_deleted_knowledge_blobs
+from app.services.models.model_adapter import build_chat_model
+from app.services.runs.run_executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_knowledge import EVALUATION, _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 

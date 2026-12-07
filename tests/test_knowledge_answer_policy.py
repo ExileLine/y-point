@@ -21,13 +21,13 @@ from sqlalchemy import select
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeAnswerMode, MessageRole, RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.knowledge import KnowledgeRetrieval, RunKnowledgeBase
-from app.services.knowledge_policy import KNOWLEDGE_INSUFFICIENT, load_knowledge_scope
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, create_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.knowledge.knowledge import KnowledgeRetrieval, RunKnowledgeBase
+from app.services.knowledge.knowledge_policy import KNOWLEDGE_INSUFFICIENT, load_knowledge_scope
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import RunConflictError, create_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_knowledge import KnowledgeModel, _create_kb, _drain, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -226,9 +226,9 @@ def test_knowledge_answer_policy_through_run(tmp_path, monkeypatch, mode, questi
 def test_knowledge_context_returns_adjacent_citable_text_from_fixed_version(tmp_path, monkeypatch) -> None:
     """只补读已命中的固定版本，严格模式可引用邻段，退役或撤权后拒绝读取。"""
     from app.core.enums import KnowledgeIndexState
-    from app.models.knowledge import KnowledgeChunk, KnowledgeIndex
-    from app.services.knowledge_policy import verified_knowledge_answer
-    from app.services.run_manager import claim_run
+    from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeIndex
+    from app.services.knowledge.knowledge_policy import verified_knowledge_answer
+    from app.services.runs.run_manager import claim_run
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     anchor_text = "差旅报销期限"

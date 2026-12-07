@@ -13,12 +13,12 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.model_catalog import ModelCatalog
-from app.models.model_call_record import ModelCallRecord
-from app.models.provider_connection import ProviderConnection
-from app.schemas.provider import (
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.models.model_catalog import ModelCatalog
+from app.models.runs.model_call_record import ModelCallRecord
+from app.models.models.provider_connection import ProviderConnection
+from app.schemas.models.provider import (
     CapabilityTestIn,
     CapabilityTestOut,
     AgentModelOptionOut,
@@ -30,12 +30,12 @@ from app.schemas.provider import (
     ModelOut,
     ModelUpdateIn,
 )
-from app.services.catalog import commit_catalog, flush_catalog, get_model_or_404, get_provider_or_404
-from app.services.capability_probe import probe_capability
-from app.services.identity import audit
-from app.services.model_probe import probe_model
-from app.services.model_availability import model_availability_notice, record_model_availability
-from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.models.catalog import commit_catalog, flush_catalog, get_model_or_404, get_provider_or_404
+from app.services.models.capability_probe import probe_capability
+from app.services.identity.identity import audit
+from app.services.models.model_probe import probe_model
+from app.services.models.model_availability import model_availability_notice, record_model_availability
+from app.services.runs.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 
 
 router = APIRouter(prefix="/models", tags=["models"])

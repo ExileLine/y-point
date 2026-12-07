@@ -12,8 +12,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.runs.run_executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
@@ -186,7 +186,7 @@ def test_current_memory_is_delivered_only_after_explicit_search(tmp_path):
 
 def test_owner_configured_aliases_match_without_global_synonyms(tmp_path):
     """重放实际对话中的同义词查询，核对模型收到的正文及空结果。"""
-    from app.models.model_catalog import ModelCatalog
+    from app.models.models.model_catalog import ModelCatalog
 
     async def exercise():
         """用公开记忆接口保存记录并走完整的会话工具链。"""

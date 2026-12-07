@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import ApprovalDecision
 from app.models.base import shanghai_now
-from app.services.run_manager import claim_run, create_approval_request, create_run, decide_approval, expire_approvals
+from app.services.runs.run_manager import claim_run, create_approval_request, create_run, decide_approval, expire_approvals
 
 
 def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:

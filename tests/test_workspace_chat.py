@@ -17,14 +17,14 @@ from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.enums import RunState
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
-from app.models.audit_event import AuditEvent
-from app.models.workspace_thread import WorkspaceDispatchProjection, WorkspaceMemberProjection, WorkspaceSnapshotRevision
-from app.services.run_manager import append_text_delta, claim_run, complete_run
-from app.services.workspace_threads import (
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.sessions.agent_session import AgentSession
+from app.models.agents.agent_share import AgentShare
+from app.models.identity.audit_event import AuditEvent
+from app.models.workspace.workspace_thread import WorkspaceDispatchProjection, WorkspaceMemberProjection, WorkspaceSnapshotRevision
+from app.services.runs.run_manager import append_text_delta, claim_run, complete_run
+from app.services.workspace.workspace_threads import (
     WORKSPACE_CATALOG_REVISION_SCOPE,
     WORKSPACE_DISPATCH_PROJECTION_SCOPE,
     WORKSPACE_MEMBER_PROJECTION_SCOPE,
@@ -63,7 +63,7 @@ async def enable_workspace_snapshot_revisions(sessions):
 
 def test_workspace_history_page_batches_shared_members(tmp_path):
     """20 轮各有 3 个共享成员时，分页和成员授权查询次数保持固定。"""
-    from app.models.workspace_thread import WorkspaceThread
+    from app.models.workspace.workspace_thread import WorkspaceThread
 
     async def exercise():
         """直接写入历史记录，再通过 HTTP 分页和比较 SQL 查询次数。"""
@@ -214,7 +214,7 @@ def test_workspace_stream_reconnects_and_rechecks_login(tmp_path):
     from app.api.v1.workspace_chat import stream_workspace
     from app.core.security import utc_now
     from app.db.run_event_notifications import RunEventNotifications
-    from app.models.auth_session import AuthSession
+    from app.models.identity.auth_session import AuthSession
     from tests.test_ag_ui import sse_events
 
     async def exercise():
@@ -280,7 +280,7 @@ def test_workspace_process_stream_replays_and_revokes_visible_member(tmp_path):
 
     from app.api.v1.workspace_chat import stream_workspace
     from app.db.run_event_notifications import RunEventNotifications
-    from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
+    from app.services.runs.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
     from tests.test_ag_ui import sse_events
 
     async def connected():
@@ -376,7 +376,7 @@ def test_workspace_directory_keyset_stays_stable_after_insert(tmp_path):
     """目录更新时间并列时以 ID 排序，首屏新增对话后第二页仍准确。"""
     from datetime import datetime, timedelta
 
-    from app.models.workspace_thread import WorkspaceThread
+    from app.models.workspace.workspace_thread import WorkspaceThread
 
     async def exercise():
         """经过鉴权 HTTP 接口翻页，并验证归档、逻辑删除和旧客户端。"""
@@ -437,8 +437,8 @@ def test_workspace_round_numbers_skip_management_versions(tmp_path):
 @pytest.mark.parametrize(("mode", "prefix"), [("auto", "＠财务："), ("collaborate", "财务，")])
 def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch, mode, prefix):
     """开头匹配授权别名，正文邮箱和其他提及保持原样。"""
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
-    from app.services.workspace_routing import exact_workspace_mention
+    from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
+    from app.services.workspace.workspace_routing import exact_workspace_mention
 
     async def unexpected_model(*args, **kwargs):
         """命中明确指派时跳过语义路由。"""
@@ -448,9 +448,9 @@ def test_workspace_leading_mention_keeps_email_in_body(tmp_path, monkeypatch, mo
         """模拟没有可用的语义路由模型。"""
         return []
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", unexpected_model)
-    monkeypatch.setattr("app.services.workspace_threads.workspace_text_models", no_text_models)
-    monkeypatch.setattr("app.services.workspace_routing.workspace_text_models", no_text_models)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", unexpected_model)
+    monkeypatch.setattr("app.services.workspace.workspace_threads.workspace_text_models", no_text_models)
+    monkeypatch.setattr("app.services.workspace.workspace_routing.workspace_text_models", no_text_models)
 
     async def exercise():
         """核对授权别名、歧义与派发记录中的服务端理由。"""
@@ -491,9 +491,9 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
     from langchain_core.messages import AIMessage
 
     from app.core.config import get_config
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
-    from app.services import workspace_routing
-    from app.services.run_executor import execute_text_run
+    from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
+    from app.services.workspace import workspace_routing
+    from app.services.runs.run_executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     class Router:
@@ -576,9 +576,9 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
 
 def test_model_calls_without_token_limits_skip_reservation_sql(tmp_path):
     """核对默认调用的账本 SQL、实报用量及整轮调用次数。"""
-    from app.models.model_catalog import ModelCatalog
-    from app.services.run_manager import claim_run, create_run, record_model_tokens, reserve_model_call
-    from app.services.workspace_budget import call_with_workspace_budget, initialize_workspace_budget
+    from app.models.models.model_catalog import ModelCatalog
+    from app.services.runs.run_manager import claim_run, create_run, record_model_tokens, reserve_model_call
+    from app.services.workspace.workspace_budget import call_with_workspace_budget, initialize_workspace_budget
 
     async def reply():
         return 30, 10, 20
@@ -618,15 +618,15 @@ def test_model_calls_without_token_limits_skip_reservation_sql(tmp_path):
     asyncio.run(exercise())
 
 
-def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path, monkeypatch):
+def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path):
     """多个路由调用原子地竞争子额度，成员仍可使用剩余整轮额度。"""
-    from app.core.config import get_config
-    from app.models.workspace_thread import WorkspaceTurnBudget
-    from app.services.workspace_budget import WorkspaceBudgetExceeded, initialize_workspace_budget, reserve_workspace_model
+    from dataclasses import replace
 
-    config = get_config()
-    monkeypatch.setattr(config, "WORKSPACE_CHAT_MAX_MODEL_CALLS", 3)
-    monkeypatch.setattr(config, "WORKSPACE_CHAT_MAX_ROUTING_CALLS", 1)
+    from app.core.workspace_settings import WorkspaceSettings
+    from app.models.workspace.workspace_thread import WorkspaceTurnBudget
+    from app.services.workspace.workspace_budget import WorkspaceBudgetExceeded, initialize_workspace_budget, reserve_workspace_model
+
+    settings = replace(WorkspaceSettings.capture(), max_calls=3, max_routing_calls=1)
 
     async def exercise():
         """使用独立事务模拟并发路由、重试和成员调用。"""
@@ -634,12 +634,12 @@ def test_workspace_routing_cap_limits_concurrent_reservations(tmp_path, monkeypa
             _, thread_id = await create(client, headers)
             identity = (thread_id, 1)
             async with sessions.begin() as db:
-                assert await initialize_workspace_budget(db, *identity, before_claim=True)
+                assert await initialize_workspace_budget(db, *identity, before_claim=True, settings=settings)
 
             async def reserve(*, routing):
                 """提交一笔供应商请求预留。"""
                 async with sessions.begin() as db:
-                    return await reserve_workspace_model(db, identity, None, routing=routing)
+                    return await reserve_workspace_model(db, identity, None, routing=routing, limits=settings.shared_limits)
 
             results = await asyncio.gather(reserve(routing=True), reserve(routing=True), return_exceptions=True)
             assert results.count(None) == 1
@@ -664,22 +664,30 @@ def test_user_model_budget_is_shared_between_runs_and_workspace(tmp_path, monkey
     from datetime import datetime, timedelta
 
     from app.core.config import get_config
-    from app.models.workspace_thread import ModelUserDailyBudget, ModelUserMonthlyBudget, WorkspaceTurnBudget
-    from app.services import workspace_budget
-    from app.services.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
+    from app.core.workspace_settings import WorkspaceSettings
+    from app.models.workspace.workspace_thread import ModelUserDailyBudget, ModelUserMonthlyBudget, WorkspaceTurnBudget
+    from app.services.workspace import workspace_budget
+    from app.services.runs.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
+    from app.services.runs.run_policies import configure_run_policies
 
     now = datetime(2026, 12, 31, 23, 59)
     if period == "month":
-        monkeypatch.setattr(get_config(), "MODEL_CALL_USER_MONTHLY_MAX_TOKENS", {
-            1: 100,
-            2: 150,
+        config = get_config().model_copy(update={
+            "MODEL_CALL_USER_MONTHLY_MAX_TOKENS": {
+                1: 100,
+                2: 150,
+            },
         })
         ledger = ModelUserMonthlyBudget
         expected_error = "用户当月"
     else:
-        monkeypatch.setattr(get_config(), "MODEL_CALL_USER_DAILY_MAX_TOKENS", 100)
+        config = get_config().model_copy(update={
+            "MODEL_CALL_USER_DAILY_MAX_TOKENS": 100,
+        })
         ledger = ModelUserDailyBudget
         expected_error = "用户当日"
+    settings = WorkspaceSettings.capture(config)
+    policies = configure_run_policies(config)
 
     def budget_date(instant):
         """返回日额度日期或月额度首日。"""
@@ -693,23 +701,31 @@ def test_user_model_budget_is_shared_between_runs_and_workspace(tmp_path, monkey
             _, thread_id = await create(client, headers)
             identity = (thread_id, 1)
             async with sessions.begin() as db:
-                await workspace_budget.initialize_workspace_budget(db, *identity, before_claim=True)
+                await workspace_budget.initialize_workspace_budget(db, *identity, before_claim=True, settings=settings)
                 run = await create_run(db, 1, input_text="普通运行", agent_max_output_tokens=40)
                 other = await create_run(db, 2, input_text="其他用户", agent_max_output_tokens=70)
                 run = await claim_run(db, run.id)
                 other = await claim_run(db, other.id)
             async with sessions.begin() as db:
-                (settle_run,) = await reserve_model_call(db, run.id, run.lease_token, estimated_input=30)
-                (settle_other,) = await reserve_model_call(db, other.id, other.lease_token, estimated_input=30)
+                (settle_run,) = await reserve_model_call(db, run.id, run.lease_token, estimated_input=30, policies=policies)
+                (settle_other,) = await reserve_model_call(db, other.id, other.lease_token, estimated_input=30, policies=policies)
                 await settle_other(db, 100, 30, 70)
             with pytest.raises(ModelCallBudgetExceeded, match=expected_error):
                 async with sessions.begin() as db:
-                    await reserve_model_call(db, run.id, run.lease_token, estimated_input=0)
+                    await reserve_model_call(db, run.id, run.lease_token, estimated_input=0, policies=policies)
 
             async def reserve(routing):
                 """以独立事务申请同一轮的路由或汇总名额。"""
                 async with sessions.begin() as db:
-                    return await workspace_budget.reserve_workspace_model(db, identity, None, routing=routing, estimated_input=15, max_output=10)
+                    return await workspace_budget.reserve_workspace_model(
+                        db,
+                        identity,
+                        None,
+                        routing=routing,
+                        estimated_input=15,
+                        max_output=10,
+                        limits=settings.shared_limits,
+                    )
 
             results = await asyncio.gather(reserve(True), reserve(False), return_exceptions=True)
             charges = [result for result in results if isinstance(result, str)]
@@ -731,7 +747,7 @@ def test_user_model_budget_is_shared_between_runs_and_workspace(tmp_path, monkey
                 assert await workspace_budget.close_unknown_workspace_model_calls(db) == 1
                 await settle_run(db, 10, 5, 5)
                 await workspace_budget.settle_workspace_model(db, 1, 1, 0, reservation_id=charges[0])
-                await reserve_model_call(db, run.id, run.lease_token, estimated_input=30)
+                await reserve_model_call(db, run.id, run.lease_token, estimated_input=30, policies=policies)
             async with sessions() as db:
                 assert (await db.get(ledger, (1, budget_date(now)))).tokens == 75
                 assert (await db.get(ledger, (1, budget_date(next_day)))).tokens == 70
@@ -744,9 +760,15 @@ def test_organization_daily_model_budget_is_atomic_and_keeps_original_billing_sc
     from datetime import datetime, timedelta
 
     from app.core.config import ModelBillingOrganization, get_config
-    from app.models.workspace_thread import ModelOrganizationDailyBudget, ModelUserDailyBudget, WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
-    from app.services import workspace_budget
-    from app.services.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
+    from app.models.workspace.workspace_thread import (
+        ModelOrganizationDailyBudget,
+        ModelUserDailyBudget,
+        WorkspaceModelReservation,
+        WorkspaceThread,
+        WorkspaceTurnBudget,
+    )
+    from app.services.workspace import workspace_budget
+    from app.services.runs.run_manager import ModelCallBudgetExceeded, claim_run, create_run, reserve_model_call
 
     config = get_config()
     monkeypatch.setattr(config, "MODEL_CALL_USER_DAILY_MAX_TOKENS", 100)
@@ -837,10 +859,10 @@ def test_organization_daily_model_budget_is_atomic_and_keeps_original_billing_sc
 @pytest.mark.parametrize("catalog_model", [True, False])
 def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balance(tmp_path, catalog_model):
     """运行额度只允许一笔并发预留，实报后归还差额，未知结算仍保留占用。"""
-    from app.models.model_catalog import ModelCatalog
-    from app.models.workspace_thread import WorkspaceModelReservation
-    from app.services.run_manager import TokenBudgetExceeded, claim_run, create_run, record_model_tokens, reserve_model_call
-    from app.services.workspace_budget import close_unknown_workspace_model_calls
+    from app.models.models.model_catalog import ModelCatalog
+    from app.models.workspace.workspace_thread import WorkspaceModelReservation
+    from app.services.runs.run_manager import TokenBudgetExceeded, claim_run, create_run, record_model_tokens, reserve_model_call
+    from app.services.workspace.workspace_budget import close_unknown_workspace_model_calls
 
     async def exercise():
         """用独立事务竞争同一 Run，并覆盖已有实报与供应商默认输出。"""
@@ -882,17 +904,21 @@ def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balan
     asyncio.run(exercise())
 
 
-def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatch):
+def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path):
     """清除部署上限后，SQLite 旧轮次仍按其成本快照的精确边界预留。"""
+    from dataclasses import replace
     from decimal import Decimal
 
-    from app.core.config import get_config
-    from app.models.model_catalog import ModelCatalog
-    from app.models.workspace_thread import WorkspaceTurnBudget
-    from app.services.workspace_budget import WorkspaceBudgetExceeded, initialize_workspace_budget, reserve_workspace_model
+    from app.core.workspace_settings import WorkspaceSettings
+    from app.models.models.model_catalog import ModelCatalog
+    from app.models.workspace.workspace_thread import WorkspaceTurnBudget
+    from app.services.workspace.workspace_budget import WorkspaceBudgetExceeded, initialize_workspace_budget, reserve_workspace_model
 
-    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_RESERVED_COST", Decimal("0.0048"))
-    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_BUDGET_CURRENCY", "USD")
+    from scripts.audit_workspace_budget import inspect_budget_usage
+
+    deployment = WorkspaceSettings.capture()
+    capped = replace(deployment, max_cost=Decimal("0.0048"), currency="USD")
+    uncapped = replace(deployment, max_cost=None)
 
     async def exercise():
         """预留三次 0.0016，第四次超过成本上限。"""
@@ -901,17 +927,26 @@ def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatc
             identity = (thread_id, 1)
             model = ModelCatalog(context_window=400, input_price=Decimal(1), output_price=Decimal(3), price_currency="USD")
             async with sessions.begin() as db:
-                assert await initialize_workspace_budget(db, *identity, before_claim=True)
-            monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_RESERVED_COST", None)
+                assert await initialize_workspace_budget(db, *identity, before_claim=True, settings=capped)
+            async with sessions.begin() as db:
+                assert await initialize_workspace_budget(db, *identity, before_claim=True, settings=uncapped)
             for _ in range(3):
                 async with sessions.begin() as db:
-                    await reserve_workspace_model(db, identity, model, max_output=400)
+                    await reserve_workspace_model(db, identity, model, max_output=400, limits=uncapped.shared_limits)
             with pytest.raises(WorkspaceBudgetExceeded):
                 async with sessions.begin() as db:
-                    await reserve_workspace_model(db, identity, model, max_output=400)
+                    await reserve_workspace_model(db, identity, model, max_output=400, limits=uncapped.shared_limits)
             async with sessions() as db:
                 budget = await db.get(WorkspaceTurnBudget, identity)
                 assert (budget.calls, budget.reserved_tokens, budget.reserved_cost) == (3, 2400, Decimal("0.0048"))
+                assert await inspect_budget_usage(db) == {
+                    "snapshots": 1,
+                    "token_limited": 0,
+                    "cost_limited": 1,
+                    "limited": 1,
+                    "active_limited_turns": 0,
+                    "limited_turns_with_pending_reservations": 1,
+                }
 
     asyncio.run(exercise())
 
@@ -923,9 +958,9 @@ def test_workspace_budget_settlement_is_idempotent_and_retains_unknown_calls(tmp
 
     from app.core.config import get_config
     from app.models.base import shanghai_now
-    from app.models.model_catalog import ModelCatalog
-    from app.models.workspace_thread import WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
-    from app.services.workspace_budget import (
+    from app.models.models.model_catalog import ModelCatalog
+    from app.models.workspace.workspace_thread import WorkspaceModelReservation, WorkspaceThread, WorkspaceTurnBudget
+    from app.services.workspace.workspace_budget import (
         WorkspaceBudgetExceeded,
         close_unknown_workspace_model_calls,
         initialize_workspace_budget,
@@ -987,7 +1022,7 @@ def test_workspace_summary_rejects_invented_amount_and_recalculates_matching_rec
     from langchain_core.messages import AIMessage
 
     from app.core.enums import WorkspaceDeliveryContract
-    from app.services.workspace_coordination import summarize_workspace
+    from app.services.workspace.workspace_coordination import summarize_workspace
 
     class Summary:
         """模拟带真实来源编号的虚构摘录。"""
@@ -1036,7 +1071,7 @@ def test_workspace_summary_preserves_valid_quotes_and_reports_provider_failure()
     """混合摘录保留可核实内容，供应商失败只返回公开分类及原答入口。"""
     from langchain_core.messages import AIMessage
 
-    from app.services.workspace_coordination import summarize_workspace
+    from app.services.workspace.workspace_coordination import summarize_workspace
 
     class Summary:
         """模拟供应商返回混合摘录或抛出异常。"""
@@ -1071,7 +1106,7 @@ def test_workspace_reconciliation_normalizes_values_and_reports_missing():
     import json
 
     from app.core.enums import WorkspaceDeliveryContract
-    from app.services.workspace_coordination import summarize_workspace
+    from app.services.workspace.workspace_coordination import summarize_workspace
 
     def row(metric: str, value: str, *, period: str = "2026-11", unit: str = "CNY") -> str:
         """生成成员模型提交的结构化原值。"""
@@ -1174,16 +1209,16 @@ def test_workspace_manual_dispatch_preserves_attachments_and_latest_agent_delive
     from langchain_core.messages import AIMessage
 
     from app.core.config import get_config
-    from app.models.agent_message_attachment import AgentMessageAttachment
-    from app.models.workspace_thread import WorkspaceDispatch
-    from app.services.run_executor import execute_text_run
+    from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+    from app.models.workspace.workspace_thread import WorkspaceDispatch
+    from app.services.runs.run_executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     async def unexpected_plan(*args, **kwargs):
         """目录、继续与显式指定由服务端直接处理。"""
         raise AssertionError("请求不需要路由模型")
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", unexpected_plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", unexpected_plan)
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
     async def exercise():
@@ -1280,8 +1315,8 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     from openpyxl import load_workbook
 
     from app.core.config import get_config
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runs.run_executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -1349,8 +1384,8 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
 
     from langchain_core.messages import AIMessage
 
-    from app.models.workspace_thread import WorkspaceThread
-    from app.services import workspace_routing
+    from app.models.workspace.workspace_thread import WorkspaceThread
+    from app.services.workspace import workspace_routing
 
     class Router:
         """采集模型实际收到的候选及模式，回复预定分工。"""
@@ -1397,9 +1432,9 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
 
 def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
     """第二个成员在派发前失去授权时，首个子任务也不可见或执行。"""
-    from app.services import workspace_dispatch
-    from app.services.workspace_routing import Assignment, Decision
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+    from app.services.workspace import workspace_dispatch
+    from app.services.workspace.workspace_routing import Assignment, Decision
+    from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceThread
 
     async def exercise():
         """在独立事务撤销第二个成员，验证整轮回滚后可以重试。"""
@@ -1436,7 +1471,7 @@ def test_workspace_keyword_routing_bounds_a_1200_member_catalog(tmp_path, monkey
 
     from app.core.config import get_config
     from app.core.enums import WorkspaceMode
-    from app.services import workspace_routing
+    from app.services.workspace import workspace_routing
 
     class Router:
         async def ainvoke(self, messages):
@@ -1476,9 +1511,9 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
     from app.core.config import get_config
     from app.core.custom_exception import CustomException
     from app.core.enums import WorkspaceMode
-    from app.models.model_catalog import ModelCatalog
-    from app.models.provider_connection import ProviderConnection
-    from app.services import workspace_routing
+    from app.models.models.model_catalog import ModelCatalog
+    from app.models.models.provider_connection import ProviderConnection
+    from app.services.workspace import workspace_routing
 
     class Router:
         """模拟从大目录末页命中抽象名称的角色。"""
@@ -1523,7 +1558,7 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
                 """返回确定的向量空间配置供正式召回入口使用。"""
                 return await db.get(ModelCatalog, 1), await db.get(ProviderConnection, 1)
 
-            async def embed(_model, _provider, texts, *, dimensions):
+            async def embed(_model, _provider, texts, *, dimensions, timeout_limit=None):
                 """让语义索引命中末尾成员并记录哪些资料重新生成。"""
                 embedding_calls.append(tuple(texts))
                 return SimpleNamespace(tokens=1, vectors=[[1, 0] if "核" in text else [0, 1] for text in texts])
@@ -1591,10 +1626,10 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
     from openpyxl import load_workbook
 
     from app.core.config import get_config
-    from app.models.model_catalog import ModelCatalog
-    from app.services import workspace_routing
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.models.model_catalog import ModelCatalog
+    from app.services.workspace import workspace_routing
+    from app.services.runs.run_executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     class Router:
@@ -1723,8 +1758,8 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
 
     from app.core.config import get_config
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runs.run_executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -1772,12 +1807,12 @@ def test_workspace_runs_dependent_roles_in_order(tmp_path, monkeypatch):
     import pytest
     from langchain_core.messages import AIMessage
 
-    from app.services import workspace_routing
-    from app.models.model_catalog import ModelCatalog
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.run_manager import RunConflictError, claim_run
-    from app.services.tool_registry import ToolContext
-    from app.services.workspace_handoff import MAX_HANDOFF_CHARACTERS, workspace_delivery_tool, workspace_handoff_text
+    from app.services.workspace import workspace_routing
+    from app.models.models.model_catalog import ModelCatalog
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.runs.run_manager import RunConflictError, claim_run
+    from app.services.tools.tool_registry import ToolContext
+    from app.services.workspace.workspace_handoff import MAX_HANDOFF_CHARACTERS, workspace_delivery_tool, workspace_handoff_text
     from tests.test_knowledge import KnowledgeModel
 
     implementation = "实现代码：def total(): return 42\n" + "\x01\\" * 4200 + "实现结尾"
@@ -1882,9 +1917,10 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
     """两轮汇总同时等待模型，第三轮在空出汇总槽位后继续。"""
     from app.cli import run_worker as worker_module
     from app.core.enums import WorkspaceCoordination
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
-    from app.services import workspace_coordination
-    from app.services.run_manager import RunDefaults
+    from app.core.workspace_settings import WorkspaceSettings
+    from app.models.workspace.workspace_thread import WorkspaceDispatch, WorkspaceThread
+    from app.services.workspace import workspace_coordination
+    from app.services.runs.run_manager import RunDefaults
 
     async def exercise():
         """用持久化轮次验证并发上限、补位及租约发布。"""
@@ -1923,10 +1959,11 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
             )
             coordinate = worker_module.coordinate_workspace_turn
 
-            async def coordinate_with_defaults(sessions, *, defaults):
-                """核对 Worker 传入的默认值，同时使用真实汇总流程。"""
+            async def coordinate_with_defaults(sessions, *, defaults, settings):
+                """核对 Worker 注入的运行默认值与工作区配置，再执行真实汇总。"""
                 assert defaults == RunDefaults.capture(config)
-                return await coordinate(sessions, defaults=defaults)
+                assert settings == WorkspaceSettings.capture(config)
+                return await coordinate(sessions, defaults=defaults, settings=settings)
 
             monkeypatch.setattr(worker_module, "coordinate_workspace_turn", coordinate_with_defaults)
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
@@ -1963,10 +2000,10 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
 
     from app.core.enums import WorkspaceDeliveryContract
-    from app.models.workspace_thread import WorkspaceDispatch
-    from app.services import workspace_coordination, workspace_routing
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.workspace.workspace_thread import WorkspaceDispatch
+    from app.services.workspace import workspace_coordination, workspace_routing
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     async def plan(*args, **kwargs):
@@ -1986,7 +2023,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
             assert "凭据 R17" in messages[-1].text and "差额核实为 20" in messages[-1].text
             return AIMessage(content='[{"source":4,"quote":"差额核实为 20。"}]')
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
@@ -2068,8 +2105,8 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
     """后续轮次读取历史答复，撤权时同时隐藏汇总、衍生答复和公开流。"""
     from langchain_core.messages import AIMessage
 
-    from app.services import workspace_coordination, workspace_routing, workspace_threads
-    from app.services.run_executor import execute_text_run
+    from app.services.workspace import workspace_coordination, workspace_routing, workspace_threads
+    from app.services.runs.run_executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     async def plan(db, mode, message, candidates, recent, **kwargs):
@@ -2091,7 +2128,7 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             assert "STABLE-713" in str([message.content for message in messages])
             return super()._generate(messages, *args, **kwargs)
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", plan)
     excerpt_reply = KnowledgeModel(responses=[AIMessage(content='[{"source":1,"quote":"销售额 STABLE-713"}]')])
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: excerpt_reply)
 
@@ -2171,15 +2208,15 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
 def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypatch, parallel_limit):
     """同题征询按配置限制执行槽，整轮停止后不处理后续成员。"""
     from app.core.config import get_config
-    from app.services.run_manager import acknowledge_cancel, claim_run
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.workspace_coordination import coordinate_workspace_turn
+    from app.services.runs.run_manager import acknowledge_cancel, claim_run
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.workspace.workspace_coordination import coordinate_workspace_turn
 
     async def invalid_router(*args, **kwargs):
         """同题征询直接使用参与者范围。"""
         raise AssertionError("同题征询不需要语义分流")
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", invalid_router)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", invalid_router)
     monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_PARALLEL_LIMIT", parallel_limit)
 
     async def exercise():
@@ -2224,7 +2261,7 @@ def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypa
 
 def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
     """停止后输入继续，保留已交付的阶段并恢复剩余任务。"""
-    from app.services.workspace_routing import Decision
+    from app.services.workspace.workspace_routing import Decision
 
     async def plan(db, mode, message, members, recent, **kwargs):
         """只接受原始需求，确保继续命令不进入语义路由。"""
@@ -2235,14 +2272,14 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
             assignments=[dict(agent_id=1, task="整理需求"), dict(agent_id=2, task="实现登录"), dict(agent_id=3, task="验证登录")],
         ))
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", plan)
 
     async def exercise():
         """模拟第一阶段完成后停止，验证续跑轮次与原始交付关系。"""
         from langchain_core.messages import AIMessage
 
-        from app.services.run_dispatcher import dispatch_next_run
-        from app.services.workspace_coordination import coordinate_workspace_turn
+        from app.services.runs.run_dispatcher import dispatch_next_run
+        from app.services.workspace.workspace_coordination import coordinate_workspace_turn
         from tests.test_knowledge import KnowledgeModel
 
         class StepModel(KnowledgeModel):
@@ -2297,7 +2334,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
                 assert run.id == step["run_id"] and run.state == RunState.COMPLETED
                 if run.agent_id == 2:
                     assert run.workspace_ledger == "原台账"
-            monkeypatch.setattr("app.services.workspace_coordination.build_chat_model", lambda *args, **kwargs: None)
+            monkeypatch.setattr("app.services.workspace.workspace_coordination.build_chat_model", lambda *args, **kwargs: None)
             assert await coordinate_workspace_turn(sessions)
             completed = (await client.get(url, headers=headers)).json()["data"]
             summary = completed["coordination"]["2"]["summary"]
@@ -2309,14 +2346,14 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
 def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, monkeypatch):
     """多轮未完成时待用户指定，外部结果未知时禁止重放。"""
     from app.core.enums import RunCallFailure, RunEventType
-    from app.models.agent_run_event import AgentRunEvent
-    from app.services.workspace_routing import Assignment, Decision
+    from app.models.runs.agent_run_event import AgentRunEvent
+    from app.services.workspace.workspace_routing import Assignment, Decision
 
     async def plan(db, mode, message, members, recent, **kwargs):
         """每条原始任务派给同一个可用成员。"""
         return Decision(assignments=[Assignment(agent_id=1, task=message)], question="")
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", plan)
 
     async def exercise():
         """通过真实接口覆盖无上下文、多个候选和外部操作结果未知。"""
@@ -2359,7 +2396,7 @@ def test_workspace_agent_catalog_is_authorized_and_needs_no_run(tmp_path, monkey
         """目录查询直接使用业务数据。"""
         raise AssertionError("目录查询依赖了路由模型")
 
-    monkeypatch.setattr("app.services.workspace_dispatch.plan_workspace_tasks", unexpected_plan)
+    monkeypatch.setattr("app.services.workspace.workspace_dispatch.plan_workspace_tasks", unexpected_plan)
 
     async def exercise():
         """目录包含停用成员，过滤未共享和已删除成员。"""
@@ -2402,7 +2439,7 @@ def test_workspace_semantic_dispatch_accepts_more_than_three_assignments(tmp_pat
     import json
 
     from langchain_core.messages import AIMessage
-    from app.services import workspace_routing
+    from app.services.workspace import workspace_routing
 
     class Router:
         """为四个独立业务职责选择不同成员。"""

@@ -35,44 +35,46 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests.mcp_helpers import http_snapshot
 
 from app.core.config import get_config
-from app.services.call_timeouts import McpTransportLimits
+from app.services.tools.call_timeouts import McpTransportLimits
 from app.core.custom_exception import CustomException
-from app.core.enums import RunCallFailure
+from app.core.enums import RunCallFailure, RunCallKind, ToolKind
 from app.core.password import hash_password
 from app.core.middleware import _mask_fields
 from app.db import redis_client
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.agents.agent_share import AgentShare
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.skill import AgentSkill, Skill, SkillVersion
-from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.provider_credentials import encrypt_credentials
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import claim_run, create_run, fail_run
-from app.services import mcp_tools
-from app.services.mcp_tools import _PinnedMcpTransport
-from app.services.script_result_cache import ScriptResultCache
-from app.services.tool_delivery import ToolNotSentError
-from app.services.script_test_jobs import process_next_script_test
-from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_environments import docker_output
-from app.services.skills import snapshot_run_skills, validate_package
-from app.services.mcp_connections import validate_mcp_url
-from app.services.user_tools import (
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.skills.skill import AgentSkill, Skill, SkillVersion
+from app.models.tools.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.models.provider_credentials import encrypt_credentials
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import claim_run, create_run, fail_run
+from app.services.mcp import mcp_tools
+from app.services.tools import worker_tools
+from app.services.mcp.mcp_tools import _PinnedMcpTransport
+from app.services.tools.script_result_cache import ScriptResultCache
+from app.services.tools.tool_delivery import ToolNotSentError
+from app.services.tools.script_test_jobs import process_next_script_test
+from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tools.tool_environments import docker_output
+from app.services.skills.skills import snapshot_run_skills, validate_package
+from app.services.mcp.mcp_connections import validate_mcp_url
+from app.services.tools.user_tools import (
     model_tool_name,
     skill_tool_catalog,
     snapshot_run_tools,
     tool_name_aliases,
     validate_tool_definition,
 )
-from app.services.worker_tools import make_worker_tool_resolver
-from scripts.report_tool_reuse import read_samples, report
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.tools.tool_observability import measure_tool_execution
+from tests.test_tool_observability import profile_cache_authorization
 
 
 def model_tool_payload(message: ToolMessage, source: str) -> dict:
@@ -263,7 +265,7 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                         raise SandboxConfigurationError("沙箱镜像缺少依赖 example_lib，请联系维护者构建预装依赖的镜像")
 
                     with monkeypatch.context() as patch:
-                        patch.setattr("app.services.script_test_jobs.run_script", missing_dependency)
+                        patch.setattr("app.services.tools.script_test_jobs.run_script", missing_dependency)
                         failed = await client.post(
                             f"/api/v1/tools/{tool_id}/test",
                             headers=owner,
@@ -531,7 +533,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
         }
         return '{"ok": true}'
 
-    monkeypatch.setattr("app.services.mcp_tool_provider.invoke_mcp_tool", fake_invoke)
+    monkeypatch.setattr("app.services.mcp.mcp_tool_provider.invoke_mcp_tool", fake_invoke)
     monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
 
     async def exercise() -> None:
@@ -622,12 +624,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
     async def exercise() -> None:
         """运行真实图、Docker 沙箱和隔离数据库。"""
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
-        measure_reuse = (use_skill, short_name, result_case) == (False, False, "small")
-        probe_logs = []
-        probe_sink = None
-        if measure_reuse:
-            monkeypatch.setattr(get_config(), "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
-            probe_sink = logger.add(probe_logs.append, filter=lambda record: record["name"] == "app.services.tool_reuse_probe")
         if result_case == "retention":
             monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
         elif result_case == "capture":
@@ -755,24 +751,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                                 content="",
                                 tool_calls=[
                                     {
-                                        "name": model_name,
-                                        "args": {
-                                            "value": 21,
-                                        },
-                                        "id": "call-double-again",
-                                    },
-                                ],
-                            )
-                        ]
-                        if measure_reuse
-                        else []
-                    ),
-                    *(
-                        [
-                            AIMessage(
-                                content="",
-                                tool_calls=[
-                                    {
                                         "name": "read_tool_result",
                                         "args": {},
                                         "id": "read-script-result",
@@ -797,7 +775,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             )
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
-                assert len(invocations) == (2 if measure_reuse else 1)
+                assert len(invocations) == 1
                 items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.tool_result.is_not(None)))).all()
                 assert (await db.scalars(select(RunTool).where(RunTool.run_id == run.id))).one().tool_version == 1
             if result_case == "capture":
@@ -812,12 +790,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             delivery = model_tool_payload(next(message for message in model.tool_messages if message.tool_call_id == "call-double"), "script_result")
             if result_case == "small":
                 assert delivery == expected and not items
-                if measure_reuse:
-                    samples = read_samples(probe_logs)
-                    assert len(samples) == 2 and len({sample.fingerprint for sample in samples}) == 1
-                    assert all(item.state == "completed" for item in invocations)
-                    assert report(samples, ttl_seconds=300)["estimated_hit_rate"] == 0.5
-                    assert all("value" not in line and "result" not in line for line in probe_logs)
                 return
             assert delivery["operation_succeeded"] is True and delivery["preview_complete"] is False
             assert len(json.dumps(delivery, ensure_ascii=False).encode()) < 8192
@@ -835,8 +807,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             assert first_page["sha256"] == item.sha256 and first_page["next_offset"] > 0
             await _verify_script_result_api(sessions, item, expected)
         finally:
-            if probe_sink is not None:
-                logger.remove(probe_sink)
             await engine.dispose()
 
     asyncio.run(exercise())
@@ -853,10 +823,9 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         config = get_config()
         monkeypatch.setattr(config, "REDIS_ENABLED", True)
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ab" * 32))
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
         monkeypatch.setattr(redis_client, "redis_pool", redis)
         logs = []
-        sink = logger.add(logs.append, filter=lambda record: record["name"] in {"app.services.tool_reuse_probe", "app.services.worker_tools"})
+        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tools.tool_observability")
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache-runs.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         resolver = make_worker_tool_resolver(sessions)
@@ -934,14 +903,14 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                     ]
                 )
             baseline = await workload()
-            assert len(read_samples(logs)) == 16
+            assert sum("cache_outcome=not_applicable" in line for line in logs) == 16
             logs.clear()
             async with sessions.begin() as db:
                 v1 = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 4, UserToolVersion.version == 1))
                 v1.cache_ttl_seconds = 60
             cached = await workload()
-            assert len(read_samples(logs)) == 4
-            hits = sorted(float(line.rsplit("elapsed_ms=", 1)[1]) for line in logs if "script_result_cache outcome=hit " in line)
+            assert sum("cache_outcome=miss" in line for line in logs) == 4
+            hits = sorted(float(line.rsplit("duration_ms=", 1)[1]) for line in logs if "cache_outcome=hit " in line)
             assert len(hits) == 12
             hit_p95 = hits[ceil(0.95 * len(hits)) - 1]
             print(f"IT-14 16 queries / 4 Runs: 12 hits; Run median {median(baseline):.2f} → {median(cached):.2f} ms; hit P95 {hit_p95} ms")
@@ -952,7 +921,7 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                 assert b"private-v1" not in await redis.get(key) and 0 < await redis.ttl(key) <= 60
             logs.clear()
             assert (await run_calls((0,), agent_id=5))[0]["count"] == 24
-            assert len(read_samples(logs)) == 1
+            assert sum("cache_outcome=miss" in line for line in logs) == 1
 
             async with sessions.begin() as db:
                 shadow = await create_run(db, 2, input_text="尝试读取私有快照")
@@ -1001,9 +970,23 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                 "value": 0,
             }
             with monkeypatch.context() as changes:
+                phases = profile_cache_authorization(engine, changes, worker_tools)
+                new_arguments = {"value": 1}
+                # 使用另一个输入先取得冷键，再以完全相同的输入命中。
+                await redis.delete(*await redis.keys("yp:script-result:*"))
+                assert json.loads(await resolved.ainvoke(new_arguments))["count"] == 3
+                (cold,) = phases
+                phases.clear()
+                assert json.loads(await resolved.ainvoke(new_arguments))["count"] == 3
+                first, recheck = phases
+                assert cold[0] == first[0] == recheck[0] > 0
+                print(f"SKL-13 script SELECTs: miss {cold[0]}, hit {first[0]}+{recheck[0]}; recheck {recheck[1]:.2f} ms")
+                assert json.loads(await resolved.ainvoke(arguments))["count"] == 24
+
+            with monkeypatch.context() as changes, measure_tool_execution(ToolKind.SCRIPT, RunCallKind.TOOL):
                 changes.setattr(ScriptResultCache, "read", change_binding_during_read)
                 assert json.loads(await resolved.ainvoke(arguments))["count"] == 24
-            assert any("script_result_cache outcome=invalidated" in line for line in logs)
+            assert any("cache_outcome=invalidated" in line for line in logs)
             assert (await run_calls((0,)))[0]["count"] == 24
             with monkeypatch.context() as changes:
                 changes.setattr(ScriptResultCache, "read", revoke_during_read)
@@ -1032,7 +1015,7 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             await redis.set(expiring[0], b"corrupted", ex=10)
             logs.clear()
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
-            assert any("script_result_cache outcome=unavailable" in line for line in logs)
+            assert any("cache_outcome=unavailable" in line for line in logs)
             logs.clear()
             async with sessions.begin() as db:
                 db.add(UserTool(id=6, owner_id=1, name="second_snapshot", description="第二个快照", kind="script", visibility="private"))
@@ -1045,13 +1028,20 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             logs.clear()
             for _ in range(2):
                 assert (await run_calls((0,), tool_name="user_tool_6_second_snapshot"))[0]["snapshot"] == "second-private"
-            assert len(read_samples(logs)) == 1
-            assert any("script_result_cache outcome=hit" in line for line in logs)
+            assert sum("cache_outcome=miss" in line for line in logs) == 1
+            assert any("cache_outcome=hit" in line for line in logs)
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
 
+            logs.clear()
+            with monkeypatch.context() as changes:
+                changes.setattr(redis, "set", AsyncMock(side_effect=RedisError("test write failure")))
+                assert (await run_calls((1,), tool_name="user_tool_6_second_snapshot"))[0]["count"] == 3
+            assert any("cache_outcome=unavailable" in line for line in logs)
+
+            logs.clear()
             monkeypatch.setattr(redis_client, "redis_pool", None)
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
-            assert any("script_result_cache outcome=unavailable" in line for line in logs)
+            assert any("cache_outcome=unavailable" in line for line in logs)
         finally:
             logger.remove(sink)
             await engine.dispose()
@@ -1352,7 +1342,7 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
 
-    from app.services.mcp_tools import discover_mcp_tools, invoke_mcp_tool
+    from app.services.mcp.mcp_tools import discover_mcp_tools, invoke_mcp_tool
 
     async def exercise():
         """启动隔离 MCP 服务，并在成功或异常后关闭监听和后台任务。"""

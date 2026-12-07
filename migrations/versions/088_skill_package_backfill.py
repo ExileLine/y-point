@@ -13,13 +13,13 @@ import yaml
 from alembic import op
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.models.artifact import Artifact
+from app.models.artifacts.artifact import Artifact
 from app.core.enums import SkillFileKind
 from app.models.base import shanghai_now
-from app.models.skill import Skill, SkillVersion
-from app.models.skill_package import SkillDraft, SkillVersionFile
-from app.models.skill_template import SkillTemplate
-from app.services.skill_packages import CONFIG_PATH, check_entries, cleanup_resources, package_digest, package_path, read_resource, store_resource
+from app.models.skills.skill import Skill, SkillVersion
+from app.models.skills.skill_package import SkillDraft, SkillVersionFile
+from app.models.skills.skill_template import SkillTemplate
+from app.services.skills.skill_packages import CONFIG_PATH, check_entries, cleanup_resources, package_digest, package_path, read_resource, store_resource
 
 revision = "088"
 down_revision = "087"

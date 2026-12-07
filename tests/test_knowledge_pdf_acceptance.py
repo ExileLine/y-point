@@ -17,8 +17,8 @@ from sqlalchemy import select
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
-from app.services.knowledge_pdf import _normalize_pdf_line
+from app.models.knowledge.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
+from app.services.knowledge.knowledge_pdf import _normalize_pdf_line
 from scripts.generate_knowledge_pdf_fixtures import make_pdf_fixture
 from tests.test_knowledge import _create_kb, _drain, _search, _upload
 from tests.test_m51_governance import _database, _http_platform

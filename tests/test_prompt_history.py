@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from app.api.v1 import prompt_history
-from app.models.provider_connection import ProviderConnection
+from app.models.models.provider_connection import ProviderConnection
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 

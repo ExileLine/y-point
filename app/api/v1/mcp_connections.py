@@ -21,12 +21,12 @@ from app.core.enums import McpAuthType, McpOperationKind, McpTransport, ToolLeas
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.mcp_connection import McpConnection, McpConnectionShare
-from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpOAuthFinishIn, McpSyncIn
-from app.services.identity import audit
-from app.services.mcp_access import connection_share
-from app.services.mcp_connections import (
+from app.models.identity.admin import Admin
+from app.models.mcp.mcp_connection import McpConnection, McpConnectionShare
+from app.schemas.mcp.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpOAuthFinishIn, McpSyncIn
+from app.services.identity.identity import audit
+from app.services.mcp.mcp_access import connection_share
+from app.services.mcp.mcp_connections import (
     cancel_connection_runs,
     connection_config,
     connection_output,
@@ -35,15 +35,15 @@ from app.services.mcp_connections import (
     stdio_profiles,
     validate_connection_endpoint,
 )
-from app.services.mcp_directory import cancel_shared_runs, connection_directory, save_connection_share, share_output
-from app.services.mcp_oauth import begin_oauth, delete_oauth_grants, finish_oauth, oauth_connection, oauth_token
-from app.services.mcp_policy import cancel_tightened_tool_runs
-from app.services.mcp_sync import apply_connection_sync, connection_preview, replay_operation
-from app.services.script_test_jobs import discover_stdio_on_worker
-from app.services.mcp_tools import McpOAuthRequired, discover_mcp_tools
-from app.services.outbound_http import OutboundEndpointDenied
-from app.services.provider_credentials import decrypt_credentials
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.mcp.mcp_directory import cancel_shared_runs, connection_directory, save_connection_share, share_output
+from app.services.mcp.mcp_oauth import begin_oauth, delete_oauth_grants, finish_oauth, oauth_connection, oauth_token
+from app.services.mcp.mcp_policy import cancel_tightened_tool_runs
+from app.services.mcp.mcp_sync import apply_connection_sync, connection_preview, replay_operation
+from app.services.tools.script_test_jobs import discover_stdio_on_worker
+from app.services.mcp.mcp_tools import McpOAuthRequired, discover_mcp_tools
+from app.services.mcp.outbound_http import OutboundEndpointDenied
+from app.services.models.provider_credentials import decrypt_credentials
+from app.services.tools.tool_execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 

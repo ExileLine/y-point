@@ -15,9 +15,9 @@ from app.api.v1.runs import build_run_stream
 from app.core.response import api_response
 from app.core.security import get_execution_admin
 from app.db.session import get_db_session
-from app.services import ag_ui_submission
-from app.models.admin import Admin
-from app.services.run_manager import RunDefaults
+from app.services.ag_ui import ag_ui_submission
+from app.models.identity.admin import Admin
+from app.services.runs.run_manager import RunDefaults
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 

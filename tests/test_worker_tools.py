@@ -18,21 +18,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums import RecoveryPolicy, RunCallKind, ToolEffect
-from app.models.agent_run import AgentRun
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
-from app.models.admin import Admin
-from app.models.artifact import Artifact
+from app.models.runs.agent_run import AgentRun
+from app.models.agents.agent_config import AgentConfig
+from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.sessions.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services import worker_tools as worker_tools_module
-from app.services.artifact_store import save_upload
-from app.services.run_manager import claim_run, create_run, request_cancel
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.tool_registry import ToolContext, ToolRegistry, ToolSourceContext, ToolSpec
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.tools import worker_tools as worker_tools_module
+from app.services.artifacts.artifact_store import save_upload
+from app.services.runs.run_manager import claim_run, create_run, request_cancel
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.tools.tool_registry import ToolContext, ToolRegistry, ToolSourceContext, ToolSpec
 
 
 def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

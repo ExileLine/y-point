@@ -20,14 +20,14 @@ from app.core.exception_handlers import register_exception_handlers
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import create_app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, RunDefaults, create_run
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import RunConflictError, RunDefaults, create_run
 from tests.ag_ui_helpers import submit_agent_run
 
 

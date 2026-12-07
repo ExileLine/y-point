@@ -18,11 +18,11 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_google_genai.chat_models import GoogleAPIError, GoogleAuthenticationError, GoogleRateLimitError
 
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services.capability_probe import probe_capability
-from app.services.model_probe import probe_model
-from app.services.provider_probe import probe_provider
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models.capability_probe import probe_capability
+from app.services.models.model_probe import probe_model
+from app.services.models.provider_probe import probe_provider
 
 
 class FakeChatModel:
@@ -303,7 +303,7 @@ async def exercise_reasoning_summary(monkeypatch) -> None:
     from cryptography.fernet import Fernet
 
     from app.core.config import get_config
-    from app.services.provider_credentials import encrypt_credentials
+    from app.services.models.provider_credentials import encrypt_credentials
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     model = ModelCatalog(id=1, provider_id=1, external_id="reasoning-model", input_price=Decimal("2"), output_price=Decimal("4"), price_currency="USD")

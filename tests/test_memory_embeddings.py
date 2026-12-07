@@ -18,13 +18,13 @@ from sqlalchemy.orm import undefer
 
 from app.core.config import get_config
 from app.core.enums import KnowledgeFailure, ModelCapability, ProviderKind
-from app.models.model_catalog import ModelCatalog
-from app.models.personal_memory import PersonalMemory
-from app.models.provider_connection import ProviderConnection
-from app.services import memory_embeddings
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_parser import KnowledgeProcessingError
-from app.services.memory_extraction import process_next_memory_job
+from app.models.models.model_catalog import ModelCatalog
+from app.models.memory.personal_memory import PersonalMemory
+from app.models.models.provider_connection import ProviderConnection
+from app.services.memory import memory_embeddings
+from app.services.models.embedding_adapter import EmbeddingResult
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError
+from app.services.memory.memory_extraction import process_next_memory_job
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 from tests.test_memory_extraction import MEMORIES, complete_turn, set_preferences
@@ -87,7 +87,7 @@ def test_hybrid_tool_search_and_keyword_fallback(tmp_path, monkeypatch, use_http
         url = urlsplit(endpoint)
         assert url.scheme == "http" and url.hostname == "127.0.0.1" and not url.username
 
-    async def embed(model, provider, texts, *, dimensions):
+    async def embed(model, provider, texts, *, dimensions, timeout_limit=None):
         """按输入控制相似性与故障。"""
         assert dimensions == 2
         if texts == [TITLE]:
@@ -147,7 +147,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
             delivered = []
             revoke = False
 
-            async def embed(model, provider, texts, *, dimensions):
+            async def embed(model, provider, texts, *, dimensions, timeout_limit=None):
                 """为近似主题返回低于自动注入门槛的向量。"""
                 if revoke:
                     await set_preferences(client, headers, use=False)
@@ -197,7 +197,7 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
             started = asyncio.Event()
             release = asyncio.Event()
 
-            async def embed(model, provider, texts, *, dimensions):
+            async def embed(model, provider, texts, *, dimensions, timeout_limit=None):
                 """旧版本等待更正，新版本响应另一向量。"""
                 if FACT in texts[0]:
                     started.set()
@@ -231,8 +231,8 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, with_alias):
     from time import perf_counter
 
     from app.db.session import AsyncSessionLocal
-    from app.services import memory_retrieval
-    from app.services.embedding_adapter import embed_texts
+    from app.services.memory import memory_retrieval
+    from app.services.models.embedding_adapter import embed_texts
 
     facts = (
         (TITLE, FACT),
@@ -271,7 +271,7 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch, with_alias):
         monkeypatch.setattr(memory_embeddings, "memory_embedding_model", live_target)
         monkeypatch.setattr(memory_retrieval, "memory_embedding_model", live_target)
 
-        async def live_embed(model, provider, texts, *, dimensions):
+        async def live_embed(model, provider, texts, *, dimensions, timeout_limit=None):
             """向实际供应商提交本次虚构样本并记录请求耗时，包含超时退出。"""
             start = perf_counter()
             completed = False

@@ -11,8 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.core.enums import McpTransport, ToolApprovalMode, ToolKind
-from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
-from app.models.tool import UserTool, UserToolVersion
+from app.models.mcp.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare
+from app.models.tools.tool import UserTool, UserToolVersion
 
 revision = "089"
 down_revision = "088"
@@ -64,7 +64,10 @@ async def _backfill(connection: AsyncConnection) -> None:
                     .order_by(UserToolVersion.version),
                 )).all()
                 current = await db.scalar(
-                    sa.select(UserToolVersion).options(_VERSION_FIELDS).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version),
+                    sa.select(UserToolVersion).options(_VERSION_FIELDS).where(
+                        UserToolVersion.tool_id == tool.id,
+                        UserToolVersion.version == tool.current_version,
+                    ),
                 )
                 newest = versions[-1]
                 name = f"历史工具-{tool.id}"

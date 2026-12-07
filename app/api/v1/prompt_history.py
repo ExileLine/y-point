@@ -18,14 +18,14 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.prompt_history import PromptDataset, PromptEvaluation
-from app.models.provider_connection import ProviderConnection
-from app.services.model_adapter import build_chat_model
-from app.services.agent_access import require_owned_agent
-from app.services.session_models import require_available_text_model
-from app.services.prompt_history import compare_samples, read_version, summarize_evaluation
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
+from app.models.agents.prompt_history import PromptDataset, PromptEvaluation
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models.model_adapter import build_chat_model
+from app.services.agents.agent_access import require_owned_agent
+from app.services.sessions.session_models import require_available_text_model
+from app.services.agents.prompt_history import compare_samples, read_version, summarize_evaluation
 
 router = APIRouter(prefix="/agents/{agent_id}/prompts", tags=["系统指令版本"])
 

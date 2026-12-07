@@ -9,8 +9,8 @@ import asyncio
 
 from sqlalchemy import delete, update
 
-from app.models.admin import Admin
-from app.models.agent_share import AgentShare
+from app.models.identity.admin import Admin
+from app.models.agents.agent_share import AgentShare
 from tests.test_ag_ui import environment
 
 BASE = "/api/v1/memories"

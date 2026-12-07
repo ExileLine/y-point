@@ -16,14 +16,14 @@ from sqlalchemy import func, select
 
 from app.core.config import get_config
 from app.core.enums import RunState
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.artifact import Artifact
-from app.services.artifact_store import save_upload
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.sessions.agent_session import AgentSession
+from app.models.artifacts.artifact import Artifact
+from app.services.artifacts.artifact_store import save_upload
+from app.services.runs.run_dispatcher import dispatch_next_run
+from app.services.runs.run_executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel, submit_agent_run
 
@@ -234,7 +234,7 @@ def test_pause_rechecks_shared_agent_after_confirmation(tmp_path):
     """暂停版本有效时允许确认，领取后发现撤权则停止在模型前。"""
     from sqlalchemy import delete
 
-    from app.models.agent_share import AgentShare
+    from app.models.agents.agent_share import AgentShare
 
     async def exercise():
         """在已确认但尚未恢复的窗口撤销共享权限。"""
@@ -269,7 +269,7 @@ def test_pause_waits_for_inflight_tool_then_expires(tmp_path):
     from datetime import timedelta
 
     from app.models.base import shanghai_now
-    from app.services.run_pause import expire_human_pauses
+    from app.services.runs.run_pause import expire_human_pauses
 
     async def exercise():
         """在工具持续执行时提出暂停请求，再验证等待到期后的线程回收。"""

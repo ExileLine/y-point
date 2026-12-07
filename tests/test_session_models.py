@@ -21,17 +21,17 @@ from app.core.enums import ModelCapability, RunState, SessionModelReason
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run import AgentRun
+from app.models.sessions.agent_session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.tool import AgentTool
-from app.services import session_models as session_models_module
-from app.services.run_executor import execute_text_run
-from app.services.session_models import effective_session_model, handoff_messages
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.tools.tool import AgentTool
+from app.services.sessions import session_models as session_models_module
+from app.services.runs.run_executor import execute_text_run
+from app.services.sessions.session_models import effective_session_model, handoff_messages
 from tests.test_agent_sessions import FailingSessionModel, SessionModel
 
 
@@ -652,8 +652,8 @@ def test_stored_model_http_timeout_recovery_and_switch(tmp_path: Path) -> None:
 
     from sqlalchemy import select
 
-    from app.models.model_call_record import ModelCallRecord
-    from app.services.run_dispatcher import dispatch_next_run
+    from app.models.runs.model_call_record import ModelCallRecord
+    from app.services.runs.run_dispatcher import dispatch_next_run
 
     async def exercise() -> None:
         """用本地 SSE 服务替代外部模型，不读取或调用真实供应商。"""
@@ -760,8 +760,8 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
     async def exercise() -> None:
         """通过正式提交、取消和模型切换接口验证公开历史与实际模型输入。"""
         from tests.test_run_executor import SlowModel
-        from app.services.run_manager import append_reasoning_delta, append_text_delta, get_owned_messages
-        from app.services.run_recovery import CANCELLED_CONTEXT_NOTE
+        from app.services.runs.run_manager import append_reasoning_delta, append_text_delta, get_owned_messages
+        from app.services.runs.run_recovery import CANCELLED_CONTEXT_NOTE
 
         captured: list[BaseMessage] = []
 

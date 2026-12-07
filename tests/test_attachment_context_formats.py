@@ -16,17 +16,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.models.admin import Admin
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_message import AgentRunMessage
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.artifacts.agent_message_attachment import AgentMessageAttachment
+from app.models.runs.agent_run_message import AgentRunMessage
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base
-from app.services import message_attachments
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
-from app.services.artifact_store import ArtifactSettings, save_upload
-from app.services.attachment_text import context_max_bytes, extract_context_text
-from app.services.message_attachments import load_message_artifacts, load_model_attachment_context, load_run_context_artifact_ids
-from app.services.run_manager import claim_run, complete_run, create_run
+from app.services.artifacts import message_attachments
+from app.services.artifacts.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
+from app.services.artifacts.artifact_store import ArtifactSettings, save_upload
+from app.services.artifacts.attachment_text import context_max_bytes, extract_context_text
+from app.services.artifacts.message_attachments import load_message_artifacts, load_model_attachment_context, load_run_context_artifact_ids
+from app.services.runs.run_manager import claim_run, complete_run, create_run
 
 
 def test_office_context_and_generated_artifact_sources(tmp_path: Path) -> None:

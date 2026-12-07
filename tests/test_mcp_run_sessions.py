@@ -30,15 +30,18 @@ import uvicorn
 from tests.mcp_helpers import http_snapshot
 
 from app.core.config import get_config
-from app.services.call_timeouts import McpTransportLimits
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.core.enums import RunCallKind, ToolKind
+from app.services.tools.call_timeouts import McpTransportLimits
+from app.models.identity.admin import Admin
+from app.models.runs.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.services import mcp_tools, mcp_stdio
-from app.services.mcp_sessions import McpSessionLostError, McpSessionSettings, RunMcpSessions, expire_mcp_owners
-from app.services.provider_credentials import encrypt_credentials
-from app.services.run_manager import claim_run, create_run, create_approval_request, decide_approval, resume_approved_run, request_cancel
-from app.services.tool_delivery import ToolNotSentError
+from app.services.mcp import mcp_tools, mcp_stdio
+from app.services.mcp.mcp_sessions import McpSessionLostError, McpSessionSettings, RunMcpSessions, expire_mcp_owners
+from app.services.models.provider_credentials import encrypt_credentials
+from app.services.runs.run_manager import claim_run, create_run, create_approval_request, decide_approval, resume_approved_run, request_cancel
+from app.services.tools.tool_delivery import ToolNotSentError
+from app.services.tools.tool_observability import measure_tool_execution
+from tests.test_tool_observability import profile_cache_authorization
 
 
 @asynccontextmanager
@@ -334,13 +337,14 @@ def test_explicit_stateless_mcp_cache_uses_fixed_version_and_credentials(tmp_pat
     """通过 Tool HTTP 更新和正式 MCP Provider 验证缓存声明、命中及撤权。"""
     from pydantic import SecretStr
 
-    from app.models.agent_config import AgentConfig
-    from app.models.mcp_connection import McpConnection
-    from app.models.tool import RunTool, UserTool, UserToolVersion
-    from app.services import script_result_cache
-    from app.services.mcp_tool_provider import McpToolProvider
-    from app.services.provider_credentials import encrypt_credentials
-    from app.services.tool_registry import ToolContext
+    from app.models.agents.agent_config import AgentConfig
+    from app.models.mcp.mcp_connection import McpConnection
+    from app.models.tools.tool import RunTool, UserTool, UserToolVersion
+    from app.services.mcp import mcp_tool_provider
+    from app.services.tools import script_result_cache
+    from app.services.mcp.mcp_tool_provider import McpToolProvider
+    from app.services.models.provider_credentials import encrypt_credentials
+    from app.services.tools.tool_registry import ToolContext
     from tests.test_knowledge import _seed_models
     from tests.test_m51_governance import _database, _http_platform
 
@@ -394,7 +398,8 @@ def test_explicit_stateless_mcp_cache_uses_fixed_version_and_credentials(tmp_pat
 
             async def invoke(current):
                 """通过实际客户端与固定工具检查查询远端。"""
-                return await provider.call(current, tool_id, "snapshot", {"value": "snapshot"})
+                with measure_tool_execution(ToolKind.MCP, RunCallKind.MCP):
+                    return await provider.call(current, tool_id, "snapshot", {"value": "snapshot"})
 
             unconfigured = await context(1)
             await invoke(unconfigured)
@@ -404,11 +409,34 @@ def test_explicit_stateless_mcp_cache_uses_fixed_version_and_credentials(tmp_pat
             update = await client.put(path, headers=owner, json={"expected_version": 1, "cache_ttl_seconds": 60})
             assert update.status_code == 200 and update.json()["data"]["cache_ttl_seconds"] == 60, update.text
             configured = await context(2)
-            first = await invoke(configured)
-            assert await invoke(configured) == first and redis.set.await_count == 1
+            with monkeypatch.context() as changes:
+                phases = profile_cache_authorization(sessions.kw["bind"], changes, mcp_tool_provider)
+                first = await invoke(configured)
+                (cold,) = phases
+                phases.clear()
+                assert await invoke(configured) == first and redis.set.await_count == 1
+                initial, recheck = phases
+                assert cold[0] == initial[0] == recheck[0] > 0
+                print(f"SKL-13 MCP SELECTs: miss {cold[0]}, hit {initial[0]}+{recheck[0]}; recheck {recheck[1]:.2f} ms")
             assert sum(request.get("method") == "tools/call" for request in requests) == 3
 
+            original_read = script_result_cache.ScriptResultCache.read
+
+            async def revoke_during_read(cache):
+                """在 Redis 已返回旧结果时停用工具，验证该结果不会交付。"""
+                result = await original_read(cache)
+                assert result[1] is not None
+                async with sessions.begin() as db:
+                    (await db.get(UserTool, tool_id)).enabled = False
+                return result
+
+            with monkeypatch.context() as changes:
+                changes.setattr(script_result_cache.ScriptResultCache, "read", revoke_during_read)
+                with pytest.raises(ToolNotSentError):
+                    await invoke(configured)
+            assert sum(request.get("method") == "tools/call" for request in requests) == 3
             async with sessions.begin() as db:
+                (await db.get(UserTool, tool_id)).enabled = True
                 version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 2))
                 version.encrypted_credentials = encrypt_credentials("isolated-token-2", {})
             await invoke(configured)
@@ -609,7 +637,7 @@ def test_mcp_sdk_contract_cancels_actual_request_id(tmp_path, monkeypatch):
 @pytest.mark.parametrize("stop", ["cancel", "timeout", "expired", "revoked"])
 def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
     """真实子进程跨审批延续状态；取消/超时真实收包且进程、管道、临时凭据均回收。"""
-    from app.services.mcp_connections import connection_config
+    from app.services.mcp.mcp_connections import connection_config
 
     profile = {
         "image": "sha256:" + "a" * 64,
@@ -823,9 +851,9 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
     """Worker 可在已登记的 HTTP 端点使用 Bearer 凭据，并跨审批复用会话。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
-    from app.models.tool import RunTool, UserTool, UserToolVersion
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.tools.tool import RunTool, UserTool, UserToolVersion
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """仅替换模型上游，MCP 与调度均使用正式实现。"""
@@ -849,7 +877,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
             schema = (await mcp_tools.discover_mcp_tools(snapshot, secret))[0]["input_schema"]
             async with sessions.begin() as db:
                 # 两个固定 Tool 共享同一远端连接，但审批策略不同。
-                from app.models.mcp_connection import McpConnection
+                from app.models.mcp.mcp_connection import McpConnection
 
                 db.add(
                     McpConnection(
@@ -942,14 +970,14 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 assert paused.state == "waiting_for_approval", paused.failure_code
                 assert len(pool.entries) == 1 and len(requests) > 0
                 async with sessions.begin() as db:
-                    from app.services.run_manager import get_owned_approval
+                    from app.services.runs.run_manager import get_owned_approval
 
                     saved_approval = await get_owned_approval(db, run.id, 1)
                     assert (saved_approval.expires_at - saved_approval.create_time).total_seconds() == pytest.approx(86400, abs=2)
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
-                from app.models.run_mcp_resource import RunMcpSessionLease
-                from app.services.mcp_sessions import cleanup_abandoned_sessions
+                from app.models.runs.run_mcp_resource import RunMcpSessionLease
+                from app.services.mcp.mcp_sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
                 assert entry.approval_paused_at is not None
@@ -1003,9 +1031,9 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from sqlalchemy import select
-    from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.models.tools.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
+    from app.services.runs.run_dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """调用慢写工具，然后应由平台终止。"""
@@ -1109,8 +1137,8 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp_path, monkeypatch, mode):
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
-    from app.models.run_mcp_resource import RunMcpSessionLease
-    from app.services.mcp_sessions import _cipher, cleanup_abandoned_sessions
+    from app.models.runs.run_mcp_resource import RunMcpSessionLease
+    from app.services.mcp.mcp_sessions import _cipher, cleanup_abandoned_sessions
 
     async def exercise():
         tls = loopback_tls(tmp_path, monkeypatch) if mode == "legacy" else None
@@ -1232,7 +1260,7 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
     """通用回收不误删待审批 MCP 容器和凭据目录，取消或失主后仍回收。"""
     import time
     from app.core.enums import RunState
-    from app.services import tool_resources
+    from app.services.tools import tool_resources
 
     async def exercise() -> None:
         """用隔离数据库和受控 Docker 元数据运行真实资源回收逻辑。"""
@@ -1311,8 +1339,8 @@ def test_mcp_sdk_contract_advertises_form_and_continues_one_request(monkeypatch,
     from app.core.security import get_current_admin
     from app.db.session import get_db_session
     from app.main import app
-    from app.services import mcp_elicitation
-    from app.services.tool_registry import ToolContext
+    from app.services.mcp import mcp_elicitation
+    from app.services.tools.tool_registry import ToolContext
 
     async def exercise():
         """在两个 HTTP 入口之间验证隔离、字段校验、一次答复和清理。"""

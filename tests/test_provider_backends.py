@@ -15,13 +15,13 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI
 
 from app.core.config import get_config
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.services import bedrock_probe
-from app.services.model_adapter import build_chat_model
-from app.services.model_probe import probe_model
-from app.services.provider_credentials import encrypt_credentials
-from app.services.provider_probe import probe_provider
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models import bedrock_probe
+from app.services.models.model_adapter import build_chat_model
+from app.services.models.model_probe import probe_model
+from app.services.models.provider_credentials import encrypt_credentials
+from app.services.models.provider_probe import probe_provider
 
 
 async def exercise_http_backends() -> None:
@@ -117,7 +117,7 @@ async def exercise_http_backends() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_models)) as client:
         discovered = await probe_provider(gemini, client)
-    assert discovered.available is True and discovered.models == ["gemini-2.5-flash-lite"]
+    assert discovered.available is True and discovered.models == ["embedding-001", "gemini-2.5-flash-lite"]
     assert discovered.model_names == {
         "gemini-2.5-flash-lite": "Gemini Flash Lite",
     }
@@ -346,7 +346,7 @@ def test_provider_runtime_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append(kwargs)
         return object()
 
-    monkeypatch.setattr("app.services.model_adapter.ChatBedrockConverse", fake_bedrock_model)
+    monkeypatch.setattr("app.services.models.model_adapter.ChatBedrockConverse", fake_bedrock_model)
     provider.kind = "bedrock"
     provider.region = "us-east-1"
     provider.encrypted_credentials = None
@@ -367,7 +367,7 @@ def test_provider_runtime_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("mode", ["auto", "enabled", "disabled"])
 def test_explicit_thinking_mode_reaches_compatible_request(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """思考模式必须经过真实 SDK 写入兼容服务请求，默认模式保持上游行为。"""
-    from app.services import model_adapter
+    from app.services.models import model_adapter
 
     async def exercise() -> None:
         """模拟上游只对显式禁用思考的请求生成可见正文，不调用真实模型。"""
@@ -427,7 +427,7 @@ def test_explicit_thinking_mode_reaches_compatible_request(monkeypatch: pytest.M
 @pytest.mark.parametrize("kind", ["openai", "openai_compatible", "ollama", "azure_openai"])
 def test_stream_chunk_timeout_follows_provider_budget(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     """流式心跳期间的等待遵循供应商配置，避免 SDK 隐含默认值提前中断。"""
-    from app.services import model_adapter
+    from app.services.models import model_adapter
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S", "0.02")

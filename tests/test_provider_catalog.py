@@ -32,7 +32,7 @@ from app.db.session import get_db_session
 from app.main import app
 from app.models import Admin, ModelCallRecord, ModelCatalog, ProviderConnection
 from app.models.base import Base
-from app.schemas.provider import (
+from app.schemas.models.provider import (
     ConnectionTestOut,
     CapabilityTestIn,
     CapabilityTestOut,
@@ -52,10 +52,10 @@ from app.schemas.provider import (
     ProviderOut,
     ProviderUpdateIn,
 )
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
-from app.services.model_adapter import build_chat_model
-from app.services.model_probe import probe_model
-from app.services.provider_probe import normalize_base_url, probe_provider
+from app.services.models.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.services.models.model_adapter import build_chat_model
+from app.services.models.model_probe import probe_model
+from app.services.models.provider_probe import normalize_base_url, probe_provider
 
 
 PASSWORD = "StrongPassword123"

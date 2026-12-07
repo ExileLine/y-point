@@ -21,6 +21,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from pypdf import PdfWriter
 from sqlalchemy import func, select, text
 
+from app.api.dependencies import deployment_config
 from app.core.config import get_config
 from app.core.enums import (
     KnowledgeFailure,
@@ -33,12 +34,12 @@ from app.core.enums import (
     RunTimeoutReason,
     UserRole,
 )
-from app.models.admin import Admin
-from app.models.artifact import Artifact
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import shanghai_now
-from app.models.knowledge import (
+from app.models.knowledge.knowledge import (
     KnowledgeBase,
     KnowledgeChunk,
     KnowledgeDocument,
@@ -48,19 +49,20 @@ from app.models.knowledge import (
     KnowledgeRetrieval,
     RunKnowledgeBase,
 )
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.tool_execution import ToolExecutionLease
-from app.schemas.knowledge import KnowledgeSearchIn
-from app.services import knowledge as knowledge_service, knowledge_jobs, knowledge_rerank
-from app.services.embedding_adapter import MAX_EMBEDDING_INPUT_BYTES, EmbeddingResult, embed_texts, normalize_vectors
-from app.services.knowledge import read_knowledge_citation, search_knowledge
-from app.services.knowledge_backend import write_keyword_rows
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import claim_run, create_run, fail_run, request_cancel
-from app.services.worker_tools import make_worker_tool_resolver
+from app.models.models.model_catalog import ModelCatalog
+from app.models.models.provider_connection import ProviderConnection
+from app.models.tools.tool_execution import ToolExecutionLease
+from app.main import app
+from app.schemas.knowledge.knowledge import KnowledgeSearchIn
+from app.services.knowledge import knowledge as knowledge_service, knowledge_jobs, knowledge_rerank
+from app.services.models.embedding_adapter import MAX_EMBEDDING_INPUT_BYTES, EmbeddingResult, embed_texts, normalize_vectors
+from app.services.knowledge.knowledge import read_knowledge_citation, search_knowledge
+from app.services.knowledge.knowledge_backend import write_keyword_rows
+from app.services.knowledge.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
+from app.services.knowledge.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import claim_run, create_run, fail_run, request_cancel
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_m51_governance import _database, _http_platform
 
 EVALUATION = json.loads((Path(__file__).parent / "fixtures" / "m6_retrieval.json").read_text())
@@ -474,7 +476,7 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
     """混合召回绑定固定模型空间，预算拒绝保留旧代，嵌入等待时撤权不泄漏结果。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
-    async def fake_embedding(model, provider, texts, *, dimensions):
+    async def fake_embedding(model, provider, texts, *, dimensions, timeout_limit=None):
         """受控单位向量只测试融合和事务，不能当作真实上游验收。"""
         return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
 
@@ -508,7 +510,7 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             ).status_code == 200
             started, continue_embedding = asyncio.Event(), asyncio.Event()
 
-            async def waiting(model, provider, texts, *, dimensions):
+            async def waiting(model, provider, texts, *, dimensions, timeout_limit=None):
                 """模拟远端等待，允许中途撤销知识库授权。"""
                 started.set()
                 await continue_embedding.wait()
@@ -563,7 +565,7 @@ def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.
         chunked.append(parsed.text)
         return chunk_knowledge(parsed, *args)
 
-    async def embed(_model, _provider, values, *, dimensions):
+    async def embed(_model, _provider, values, *, dimensions, timeout_limit=None):
         """记录每次上游请求的内容并返回受控单位向量。"""
         assert dimensions == 2
         assert all(0 < len(value.encode()) <= MAX_EMBEDDING_INPUT_BYTES for value in values)
@@ -626,8 +628,11 @@ def test_embedding_reuses_active_generation(tmp_path: Path, monkeypatch: pytest.
 def test_keyword_floor_and_opt_in_model_rerank(tmp_path, monkeypatch) -> None:
     """关键词过滤在融合前生效，模型重排只接受当前候选的完整排列。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
-    monkeypatch.setattr(get_config(), "KNOWLEDGE_KEYWORD_MIN_COVERAGE", 0.5)
-    monkeypatch.setattr(get_config(), "KNOWLEDGE_RERANK_MODEL_ID", 1)
+    config = get_config().model_copy(update={
+        "KNOWLEDGE_KEYWORD_MIN_COVERAGE": 0.5,
+        "KNOWLEDGE_RERANK_MODEL_ID": 1,
+        "KNOWLEDGE_PDF_OCR_DPI": 144,
+    })
     calls = []
 
     def chat_model(*_args, **_options):
@@ -637,14 +642,23 @@ def test_keyword_floor_and_opt_in_model_rerank(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(knowledge_rerank, "build_chat_model", chat_model)
 
+    def injected_config():
+        """为知识 API 提供与进程默认值独立的部署配置。"""
+        return config
+
     async def exercise():
         """从真实 API 验证默认召回以及显式重排返回的原文引用。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, (owner, _)):
+            app.dependency_overrides[deployment_config] = injected_config
             await _seed_models(sessions)
             kb = await _create_kb(client, owner)
             for title, content in (("weak.txt", "refund"), ("one.txt", "refund april sales"), ("two.txt", "refund april amount explanation")):
                 await _upload(client, owner, kb, title, content.encode())
             await _drain(sessions)
+            async with sessions() as db:
+                index_id = await db.scalar(select(KnowledgeBase.active_index_id).where(KnowledgeBase.id == kb["id"]))
+                index = await db.get(KnowledgeIndex, index_id)
+                assert index.configuration["pdf_runtime"]["dpi"] == 144
             query = "refund april sales amount"
             original = (await _search(client, owner, kb["id"], query))["hits"]
             assert not calls
@@ -739,7 +753,7 @@ def test_agent_shared_permissions_run_snapshot_and_retrieval_audit(tmp_path, mon
                 tools, _ = await make_worker_tool_resolver(sessions)(db, run)
                 assert "search_knowledge_base" not in {tool.name for tool in tools}
                 assert not (await db.scalars(select(RunKnowledgeBase).where(RunKnowledgeBase.run_id == run_id))).all()
-            from app.services.run_manager import fail_run
+            from app.services.runs.run_manager import fail_run
 
             async with sessions.begin() as db:
                 await fail_run(db, run_id, run.lease_token, "runtime_error")
@@ -965,7 +979,7 @@ def test_knowledge_no_hit_timeout_does_not_poison_following_turn(tmp_path, monke
 
 def test_gemini_embedding_batch_contract(monkeypatch) -> None:
     """核对 Gemini 请求顺序、凭据头、归一化向量和未知用量。"""
-    from app.services import embedding_adapter
+    from app.services.models import embedding_adapter
 
     monkeypatch.setattr(embedding_adapter, "provider_request_headers", lambda _: dict({"x-goog-api-key": "test-key"}))
     provider = ProviderConnection(kind=ProviderKind.GEMINI, base_url="https://gemini.test", api_version="v1beta", timeout_seconds=3)
@@ -999,7 +1013,7 @@ def test_bedrock_embedding_uses_titan_protocol_and_reports_tokens(monkeypatch) -
     from botocore.response import StreamingBody
     from botocore.stub import Stubber
 
-    from app.services import embedding_adapter
+    from app.services.models import embedding_adapter
 
     model = ModelCatalog(id=2, external_id=embedding_adapter.BEDROCK_TITAN_V2, input_price=Decimal(1))
     provider = ProviderConnection(kind=ProviderKind.BEDROCK, region="us-east-1", timeout_seconds=3)

@@ -14,9 +14,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums import ModelCapability
-from app.models.admin import Admin
-from app.models.model_catalog import ModelCatalog
-from app.services.workspace_dispatch import workspace_route_candidate_query
+from app.models.identity.admin import Admin
+from app.models.models.model_catalog import ModelCatalog
+from app.services.workspace.workspace_dispatch import workspace_route_candidate_query
 
 
 async def main() -> None:

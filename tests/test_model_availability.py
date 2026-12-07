@@ -12,18 +12,18 @@ from app.api.v1 import models as model_api
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_session import AgentSession
+from app.models.identity.admin import Admin
+from app.models.agents.agent_config import AgentConfig
+from app.models.runs.agent_run_event import AgentRunEvent
+from app.models.sessions.agent_session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.model_call_record import ModelCallRecord
-from app.models.provider_connection import ProviderConnection
-from app.services.model_probe import probe_model
-from app.services.model_stream import ReasoningChatOpenAI
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+from app.models.models.model_catalog import ModelCatalog
+from app.models.runs.model_call_record import ModelCallRecord
+from app.models.models.provider_connection import ProviderConnection
+from app.services.models.model_probe import probe_model
+from app.services.models.model_stream import ReasoningChatOpenAI
+from app.services.runs.run_executor import execute_text_run
+from app.services.runs.run_manager import create_run
 
 
 @pytest.mark.parametrize(('status','expected'), [(404,'model_not_found'), (401,'model_authentication'), (403,'model_access_denied')])
@@ -116,7 +116,7 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
 def test_transient_and_stale_results_do_not_block_model(tmp_path: Path) -> None:
     """限流/网络故障不形成永久阻断，旧配置的拒绝不能覆盖新配置。"""
     from sqlalchemy import update
-    from app.services.model_availability import record_model_availability
+    from app.services.models.model_availability import record_model_availability
 
     async def exercise():
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stale.db'}")

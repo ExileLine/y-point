@@ -19,11 +19,11 @@ from app.core.enums import RunDiagnosticPhase as Phase
 from app.core.enums import RunDiagnosticReason as Reason
 from app.core.enums import RunEventType as Event
 from app.core.enums import RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.base import Base, shanghai_datetime, shanghai_now
-from app.services.run_diagnostics import ACTIVE_EVENT_LIMIT, read_run_diagnostics
-from app.services.run_manager import (
+from app.services.runs.run_diagnostics import ACTIVE_EVENT_LIMIT, read_run_diagnostics
+from app.services.runs.run_manager import (
     acknowledge_cancel,
     append_model_attempt,
     append_tool_event,
@@ -35,7 +35,7 @@ from app.services.run_manager import (
     request_cancel,
     resume_approved_run,
 )
-from app.services.worker_monitor import inspect_worker_status, register_worker
+from app.services.runs.worker_monitor import inspect_worker_status, register_worker
 
 
 def test_run_diagnostics_phases(tmp_path: Path) -> None:

@@ -80,7 +80,7 @@ Y-Point 校验 owned thread 与公开历史的一致性；若重用服务器 che
 
 AG-UI 官方仓库包含 Python/TypeScript SDK 与 LangGraph 集成；官方文档也提供 LangGraph 的能力、工具流式与人工介入指南。[1][11]
 
-项目使用 `ag-ui-protocol` 校验和编码事件，使用 `@ag-ui/core` 类型与 Schema 消费事件。`app/services/ag_ui_projection.py` 从持久化公开事件生成协议投影，`app/api/v1/ag_ui.py` 负责授权输入、提交和观察；当前未引入 `ag_ui_langgraph.add_langgraph_fastapi_endpoint`。升级任一 SDK 或框架时，应重新核对消息、工具、思考、中断恢复及游标行为，不能只凭 Schema 校验推断完整互操作性。
+项目使用 `ag-ui-protocol` 校验和编码事件，使用 `@ag-ui/core` 类型与 Schema 消费事件。`app/services/ag_ui/ag_ui_projection.py` 从持久化公开事件生成协议投影，`app/api/v1/ag_ui.py` 负责授权输入、提交和观察；当前未引入 `ag_ui_langgraph.add_langgraph_fastapi_endpoint`。升级任一 SDK 或框架时，应重新核对消息、工具、思考、中断恢复及游标行为，不能只凭 Schema 校验推断完整互操作性。
 现有 Y-Point worker 的任务领取、租约、审批、审计与工具执行继续负责业务；AG-UI 只读取公开事件并提供标准输入门面。不能把官方 HTTP 示例直接替换为在 API 进程内运行模型。[11]
 
 ## 界面参考

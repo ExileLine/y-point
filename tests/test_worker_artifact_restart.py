@@ -14,11 +14,11 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
-from app.models.artifact import Artifact
+from app.models.identity.admin import Admin
+from app.models.artifacts.artifact import Artifact
 from app.models.base import Base
-from app.services.message_attachments import load_message_artifacts
-from app.services.run_manager import claim_run, complete_run, create_run, get_owned_messages, replay_events
+from app.services.artifacts.message_attachments import load_message_artifacts
+from app.services.runs.run_manager import claim_run, complete_run, create_run, get_owned_messages, replay_events
 
 
 def test_worker_restart_publishes_pending_answer_once(tmp_path: Path) -> None:
