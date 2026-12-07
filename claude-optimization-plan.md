@@ -186,7 +186,7 @@
 - **现状**：`runtime_checkpoint.py:20` 的 `open_sqlite_checkpointer` 在 `app/` 中没有引用。
 - **方案**：移到 `tests/` 的辅助模块中。
 
-### ARCH-09 跨模块私有引用与剩余延迟导入 · P2 · #30 · `[ ]`
+### ARCH-09 跨模块私有引用与剩余延迟导入 · P2 · #30 · `[x]`
 
 - **说明**：ARCH-05 已引入 import-linter 并把大部分私有函数改为公开接口。#30 仍未满足的部分单列为本项。
 - **现状（2026-12-07 核实）**：
@@ -198,7 +198,7 @@
   3. 在 import-linter 或 Ruff 中增加规则，禁止跨模块导入以下划线开头的名称（`import x as _x` 这类本模块别名不受限）。
 - **验收**：`app/` 中没有跨模块导入私有名称；剩余的延迟导入都注明原因，数量写入 PR。
 
-### ARCH-10 服务层全局配置读取收敛 · P2 · #31 · `[ ]`
+### ARCH-10 服务层全局配置读取收敛 · P2 · #31 · `[~]`
 
 - **说明**：ARCH-04 已完成运行路径的 `RunContext`、`RunDefaults` 和产物配置注入，运行时测试不再需要修改全局配置。#31 中“服务层函数改为接收所需配置值”的部分仍未完成，单列为本项。
 - **现状（2026-12-07 核实）**：60 个文件中有 120 处 `get_config()`。较多的是 `script_test_jobs.py`（9）、`artifact_store.py`（9）、`tool_environments.py`（7）、`session_approval.py`（6）、`tool_resources.py`（4）；`models/agent_config.py`、`schemas/agent.py`、`schemas/runtime_limits.py` 在模型或校验阶段读取全局配置。
@@ -209,7 +209,7 @@
   4. `get_config()` 只保留在入口和组装根（API 依赖、Worker 启动、CLI），其余位置列入白名单并注明原因。
 - **验收**：`get_config()` 的调用位置都在入口或白名单内；涉及模块的测试不再修改全局配置。
 
-### ARCH-11 剩余路由事务下沉 · P2 · #32 · `[ ]`
+### ARCH-11 剩余路由事务下沉 · P2 · #32 · `[x]`
 
 - **说明**：ARCH-06 已处理 workspace_chat、agent_sessions 和 Skill 三组路由。#32 要求“路由只做 DTO 转换、依赖注入和响应”，其余路由仍未满足，单列为本项。
 - **现状（2026-12-07 核实）**：`app/api/v1/` 中，`agents.py` 有 13 处 `select(`、6 处 `commit`；`knowledge.py` 15 处、14 处；`ag_ui.py` 6 处、4 处；`skill_packages.py` 8 处、3 处。
@@ -1003,7 +1003,7 @@
 | FE-02 | P2 | 跨标签页同步区分登录和退出（`api.ts:148,232`），避免一个标签页登录就把其他标签页踢回登录页 | `[x]` |
 | FE-03 | P3 | EventSource 重连改为指数退避 + 抖动（`ag-ui.ts`） | `[x]` |
 | FE-04 | P3 | 新增 `verify:workflows`、`verify:workspace` 浏览器验证 | `[x]` |
-| FE-07 | P3（正式发布前） | 发布前前端专项：取得透明背景的品牌原始矢量素材，替换现在从 `docs/logos.png` 裁出的 PNG；用读屏软件做完整检查；确定目标浏览器矩阵（目前只验证过 Chrome） | `[ ]` |
+| FE-07 | P3（正式发布前） | 发布前前端专项：取得透明背景的品牌原始矢量素材，替换现在从 `docs/logos.png` 裁出的 PNG；用读屏软件做完整检查；确定目标浏览器矩阵（已验证 Chrome、WebKit 和 Linux Firefox，见 §13.3） | `[~]` |
 
 工作区前端的轮询合并见 WS-07，轮次标签见 WS-16，意图正则见 WS-15。原 FE-05（汇总失败提示）已并入 WS-02，原 FE-06（审批过期展示）已并入 RT-02，与后端在同一个 PR 中完成。
 
@@ -1321,16 +1321,16 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | B6 提示注入统一防护 | 2 | 2 | — | — |
 | B7 工作区正确性与实时化 | 13 | 13 | — | — |
 | B8 治理与观测 | 14 | 13 | 1：KB-05 | — |
-| B9 能力扩展 | 28 | 23 | — | 5 |
+| B9 能力扩展 | 28 | 23 | 1：FE-07 | 4 |
 | 持续 | 8 | 6 | 2：VAL-03、VAL-04 | — |
-| B10 未关闭 issue 收尾 | 12 | 4 | 1：WS-23 | 7 |
-| **合计** | **117** | **101** | **4** | **12** |
+| B10 未关闭 issue 收尾 | 12 | 6 | 2：WS-23、ARCH-10 | 4 |
+| **合计** | **117** | **103** | **6** | **8** |
 
 - PRD-01 至 PRD-11 按 D0 单独立项，不计入本表。
 - RT-11、RT-12、RT-13、SEC-11、SKL-10、KB-08、OBS-05、FE-07、OPS-05 是删除早期计划文档时补入的条目（见 §12.10）。
 - B10 的 12 个条目是 2026-12-07 按未关闭 issue 补入的剩余工作（见 §12.11）。
 
-### 13.2 已完成（101）
+### 13.2 已完成（103）
 
 「与方案的差异」只记录实际做法和方案写法不同、但满足验收标准的地方，以及遗留的小问题。
 
@@ -1437,8 +1437,10 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | SKL-05 | #36 | 以前一个部署只能指定一个缓存工具版本。现在私有独立脚本版本可分别声明 `cache_ttl_seconds`，ToolSpec 携带策略，Worker 记录通用工具执行指标。真实 Redis 和 Docker 测试中，16 次固定快照查询的脚本执行从 16 次降到 4 次，另一个工具也可独立填充并命中自己的结果。命中时仍核对固定绑定及权限，结果加密并按 TTL 到期。见 `app/services/script_result_cache.py:76`、`tests/test_user_tools.py:845`。 | 125 | 历史 Tool 版本默认关闭。原部署试点需要在相应工具版本保存缓存声明。目标环境命中率和整轮耗时由 VAL-04 验收。 |
 | SKL-08 | #66 | 以前文件列表可枚举账号上传。现在列表汇总本会话上传引用和生成文件，正文审批后分页读取。回归中 `owned text` 第一页返回 `owned` 和偏移 5，其他会话文件无法读取。连续查两个 MCP 工具会保留两个 Schema，累计上限为 20。大结果可省略摘要参数，底层继续校验完整性。Agent 可控制四类文件生成，目录取自运行时工厂。本地真实模型询问「要核对哪个月份」，用户回答「十一月」后，同一个 Run 恢复并回复「已选择：十一月」。见 `app/services/worker_tools.py:155`、`app/services/run_pause.py:193`。 | 125 | 模型提问用于普通会话，按单次工具调用发问。遗留工具名仅用于恢复对应的检查点。回归验证了旧名 `read_text_artifact` 的待审批检查点可在升级后恢复。线上存量检查点待目标环境验收。 |
 | SKL-10 | — | 以前脚本旧版本长期占用镜像和依赖目录。现在 Worker 对超过保留期且解除引用的版本标记退役。回归中 Agent、在途 Run、草稿和试运行各保留一个版本。解除这四处引用后，四个版本退役，共享镜像才退出保留列表，历史源码和执行审计仍可查。见 `app/services/tool_retirement.py:25`、`app/cli/sandbox_images.py:27`。 | 125 | Worker 回收依赖目录，受管镜像标签沿用部署清理入口按跨部署引用处理。恢复旧 Skill 草稿会创建新的脚本执行版本。待验收目标环境多部署的清理窗口。 |
+| ARCH-09 | #30 | 以前 MCP OAuth 发现借用 `_mcp_http_client`，Run 暂停过期直接调用 `_change_state`。现在分别调用公开的 `mcp_http_client` 和 `change_run_state`。17 处应用内延迟导入移出 8 处，余下 9 处已标明循环依赖。例如 Skill 运行器导入 Skill 服务，后者只在解析可见 Skill 时延迟导入运行器。见 `app/services/mcp_oauth.py`、`app/services/run_pause.py`、`scripts/check_app_imports.py`。 | — | 现有 import-linter 继续检查分层，CI 另用 AST 检查私有名称导入与应用内延迟导入说明。两项检查均通过。 |
+| ARCH-11 | #32 | 以前 Agent 恢复历史版本、知识库删除文档、AG-UI 提交和 Skill 工作区写入由路由查询并提交。现在分别由 `app/services/agent_catalog.py`、`knowledge_management.py`、`ag_ui_submission.py`、`skill_workspace.py` 处理。例如知识文档删除时旧索引任务的取消和删除状态一起保存。AG-UI 路由根据服务返回的 Run 与游标开始 SSE。 | — | 四组路由均无直接 `commit`、`rollback`、`refresh` 或 `flush`。本地开发 OpenAPI 154 条路径的 JSON 逐字节一致。 |
 
-### 13.3 部分完成（4）
+### 13.3 部分完成（6）
 
 | 条目 | 批次 | 实现要点与验证 | 待验收 |
 | --- | --- | --- | --- |
@@ -1446,8 +1448,12 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | VAL-03 | 持续 | 以前只有开启补证的历史轮次，无法配对比较。新增 `scripts/evaluate_workspace_followup.py:42`，核对两组首轮分工与成员模型配置，统计结论变化、正确率、补证率和成员成本。真实 DeepSeek 跑两组模拟对账，两组开启侧均派发了补证及复核。销售 100 元、净收入 80 元的可判读样本，两侧均为 `GAP`，成员调用 3→8 次，供应商报告 Token 10,342→39,901。另一组关闭侧交付互相矛盾且开启侧汇总上游失败，标为无法判读。评测文件格式见 `docs/testing.md`「工作区补证对照」 | 同一批真实部门样本的开关配对、人工标注和成本复核。 |
 | VAL-04 | 持续 | 以前只有目标验收清单。现在逐项记录本机证据与待测条件。PDF 和扫描件可经上传、索引、检索返回引用，Ollama `gemma4:31b-cloud` 的 M4 文档任务在上游失败。现有 Compose 的 HTTP/SPA、API、Worker、Redis 探针通过，迁移 084 有结构差异，隔离 PostgreSQL 16 完成迁移 122。当前定向回归合计 183 通过、3 跳过。八类结果见 §13.7 | 目标环境供应商、第三方 MCP 与方言、S3、ClamAV、真实业务文档和记忆样本、运行诊断、真实容量与缓存、历史库升级及故障演练。 |
 | WS-23 | B10 | 以前默认一次普通 Run 请求执行 5 条额度账本 SQL，工作区路由执行 8 条。现分别为 0 条和 2 条，后者只读整轮预算快照并更新调用次数。隔离 SQLite 中用并发写事务持锁 100 ms，原结算耗时 118.42 ms，默认路径跳过结算，耗时低于 0.01 ms。任一已配置额度继续保留预留、结算与结果未知状态，Run 仍记录实报用量。见 `app/services/workspace_budget.py:220`、`tests/test_workspace_chat.py:575`。`test_workspace_chat.py`、`test_ag_ui.py` 和 `test_run_executor.py` 合计 182 通过、2 跳过，覆盖实际用量、Run 成本上限、整轮与用户组织额度、并发和未知结果。 | 确认各部署未配置整轮 Token 或成本额度，再删除该维度及其配置与表，并实现可降级迁移。 |
+| ARCH-10 | B10 | 以前脚本试运行、依赖环境与回收在执行中多次从全局取配置。现在 Worker 启动时组装并传入超时、存储、并发与容器限制。以本地 wheel 为例，候选筛选和占用租约使用同一并发限制，准备容器的时限与目录标记使用同一配置。真实 Docker 回归用固定依赖环境跑出 42，换依赖后跑出 90，并覆盖缓存复用和损坏后的失败与重建。上传也复用一次 `ArtifactSettings` 处理大小、扫描、额度与回滚，Worker 产物补发和清理共用已注入的存储配置。见 `app/cli/run_worker.py`、`app/services/artifact_store.py`、`tool_environments.py`、`tool_resources.py`。 | Agent、Run 模型默认值和 Agent、Provider Schema 的动态默认值及上限仍读取全局配置。需保留字段省略与显式 `null` 的语义、HTTP 校验错误格式及旧调用方式，再核对其余服务读取点并记录有理由的例外。 |
+| FE-07 | B9 | 以前导航和工作区脚本只跑 Chrome。现在用 `YP_VERIFY_BROWSER` 选择浏览器。Chrome 158.0.8127.108、Playwright WebKit 27.2、Linux Firefox 157.0 均通过 22 条导航路由及工作区五种视口的双主题回归。以手机侧栏为例，用 Enter 打开，按 Escape 后焦点回到导航按钮。测试还覆盖跳转到主内容和当前页面标记。见 `web/scripts/verify-navigation.mjs`、`verify-workspace.mjs`。 | macOS Firefox 因 profile 初始化失败，Firefox 结果来自 Playwright 1.64.1 Linux 容器内的 Vite 预览。原始品牌矢量素材尚未找到，待替换两个品牌 PNG。待用原生 Safari 环境和 VoiceOver 等读屏软件核对登录、导航、输入与流式回复、审批等流程，再确认发布支持矩阵。 |
 
-### 13.4 未开始（12）
+本轮后端定向回归为 388 通过、5 跳过，涵盖四组路由、脚本试运行与依赖环境、工具回收和文件存储。前端类型检查和生产构建通过。
+
+### 13.4 未开始（8）
 
 「已有基础」列出代码中与该条目相关、但不是为它新做的实现，开工时可以复用。
 
@@ -1457,12 +1463,8 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | WF-03 | B9 | `/execute` 只接受登录用户，步骤只有 `agent_id` 和 `task`（`workflows.py:38-42`），依赖 MDL-03 |
 | WF-04 | B9 | Worker 中没有 Workflow 调度循环 |
 | WF-05 | B9 | 步骤只能串行（`workflows.py:38-42`） |
-| FE-07 | B9 | `web/public` 只有从候选位图裁出的两个 PNG；浏览器验证只用 Chrome |
 | SKL-11 | B10 | `worker_tools.py:585` → `skill_package_runtime.py:233` 每次调用读取整个包；`read_files=False` 的只复核路径已存在（`user_tools.py:430`） |
 | MCP-09 | B10 | `worker_tools.py:745-747` 函数属性；私有字段已集中在 `mcp_sdk.py`，缺升级回归；`mcp_sessions.py:339` 的 `sweep` 自行复核授权 |
-| ARCH-09 | B10 | `mcp_oauth.py:31`、`run_pause.py:28` 导入私有名称；`app/` 下 17 处缩进导入；import-linter 已接入 CI |
-| ARCH-10 | B10 | 60 个文件 120 处 `get_config()`；`ArtifactSettings`、`RunDefaults` 可复用 |
-| ARCH-11 | B10 | `agents.py` 6 处、`knowledge.py` 14 处、`ag_ui.py` 4 处、`skill_packages.py` 3 处 `commit` |
 | SKL-12 | B10 | `script_result_cache.py:80-88` 排除 Skill 脚本、共享工具和 MCP 工具；缓存加密与 TTL 已通用 |
 | KB-09 | B10 | 片段已有 `position` 和原文偏移（`models/knowledge.py:139-143`），只有 `search_knowledge_base` 一个检索工具 |
 

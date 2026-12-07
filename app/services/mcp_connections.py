@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.run_manager import request_cancel
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import McpAuthType, McpTransport, RunState, Visibility
@@ -226,7 +227,6 @@ async def bind_connection(
 
 async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False, actor_id: int | None = None) -> None:
     """连接策略收紧时取消所有相关活动运行，包括等待审批的运行。"""
-    from app.services.run_manager import request_cancel
 
     matching_runs = (
         select(RunTool.run_id)

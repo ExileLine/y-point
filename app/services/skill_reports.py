@@ -236,6 +236,7 @@ async def template_for_version(db: AsyncSession, skill_id: int, version: int, te
     if template_name is not None and not template_name.strip():
         template_name = None
     if template_name is not None:
+        # 延迟导入：包服务也需要报表资源校验。
         from app.services.skill_packages import package_path
 
         key = package_path(template_name).casefold()

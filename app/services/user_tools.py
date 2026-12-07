@@ -425,6 +425,7 @@ async def _validate_run_tool(
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
     community_script = False
     if tool.skill_id is not None:
+        # 延迟导入：Skill 脚本运行时依赖用户工具的验证和版本字段。
         from app.services.skill_package_runtime import managed_script_resources
 
         options = await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
@@ -454,6 +455,7 @@ async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:
 
 async def cancel_tool_runs(db: AsyncSession, tool: UserTool, *, credentials_only: bool = False, others_only: bool = False) -> int:
     """取消受禁用、撤权或密钥轮换影响的运行，等待审批的运行同步关闭。"""
+    # 延迟导入：Run 管理器经会话审批查询用户工具。
     from app.services.run_manager import request_cancel
 
     query = select(AgentRun).join(RunTool, RunTool.run_id == AgentRun.id).where(RunTool.tool_id == tool.id)

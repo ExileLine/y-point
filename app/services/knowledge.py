@@ -13,6 +13,7 @@ from collections import defaultdict
 from sqlalchemy import literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.services.run_manager import TERMINAL_STATES, request_cancel
 from app.core.enums import RunState
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
@@ -242,7 +243,6 @@ async def snapshot_run_knowledge(db: AsyncSession, run_id: str, agent_id: int, a
 
 async def cancel_knowledge_runs(db: AsyncSession, knowledge_base_id: int, *, actor_id: int | None = None) -> None:
     """资源删除或撤权时取消正在运行、排队或等待审批的受影响运行。"""
-    from app.services.run_manager import TERMINAL_STATES, request_cancel
 
     statement = (
         select(AgentRun)

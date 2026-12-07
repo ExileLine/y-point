@@ -21,6 +21,7 @@ import sys
 import zipfile
 import venv
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from datetime import timedelta
 from pathlib import Path
@@ -50,6 +51,7 @@ from app.services.run_manager import create_run
 from app.services.user_tools import snapshot_run_tools
 from app.services.worker_tools import make_worker_tool_resolver
 from app.services.script_sandbox import SandboxConfigurationError, run_script
+from app.services.script_test_jobs import ScriptJobSettings, process_next_script_test
 from app.services.tool_environments import normalize_requirements, prepare_next_tool_environment, require_script_environment
 
 
@@ -158,6 +160,9 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
     _wheel(wheels, "yp-leaf", "2.0.0", "VALUE = 42\n")
     _wheel(wheels, "yp-demo", "1.0.0", "from yp_leaf import VALUE\n", ["yp-leaf>=2,<3"])
 
+    environment_settings = tool_environments.ToolEnvironmentSettings.capture()
+    script_settings = ScriptJobSettings.capture()
+
     async def exercise() -> None:
         """使用隔离数据库和真实 Docker，只从本地 wheel 获取依赖。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'environment-api.db'}")
@@ -219,24 +224,26 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     },
                 )
                 assert tested.status_code == 409
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=environment_settings)
                 full = (await client.get(f"/api/v1/tools/{tool_id}", headers=owner)).json()["data"]
                 assert full["environment"]["state"] == "ready", full
                 assert {(item["name"], item["version"]) for item in full["environment"]["locked_requirements"]} == {
                     ("yp-demo", "1.0.0"),
                     ("yp-leaf", "2.0.0"),
                 }
-                tested = await client.post(
-                    f"/api/v1/tools/{tool_id}/test",
-                    headers=owner,
-                    json={
-                        "arguments": {},
-                    },
-                )
-                assert tested.status_code == 200, tested.text
-                assert json.loads(tested.json()["data"]["result"]) == {
-                    "value": 42,
-                }
+                async def trial() -> dict:
+                    """提交异步试运行，执行一个排队任务并查询结果。"""
+                    submitted = await client.post(f"/api/v1/tools/{tool_id}/test", headers=owner, json={"arguments": {}})
+                    assert submitted.status_code == 202, submitted.text
+                    job_id = submitted.json()["data"]["job_id"]
+                    assert await process_next_script_test(sessions, settings=script_settings)
+                    response = await client.get(f"/api/v1/tools/script-tests/{job_id}", headers=owner)
+                    assert response.status_code == 200, response.text
+                    return response.json()["data"]
+
+                tested = await trial()
+                assert tested["state"] == "completed", tested
+                assert json.loads(tested["result"]) == {"value": 42}
                 await _execute_dependency_run(sessions, tool_id, tmp_path)
                 published = await client.put(
                     f"/api/v1/tools/{tool_id}",
@@ -266,7 +273,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                         },
                     )
                     assert copied.status_code == 201
-                    assert await prepare_next_tool_environment(sessions)
+                    assert await prepare_next_tool_environment(sessions, settings=environment_settings)
                     cached_id = copied.json()["data"]["id"]
                     cached = (await client.get(f"/api/v1/tools/{cached_id}", headers=owner)).json()["data"]
                     assert cached["environment"]["state"] == "ready", cached
@@ -282,7 +289,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 assert changed.json()["data"]["visibility"] == "private"
                 assert changed.json()["data"]["verified"] is False
                 assert changed.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=environment_settings)
                 failed = (await client.get(f"/api/v1/tools/{tool_id}", headers=owner)).json()["data"]
                 assert failed["environment"]["state"] == "failed"
                 assert failed["environment"]["failure_code"] == "dependencies_unavailable"
@@ -313,16 +320,10 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 )
                 assert retried.status_code == 200
                 assert retried.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
-                tested = await client.post(
-                    f"/api/v1/tools/{tool_id}/test",
-                    headers=owner,
-                    json={
-                        "arguments": {},
-                    },
-                )
-                assert tested.status_code == 200, tested.text
-                assert json.loads(tested.json()["data"]["result"])["value"] == 90
+                assert await prepare_next_tool_environment(sessions, settings=environment_settings)
+                tested = await trial()
+                assert tested["state"] == "completed", tested
+                assert json.loads(tested["result"])["value"] == 90
                 async with sessions() as db:
                     old = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 1))
                     current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 3))
@@ -338,15 +339,9 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     old_key = current.environment_key
                     old_lock = list(current.environment_lock)
                     (current_environment.site / "yp_demo.py").write_text("VALUE = 999", encoding="utf-8")
-                broken = await client.post(
-                    f"/api/v1/tools/{tool_id}/test",
-                    headers=owner,
-                    json={
-                        "arguments": {},
-                    },
-                )
-                assert broken.status_code == 400
-                assert "校验失败" in broken.json()["message"]
+                broken = await trial()
+                assert broken["state"] == "failed"
+                assert "校验失败" in broken["error"]
                 repaired = await client.post(
                     f"/api/v1/tools/{tool_id}/environment/retry",
                     headers=owner,
@@ -359,7 +354,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 assert repaired.json()["data"]["verified"] is False
                 assert repaired.json()["data"]["enabled"] is False
                 assert repaired.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=environment_settings)
                 async with sessions() as db:
                     previous = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 3))
                     fixed = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 4))
@@ -368,15 +363,9 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     assert fixed.environment_key != old_key
                     assert fixed.environment_state == ToolEnvironmentState.READY
                     await require_script_environment(fixed)
-                retested = await client.post(
-                    f"/api/v1/tools/{tool_id}/test",
-                    headers=owner,
-                    json={
-                        "arguments": {},
-                    },
-                )
-                assert retested.status_code == 200, retested.text
-                assert json.loads(retested.json()["data"]["result"])["value"] == 90
+                retested = await trial()
+                assert retested["state"] == "completed", retested
+                assert json.loads(retested["result"])["value"] == 90
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()
@@ -590,7 +579,10 @@ def test_preparer_distinguishes_network_errors(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", failed_process)
     with pytest.raises(tool_environments.EnvironmentBuildError) as caught:
-        asyncio.run(tool_environments._run_preparer("unused", tmp_path, [], ["python", "-m", "pip", operation], None, "test-preparer"))
+        asyncio.run(tool_environments._run_preparer(
+            "unused", tmp_path, [], ["python", "-m", "pip", operation], None, "test-preparer",
+            settings=tool_environments.ToolEnvironmentSettings.capture(),
+        ))
     assert caught.value.code == expected_code
     assert caught.value.detail == expected_detail
     assert "secret" not in str(caught.value)
@@ -641,11 +633,11 @@ def test_dependency_download_recovers_from_temporary_index_failure(tmp_path: Pat
     thread.start()
 
     @asynccontextmanager
-    async def local_network(image):
+    async def local_network(image, *, settings):
         """在测试边界将受限下载网络替换为回环包索引。"""
         yield "test-network"
 
-    async def local_preparer(image, stage, mounts, command, network, name):
+    async def local_preparer(image, stage, mounts, command, network, name, *, settings):
         """保留正式 pip 参数与完整构建流程，仅将容器挂载映射为宿主临时路径。"""
         mapped = list(command)
         mapped[0] = str(pip_root / "bin" / "python")
@@ -664,7 +656,8 @@ def test_dependency_download_recovers_from_temporary_index_failure(tmp_path: Pat
     monkeypatch.setattr(tool_environments, "_package_network", local_network)
     monkeypatch.setattr(tool_environments, "_run_preparer", local_preparer)
     try:
-        key, lock, manifest = asyncio.run(tool_environments._build_environment(["retry-demo==1.0"], "unused", "test-spec"))
+        settings = tool_environments.ToolEnvironmentSettings.capture(config)
+        key, lock, manifest = asyncio.run(tool_environments._build_environment(["retry-demo==1.0"], "unused", "test-spec", settings=settings))
         assert PackageIndex.attempts == 2
         assert [(item["name"], item["version"]) for item in lock] == [("retry-demo", "1.0")]
         site = tool_environments._verify_environment(key, manifest)
@@ -710,7 +703,7 @@ def test_package_proxy_rejects_unapproved_destinations(monkeypatch: pytest.Monke
 def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox_image: None) -> None:
     """真实准备任务取消后应清理安装容器、包代理和内部 Docker 网络。"""
     config = get_config()
-    monkeypatch.setattr(config, "SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS", 60)
+    settings = replace(tool_environments.ToolEnvironmentSettings.capture(config), timeout=60)
 
     async def exercise() -> None:
         """等待容器确实启动后取消，验证清理行为而非仅取消排队协程。"""
@@ -720,9 +713,9 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
 
         async def prepare() -> None:
             """复用正式代理和准备容器，运行可被取消的受控等待。"""
-            async with tool_environments._package_network(image) as network:
+            async with tool_environments._package_network(image, settings=settings) as network:
                 networks.append(network)
-                await tool_environments._run_preparer(image, tmp_path, [], ["python", "-c", "import time; time.sleep(60)"], network, name)
+                await tool_environments._run_preparer(image, tmp_path, [], ["python", "-c", "import time; time.sleep(60)"], network, name, settings=settings)
 
         task = asyncio.create_task(prepare())
         try:

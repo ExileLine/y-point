@@ -46,11 +46,6 @@ from app.services.run_event_cursor import reserve_event_sequences
 MAX_FILES = 5
 
 
-def upload_max_bytes() -> int:
-    """读取当前对话上传文件的字节上限。"""
-    return get_config().ARTIFACT_UPLOAD_MAX_BYTES
-
-
 MAX_GENERATED_FILE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 ORPHAN_GRACE_SECONDS = 3600
@@ -79,7 +74,7 @@ class ArtifactValidationError(ValueError):
 
 def artifact_root(storage_dir: str | None = None) -> Path:
     """解析不公开的文件目录并限制目录访问权限。"""
-    configured = Path(storage_dir if storage_dir is not None else get_config().ARTIFACT_STORAGE_DIR).expanduser()
+    configured = Path(storage_dir if storage_dir is not None else ArtifactSettings.capture().directory).expanduser()
     root = configured if configured.is_absolute() else BASE_DIR / configured
     if root.is_symlink() or root.parent.is_symlink():
         raise ArtifactValidationError("文件存储目录不能是符号链接")
@@ -183,7 +178,7 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
 async def scan_file(path: Path, *, required: bool | None = None) -> None:
     """按配置调用 ClamAV；启用时无扫描器、超时或错误均拒绝文件。"""
     if required is None:
-        required = get_config().ARTIFACT_REQUIRE_MALWARE_SCAN
+        required = ArtifactSettings.capture().require_scan
     if not required:
         return
     scanner = shutil.which("clamscan")
@@ -205,11 +200,8 @@ async def scan_file(path: Path, *, required: bool | None = None) -> None:
 
 async def enforce_owner_quota(db: AsyncSession, owner_id: int, *, add_count: int, add_bytes: int, settings: "ArtifactSettings | None" = None) -> None:
     """锁定所有者记录后核算仍有效文件的数量与字节数。"""
-    if settings is None:
-        config = get_config()
-        max_files, max_bytes = config.ARTIFACT_OWNER_MAX_FILES, config.ARTIFACT_OWNER_MAX_BYTES
-    else:
-        max_files, max_bytes = settings.max_files, settings.max_bytes
+    settings = settings or ArtifactSettings.capture()
+    max_files, max_bytes = settings.max_files, settings.max_bytes
     if max_files < 1 or max_bytes < 1:
         raise ArtifactValidationError("文件配额配置无效")
     owner = await db.scalar(select(Admin.id).where(Admin.id == owner_id).with_for_update())
@@ -246,7 +238,7 @@ async def _cleanup_uncommitted_blob(root: Path, key: str, *, remote_attempted: b
 
 def artifact_read_max_bytes() -> int:
     """兼顾上传附件与独立生成产物的读取上限。"""
-    return max(upload_max_bytes(), MAX_GENERATED_FILE_BYTES)
+    return ArtifactSettings.capture().max_read_bytes
 
 
 @dataclass(frozen=True)
@@ -259,14 +251,24 @@ class ArtifactSettings:
     max_files: int
     max_bytes: int
     require_scan: bool
+    upload_max_bytes: int
+    retention_days: int
+    result_max_per_run: int
 
     @classmethod
     def capture(cls, config: BaseConfig | None = None) -> "ArtifactSettings":
         """从运行准备配置复制文件读写限制。"""
         source = config if config is not None else get_config()
         return cls(
-            source.ARTIFACT_STORAGE_DIR, BlobStorage.capture(source), max(source.ARTIFACT_UPLOAD_MAX_BYTES, MAX_GENERATED_FILE_BYTES),
-            source.ARTIFACT_OWNER_MAX_FILES, source.ARTIFACT_OWNER_MAX_BYTES, source.ARTIFACT_REQUIRE_MALWARE_SCAN,
+            directory=source.ARTIFACT_STORAGE_DIR,
+            storage=BlobStorage.capture(source),
+            max_read_bytes=max(source.ARTIFACT_UPLOAD_MAX_BYTES, MAX_GENERATED_FILE_BYTES),
+            max_files=source.ARTIFACT_OWNER_MAX_FILES,
+            max_bytes=source.ARTIFACT_OWNER_MAX_BYTES,
+            require_scan=source.ARTIFACT_REQUIRE_MALWARE_SCAN,
+            upload_max_bytes=source.ARTIFACT_UPLOAD_MAX_BYTES,
+            retention_days=source.ARTIFACT_RETENTION_DAYS,
+            result_max_per_run=source.MCP_RESULT_MAX_PER_RUN,
         )
 
 
@@ -278,9 +280,11 @@ async def save_upload(
     max_bytes: int | None = None,
     allow_csv: bool = False,
     allow_knowledge: bool = False,
+    settings: ArtifactSettings | None = None,
 ) -> tuple[Artifact, Path]:
     """限量写入临时文件，校验后原子转入私有目录。"""
-    max_bytes = upload_max_bytes() if max_bytes is None else max_bytes
+    settings = settings or ArtifactSettings.capture()
+    max_bytes = settings.upload_max_bytes if max_bytes is None else max_bytes
     filename = file.filename or ""
     key = uuid4().hex
     temporary = root / f".{key}.tmp"
@@ -300,14 +304,14 @@ async def save_upload(
         if total == 0:
             raise ArtifactValidationError("文件不能为空")
         media_type = validate_file(temporary, filename, allow_csv=allow_csv, allow_knowledge=allow_knowledge)
-        await scan_file(temporary)
-        if using_s3():
+        await scan_file(temporary, required=settings.require_scan)
+        if using_s3(settings.storage):
             remote_attempted = True
-            await store_blob(root, key, temporary)
+            await store_blob(root, key, temporary, storage=settings.storage)
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, final)
-        retention_days = get_config().ARTIFACT_RETENTION_DAYS
+        retention_days = settings.retention_days
         if retention_days < 1:
             raise ArtifactValidationError("文件保留天数必须大于零")
         expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)
@@ -326,7 +330,7 @@ async def save_upload(
             expires_at=expires_at,
         ), final
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, storage=settings.storage)
         raise
     finally:
         await file.close()
@@ -341,10 +345,12 @@ async def publish_generated_artifact(
     root: Path,
     *,
     source_artifact_id: str | None = None,
+    settings: ArtifactSettings | None = None,
 ) -> Artifact:
     """在已完成 Run 下幂等发布经过格式校验的生成文件。"""
     if not publication_key or len(publication_key) > 128 or not content or len(content) > MAX_GENERATED_FILE_BYTES:
         raise ArtifactValidationError("产物发布参数无效或文件超过 10 MiB")
+    settings = settings or ArtifactSettings.capture()
     digest = hashlib.sha256(content).hexdigest()
     async with sessions() as db:
         existing = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
@@ -367,10 +373,10 @@ async def publish_generated_artifact(
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
         media_type = validate_file(temporary, filename)
-        await scan_file(temporary)
-        if using_s3():
+        await scan_file(temporary, required=settings.require_scan)
+        if using_s3(settings.storage):
             remote_attempted = True
-            await store_blob(root, key, temporary)
+            await store_blob(root, key, temporary, storage=settings.storage)
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, final)
@@ -391,11 +397,11 @@ async def publish_generated_artifact(
                     and source.expires_at <= shanghai_now(naive=True)
                 ):
                     raise ArtifactValidationError("来源文件不可用")
-            retention_days = get_config().ARTIFACT_RETENTION_DAYS
+            retention_days = settings.retention_days
             if retention_days < 1:
                 raise ArtifactValidationError("文件保留天数必须大于零")
             expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)
-            await enforce_owner_quota(db, run.owner_id, add_count=1, add_bytes=len(content))
+            await enforce_owner_quota(db, run.owner_id, add_count=1, add_bytes=len(content), settings=settings)
             artifact = Artifact(
                 id=str(uuid4()),
                 owner_id=run.owner_id,
@@ -436,7 +442,7 @@ async def publish_generated_artifact(
             await db.flush()
         return artifact
     except IntegrityError:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, storage=settings.storage)
         async with sessions() as db:
             existing = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
         if (
@@ -449,7 +455,7 @@ async def publish_generated_artifact(
             return existing
         raise ArtifactValidationError("产物发布幂等键与已有文件冲突") from None
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, storage=settings.storage)
         raise
 
 
@@ -538,13 +544,14 @@ async def stage_generated_artifact(
             raise ArtifactValidationError("同名生成文件内容冲突")
         return existing
 
-    storage = settings.storage if settings is not None else None
+    settings = settings or ArtifactSettings.capture()
+    storage = settings.storage
     retention = timedelta(hours=1)
     if tool_result is not None:
         if result_retention_days is None:
-            result_retention_days = get_config().ARTIFACT_RETENTION_DAYS
+            result_retention_days = settings.retention_days
         if result_max_per_run is None:
-            result_max_per_run = get_config().MCP_RESULT_MAX_PER_RUN
+            result_max_per_run = settings.result_max_per_run
         if result_retention_days < 1:
             raise ArtifactValidationError("本轮结果保留期限配置不允许继续保存")
         retention = timedelta(days=result_retention_days)
@@ -557,7 +564,7 @@ async def stage_generated_artifact(
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
         media_type = validate_file(temporary, filename, generated=True)
-        await scan_file(temporary, required=settings.require_scan if settings is not None else None)
+        await scan_file(temporary, required=settings.require_scan)
         if using_s3(storage):
             remote_attempted = True
             await store_blob(root, key, temporary, storage=storage)
@@ -671,10 +678,17 @@ async def stage_generated_artifact(
         raise
 
 
-async def publish_pending_answers(sessions: async_sessionmaker[AsyncSession], root: Path, *, limit: int = 100) -> int:
+async def publish_pending_answers(
+    sessions: async_sessionmaker[AsyncSession],
+    root: Path,
+    *,
+    limit: int = 100,
+    settings: ArtifactSettings | None = None,
+) -> int:
     """补发已完成 Run 的最终文本产物；重复扫描使用固定发布键。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的产物补发数量")
+    settings = settings or ArtifactSettings.capture()
     published = 0
     now = shanghai_now(naive=True)
     async with sessions() as db:
@@ -699,7 +713,7 @@ async def publish_pending_answers(sessions: async_sessionmaker[AsyncSession], ro
                 await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(answer_artifact_retry_at=shanghai_now(naive=True) + timedelta(hours=1)))
             continue
         try:
-            await publish_generated_artifact(sessions, run_id, "final-answer-v1", "answer.txt", answer.encode("utf-8"), root)
+            await publish_generated_artifact(sessions, run_id, "final-answer-v1", "answer.txt", answer.encode("utf-8"), root, settings=settings)
         except (ArtifactValidationError, OSError, Boto3Error, BotoCoreError, ClientError) as exc:
             logger.warning("运行 {} 的回答产物未发布：{}", run_id, type(exc).__name__)
             async with sessions.begin() as db:
@@ -728,10 +742,13 @@ async def _remove_unreferenced_local_files(sessions: async_sessionmaker[AsyncSes
     return removed
 
 
-async def prune_artifacts(sessions: async_sessionmaker[AsyncSession], root: Path, *, limit: int = 1000) -> tuple[int, int]:
+async def prune_artifacts(
+    sessions: async_sessionmaker[AsyncSession], root: Path, *, limit: int = 1000, settings: ArtifactSettings | None = None,
+) -> tuple[int, int]:
     """撤销过期文件并清理宽限期外、未被业务库引用的孤儿文件。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的文件清理批量")
+    storage = (settings or ArtifactSettings.capture()).storage
     now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         expired = list(
@@ -752,7 +769,7 @@ async def prune_artifacts(sessions: async_sessionmaker[AsyncSession], root: Path
             item.state = ArtifactState.DELETED
             item.is_deleted = 1
     for item in expired:
-        await delete_blob(root, item.storage_key)
+        await delete_blob(root, item.storage_key, storage=storage)
 
     cutoff = time.time() - ORPHAN_GRACE_SECONDS
     candidates = []
@@ -775,8 +792,8 @@ async def prune_artifacts(sessions: async_sessionmaker[AsyncSession], root: Path
         orphaned += await _remove_unreferenced_local_files(sessions, candidates, limit=limit - orphaned)
         if orphaned >= limit:
             return len(expired), orphaned
-    if using_s3():
-        async for old_keys in old_blob_batches(before=shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS), batch_size=limit):
+    if using_s3(storage):
+        async for old_keys in old_blob_batches(before=shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS), batch_size=limit, storage=storage):
             async with sessions() as db:
                 referenced = (
                     set((await db.scalars(select(Artifact.storage_key).where(Artifact.storage_key.in_(old_keys), Artifact.state == ArtifactState.READY))).all())
@@ -785,21 +802,24 @@ async def prune_artifacts(sessions: async_sessionmaker[AsyncSession], root: Path
                 )
             for key in old_keys:
                 if key not in referenced:
-                    await delete_blob(root, key)
+                    await delete_blob(root, key, storage=storage)
                     orphaned += 1
                     if orphaned >= limit:
                         return len(expired), orphaned
     return len(expired), orphaned
 
 
-async def cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path) -> None:
+async def cleanup_failed_uploads(
+    saved: list[tuple[Artifact, Path]], root: Path, *, settings: ArtifactSettings | None = None,
+) -> None:
     """逐项尝试清理整批文件，保留上传或提交时的原始错误。"""
+    storage = (settings or ArtifactSettings.capture()).storage
     for item, path in saved:
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
         try:
-            await delete_blob(root, item.storage_key)
+            await delete_blob(root, item.storage_key, storage=storage)
         except Exception as exc:
             logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)

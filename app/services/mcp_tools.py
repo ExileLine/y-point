@@ -216,7 +216,7 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
 
 
 @asynccontextmanager
-async def _mcp_http_client(
+async def mcp_http_client(
     config: dict, credentials: str | None, read_timeout: int | None, *, limits: McpTransportLimits,
     observe_response: Callable[[httpx.Response], Awaitable[None]] | None = None,
 ):
@@ -242,7 +242,7 @@ async def _mcp_http_client(
 async def terminate_mcp_session(config: dict, credentials: str | None, session_id: str, protocol_version: str) -> bool:
     """失主回收只发送 DELETE，不握手或重新调用业务；不支持删除时交由服务端过期。"""
     async with asyncio.timeout(3):
-        async with _mcp_http_client(config, credentials, 3, limits=McpTransportLimits.capture()) as (client, endpoint, _):
+        async with mcp_http_client(config, credentials, 3, limits=McpTransportLimits.capture()) as (client, endpoint, _):
             response = await client.delete(
                 endpoint,
                 timeout=3,
@@ -266,7 +266,7 @@ async def _mcp_connection(
             yield streams
         return
     # 受管连接的观察流可跨越任意长审批等待；业务操作继续受单次调用预算约束。
-    async with _mcp_http_client(
+    async with mcp_http_client(
         config, credentials, None if mcp_run_id is not None else read_timeout, limits=limits, observe_response=observe_response,
     ) as (client, endpoint, transport):
         async with streamable_http_client(endpoint, http_client=client, terminate_on_close=False) as streams:
@@ -382,7 +382,7 @@ async def _discover_protected_resource(response: httpx.Response, timeout: int, l
         try:
             if urlsplit(url).scheme != "https":
                 continue
-            async with _mcp_http_client(config, None, timeout, limits=metadata_limits) as (client, endpoint, _):
+            async with mcp_http_client(config, None, timeout, limits=metadata_limits) as (client, endpoint, _):
                 async with client.stream("GET", endpoint, headers={"Accept": "application/json"}) as reply:
                     metadata = await handle_protected_resource_response(reply)
             if (

@@ -23,6 +23,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.tool_environments import environment_output
+from app.services.user_tools import validate_tool_definition, version_fields
 from app.core.custom_exception import CustomException
 from app.core.enums import ArtifactOrigin, ArtifactState, RecoveryPolicy, ScriptLanguage, SkillFileKind, ToolEffect, ToolKind, Visibility
 from app.models.artifact import Artifact
@@ -307,7 +309,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                     if binding
                     else None
                 )
-                from app.services.tool_environments import environment_output
 
                 script_statuses.append(
                     {
@@ -357,7 +358,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
 
 def script_fields(path: str, spec: dict, texts: dict) -> dict:
     """将包内声明转换为既有只读沙箱 Tool 的执行定义。"""
-    from app.services.user_tools import validate_tool_definition, version_fields
 
     if package_path(path) not in texts or not path.startswith("scripts/") or not isinstance(spec, dict):
         raise ValueError("脚本必须引用 scripts/ 中的 UTF-8 文件")

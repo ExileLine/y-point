@@ -157,7 +157,7 @@ def test_preview_api_authorization_storage_and_errors(tmp_path: Path, monkeypatc
 
         monkeypatch.setitem(app.dependency_overrides, get_db_session, database)
         monkeypatch.setitem(app.dependency_overrides, get_current_admin, actor)
-        monkeypatch.setattr(artifact_api, "artifact_root", lambda: root)
+        monkeypatch.setattr(artifact_api, "artifact_root", lambda _directory=None: root)
         identifiers = {}
         try:
             async with sessions.begin() as db:

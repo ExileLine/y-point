@@ -28,7 +28,7 @@ from app.models.mcp_connection import McpConnection, McpOAuthGrant
 from app.services.call_timeouts import McpTransportLimits
 from app.services.mcp_access import connection_share, connection_valid, current_oauth_token
 from app.services.mcp_connections import validate_mcp_url
-from app.services.mcp_tools import McpOAuthRequired, _mcp_http_client, discover_mcp_tools
+from app.services.mcp_tools import McpOAuthRequired, mcp_http_client, discover_mcp_tools
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 
 
@@ -70,7 +70,7 @@ async def _request_metadata(issuer: str, resource: str, timeout: int, limits: Mc
     """在资源声明的发行方上查找元数据并核对公共客户端的 PKCE 能力。"""
     for url in build_oauth_authorization_server_metadata_discovery_urls(issuer, resource):
         try:
-            async with _mcp_http_client({"transport": McpTransport.STREAMABLE_HTTP, "url": url}, None, timeout, limits=limits) as (client, endpoint, _):
+            async with mcp_http_client({"transport": McpTransport.STREAMABLE_HTTP, "url": url}, None, timeout, limits=limits) as (client, endpoint, _):
                 reply = await client.get(endpoint, headers={"Accept": "application/json"})
                 reply.raise_for_status()
                 metadata = OAuthMetadata.model_validate_json(reply.content)
@@ -174,7 +174,7 @@ async def finish_oauth(db: AsyncSession, item: McpConnection, user_id: int, code
     limits = replace(McpTransportLimits.capture(config), response_bytes=64 * 1024)
     try:
         async with asyncio.timeout(timeout):
-            async with _mcp_http_client(
+            async with mcp_http_client(
                 {"transport": McpTransport.STREAMABLE_HTTP, "url": context["token_endpoint"]}, None, timeout, limits=limits,
             ) as (client, endpoint, _):
                 reply = await client.post(endpoint, headers={"Accept": "application/json"}, data={

@@ -57,14 +57,15 @@ class ToolAdmissionLimits:
         )
 
 
-def preparation_owner_has_capacity(owner_id: InstrumentedAttribute[int], now: datetime) -> ColumnElement[bool]:
+def preparation_owner_has_capacity(owner_id: InstrumentedAttribute[int], now: datetime, *, limit: int | None = None) -> ColumnElement[bool]:
     """候选查询跳过准备名额已满的用户，实际占用时再加锁核对。"""
     occupied = select(func.count()).where(
         ToolExecutionLease.kind == ToolLeaseKind.PREPARATION,
         ToolExecutionLease.owner_id == owner_id,
         ToolExecutionLease.expires_at > now,
     ).scalar_subquery()
-    return occupied < get_config().TOOL_PREPARATION_USER_LIMIT
+    maximum = limit if limit is not None else ToolAdmissionLimits.capture().preparation_user
+    return occupied < maximum
 
 
 async def lock_tool_capacity(db: AsyncSession) -> None:

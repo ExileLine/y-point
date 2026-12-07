@@ -63,6 +63,21 @@ class ToolStorageSettings:
         return cls(BASE_DIR / sandbox, dependency, dependency.resolve(), source.TOOL_STORAGE_MAX_BYTES, source.TOOL_STORAGE_MIN_FREE_BYTES)
 
 
+@dataclass(frozen=True)
+class ToolResourceSettings:
+    """固定 Worker 回收资源所需的目录、保留期与宽限期。"""
+
+    storage: ToolStorageSettings
+    retention_seconds: int
+    grace_seconds: int
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ToolResourceSettings":
+        """从组装入口复制回收策略。"""
+        source = config if config is not None else get_config()
+        return cls(ToolStorageSettings.capture(source), source.TOOL_ENVIRONMENT_RETENTION_SECONDS, source.TOOL_RESOURCE_GRACE_SECONDS)
+
+
 def resource_scope(storage: ToolStorageSettings | None = None) -> str:
     """同一共享目录使用相同资源标签，隔离测试与其他部署。"""
     root = storage.dependency_root if storage is not None else dependency_root()
@@ -256,14 +271,21 @@ async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
             await process.wait()
 
 
-def _prune_directories(referenced: set[str], historical: dict[str, int], scope: str, cutoff: float, active_mcp_runs: set[str]) -> int:
+def _prune_directories(
+    referenced: set[str],
+    historical: dict[str, int],
+    scope: str,
+    cutoff: float,
+    active_mcp_runs: set[str],
+    *,
+    settings: ToolResourceSettings,
+) -> int:
     """在线程中持共享文件锁删除过期目录，避免磁盘扫描和锁等待阻塞 worker 心跳。"""
     removed = 0
-    storage = ToolStorageSettings.capture()
+    storage = settings.storage
     root = storage.dependency_root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     candidates = []
-    config = get_config()
     with (root / ".capacity.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for parent in dict.fromkeys((root, storage.sandbox_root)):
@@ -294,9 +316,9 @@ def _prune_directories(referenced: set[str], historical: dict[str, int], scope: 
                     marker = path / RESOURCE_MARKER
                     if marker.stat().st_mtime > last_used or last_used >= cutoff:
                         continue
-                    expired = last_used < time.time() - config.TOOL_ENVIRONMENT_RETENTION_SECONDS
+                    expired = last_used < time.time() - settings.retention_seconds
                     if status is None:
-                        status = storage_status()
+                        status = storage_status(storage)
                     under_pressure = (
                         status["accounted_bytes"] >= 0.8 * status["budget_bytes"]
                         or shutil.disk_usage(root).free < status["min_free_bytes"]
@@ -311,11 +333,15 @@ def _prune_directories(referenced: set[str], historical: dict[str, int], scope: 
     return removed
 
 
-async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> dict:
+async def prune_tool_resources(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: ToolResourceSettings | None = None,
+) -> dict:
     """回收本部署过期资源，保留当前版本和 Agent 或在途 Run 固定的环境。"""
-    config = get_config()
-    cutoff = time.time() - config.TOOL_RESOURCE_GRACE_SECONDS
-    scope = resource_scope()
+    settings = settings or ToolResourceSettings.capture()
+    cutoff = time.time() - settings.grace_seconds
+    scope = resource_scope(settings.storage)
     removed = {
         "containers": 0,
         "networks": 0,
@@ -324,7 +350,7 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
         "retired_versions": 0,
     }
     async with sessions.begin() as db:
-        removed["retired_versions"] = await retire_script_versions(db)
+        removed["retired_versions"] = await retire_script_versions(db, retention_seconds=settings.retention_seconds)
         referenced = set(await db.scalars(select(UserToolVersion.environment_key).where(
             UserToolVersion.retired_at.is_(None), UserToolVersion.environment_key.is_not(None),
         )))
@@ -351,7 +377,9 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
                 )
             ).all(),
         )
-    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, historical, scope, cutoff, active_mcp_runs)
+    removed["directories"] = await asyncio.to_thread(
+        _prune_directories, referenced, historical, scope, cutoff, active_mcp_runs, settings=settings,
+    )
     filters = ["--filter", "label=y-point.managed=tool", "--filter", f"label=y-point.scope={scope}"]
     for category, listing in (("containers", ("ps", "-aq")), ("networks", ("network", "ls", "-q"))):
         identifiers = (await _docker_metadata(*listing, *filters)).decode().split()
@@ -375,7 +403,7 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
             command = ("rm", "-f", identifier) if category == "containers" else ("network", "rm", identifier)
             if await _docker_metadata(*command, missing_ok=True):
                 removed[category] += 1
-    status = await asyncio.to_thread(storage_status)
+    status = await asyncio.to_thread(storage_status, settings.storage)
     if status["warning"]:
         logger.warning(
             "工具依赖存储告警：预留及占用 {} 字节，预算 {} 字节，可用 {} 字节",

@@ -43,6 +43,7 @@ async def check_session_request(db: AsyncSession, run: AgentRun, model: ModelCat
     if model.context_window is None:
         return None
 
+    # 延迟导入：工具注册经工作区协调器和会话提交依赖此处。
     from app.services.worker_tools import make_worker_tool_resolver
 
     source = get_config()
@@ -129,7 +130,10 @@ async def check_session_request(db: AsyncSession, run: AgentRun, model: ModelCat
         raise CustomException(
             status_code=413,
             custom_code=10005,
-            detail=f"本轮请求预计需要 {budget['estimated_input_tokens']} 个输入 Token，模型可用额度为 {budget['input_limit_tokens']}。请缩短输入、附件或工具配置。",
+            detail=(
+                f"本轮请求预计需要 {budget['estimated_input_tokens']} 个输入 Token，"
+                f"模型可用额度为 {budget['input_limit_tokens']}。请缩短输入、附件或工具配置。"
+            ),
             data={
                 "reason": RunModelFailureReason.CONTEXT,
                 "context_budget": budget,

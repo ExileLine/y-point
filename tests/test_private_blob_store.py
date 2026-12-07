@@ -8,6 +8,7 @@
 import asyncio
 import hashlib
 import io
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,19 +100,9 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     async def exercise() -> None:
         """在隔离环境执行异步场景：对象上传、受控下载、产物发布和失联对象清理共用随机键。"""
         fake = MemoryS3()
-        monkeypatch.setattr(
-            private_blob_store,
-            "get_config",
-            lambda: SimpleNamespace(
-                ARTIFACT_STORAGE_BACKEND="s3",
-                ARTIFACT_S3_BUCKET="private-test",
-                ARTIFACT_S3_ENDPOINT_URL="",
-                ARTIFACT_S3_REGION="",
-                ARTIFACT_S3_ACCESS_KEY_ID="test",
-                ARTIFACT_S3_SECRET_ACCESS_KEY="secret",
-                ARTIFACT_S3_PREFIX="y-point/artifacts/",
-            ),
-        )
+        storage = private_blob_store.BlobStorage("s3", "private-test", "y-point/artifacts/", "", "", "test", "secret")
+        settings = replace(artifact_store.ArtifactSettings.capture(), storage=storage, require_scan=False)
+        monkeypatch.setattr(private_blob_store.BlobStorage, "capture", lambda _config=None: storage)
         monkeypatch.setattr(private_blob_store.boto3, "client", lambda *args, **kwargs: fake)
         root = tmp_path / "staging"
         root.mkdir(mode=0o700)
@@ -123,7 +114,7 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="s3-owner", password="not-used", role="user", status=1, is_deleted=0))
-                uploaded, local = await save_upload(UploadFile(file=io.BytesIO(b"private input"), filename="input.txt"), 1, root)
+                uploaded, local = await save_upload(UploadFile(file=io.BytesIO(b"private input"), filename="input.txt"), 1, root, settings=settings)
                 assert not local.exists() and fake.objects[f"y-point/artifacts/{uploaded.storage_key}"] == b"private input"
                 db.add(uploaded)
                 run = await create_run(db, 1, input_text="生成产物")
@@ -133,26 +124,25 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
                 response = await artifact_api.download_artifact(uploaded.id, actor=SimpleNamespace(id=1), db=db)
                 assert response.body == b"private input"
                 assert response.headers["x-content-type-options"] == "nosniff"
-            generated = await publish_generated_artifact(sessions, run.id, "export", "export.txt", b"export", root)
+            generated = await publish_generated_artifact(sessions, run.id, "export", "export.txt", b"export", root, settings=settings)
             assert fake.objects[f"y-point/artifacts/{generated.storage_key}"] == b"export"
             assert await private_blob_store.read_blob(root, generated.storage_key, max_bytes=6) == b"export"
             with pytest.raises(ValueError, match="读取限制"):
                 await private_blob_store.read_blob(root, generated.storage_key, max_bytes=3)
             assert fake.encryption == ["AES256", "AES256"]
-            with monkeypatch.context() as patcher:
-                patcher.setattr(
-                    artifact_store,
-                    "get_config",
-                    lambda: SimpleNamespace(ARTIFACT_UPLOAD_MAX_BYTES=20 * 1024 * 1024, ARTIFACT_REQUIRE_MALWARE_SCAN=False, ARTIFACT_RETENTION_DAYS=0),
+            before = dict(fake.objects)
+            with pytest.raises(artifact_store.ArtifactValidationError, match="保留天数"):
+                await save_upload(
+                    UploadFile(file=io.BytesIO(b"invalid retention"), filename="bad.txt"),
+                    1,
+                    root,
+                    settings=replace(settings, retention_days=0),
                 )
-                before = dict(fake.objects)
-                with pytest.raises(artifact_store.ArtifactValidationError, match="保留天数"):
-                    await save_upload(UploadFile(file=io.BytesIO(b"invalid retention"), filename="bad.txt"), 1, root)
-                assert fake.objects == before
-                assert not list(root.iterdir())
+            assert fake.objects == before
+            assert not list(root.iterdir())
             fake.objects[f"y-point/artifacts/{'a' * 32}"] = b"orphan"
             fake.objects["other-service/" + "b" * 32] = b"keep"
-            expired, orphaned = await prune_artifacts(sessions, root)
+            expired, orphaned = await prune_artifacts(sessions, root, settings=settings)
             assert expired == 0 and orphaned == 1 and f"y-point/artifacts/{'a' * 32}" not in fake.objects
             assert "other-service/" + "b" * 32 in fake.objects
             async with sessions() as db:
@@ -188,19 +178,8 @@ def test_s3_orphan_scan_paginates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     async def exercise() -> None:
         """在隔离环境执行异步场景：前一页只有被引用对象时仍继续寻找后续页的孤儿对象。"""
         fake = MemoryS3()
-        monkeypatch.setattr(
-            private_blob_store,
-            "get_config",
-            lambda: SimpleNamespace(
-                ARTIFACT_STORAGE_BACKEND="s3",
-                ARTIFACT_S3_BUCKET="private-test",
-                ARTIFACT_S3_PREFIX="y-point/artifacts/",
-                ARTIFACT_S3_ENDPOINT_URL="",
-                ARTIFACT_S3_REGION="",
-                ARTIFACT_S3_ACCESS_KEY_ID="test",
-                ARTIFACT_S3_SECRET_ACCESS_KEY="secret",
-            ),
-        )
+        storage = private_blob_store.BlobStorage("s3", "private-test", "y-point/artifacts/", "", "", "test", "secret")
+        settings = replace(artifact_store.ArtifactSettings.capture(), storage=storage)
         monkeypatch.setattr(private_blob_store.boto3, "client", lambda *args, **kwargs: fake)
         root = tmp_path / "staging"
         root.mkdir(mode=0o700)
@@ -231,7 +210,7 @@ def test_s3_orphan_scan_paginates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             fake.objects[f"y-point/artifacts/{'b' * 32}"] = b"third"
             fake.objects[f"y-point/artifacts/{'c' * 32}"] = b"fourth"
             fake.objects["other-service/" + "c" * 32] = b"untouched"
-            expired, orphaned = await prune_artifacts(sessions, root, limit=2)
+            expired, orphaned = await prune_artifacts(sessions, root, limit=2, settings=settings)
             assert (expired, orphaned) == (0, 2)
             assert len(fake.list_calls) == 2
             assert fake.list_calls[1]["ContinuationToken"] == f"y-point/artifacts/{'a' * 32}"

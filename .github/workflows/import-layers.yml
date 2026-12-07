@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'app/**'
+      - 'scripts/check_app_imports.py'
       - '.importlinter'
       - '.github/workflows/import-layers.yml'
   workflow_dispatch:
@@ -22,3 +23,4 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install uv
       - run: uvx --from import-linter==2.5.2 lint-imports --no-cache
+      - run: python scripts/check_app_imports.py

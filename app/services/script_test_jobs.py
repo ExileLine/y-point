@@ -7,16 +7,17 @@
 
 import asyncio
 import json
+from dataclasses import dataclass
 from time import time
 from uuid import uuid4
 
-from cryptography.fernet import InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from jsonschema import Draft202012Validator, ValidationError
 from loguru import logger
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import SandboxJobKind, SandboxJobState, ToolEnvironmentState, ToolLeaseKind
 from app.models.admin import Admin
@@ -25,14 +26,41 @@ from app.models.skill import Skill
 from app.models.skill_package import SkillDraft
 from app.models.tool import UserTool, UserToolVersion
 from app.services.identity import audit
+from app.services.mcp_tools import discover_mcp_tools
 from app.services.provider_credentials import credential_ciphers
-from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, run_script
+from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptSandboxLimits, run_script
 from app.services.skill_packages import package_digest, read_resource
 from app.services.tool_environments import pin_script_image, require_script_environment
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.tool_execution import ToolAdmissionLimits, ToolCapacityError, tool_execution_slot
 
 RESULT_RETENTION_SECONDS = 86400
 QUEUE_TIMEOUT_SECONDS = 300
+
+
+@dataclass(frozen=True, repr=False)
+class ScriptJobSettings:
+    """固定试运行时限和 API 与 Worker 共用的加解密配置。"""
+
+    test_timeout: int
+    discovery_timeout: int
+    encrypt: Fernet
+    decrypt: MultiFernet
+    admission: ToolAdmissionLimits
+    sandbox: ScriptSandboxLimits
+
+    @classmethod
+    def capture(cls, config: BaseConfig | None = None) -> "ScriptJobSettings":
+        """从进程配置创建试运行和 MCP 发现任务共用的设置。"""
+        config = config if config is not None else get_config()
+        encrypt, decrypt = credential_ciphers(config)
+        return cls(
+            test_timeout=config.SCRIPT_TEST_TIMEOUT_SECONDS,
+            discovery_timeout=config.MCP_DISCOVERY_TIMEOUT_SECONDS,
+            encrypt=encrypt,
+            decrypt=decrypt,
+            admission=ToolAdmissionLimits.capture(config),
+            sandbox=ScriptSandboxLimits.capture(config),
+        )
 
 
 async def submit_script_test(
@@ -44,6 +72,7 @@ async def submit_script_test(
     draft_revision: int | None = None,
     package_hash: str | None = None,
     path: str | None = None,
+    settings: ScriptJobSettings | None = None,
 ) -> dict:
     """先验证参数，再持久化可由独立 Worker 领取的任务。"""
     if version.requirements and version.environment_state != ToolEnvironmentState.READY:
@@ -68,6 +97,7 @@ async def submit_script_test(
     )
     if pending is not None:
         raise CustomException(status_code=429, custom_code=10005, detail="试运行任务过多，请等待现有任务结束")
+    settings = settings or ScriptJobSettings.capture()
     job_id = str(uuid4())
     db.add(
         ScriptTestJob(
@@ -80,14 +110,14 @@ async def submit_script_test(
             path=path,
             state=SandboxJobState.QUEUED,
             expires_at=int(time()) + QUEUE_TIMEOUT_SECONDS,
-            payload=credential_ciphers(get_config())[0].encrypt(encoded).decode(),
+            payload=settings.encrypt.encrypt(encoded).decode(),
         )
     )
     await db.commit()
     return {"job_id": job_id, "state": SandboxJobState.QUEUED}
 
 
-async def script_test_status(db: AsyncSession, job_id: str, owner_id: int) -> dict:
+async def script_test_status(db: AsyncSession, job_id: str, owner_id: int, *, settings: ScriptJobSettings | None = None) -> dict:
     """仅向提交者公开状态和结果。"""
     job = await db.get(ScriptTestJob, job_id)
     if job is None or job.owner_id != owner_id or job.kind != SandboxJobKind.SCRIPT:
@@ -98,8 +128,9 @@ async def script_test_status(db: AsyncSession, job_id: str, owner_id: int) -> di
         return {"job_id": job_id, "state": SandboxJobState.FAILED, "error": "试运行排队或执行已超时，请重新提交"}
     data = {"job_id": job_id, "state": job.state, "path": job.path, "error": job.error}
     if job.state == SandboxJobState.COMPLETED:
+        settings = settings or ScriptJobSettings.capture()
         try:
-            result = credential_ciphers(get_config())[1].decrypt(job.payload.encode()).decode()
+            result = settings.decrypt.decrypt(job.payload.encode()).decode()
         except InvalidToken:
             raise CustomException(status_code=410, custom_code=10005, detail="试运行结果无法解密，请重新试运行") from None
         data.update(result=result, verified=True)
@@ -150,10 +181,11 @@ async def _fixed_definition(db: AsyncSession, job: ScriptTestJob, *, lock: bool 
     return tool, version, draft
 
 
-async def process_next_script_test(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def process_next_script_test(sessions: async_sessionmaker[AsyncSession], *, settings: ScriptJobSettings | None = None) -> bool:
     """原子领取一项任务，Worker 中断后的任务到期并要求重新提交。"""
     now = int(time())
-    timeout = get_config().SCRIPT_TEST_TIMEOUT_SECONDS
+    settings = settings or ScriptJobSettings.capture()
+    timeout = settings.test_timeout
     async with sessions.begin() as db:
         await db.execute(
             delete(ScriptTestJob).where(
@@ -192,14 +224,15 @@ async def process_next_script_test(sessions: async_sessionmaker[AsyncSession]) -
         async with sessions() as db:
             job = await db.get(ScriptTestJob, job_id)
             if job.kind == SandboxJobKind.MCP_STDIO:
-                await _process_stdio_discovery(db, job)
+                await _process_stdio_discovery(db, job, settings)
                 return True
             async with asyncio.timeout(timeout + 60):
                 _, version, draft = await _fixed_definition(db, job)
-                arguments = json.loads(credential_ciphers(get_config())[1].decrypt(job.payload.encode()))
-                async with tool_execution_slot(sessions, job.owner_id, None, ToolLeaseKind.CALL, timeout + 60):
-                    await pin_script_image(db, version)
-                    environment = await require_script_environment(version)
+                arguments = json.loads(settings.decrypt.decrypt(job.payload.encode()))
+                async with tool_execution_slot(sessions, job.owner_id, None, ToolLeaseKind.CALL, timeout + 60, settings=settings.admission):
+                    await pin_script_image(db, version, image_tag=settings.sandbox.image)
+                    dependency_dir = settings.sandbox.storage.dependency_dir if settings.sandbox.storage is not None else None
+                    environment = await require_script_environment(version, dependency_dir=dependency_dir)
                     options = {}
                     if draft is not None:
                         options = {
@@ -207,7 +240,10 @@ async def process_next_script_test(sessions: async_sessionmaker[AsyncSession]) -
                             "entrypoint": job.path,
                         }
                     async with asyncio.timeout(timeout):
-                        result = await run_script(version.script_language, version.source_code, arguments, timeout, environment=environment, **options)
+                        result = await run_script(
+                            version.script_language, version.source_code, arguments, timeout,
+                            environment=environment, limits=settings.sandbox, **options,
+                        )
             tool, version, _ = await _fixed_definition(db, job, lock=True)
             finished = await db.execute(
                 update(ScriptTestJob)
@@ -218,7 +254,7 @@ async def process_next_script_test(sessions: async_sessionmaker[AsyncSession]) -
                 )
                 .values(
                     state=SandboxJobState.COMPLETED,
-                    payload=credential_ciphers(get_config())[0].encrypt(result.encode()).decode(),
+                    payload=settings.encrypt.encrypt(result.encode()).decode(),
                     expires_at=int(time()) + RESULT_RETENTION_SECONDS,
                 )
             )
@@ -251,11 +287,9 @@ async def process_next_script_test(sessions: async_sessionmaker[AsyncSession]) -
     return True
 
 
-async def _process_stdio_discovery(db: AsyncSession, job: ScriptTestJob) -> None:
+async def _process_stdio_discovery(db: AsyncSession, job: ScriptTestJob, settings: ScriptJobSettings) -> None:
     """执行 API 已校验的受管 MCP 配置，并短暂保存脱敏目录。"""
-    from app.services.mcp_tools import discover_mcp_tools
-
-    config, credentials = json.loads(credential_ciphers(get_config())[1].decrypt(job.payload.encode()))
+    config, credentials = json.loads(settings.decrypt.decrypt(job.payload.encode()))
     tools = await discover_mcp_tools(config, credentials)
     encoded = json.dumps(tools, ensure_ascii=False).encode()
     await db.execute(
@@ -265,15 +299,22 @@ async def _process_stdio_discovery(db: AsyncSession, job: ScriptTestJob) -> None
             ScriptTestJob.state == SandboxJobState.RUNNING,
             ScriptTestJob.expires_at > int(time()),
         )
-        .values(state=SandboxJobState.COMPLETED, payload=credential_ciphers(get_config())[0].encrypt(encoded).decode(), expires_at=int(time()) + 60)
+        .values(state=SandboxJobState.COMPLETED, payload=settings.encrypt.encrypt(encoded).decode(), expires_at=int(time()) + 60)
     )
     await db.commit()
 
 
-async def discover_stdio_on_worker(sessions: async_sessionmaker[AsyncSession], owner_id: int, config: dict, credentials: str | None) -> list[dict]:
+async def discover_stdio_on_worker(
+    sessions: async_sessionmaker[AsyncSession],
+    owner_id: int,
+    config: dict,
+    credentials: str | None,
+    *,
+    settings: ScriptJobSettings | None = None,
+) -> list[dict]:
     """保留同步 MCP 管理 API 契约，Docker 操作交给持有 socket 的 Worker。"""
-    budget = get_config().MCP_DISCOVERY_TIMEOUT_SECONDS
-    encrypt, decrypt = credential_ciphers(get_config())
+    settings = settings or ScriptJobSettings.capture()
+    budget = settings.discovery_timeout
     job_id = str(uuid4())
     async with asyncio.timeout(budget):
         async with sessions.begin() as db:
@@ -286,14 +327,14 @@ async def discover_stdio_on_worker(sessions: async_sessionmaker[AsyncSession], o
                     kind=SandboxJobKind.MCP_STDIO,
                     state=SandboxJobState.QUEUED,
                     expires_at=int(time()) + budget + 1,
-                    payload=encrypt.encrypt(json.dumps([config, credentials]).encode()).decode(),
+                    payload=settings.encrypt.encrypt(json.dumps([config, credentials]).encode()).decode(),
                 )
             )
         while True:
             async with sessions() as db:
                 job = await db.get(ScriptTestJob, job_id)
                 if job.state == SandboxJobState.COMPLETED:
-                    result = json.loads(decrypt.decrypt(job.payload.encode()))
+                    result = json.loads(settings.decrypt.decrypt(job.payload.encode()))
                     await db.delete(job)
                     await db.commit()
                     return result

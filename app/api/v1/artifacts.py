@@ -33,7 +33,7 @@ from app.services.artifact_store import (
     cleanup_failed_uploads,
     MAX_FILES,
     artifact_read_max_bytes,
-    upload_max_bytes,
+    ArtifactSettings,
     ArtifactValidationError,
     artifact_root,
     can_access_result_source,
@@ -82,26 +82,29 @@ async def upload_artifacts(
     db: AsyncSession = Depends(get_db_session),
 ):
     """校验并持久化本批文件；任一失败时清理本批写入。"""
+    settings = ArtifactSettings.capture()
     length = request.headers.get("content-length")
-    if length is not None and length.isdecimal() and int(length) > MAX_FILES * upload_max_bytes() + 1024 * 1024:
+    if length is not None and length.isdecimal() and int(length) > MAX_FILES * settings.upload_max_bytes + 1024 * 1024:
         raise CustomException(status_code=413, custom_code=10005, detail="上传请求超过大小限制")
     if not 1 <= len(files) <= MAX_FILES:
         raise CustomException(status_code=400, custom_code=10006, detail="每批只允许上传 1 到 5 个文件")
-    root = artifact_root()
+    root = artifact_root(settings.directory)
     saved: list[tuple[Artifact, Path]] = []
     try:
         for file in files:
-            saved.append(await save_upload(file, actor.id, root))
-        await enforce_owner_quota(db, actor.id, add_count=len(saved), add_bytes=sum((item.byte_size for item, _ in saved)))
+            saved.append(await save_upload(file, actor.id, root, settings=settings))
+        await enforce_owner_quota(
+            db, actor.id, add_count=len(saved), add_bytes=sum(item.byte_size for item, _ in saved), settings=settings,
+        )
         db.add_all([item for item, _ in saved])
         await db.commit()
     except ArtifactValidationError as exc:
         await db.rollback()
-        await cleanup_failed_uploads(saved, root)
+        await cleanup_failed_uploads(saved, root, settings=settings)
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     except BaseException:
         await db.rollback()
-        await cleanup_failed_uploads(saved, root)
+        await cleanup_failed_uploads(saved, root, settings=settings)
         raise
     return api_response(
         http_code=201,

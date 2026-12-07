@@ -25,7 +25,7 @@ from app.models.base import shanghai_now
 from app.services.identity import audit
 from app.services.tool_registry import ToolContext
 from app.services.run_event_cursor import reserve_event_sequences
-from app.services.run_manager import RunConflictError, _change_state, append_running_event, pause_for_approval
+from app.services.run_manager import RunConflictError, change_run_state, append_running_event, pause_for_approval
 
 
 async def update_human_pause(db: AsyncSession, run: AgentRun, *, version: str | None, instruction: str | None, skip_tools: bool = False) -> AgentRun:
@@ -260,7 +260,7 @@ async def expire_human_pauses(db: AsyncSession, *, limit: int = 100) -> int:
     count = 0
     for run in rows:
         try:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code=RunTimeoutReason.HUMAN_PAUSE)
+            await change_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code=RunTimeoutReason.HUMAN_PAUSE)
         except RunConflictError:
             continue
         count += 1

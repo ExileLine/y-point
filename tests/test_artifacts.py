@@ -10,8 +10,8 @@ from io import BytesIO
 import os
 import time
 from datetime import timedelta
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -34,7 +34,7 @@ from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.services.artifact_store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
+from app.services.artifact_store import ArtifactSettings, ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
 from app.services.run_manager import claim_run, complete_run, create_run, replay_events
 
 
@@ -66,7 +66,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
         async with sessions() as db:
             yield db
 
-    monkeypatch.setattr(artifact_api, "artifact_root", lambda: root)
+    monkeypatch.setattr(artifact_api, "artifact_root", lambda _directory=None: root)
     root.mkdir(mode=0o700)
     app.dependency_overrides[get_db_session] = test_session
     try:
@@ -99,17 +99,8 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             artifacts = created.json()["data"]
             assert len(artifacts) == 3 and all("storage_key" not in item and "owner_id" not in item for item in artifacts)
             with monkeypatch.context() as patcher:
-                patcher.setattr(
-                    artifact_store,
-                    "get_config",
-                    lambda: SimpleNamespace(
-                        ARTIFACT_UPLOAD_MAX_BYTES=20 * 1024 * 1024,
-                        ARTIFACT_RETENTION_DAYS=30,
-                        ARTIFACT_REQUIRE_MALWARE_SCAN=False,
-                        ARTIFACT_OWNER_MAX_FILES=3,
-                        ARTIFACT_OWNER_MAX_BYTES=1024 * 1024,
-                    ),
-                )
+                settings = replace(ArtifactSettings.capture(), max_files=3, max_bytes=1024 * 1024)
+                patcher.setattr(ArtifactSettings, "capture", lambda: settings)
                 quota_rejected = await client.post(
                     "/api/v1/artifacts/uploads",
                     headers=alice,
@@ -139,12 +130,12 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                 attempted = []
                 original_delete = artifact_store.delete_blob
 
-                async def flaky_delete(storage_root: Path, key: str) -> None:
+                async def flaky_delete(storage_root: Path, key: str, *, storage=None) -> None:
                     """模拟首个文件清理失败，后续文件仍可继续清理。"""
                     attempted.append(key)
                     if len(attempted) == 1:
                         raise OSError("object store unavailable")
-                    await original_delete(storage_root, key)
+                    await original_delete(storage_root, key, storage=storage)
 
                 patcher.setattr(artifact_store, "delete_blob", flaky_delete)
                 rolled_back = await client.post(
@@ -385,11 +376,7 @@ def test_mysql_concurrent_artifact_quota(monkeypatch: pytest.MonkeyPatch, max_fi
                 await db.run_sync(lambda connection: Base.metadata.create_all(connection, tables=[Admin.__table__, Artifact.__table__]))
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="quota-owner", password="not-used", role="user", status=1, is_deleted=0))
-            monkeypatch.setattr(
-                artifact_store,
-                "get_config",
-                lambda: SimpleNamespace(ARTIFACT_OWNER_MAX_FILES=max_files, ARTIFACT_OWNER_MAX_BYTES=max_bytes),
-            )
+            settings = replace(ArtifactSettings.capture(), max_files=max_files, max_bytes=max_bytes)
             first_ready = asyncio.Event()
             second_ready = asyncio.Event()
             release_first = asyncio.Event()
@@ -399,7 +386,7 @@ def test_mysql_concurrent_artifact_quota(monkeypatch: pytest.MonkeyPatch, max_fi
                 async with sessions.begin() as db:
                     if index == 2:
                         second_ready.set()
-                    await artifact_store.enforce_owner_quota(db, 1, add_count=1, add_bytes=3)
+                    await artifact_store.enforce_owner_quota(db, 1, add_count=1, add_bytes=3, settings=settings)
                     if index == 1:
                         first_ready.set()
                         await release_first.wait()
@@ -539,7 +526,7 @@ def test_publication_cleanup_failure_preserves_validation_error(tmp_path: Path, 
 
             attempts = []
 
-            async def fake_store(_root: Path, key: str, _path: Path) -> None:
+            async def fake_store(_root: Path, key: str, _path: Path, *, storage=None) -> None:
                 """模拟成功写入远端对象以触发后续事务失败路径。"""
                 attempts.append(("store", key))
 
@@ -548,12 +535,12 @@ def test_publication_cleanup_failure_preserves_validation_error(tmp_path: Path, 
                 attempts.append(("delete", key))
                 raise OSError("object store unavailable")
 
-            monkeypatch.setattr(artifact_store, "using_s3", lambda: True)
             monkeypatch.setattr(artifact_store, "store_blob", fake_store)
             monkeypatch.setattr(artifact_store, "delete_blob", failed_delete)
-            monkeypatch.setattr(artifact_store, "get_config", lambda: SimpleNamespace(ARTIFACT_REQUIRE_MALWARE_SCAN=False, ARTIFACT_RETENTION_DAYS=0))
+            settings = ArtifactSettings.capture()
+            settings = replace(settings, storage=replace(settings.storage, backend="s3"), require_scan=False, retention_days=0)
             with pytest.raises(ArtifactValidationError, match="保留天数"):
-                await publish_generated_artifact(sessions, run.id, "answer", "answer.txt", b"answer", root)
+                await publish_generated_artifact(sessions, run.id, "answer", "answer.txt", b"answer", root, settings=settings)
             assert [kind for kind, _ in attempts] == ["store", "delete"]
             assert attempts[0][1] == attempts[1][1]
             assert not list(root.iterdir())
@@ -622,10 +609,9 @@ def test_malware_scan_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         """在隔离环境执行异步场景：启用扫描后，扫描器不可用或报告感染都不能接受文件。"""
         path = tmp_path / "scan.txt"
         path.write_bytes(b"safe")
-        monkeypatch.setattr(artifact_store, "get_config", lambda: SimpleNamespace(ARTIFACT_REQUIRE_MALWARE_SCAN=True))
         monkeypatch.setattr(artifact_store.shutil, "which", lambda name: None)
         with pytest.raises(ArtifactValidationError, match="扫描器不可用"):
-            await artifact_store.scan_file(path)
+            await artifact_store.scan_file(path, required=True)
 
         class FakeProcess:
             async def wait(self) -> int:
@@ -639,6 +625,6 @@ def test_malware_scan_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         monkeypatch.setattr(artifact_store.shutil, "which", lambda name: "/usr/bin/clamscan")
         monkeypatch.setattr(artifact_store.asyncio, "create_subprocess_exec", fake_scan)
         with pytest.raises(ArtifactValidationError, match="恶意内容"):
-            await artifact_store.scan_file(path)
+            await artifact_store.scan_file(path, required=True)
 
     asyncio.run(exercise())

@@ -16,6 +16,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -51,7 +52,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
+from app.services.artifact_store import ArtifactSettings, artifact_root, prune_artifacts, publish_pending_answers
 from app.models.agent_run import AgentRun
 from app.services.run_dispatcher import QueuedRun, RunQueue, dispatch_next_run, dispatch_run
 from app.services.run_executor import RunExecutionSettings, ToolResolver
@@ -67,9 +68,9 @@ from app.services.worker_tools import make_worker_tool_resolver
 from app.services.mcp_elicitation import prune_expired_forms
 from app.services.mcp_sessions import McpSessionSettings, RunMcpSessions, cleanup_abandoned_sessions, expire_mcp_owners, maintain_abandoned_sessions
 from app.services.mcp_tool_provider import McpToolProvider
-from app.services.script_test_jobs import process_next_script_test
-from app.services.tool_environments import prepare_next_tool_environment
-from app.services.tool_resources import prune_tool_resources
+from app.services.script_test_jobs import ScriptJobSettings, process_next_script_test
+from app.services.tool_environments import ToolEnvironmentSettings, prepare_next_tool_environment
+from app.services.tool_resources import ToolResourceSettings, prune_tool_resources
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs, prune_stale_knowledge_indices
 from app.services.memory_embeddings import process_next_memory_embedding
 from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
@@ -104,18 +105,18 @@ async def _background_job_loop(
         await asyncio.sleep(idle_seconds)
 
 
-async def _tool_resource_loop() -> None:
+async def _tool_resource_loop(settings: ToolResourceSettings, interval_seconds: float) -> None:
     """定期核对强杀残留与容量，不依赖对话队列是否空闲。"""
     while True:
         try:
-            resources = await prune_tool_resources(AsyncSessionLocal)
+            resources = await prune_tool_resources(AsyncSessionLocal, settings=settings)
             if any(resources[key] for key in ("containers", "networks", "directories", "unknown_invocations", "retired_versions")):
                 logger.info("工具资源核对完成：{}", resources)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.error("工具资源核对失败：{}", type(exc).__name__)
-        await asyncio.sleep(get_config().TOOL_RESOURCE_RECONCILE_SECONDS)
+        await asyncio.sleep(interval_seconds)
 
 
 async def _knowledge_cleanup_loop(idle_seconds: float) -> None:
@@ -245,18 +246,18 @@ def _log_run_result(run: AgentRun) -> None:
     logger.bind(run_id=run.id, run_state=run.state, request_id=run.request_id).info("运行 {} 结束，状态 {}", run.id, run.state)
 
 
-async def _publish_answers(root: Path) -> None:
+async def _publish_answers(root: Path, settings: ArtifactSettings) -> None:
     """发布待交付的最终回答产物。"""
-    published = await publish_pending_answers(AsyncSessionLocal, root)
+    published = await publish_pending_answers(AsyncSessionLocal, root, settings=settings)
     if published:
         logger.info("已发布 {} 个最终回答产物", published)
 
 
-async def _answer_publication_loop(root: Path, idle_seconds: float) -> None:
+async def _answer_publication_loop(root: Path, idle_seconds: float, settings: ArtifactSettings) -> None:
     """在独立协程补发产物，同一进程只启动一个发布循环。"""
     while True:
         try:
-            await _publish_answers(root)
+            await _publish_answers(root, settings)
         except Exception as exc:
             logger.error("最终回答产物补发失败：{}", type(exc).__name__)
         await asyncio.sleep(idle_seconds)
@@ -277,6 +278,8 @@ async def run_worker(
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
     config = config if config is not None else get_config()
     settings = RunExecutionSettings.capture(config)
+    process_script_job = partial(process_next_script_test, settings=ScriptJobSettings.capture(config))
+    prepare_environment = partial(prepare_next_tool_environment, settings=ToolEnvironmentSettings.capture(config))
     if artifact_path is not None:
         settings = replace(settings, artifacts=replace(settings.artifacts, directory=str(artifact_path)))
     async with open_async_checkpointer(checkpoint_path, settings.checkpoint) as checkpointer:
@@ -295,7 +298,7 @@ async def run_worker(
         if health_file is not None:
             health_file.write_text(worker_id, encoding="utf-8")
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
-        resource_task = asyncio.create_task(_tool_resource_loop())
+        resource_task = asyncio.create_task(_tool_resource_loop(ToolResourceSettings.capture(config), config.TOOL_RESOURCE_RECONCILE_SECONDS))
     mcp_task = None
     mcp_cleanup_task = None
     dispatch_task = None
@@ -310,7 +313,7 @@ async def run_worker(
                     mcp_task = asyncio.create_task(mcp_pool.maintain())
                     mcp_cleanup_task = asyncio.create_task(maintain_abandoned_sessions(AsyncSessionLocal, signing_key=mcp_pool.settings.signing_key))
                 if once:
-                    await prepare_next_tool_environment(AsyncSessionLocal)
+                    await prepare_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
                     await prune_stale_knowledge_indices(AsyncSessionLocal)
                     await process_next_knowledge_job(AsyncSessionLocal)
@@ -343,7 +346,7 @@ async def run_worker(
                 if prune_due and not once:
                     try:
                         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        expired_files, orphan_files = await prune_artifacts(AsyncSessionLocal, root)
+                        expired_files, orphan_files = await prune_artifacts(AsyncSessionLocal, root, settings=settings.artifacts)
                         if expired_files or orphan_files:
                             logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
                     except Exception as exc:
@@ -355,8 +358,8 @@ async def run_worker(
                     await mcp_pool.sweep()
                     if run is not None:
                         _log_run_result(run)
-                    await process_next_script_test(AsyncSessionLocal)
-                    await _publish_answers(root)
+                    await process_script_job(AsyncSessionLocal)
+                    await _publish_answers(root, settings.artifacts)
                     await coordinate_workspace_turn(AsyncSessionLocal)
                     return
                 if dispatch_task is None:
@@ -373,7 +376,7 @@ async def run_worker(
                         ),
                     )
                     background_tasks.extend((
-                        asyncio.create_task(_answer_publication_loop(root, idle_seconds)),
+                        asyncio.create_task(_answer_publication_loop(root, idle_seconds, settings.artifacts)),
                         asyncio.create_task(_knowledge_cleanup_loop(idle_seconds)),
                         asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
                         asyncio.create_task(_workspace_cleanup_loop()),
@@ -382,8 +385,8 @@ async def run_worker(
                         (coordinate_workspace_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
                         (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
                         (process_next_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
-                        (process_next_script_test, "脚本试运行", 1),
-                        (prepare_next_tool_environment, "依赖环境", config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY),
+                        (process_script_job, "脚本试运行", 1),
+                        (prepare_environment, "依赖环境", config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY),
                     ]
                     if config.MEMORY_EMBEDDING_MODEL_ID is not None:
                         queues.append((process_next_memory_embedding, "记忆向量补建", config.WORKER_MEMORY_EMBEDDING_CONCURRENCY))

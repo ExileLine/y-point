@@ -199,6 +199,7 @@ async def tool_callability_snapshot(db: AsyncSession, tool: UserTool, version: U
 
 async def cancel_tightened_tool_runs(db: AsyncSession, *, tool_id: int | None = None, connection_id: int | None = None) -> None:
     """策略收紧后仅取消原先未要求审批的相关运行；已要求审批的快照继续有效。"""
+    # 延迟导入：Run 管理器经会话审批读取 MCP 审批策略。
     from app.services.run_manager import request_cancel
 
     query = (

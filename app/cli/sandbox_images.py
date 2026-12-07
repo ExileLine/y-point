@@ -14,6 +14,7 @@ from time import time
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.db.session import AsyncSessionLocal, close_db
 from app.core.config import get_config
 from app.core.enums import RunState, SandboxJobState, ToolEnvironmentState, ToolKind
 from app.models.agent_run import AgentRun
@@ -93,7 +94,6 @@ async def image_references(sessions: async_sessionmaker) -> dict:
 
 def main() -> None:
     """仅输出结构化引用快照，数据库和 Docker 异常不能降级为空列表。"""
-    from app.db.session import AsyncSessionLocal, close_db
 
     async def collect() -> dict:
         """在成功与失败后关闭数据库连接。"""

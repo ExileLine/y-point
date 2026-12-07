@@ -29,6 +29,7 @@ from app.models.agent_session import AgentSession
 from app.models.base import Base
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.services import ag_ui_submission
 from app.services.ag_ui_projection import RunProjection, load_projection
 from app.services.run_manager import (
     append_model_boundary,
@@ -312,7 +313,7 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
     async def exercise() -> None:
         """使用可控执行器验证协议边界，不调用真实模型或执行外部写入。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            original_submit = ag_ui_api.create_session_run
+            original_submit = ag_ui_submission.create_session_run
             original_stream = ag_ui_api.build_run_stream
             submitted = []
 
@@ -349,7 +350,7 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
                 await db.refresh(actor)
                 return await original_stream(run_id, request, actor, db, **kwargs)
 
-            monkeypatch.setattr(ag_ui_api, "create_session_run", submit)
+            monkeypatch.setattr(ag_ui_submission, "create_session_run", submit)
             monkeypatch.setattr(ag_ui_api, "build_run_stream", stream)
             body = {
                 "threadId": "session",

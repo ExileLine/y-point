@@ -481,7 +481,7 @@ async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> li
     return list((await db.scalars(statement)).all())
 
 
-async def _change_state(
+async def change_run_state(
     db: AsyncSession,
     run: AgentRun,
     state: str,
@@ -571,7 +571,7 @@ async def _change_state(
     if state in TERMINAL_STATES:
         async def cancel(dependent: AgentRun, reason: str) -> None:
             """在当前事务内发布由终态监听器要求的依赖取消。"""
-            await _change_state(db, dependent, RunState.CANCELLED, now=now, failure_code=reason)
+            await change_run_state(db, dependent, RunState.CANCELLED, now=now, failure_code=reason)
 
         for listener in DEFAULT_RUN_POLICIES.terminal_listeners:
             await listener(db, run, cancel)
@@ -588,7 +588,7 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30, p
     ):
         raise RunConflictError("前置任务尚未完成")
     await _reserve_run_slot(db, run, policies)
-    return await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    return await change_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
 
 
 async def _reserve_run_slot(db: AsyncSession, run: AgentRun, policies: RunPolicies) -> None:
@@ -613,7 +613,7 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
     count = 0
     for run in (await db.scalars(statement)).all():
         try:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code="queue_timeout")
+            await change_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="queue_timeout")
         except RunConflictError:
             continue
         count += 1
@@ -866,7 +866,7 @@ async def complete_run(
             note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行；{unknown} 项外部操作结果未知。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             final_text = final_text[: 262144 - len(note)] + note
-    completed = await _change_state(
+    completed = await change_run_state(
         db,
         run,
         RunState.COMPLETED,
@@ -923,7 +923,7 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    completed = await _change_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
+    completed = await change_run_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
     await db.flush()
     await _append_delivery(db, completed, final_text)
@@ -934,7 +934,7 @@ async def fail_lost_mcp_session(db: AsyncSession, run_id: str, *, expired_only: 
     """会话丢失不把 Run 重新排队；已执行写操作仍保留未知结果审计。"""
     run = await db.get(AgentRun, run_id)
     if run is not None and run.state in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
-        await _change_state(
+        await change_run_state(
             db,
             run,
             RunState.FAILED,
@@ -971,7 +971,7 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await change_run_state(
         db,
         run,
         RunState.FAILED,
@@ -990,7 +990,7 @@ async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_c
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await change_run_state(
         db,
         run,
         RunState.TIMED_OUT,
@@ -1008,7 +1008,7 @@ async def pause_for_approval(db: AsyncSession, run_id: str, lease_token: str, ch
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await change_run_state(
         db,
         run,
         RunState.WAITING_FOR_APPROVAL,
@@ -1174,7 +1174,7 @@ async def decide_approval(
     if grant:
         await save_session_grant(db, run, grant)
     if stop:
-        await _change_state(db, run, RunState.CANCELLED, now=now, failure_code="approval_rejected")
+        await change_run_state(db, run, RunState.CANCELLED, now=now, failure_code="approval_rejected")
     await db.refresh(approval)
     return approval
 
@@ -1202,7 +1202,7 @@ async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
             continue
         run = await db.get(AgentRun, approval.run_id)
         if run is not None and run.state == RunState.WAITING_FOR_APPROVAL and run.checkpoint_id == approval.checkpoint_id:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code=RunTimeoutReason.APPROVAL)
+            await change_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code=RunTimeoutReason.APPROVAL)
         audit(db, "approval.expired", target_id=approval.owner_id, subject=approval.id, resource_type=AuditResourceType.APPROVAL, resource_id=approval.id)
         count += 1
     return count
@@ -1219,7 +1219,7 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
     if not human_ready and (approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}):
         raise RunConflictError("审批或人工暂停尚未确认")
     await _reserve_run_slot(db, run, policies)
-    resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    resumed = await change_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
     protocol_id = pause["protocol_run_id"] if human_ready else approval.ag_ui_run_id
     if protocol_id:
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == resumed.event_seq))
@@ -1245,7 +1245,7 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
             )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
         try:
-            return await _change_state(db, run, state, now=shanghai_now(naive=True))
+            return await change_run_state(db, run, state, now=shanghai_now(naive=True))
         except RunConflictError:
             await db.refresh(run)
     raise RunConflictError("取消运行时状态持续变化")
@@ -1256,7 +1256,7 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: str) ->
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
+    return await change_run_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
 
 
 async def cancel_worker_run(db: AsyncSession, run_id: str, lease_token: str) -> AgentRun | None:
@@ -1268,7 +1268,7 @@ async def cancel_worker_run(db: AsyncSession, run_id: str, lease_token: str) -> 
         if run.lease_token != lease_token or run.state not in {RunState.RUNNING, RunState.CANCEL_REQUESTED}:
             return run
         try:
-            return await _change_state(
+            return await change_run_state(
                 db,
                 run,
                 RunState.CANCELLED,
@@ -1295,7 +1295,7 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
     for run in (await db.scalars(statement)).all():
         try:
             state = RunState.CANCELLED if run.state == RunState.CANCEL_REQUESTED else RunState.FAILED
-            await _change_state(db, run, state, now=now, failure_code="lease_expired")
+            await change_run_state(db, run, state, now=now, failure_code="lease_expired")
             count += 1
         except RunConflictError:
             continue

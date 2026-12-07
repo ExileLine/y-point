@@ -19,7 +19,7 @@ from mcp.types import ErrorData
 
 from tests.mcp_helpers import http_snapshot
 
-from app.api.v1 import knowledge as knowledge_api
+from app.services import knowledge_management
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolKind
@@ -173,7 +173,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     asyncio.run(exercise())
 
 
-def test_knowledge_api_and_agent_use_configured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_knowledge_management_and_agent_use_configured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """HTTP 知识检索和 Agent 检索使用同一部署限额，并取消慢调用。"""
     monkeypatch.setattr(get_config(), "KNOWLEDGE_SEARCH_TIMEOUT_SECONDS", 0.03)
     stopped = []
@@ -209,16 +209,16 @@ def test_knowledge_api_and_agent_use_configured_timeout(monkeypatch: pytest.Monk
             """本用例只验证时限，不伪造真实检索命中。"""
             return SimpleNamespace(all=lambda: [])
 
-    monkeypatch.setattr(knowledge_api, "require_knowledge_base", AsyncMock(return_value=SimpleNamespace(active_index_id=1)))
-    monkeypatch.setattr(knowledge_api, "async_sessionmaker", lambda *args, **kwargs: Sessions)
-    monkeypatch.setattr(knowledge_api, "tool_execution_slot", slot)
-    monkeypatch.setattr(knowledge_api, "search_knowledge", slow_search)
+    monkeypatch.setattr(knowledge_management, "require_knowledge_base", AsyncMock(return_value=SimpleNamespace(active_index_id=1)))
+    monkeypatch.setattr(knowledge_management, "async_sessionmaker", lambda *args, **kwargs: Sessions)
+    monkeypatch.setattr(knowledge_management, "tool_execution_slot", slot)
+    monkeypatch.setattr(knowledge_management, "search_knowledge", slow_search)
     monkeypatch.setattr(knowledge_tool, "search_knowledge", slow_search)
 
     async def exercise() -> None:
         """真实路由函数返回 504，Agent 工具传播超时交给统一运行事件处理。"""
         with pytest.raises(CustomException) as failure:
-            await knowledge_api.search_knowledge_base(1, KnowledgeSearchIn(query="审查要求"), actor=SimpleNamespace(id=1), db=SimpleNamespace(bind=None))
+            await knowledge_management.search_knowledge_base(1, KnowledgeSearchIn(query="审查要求"), actor=SimpleNamespace(id=1), db=SimpleNamespace(bind=None))
         assert failure.value.status_code == 504
         assert leases == [0.03, "released"]
         context = SimpleNamespace(

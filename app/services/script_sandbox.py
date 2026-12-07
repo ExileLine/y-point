@@ -110,6 +110,7 @@ def _stage_script(directory: str, filename: str, source: str) -> str:
 
 def _package_identity(source: str, package_files: dict[str, bytes], entrypoint: str | None) -> tuple[str, str, int]:
     """校验入口、路径及大小，并计算与 Skill 发布清单一致的内容指纹。"""
+    # 延迟导入：包服务经报表和工具注册表依赖沙箱执行。
     from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, check_entries, package_digest, package_path
 
     filename = package_path(entrypoint)

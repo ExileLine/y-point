@@ -22,12 +22,15 @@ from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 ENDED_RUN_STATES = (RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT)
 
 
-async def retire_script_versions(db: AsyncSession) -> int:
+async def retire_script_versions(db: AsyncSession, *, retention_seconds: int | None = None) -> int:
     """在 Tool 和 Skill 更新使用的行锁下复核引用，保留历史版本行。"""
+    # 延迟导入：包服务经报表、工具注册和资源清理依赖版本回收。
     from app.services.skill_packages import package_digest
 
     now = int(time())
-    cutoff = now - get_config().TOOL_ENVIRONMENT_RETENTION_SECONDS
+    if retention_seconds is None:
+        retention_seconds = get_config().TOOL_ENVIRONMENT_RETENTION_SECONDS
+    cutoff = now - retention_seconds
     direct_agent = (
         select(AgentTool.id)
         .join(AgentConfig, AgentConfig.id == AgentTool.agent_id)

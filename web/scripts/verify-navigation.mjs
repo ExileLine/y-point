@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { emptySessionApprovalPolicy } from "./ag-ui-fixtures.mjs";
 import { screenshotPath } from "./screenshot-paths.mjs";
 
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
-const browser = await chromium.launch({
+const browserName = process.env.YP_VERIFY_BROWSER || "chrome";
+const engines = { chrome: chromium, chromium, firefox, webkit };
+const engine = engines[browserName];
+assert.ok(Object.hasOwn(engines, browserName), `未知的浏览器 ${browserName}`);
+const browser = await engine.launch({
   headless: true,
-  ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" }),
+  ...(browserName === "chrome" && (process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" })),
 });
+console.log(`浏览器 ${browserName} ${browser.version()}`);
 const now = "2026-12-01T12:00:00";
 const agent = { id: 11, name: "需求分析助手", enabled: true, default_model_id: 1, update_time: now };
 const session = { id: "session-a", agent_id: agent.id, title: "发布前检查", archived: false, version: 1, update_time: now };
@@ -86,7 +91,7 @@ async function fixture(page, role, auth = { session: 0 }) {
     if (path === "/skills") return send([skill]);
     if (path === "/skills/7/workspace") return send({ skill, draft, readonly: false, versions: [] });
     if (path === "/skills/7/files") return route.fulfill({ contentType: "text/plain", body: "# 文档审阅" });
-    if (["/mcp-connections", "/mcp-connections/stdio-profiles"].includes(path)) return send([]);
+    if (["/mcp-connections", "/mcp-connections/catalog", "/mcp-connections/stdio-profiles"].includes(path)) return send([]);
     if (path === "/tools/catalog") return send({ user_tools: [], builtin: [] });
     if (path === "/runs/platform") return send({
       totals: { runs: 0, successes: 0, eligible: 0, reported_tokens: null }, items: [],
@@ -242,7 +247,7 @@ try {
   await toggle.press("Enter");
   const drawer = page.getByRole("dialog");
   await drawer.waitFor();
-  await page.screenshot({ path: screenshotPath("m4-navigation-mobile-dark.png") });
+  await page.screenshot({ path: screenshotPath(`m4-navigation-${browserName}-mobile-dark.png`) });
   await page.keyboard.press("Escape");
   await drawer.waitFor({ state: "hidden" });
   assert.equal(await toggle.evaluate(node => node === document.activeElement), true);

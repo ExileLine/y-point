@@ -336,7 +336,7 @@ async def _exercise_isolated_migrations(
             artifact_root = private_root / "artifacts"
             artifact_root.mkdir(mode=0o700)
             with monkeypatch.context() as patcher:
-                patcher.setattr(artifact_api, "artifact_root", lambda: artifact_root)
+                patcher.setattr(artifact_api, "artifact_root", lambda _directory=None: artifact_root)
                 app.dependency_overrides[get_db_session] = test_session
                 try:
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

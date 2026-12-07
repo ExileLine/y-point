@@ -342,7 +342,7 @@ def test_worker_process_restart_and_concurrent_claim(tmp_path, monkeypatch):
 
 def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeypatch):
     """并发旧版本拒绝、无长度上传有界、嵌入探测仅管理员且失败撤销验证。"""
-    from app.api.v1 import knowledge as knowledge_api
+    from app.services import knowledge_management
     from app.core.enums import ModelCapability, UserRole
     from app.models.admin import Admin
     from app.models.artifact import Artifact
@@ -417,7 +417,7 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
                 model.capabilities = [ModelCapability.TEXT]
                 model.verified_capabilities = []
                 model.embedding_dimensions = None
-            monkeypatch.setattr(knowledge_api, "embed_texts", probe)
+            monkeypatch.setattr(knowledge_management, "embed_texts", probe)
             response = await client.post("/api/v1/models/2/embedding-test", headers=owner)
             assert response.json()["data"]["dimensions"] == 3
             async with sessions() as db:
@@ -430,7 +430,7 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
                 """上游失败后不能继续沿用旧的嵌入验证。"""
                 raise KnowledgeProcessingError(KnowledgeFailure.AUTHENTICATION)
 
-            monkeypatch.setattr(knowledge_api, "embed_texts", unavailable)
+            monkeypatch.setattr(knowledge_management, "embed_texts", unavailable)
             response = await client.post("/api/v1/models/2/embedding-test", headers=owner)
             assert not response.json()["data"]["success"]
             async with sessions() as db:

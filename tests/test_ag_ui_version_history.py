@@ -19,6 +19,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.models.agent_session import AgentSession
 from app.services import ag_ui_history as history
+from app.services import ag_ui_submission
 from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
 from tests.test_ag_ui import environment
 
@@ -74,7 +75,7 @@ def test_version_submit_skips_history_and_replays_original_request(tmp_path, mon
                 """捕获版本提交意外触发的历史重建，确保快速路径独立。"""
                 raise AssertionError("版本提交不应构建公开历史")
 
-            monkeypatch.setattr(endpoint, "public_history", forbidden)
+            monkeypatch.setattr(ag_ui_submission, "public_history", forbidden)
             monkeypatch.setattr(history, "load_projection", forbidden)
             first = request_body()
             accepted = await client.post(URL, headers=headers, json=first)
@@ -484,7 +485,9 @@ def test_capability_selection_is_per_run_and_shared_selection_is_bounded(tmp_pat
             assert (await client.post(path + "/dispatch", headers=headers, json=dispatch)).status_code == 200
             assert (await client.post(path + "/dispatch", headers=headers, json=dict(dispatch, skill_ids=[]))).status_code == 409
             async with sessions() as db:
-                run = await db.scalar(select(AgentRun).join(AgentSession, AgentSession.id == AgentRun.session_id).where(AgentSession.workspace_thread_id == thread_id))
+                run = await db.scalar(
+                    select(AgentRun).join(AgentSession, AgentSession.id == AgentRun.session_id).where(AgentSession.workspace_thread_id == thread_id),
+                )
                 assert run.capability_selection == dict(skill_ids=[18], mcp_connection_ids=[])
                 assert list(await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == run.id))) == [18]
                 assert list(await db.scalars(select(RunTool.tool_id).where(RunTool.run_id == run.id))) == []

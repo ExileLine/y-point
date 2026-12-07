@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
+from app.services.user_tools import agent_tool_rows
 from app.core.custom_exception import CustomException
 from app.core.enums import (
     McpOperationKind,
@@ -296,7 +297,6 @@ async def apply_connection_sync(db: AsyncSession, connection: McpConnection, bod
 
 async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
     """只读取已发布版本，展示授权、Schema 和有效审批变化，不访问私有连接配置。"""
-    from app.services.user_tools import agent_tool_rows
 
     bindings = await agent_tool_rows(db, agent.id)
     grouped = list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent.id)))

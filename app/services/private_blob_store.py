@@ -137,9 +137,11 @@ async def delete_blob(root: Path, key: str, *, storage: BlobStorage | None = Non
     await asyncio.to_thread(_client(storage).delete_object, Bucket=storage.bucket, Key=_object_key(key, storage))
 
 
-async def old_blob_batches(*, before: datetime, batch_size: int) -> AsyncIterator[list[str]]:
+async def old_blob_batches(
+    *, before: datetime, batch_size: int, storage: BlobStorage | None = None,
+) -> AsyncIterator[list[str]]:
     """分页列出本服务前缀下的旧对象，不将全桶键载入内存。"""
-    storage = BlobStorage.capture()
+    storage = storage if storage is not None else BlobStorage.capture()
     if not using_s3(storage):
         return
     prefix = _object_key("0" * 32, storage)[:-32]

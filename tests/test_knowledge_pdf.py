@@ -334,7 +334,7 @@ def test_pdf_metadata_migration_preserves_old_text(tmp_path) -> None:
 
 def test_pdf_failure_keeps_previous_index_and_rechecks_page_permission(tmp_path, monkeypatch) -> None:
     """OCR 不可用保留旧活动代，原页渲染等待期间撤销权限也不能返回图片。"""
-    from app.api.v1 import knowledge as knowledge_api
+    from app.services import knowledge_management
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     monkeypatch.setattr(get_config(), "KNOWLEDGE_PDF_OCR_ENABLED", False)
@@ -369,7 +369,7 @@ def test_pdf_failure_keeps_previous_index_and_rechecks_page_permission(tmp_path,
                 await release.wait()
                 return b"\x89PNG\r\n\x1a\n"
 
-            monkeypatch.setattr(knowledge_api, "render_pdf_page_isolated", render)
+            monkeypatch.setattr(knowledge_management, "render_pdf_page_isolated", render)
             pending = asyncio.create_task(client.get(f"/api/v1/knowledge-bases/{kb['id']}/citations/{hit['chunk_id']}/page-image", headers=other))
             await asyncio.wait_for(entered.wait(), timeout=5)
             assert (await client.delete(f"/api/v1/knowledge-bases/{kb['id']}/shares/2", headers=owner)).status_code == 200
