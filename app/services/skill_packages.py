@@ -361,14 +361,15 @@ def script_fields(path: str, spec: dict, texts: dict) -> dict:
 
     if package_path(path) not in texts or not path.startswith("scripts/") or not isinstance(spec, dict):
         raise ValueError("脚本必须引用 scripts/ 中的 UTF-8 文件")
-    if set(spec) - {"description", "input_schema", "requirements", "requires_approval"}:
-        raise ValueError("脚本仅支持 description、input_schema、requirements、requires_approval；沙箱禁止网络和外部写入")
+    if set(spec) - {"description", "input_schema", "requirements", "requires_approval", "cache_ttl_seconds"}:
+        raise ValueError("脚本配置仅支持 description、input_schema、requirements、requires_approval 和 cache_ttl_seconds")
     suffix = PurePosixPath(path).suffix
     if suffix not in SCRIPT_SUFFIXES:
         raise ValueError("只支持 Python 或 Bash 脚本")
     body = {
         "visibility": Visibility.PRIVATE,
         "requirements": spec.get("requirements", []),
+        "cache_ttl_seconds": spec.get("cache_ttl_seconds"),
         "input_schema": spec.get("input_schema"),
         "source_code": texts[path],
         "script_language": ScriptLanguage.PYTHON if suffix == ".py" else ScriptLanguage.BASH,

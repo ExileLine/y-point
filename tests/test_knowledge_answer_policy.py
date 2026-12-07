@@ -223,6 +223,79 @@ def test_knowledge_answer_policy_through_run(tmp_path, monkeypatch, mode, questi
     asyncio.run(exercise())
 
 
+def test_knowledge_context_returns_adjacent_citable_text_from_fixed_version(tmp_path, monkeypatch) -> None:
+    """只补读已命中的固定版本，严格模式可引用邻段，退役或撤权后拒绝读取。"""
+    from app.core.enums import KnowledgeIndexState
+    from app.models.knowledge import KnowledgeChunk, KnowledgeIndex
+    from app.services.knowledge_policy import verified_knowledge_answer
+    from app.services.run_manager import claim_run
+
+    monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
+    anchor_text = "差旅报销期限"
+    adjacent_text = "逾期须由财务主管补签。"
+
+    async def exercise():
+        """正式上传和索引后，通过 Worker 注册的两种工具还原条款。"""
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
+            owner, member = headers
+            await _seed_models(sessions)
+            kb = await _create_kb(client, owner, chunk_size=200, chunk_overlap=0)
+            base = f"/api/v1/knowledge-bases/{kb['id']}"
+            clause = f"{anchor_text}为十五个工作日。{'甲' * 210}\n\n{adjacent_text}"
+            await _upload(client, owner, kb, "差旅条款.txt", clause.encode())
+            await _drain(sessions)
+            await _upload(client, owner, kb, "其他文档.txt", "独立的财务政策。".encode())
+            await _drain(sessions)
+            assert (await client.post(base + "/shares", headers=owner, json={"user_id": 2})).status_code == 200
+            response = await client.post("/api/v1/agents", headers=owner, json={
+                "name": "差旅制度", "default_model_id": 1, "knowledge_base_ids": [kb["id"]],
+            })
+            assert response.status_code == 201, response.text
+            agent = f"/api/v1/agents/{response.json()['data']['id']}"
+            assert (await client.post(agent + "/shares", headers=owner, json={"user_id": 2})).status_code == 200
+            response = await client.post(agent + "/sessions", headers=member, json={"title": "核对条款"})
+            session = response.json()["data"]["id"]
+            response = await submit_agent_run(
+                client, agent + f"/sessions/{session}/runs", headers=member,
+                json={"input_text": anchor_text, "request_key": "adjacent-context"},
+            )
+            assert response.status_code == 201, response.text
+            async with sessions.begin() as db:
+                run = await claim_run(db, response.json()["data"]["id"])
+                tools, _ = await make_worker_tool_resolver(sessions)(db, run)
+            by_name = {tool.name: tool for tool in tools}
+            retrieved = json.loads(await by_name["search_knowledge_base"].ainvoke({"query": anchor_text, "top_k": 1}))
+            anchor = retrieved["hits"][0]
+            assert anchor_text in anchor["content"] and adjacent_text not in anchor["content"]
+            read = by_name["read_knowledge_context"]
+            async with sessions() as db:
+                unrelated = await db.scalar(select(KnowledgeChunk.id).where(
+                    KnowledgeChunk.index_id == anchor["index_id"], KnowledgeChunk.document_id != anchor["document_id"],
+                ))
+            assert unrelated is not None
+            assert "本轮知识检索未返回此片段" in await read.ainvoke({"chunk_id": unrelated})
+            result = json.loads(await read.ainvoke({"chunk_id": anchor["chunk_id"], "before": 0, "after": 3}))
+            hits = result["hits"]
+            assert result["untrusted_data"] is True
+            assert [hit["position"] for hit in hits] == sorted(hit["position"] for hit in hits)
+            assert {(hit["index_id"], hit["document_id"], hit["document_version"]) for hit in hits} == {
+                (anchor["index_id"], anchor["document_id"], anchor["document_version"]),
+            }
+            adjacent = next(hit for hit in hits if adjacent_text in hit["content"])
+            async with sessions() as db:
+                candidate = json.dumps([{"citation": adjacent["citation"], "quote": adjacent_text}])
+                verified = await verified_knowledge_answer(db, run, anchor_text, candidate)
+                assert adjacent_text in verified and r"差旅条款\.txt" in verified
+            async with sessions.begin() as db:
+                (await db.get(KnowledgeIndex, anchor["index_id"])).state = KnowledgeIndexState.RETIRED
+            assert "引用所在版本已更新" in await read.ainvoke({"chunk_id": anchor["chunk_id"]})
+            assert (await client.delete(base + "/shares/2", headers=owner)).status_code == 200
+            with pytest.raises(ValueError, match="工具授权已失效"):
+                await read.ainvoke({"chunk_id": anchor["chunk_id"]})
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("revoke", [False, True])
 def test_knowledge_only_publishes_conflicting_excerpts_if_still_authorized(tmp_path, monkeypatch, revoke) -> None:
     """正式检索返回冲突制度后，只交付仍有授权的原文。"""

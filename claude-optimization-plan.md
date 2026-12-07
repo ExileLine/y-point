@@ -509,11 +509,11 @@
 ### MCP-08 MCP 小缺口 · P2 · 无 issue · `[x]`
 
 - **方案**：
-  1. 配置了凭据的连接禁止使用 `http://`（`user_tools.py:76`）；
+  1. 在保存与出站阶段限制带凭据的 HTTP。静态凭据可用于管理员登记的私有网段或回环地址，OAuth 要求 HTTPS（`app/services/mcp_auth.py`）；
   2. 同步差异中展示远端描述的变化（`mcp_sync.py:98-110`）；
   3. `destructiveHint=true` 时在审批卡片上提示。
 
-### MCP-09 MCP 解耦收尾 · P2 · #27 · `[ ]`
+### MCP-09 MCP 解耦收尾 · P2 · #27 · `[x]`
 
 - **说明**：MCP-06 已完成 `McpToolProvider` 和授权复核交回执行器监视。#27 点名的三类问题仍有残留，单列为本项。
 - **现状（2026-12-07 核实）**：
@@ -617,7 +617,7 @@
 - **方案**：定义历史版本退役规则：无在途 Run、超过保留期且不再被 Agent 绑定的版本可标为退役，退役后释放镜像和依赖缓存；被审计或历史 Run 引用的元数据保留。
 - **关联**：SKL-04（资源回收）、PRD-03（独立执行服务也需要同一套规则）。
 
-### SKL-11 Skill 脚本包按内容哈希复用 · P1 · #16 · `[ ]`
+### SKL-11 Skill 脚本包按内容哈希复用 · P1 · #16 · `[x]`
 
 - **说明**：SKL-03 已完成环境校验缓存、`content_hash` 只读目录和同步 IO 改造。#16 证据中“每次调用都读取整个包”的问题仍在，单列为本项；优先级沿用 #16 的 P1。#16 建议的容器预热池归入 PRD-03。
 - **现状（2026-12-07 核实）**：`worker_tools.py:585` 每次 Skill 脚本调用都执行 `managed_script_resources`，`skill_package_runtime.py:233` 逐个 `read_resource` 读取固定包中的全部文件（上限 32 MiB）后再交给沙箱。只读目录已存在时，这些内容也会重新读取。
@@ -627,7 +627,7 @@
   3. 只在首次落盘或校验失败时读取全包，同一 Worker 内对同一哈希的并发落盘只执行一次。
 - **验收**：同一 Skill 版本连续调用时，只有第一次读取包内容（测试中断言读取次数）；撤权或固定版本不一致时仍返回 409。
 
-### SKL-12 结果缓存扩展到 Skill 脚本与 MCP 只读工具 · P3 · #36 · `[ ]`
+### SKL-12 结果缓存扩展到 Skill 脚本与 MCP 只读工具 · P3 · #36 · `[x]`
 
 - **说明**：SKL-05 已删除单目标试点配置，私有独立脚本可按版本声明 `cache_ttl_seconds`。#36 要求的“Skill 脚本和 MCP 只读工具同样适用”尚未覆盖，单列为本项。
 - **现状（2026-12-07 核实）**：`script_result_cache.py:80-88` 只缓存当前用户私有、非 Skill 的独立 `SCRIPT` 工具，Skill 脚本（`tool.skill_id is not None`）、共享工具和 MCP 工具都不缓存。
@@ -687,7 +687,7 @@
 - **方案**：只重新解析和切分变更的文档，未变化文档的片段直接带入新代；与 KB-05 一起评估上限调整。
 - **验收**：修改一个文档时，只有该文档的片段被重新处理；KB-07 评测结果不下降。
 
-### KB-09 命中片段前后文读取 · P3 · #66（知识库部分） · `[ ]`
+### KB-09 命中片段前后文读取 · P3 · #66（知识库部分） · `[x]`
 
 - **现状**：#66「能力开关」一节要求为知识库检索补充命中片段的前后文读取（如 `read_knowledge_context`，或索引侧父子分段），以解决跨段表格和长条款被截断的问题。目前只有 `search_knowledge_base`（`worker_tools.py:336`）。片段已保存版本内序号 `position` 和原文偏移（`models/knowledge.py:139-143`），不需要改动索引结构。§12.8 中“没有父子分块”仍暂不处理，本项是更轻的替代方案。
 - **方案**：
@@ -1323,14 +1323,14 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | B8 治理与观测 | 14 | 13 | 1：KB-05 | — |
 | B9 能力扩展 | 28 | 23 | 1：FE-07 | 4 |
 | 持续 | 8 | 6 | 2：VAL-03、VAL-04 | — |
-| B10 未关闭 issue 收尾 | 12 | 6 | 2：WS-23、ARCH-10 | 4 |
-| **合计** | **117** | **103** | **6** | **8** |
+| B10 未关闭 issue 收尾 | 12 | 10 | 2：WS-23、ARCH-10 | — |
+| **合计** | **117** | **107** | **6** | **4** |
 
 - PRD-01 至 PRD-11 按 D0 单独立项，不计入本表。
 - RT-11、RT-12、RT-13、SEC-11、SKL-10、KB-08、OBS-05、FE-07、OPS-05 是删除早期计划文档时补入的条目（见 §12.10）。
 - B10 的 12 个条目是 2026-12-07 按未关闭 issue 补入的剩余工作（见 §12.11）。
 
-### 13.2 已完成（103）
+### 13.2 已完成（107）
 
 「与方案的差异」只记录实际做法和方案写法不同、但满足验收标准的地方，以及遗留的小问题。
 
@@ -1368,7 +1368,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | MCP-05 | #26 | 删除 `/tools/mcp/discover`，旧的 `mcp_url` 工具迁移为独立连接，Tool 入参不再接受 URL 或 bearer，两条执行路径都经 `deliver_mcp_result` 输出。`089_mcp_legacy_connections.py`、`mcp_results.py:59` | 089 | 为了重算历史审批签名，保留了 `UserToolVersion.mcp_url` 列。只读远端错误分支另有一段 8 KiB 截断。旧字段被拒时返回 422 |
 | MCP-06 | #27 | 新增 `McpToolProvider`，由 Worker 装配，执行器不再直接依赖会话池；SDK 私有字段集中在 `mcp_sdk` 适配层。`mcp_tool_provider.py:22`、`run_executor.py:1056-1100`、`mcp_sdk.py:27-71` | — | Run 在等待审批或排队时，会话清扫仍自行做授权核查。没有专门的 SDK 升级回归用例，目前锁定在 mcp 1.30.0 |
 | MCP-07 | #24 | 支持目录变更、结构化输出校验、请求级进度和会话租约。以前 401 只能提示需要 OAuth，服务器在工具中询问目的地时无法收集答复。现在 HTTPS 连接发现受保护资源及配置的发行方，使用预注册公共客户端执行授权码与 S256 PKCE。测试中两个用户的密文各自绑定连接与版本，重复回调返回 409，撤销第二个用户后第一个用户仍可发现工具。真实 MCP SSE 用例覆盖填写「上海」、拒绝、取消和超时，四种情况均只发出一次工具调用。见 `mcp_oauth.py`、`mcp_elicitation.py`、`mcp_tools.py`、`web/src/McpConnections.tsx`。可用 `uv run pytest -q tests/test_mcp_connections.py -k oauth` 与 `uv run pytest -q tests/test_mcp_run_sessions.py -k form_response` 复测 | 115 | 支持表单模式和预注册公共客户端，过期后重新授权。实际目标发行方、回调域名与线上网络仍待验收。SQLite 的 114 ↔ 115 与 `alembic check` 已通过，MCP 联合回归 80 项通过、7 项跳过，桌面和移动端连接浏览器回归 144 项断言通过 |
-| MCP-08 | — | 以前带 API Key 的 HTTP 地址可以保存，工具描述从「按编号查询」改为「按工单编号查询负责人」仍显示无变化，审批也不提示远端删除风险。现在含凭据的 HTTP 在保存和出站阶段被拒绝，同步显示脱敏的前后描述并写入新工具版本，`destructiveHint=true` 的固定版本在审批卡片提示。见 `mcp_auth.py:116`、`mcp_sync.py:74`、`run_approval_policy.py:45`、`RunApproval.tsx:98` | 124 | 历史工具首次用本地用途说明作描述比较基准。官方 MCP SDK 的隔离测试验证新建、保留凭据改 HTTP、存量 HTTP 阻断、描述脱敏与发布。审批及同步浏览器脚本通过，第三方 MCP 实际行为随目标服务验收。 |
+| MCP-08 | — | 以前管理员给 `http://127.0.0.1:8000/mcp` 填写 API Key 也会收到 HTTPS 错误。现在管理员可直接保存该地址及静态凭据，发现和 Worker 调用固定到登记 IP。带静态凭据的公网 HTTP 仍会被拒绝，OAuth 要求 HTTPS。工具描述从「按编号查询」改成「按工单编号查询负责人」时，同步展示并发布脱敏差异。`destructiveHint=true` 在审批卡片提示。见 `app/services/mcp_auth.py`、`app/services/mcp_sync.py`、`app/services/run_approval_policy.py`、`web/src/components/RunApproval.tsx` | 124（本次 HTTP 兼容无需新迁移） | 回环 MCP 验证 Bearer、API Key、敏感 Header 的保存、发现、发布、实际调用和结果脱敏，Worker 用例覆盖带凭据的跨审批运行。公网、DNS 变化、部署登记混合公网和回环、OAuth HTTP 均被拒绝。定向回归 8 项通过。联合回归 197 项通过、8 项跳过，另有 1 项 Docker 资源回收测试因缺少 `settings` 参数失败。审批及同步浏览器脚本先前已通过。第三方 MCP 实际行为随目标服务验收。 |
 | SKL-01 | #14 | 旧的 import/create/update 接口和 `skill_templates` 路由已删除，旧版 Skill 迁移成 package 格式，ZIP 由 `skill_packages` 统一解析。`skills.py:28-89`、`skill_publish.py:51,70` | 088 | 无 |
 | SKL-03 | #16 | 环境校验结果按路径做 LRU 缓存，签名包含 inode、size、mtime 和 ctime。包资源放在内容寻址的只读目录，阻塞 IO 移到线程执行。`tool_environments.py:180-213`、`script_sandbox.py:164-235` | — | **待验收**：原记录中事件循环延迟从 148 ms 降到 5.8 ms，这个探针没有固化成测试 |
 | SKL-04 | #67 第 4 点 | 每个目录按各自的 deadline 和所属 Run 独立回收。历史版本的依赖目录超过 7 天淘汰，磁盘有压力时按最久未用的顺序回收。`tool_resources.py:200-300`、`config.py:305` | — | 无 |
@@ -1439,6 +1439,12 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | SKL-10 | — | 以前脚本旧版本长期占用镜像和依赖目录。现在 Worker 对超过保留期且解除引用的版本标记退役。回归中 Agent、在途 Run、草稿和试运行各保留一个版本。解除这四处引用后，四个版本退役，共享镜像才退出保留列表，历史源码和执行审计仍可查。见 `app/services/tool_retirement.py:25`、`app/cli/sandbox_images.py:27`。 | 125 | Worker 回收依赖目录，受管镜像标签沿用部署清理入口按跨部署引用处理。恢复旧 Skill 草稿会创建新的脚本执行版本。待验收目标环境多部署的清理窗口。 |
 | ARCH-09 | #30 | 以前 MCP OAuth 发现借用 `_mcp_http_client`，Run 暂停过期直接调用 `_change_state`。现在分别调用公开的 `mcp_http_client` 和 `change_run_state`。17 处应用内延迟导入移出 8 处，余下 9 处已标明循环依赖。例如 Skill 运行器导入 Skill 服务，后者只在解析可见 Skill 时延迟导入运行器。见 `app/services/mcp_oauth.py`、`app/services/run_pause.py`、`scripts/check_app_imports.py`。 | — | 现有 import-linter 继续检查分层，CI 另用 AST 检查私有名称导入与应用内延迟导入说明。两项检查均通过。 |
 | ARCH-11 | #32 | 以前 Agent 恢复历史版本、知识库删除文档、AG-UI 提交和 Skill 工作区写入由路由查询并提交。现在分别由 `app/services/agent_catalog.py`、`knowledge_management.py`、`ag_ui_submission.py`、`skill_workspace.py` 处理。例如知识文档删除时旧索引任务的取消和删除状态一起保存。AG-UI 路由根据服务返回的 Run 与游标开始 SSE。 | — | 四组路由均无直接 `commit`、`rollback`、`refresh` 或 `flush`。本地开发 OpenAPI 154 条路径的 JSON 逐字节一致。 |
+| SKL-11 | #16 | 以前每次执行都从资源存储读取整包，例如包含 `references/policy.md` 的校验脚本。现在每次复核授权和固定版本，然后按包哈希校验并挂载本地只读副本。两个并发冷调用合计读取一遍源文件，热调用新增 0 次源文件读取，篡改同长度文件后再读取一遍并恢复。正式 Worker 的 Docker 用例仍用固定包计算 `21 × 2 = 42`。见 `app/services/script_sandbox.py`、`skill_package_runtime.py`、`tests/test_skill_packages.py`。 | — | 落盘在单个 Worker 内去重。磁盘配额不足或其他进程持有损坏目录时，本轮可使用临时挂载。容器预热另见 PRD-03。 |
+| SKL-12 | #36 | 以前同参数的 Skill 脚本与 MCP 查询每次执行。现在 Skill 可在 `y-point.yaml` 为脚本设 60 秒 TTL，两次计算 `21 × 2` 只启动一个真实 Docker 容器。MCP 所有者明确提交 60 秒 TTL 后，两个相同查询只产生一个远端业务请求。未声明的同一 MCP 工具连续两次均访问远端。凭据变化或升级工具版本后重新访问远端，撤权后拒绝调用。见 `app/services/script_result_cache.py`、`mcp_tool_provider.py`、`docs/tools.md`。 | — | MCP 范围为无状态 Streamable HTTP 只读工具。回环 HTTPS 验证实际协议，新增用例使用 Redis 测试替身，独立脚本回归使用隔离 Redis。目标部署命中率及整轮收益见 VAL-04。 |
+| MCP-09 | #27 | 以前 Worker 把会话暂停及监视方法挂在函数属性上，等待审批的保活与运行监视各查一遍授权。现在 `WorkerToolResolver` 提供显式方法，两种状态共用 `revalidate_run_access`。锁定 SDK 1.30.0 的协议回归核对取消通知携带真实请求 ID、错误结构化输出被拒绝，以及初始化只协商表单并在同一请求中继续。见 `app/services/worker_tools.py`、`run_access_monitor.py`、`tests/test_mcp_run_sessions.py`。 | — | 旧会话清理用例使用回环 HTTPS 传递 Bearer 凭据，覆盖原有的兼容回收。下次升级 SDK 时运行 `pytest tests/test_mcp_run_sessions.py -k mcp_sdk_contract`。 |
+| KB-09 | #66 | 以前只命中「差旅报销期限为十五个工作日」时，取不到后面的「逾期须由财务主管补签」。现在一次检索加一次 `read_knowledge_context` 取回固定文档版本的邻段，严格知识模式核验后可引用后半条。其他文档的未命中 ID 被拒绝，退役代提示「引用所在版本已更新」，撤销共享后读取失败。见 `app/services/knowledge.py`、`knowledge_tool.py`、`tests/test_knowledge_answer_policy.py`。 | — | 补读正文最多 12,000 字符。KB-07 基准检查通过，混合检索 Recall@5 为 0.8958、MRR 为 0.8819。 |
+
+2026-12-07 后端定向回归 354 通过、11 跳过。Ruff、应用导入检查和 import-linter 通过。重启本地开发服务后，API、Worker 和 Web 探针通过。
 
 ### 13.3 部分完成（6）
 
@@ -1453,7 +1459,7 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 
 本轮后端定向回归为 388 通过、5 跳过，涵盖四组路由、脚本试运行与依赖环境、工具回收和文件存储。前端类型检查和生产构建通过。
 
-### 13.4 未开始（8）
+### 13.4 未开始（4）
 
 「已有基础」列出代码中与该条目相关、但不是为它新做的实现，开工时可以复用。
 
@@ -1463,10 +1469,6 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | WF-03 | B9 | `/execute` 只接受登录用户，步骤只有 `agent_id` 和 `task`（`workflows.py:38-42`），依赖 MDL-03 |
 | WF-04 | B9 | Worker 中没有 Workflow 调度循环 |
 | WF-05 | B9 | 步骤只能串行（`workflows.py:38-42`） |
-| SKL-11 | B10 | `worker_tools.py:585` → `skill_package_runtime.py:233` 每次调用读取整个包；`read_files=False` 的只复核路径已存在（`user_tools.py:430`） |
-| MCP-09 | B10 | `worker_tools.py:745-747` 函数属性；私有字段已集中在 `mcp_sdk.py`，缺升级回归；`mcp_sessions.py:339` 的 `sweep` 自行复核授权 |
-| SKL-12 | B10 | `script_result_cache.py:80-88` 排除 Skill 脚本、共享工具和 MCP 工具；缓存加密与 TTL 已通用 |
-| KB-09 | B10 | 片段已有 `position` 和原文偏移（`models/knowledge.py:139-143`），只有 `search_knowledge_base` 一个检索工具 |
 
 ### 13.5 实测数据结论
 

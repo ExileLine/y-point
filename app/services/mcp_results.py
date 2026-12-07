@@ -7,6 +7,7 @@
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 
 from app.core.config import get_config
 from app.core.enums import McpTransport, ToolKind, ToolResultDelivery, ToolResultScope
@@ -56,7 +57,15 @@ def redact_mcp_response(response: dict, config: dict, credentials: str | None) -
     return redact_result(response, secrets=secrets)
 
 
-async def deliver_mcp_result(response: dict, context: ToolContext | None, *, tool_name: str, config: dict, credentials: str | None) -> str:
+async def deliver_mcp_result(
+    response: dict,
+    context: ToolContext | None,
+    *,
+    tool_name: str,
+    config: dict,
+    credentials: str | None,
+    on_complete: Callable[[str], Awaitable[object]] | None = None,
+) -> str:
     """只接收成功响应；保存失败返回成功证据和交付限制，不重做远端写操作。"""
     limit = context.result_limits.mcp_preview_bytes if context is not None else get_config().MCP_RESULT_PREVIEW_BYTES
     try:
@@ -72,6 +81,8 @@ async def deliver_mcp_result(response: dict, context: ToolContext | None, *, too
             }
         )
     if raw_bytes <= limit and len(text.encode()) <= limit:
+        if on_complete is not None:
+            await on_complete(text)
         return text
     if context is None:
         return dump_result(

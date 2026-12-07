@@ -195,7 +195,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 ### 旧工作区提交入口迁移
 
-自 2026 年 12 月 7 日起，旧工作区 `POST /api/v1/workspace/threads/{id}/ag-ui` 已移除，请求该地址返回 HTTP 404。已提交的轮次仍可通过主对话快照及成员会话历史读取。
+旧工作区 `POST /api/v1/workspace/threads/{id}/ag-ui` 已移除，请求该地址返回 HTTP 404。已提交的轮次仍可通过主对话快照及成员会话历史读取。
 
 1. 读取主对话的 `version`。将旧 `forwardedProps.expected_thread_version` 映射为 `expected_version`，并将 `agent_id` 和附件字段移到请求体顶层。
 2. 向 `POST /api/v1/workspace/threads/{id}/dispatch` 提交 `mode: "manual"`、`agent_id`、`expected_version`、`message` 及客户端生成的 UUID `request_id`。例如指定财务成员时，传入其 `agent_id` 和消息「复核退款台账」。首次接受返回 HTTP 201 及标识本轮的 `turn`，相同请求体重试返回 HTTP 200 和同一 `turn`。

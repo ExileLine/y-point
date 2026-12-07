@@ -16,7 +16,7 @@ from jsonschema.exceptions import SchemaError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
+from app.core.enums import McpTransport, RecoveryPolicy, RunState, ScriptLanguage, ToolApprovalMode, ToolCallability, ToolEffect, ToolKind, Visibility
 from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import AgentMcpTool, McpConnection
@@ -76,12 +76,15 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         raise ValueError("Tool 参数 JSON Schema 无效") from exc
-    if fields.get("cache_ttl_seconds") is not None and (kind != ToolKind.SCRIPT or fields.get("visibility") != Visibility.PRIVATE):
-        raise ValueError("仅私有独立脚本可启用结果缓存")
+    ttl = fields.get("cache_ttl_seconds")
+    if ttl is not None and (type(ttl) is not int or not 1 <= ttl <= 300):
+        raise ValueError("缓存有效期必须是 1 至 300 秒的整数")
     requirements = normalize_requirements(fields.get("requirements"))
     if requirements and (kind != ToolKind.SCRIPT or fields.get("script_language") != ScriptLanguage.PYTHON):
         raise ValueError("只有 Python 脚本 Tool 可以声明 pip 依赖")
     if kind == ToolKind.SCRIPT:
+        if ttl is not None and fields.get("visibility") != Visibility.PRIVATE:
+            raise ValueError("独立脚本启用结果缓存时须为私有")
         language, source = fields.get("script_language"), fields.get("source_code")
         if language not in ScriptLanguage or not isinstance(source, str) or not 1 <= len(source.encode()) <= MAX_SOURCE_BYTES:
             raise ValueError("脚本需提供 64 KiB 内的 Python 或 Bash 源码")
@@ -104,6 +107,13 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         if fields.get("visibility") == Visibility.PUBLIC and fields.get("encrypted_credentials") and not fields.get("share_credentials"):
             raise ValueError("公开 MCP Tool 需明确授权共享连接凭据")
         effect = fields.get("effect") or ToolEffect.WRITE
+        if ttl is not None and (
+            effect != ToolEffect.READ
+            or fields.get("mcp_connection_id") is None
+            or fields["mcp_config"].get("transport") != McpTransport.STREAMABLE_HTTP
+            or fields["mcp_config"].get("stateful", True)
+        ):
+            raise ValueError("MCP 缓存须由连接所有者确认只读，并绑定无状态 HTTP 连接")
         mode = fields.get("approval_mode")
         if mode in (None, ToolApprovalMode.INHERIT):
             mode = fields.get("connection_approval_mode", ToolApprovalMode.WRITES)

@@ -70,7 +70,9 @@ class ToolCreateIn(_ToolDisplayNameIn):
     mcp_tool_name: str | None = Field(default=None, max_length=128, description="远端 MCP 工具名", examples=["search"])
     requires_approval: bool = Field(default=False, strict=True, description="兼容审批开关；MCP 写操作仍受有效审批策略约束", examples=[False])
     approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.INHERIT, description="MCP 工具审批覆盖；inherit 沿用连接默认", examples=["inherit"])
-    cache_ttl_seconds: int | None = Field(default=None, ge=1, le=300, strict=True, description="私有独立脚本结果缓存秒数，null 关闭", examples=[60])
+    cache_ttl_seconds: int | None = Field(
+        default=None, ge=1, le=300, strict=True, description="私有脚本或所有者确认只读的无状态 HTTP MCP 工具结果缓存秒数，null 关闭", examples=[60]
+    )
     read_only_reason: str | None = Field(
         default=None, min_length=1, max_length=512, description="私有未知 MCP 的只读确认理由，执行定义变化需重确认", examples=["仅查询天气，不修改数据"]
     )
@@ -114,7 +116,9 @@ class ToolUpdateIn(_ToolDisplayNameIn):
     mcp_tool_name: str | None = Field(default=None, max_length=128, description="新版远端工具名", examples=["search"])
     requires_approval: bool | None = Field(default=None, strict=True, description="兼容审批开关；省略保留，关闭不绕过写操作及部署约束", examples=[False])
     approval_mode: ToolApprovalMode | None = Field(default=None, description="新版 MCP 审批覆盖；inherit 恢复继承连接", examples=["writes"])
-    cache_ttl_seconds: int | None = Field(default=None, ge=1, le=300, strict=True, description="私有独立脚本结果缓存秒数，null 关闭", examples=[60])
+    cache_ttl_seconds: int | None = Field(
+        default=None, ge=1, le=300, strict=True, description="新版本缓存秒数，null 关闭；省略时脚本继承，MCP 关闭", examples=[60]
+    )
     read_only_reason: str | None = Field(
         default=None, min_length=1, max_length=512, description="重新确认未知私有 MCP 为只读的理由", examples=["已核对服务代码，仅查询天气"]
     )

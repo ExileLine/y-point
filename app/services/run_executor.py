@@ -65,7 +65,7 @@ from app.core.enums import (
 )
 from app.services.call_timeouts import McpTransportLimits, ToolTimeouts
 from app.services.conversation_history import conversation_history_paths as _conversation_history_paths, read_conversation_history
-from app.services.model_availability import can_use_run_model, record_model_availability
+from app.services.model_availability import record_model_availability
 from app.services.model_adapter import build_chat_model, classify_model_failure, is_model_context_overflow
 from app.services.model_connection_retry import ModelFallback, ModelRetrySettings, ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tool_arguments import is_tool_argument_error
@@ -92,7 +92,6 @@ from app.models.base import shanghai_now
 from app.models.model_call_record import ModelCallRecord
 from app.models.model_catalog import ModelCatalog
 from app.models.run_approval import RunApproval
-from app.models.run_authorization import RunAuthorizationRevision
 from app.services.session_approval import allowed_session_tools
 from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
 from app.models.skill import RunSkill, Skill
@@ -137,7 +136,8 @@ from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgents
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolResultLimits
 from app.services.script_sandbox import ScriptSandboxLimits
 from app.services.skill_reports import activate_skill_report, required_report_delivered, required_report_skill_ids
-from app.services.skills import load_run_skill_files, require_run_skill, run_skill_paths_authorized
+from app.services.run_access_monitor import VerifiedRunResources, revalidate_run_access
+from app.services.skills import load_run_skill_files, require_run_skill
 from app.services.user_tools import load_run_tool, load_run_tools, model_tool_name, tool_display_name, skill_tool_catalog, tool_name_aliases
 from app.services.workspace_coordination import workspace_prompt_context
 from app.services.workspace_handoff import (
@@ -1153,24 +1153,16 @@ async def _watch_run(
                 if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
                     should_cancel = True
                 else:
-                    user = await db.get(Admin, run.owner_id)
                     session_tools = watched_tool_ids(run_id) if watched_tool_ids is not None else set()
-                    if (
-                        user is None or user.status != 1 or user.is_deleted != 0
-                        or not await can_access_run_agent(db, run.agent_id, run.owner_id)
-                        or not await can_read_workspace_sources(db, run)
-                        or session_tools and not await can_use_run_model(db, run.model_id)
-                    ):
-                        should_cancel = True
-                    else:
-                        should_cancel, verified_resources = await _check_run_resources(
-                            db,
-                            run,
-                            session_tools,
-                            skill_names,
-                            verified_resources,
-                            approval_settings,
-                        )
+                    should_cancel, verified_resources = await revalidate_run_access(
+                        db,
+                        run,
+                        session_tools,
+                        skill_names,
+                        verified_resources,
+                        approval_settings,
+                        running=True,
+                    )
                     if should_cancel:
                         await request_cancel(db, run_id, run.owner_id)
                     else:
@@ -1184,45 +1176,6 @@ async def _watch_run(
         except Exception as exc:
             task.cancel()
             raise LeaseMonitorError("运行租约监视失败") from exc
-
-
-type VerifiedRunResources = tuple[int, frozenset[int], bool, McpApprovalSettings | None]
-
-
-async def _check_run_resources(
-    db: AsyncSession,
-    run: AgentRun,
-    session_tools: set[int],
-    skill_names: frozenset[str],
-    verified: VerifiedRunResources | None,
-    approval_settings: Callable[[], McpApprovalSettings],
-) -> tuple[bool, VerifiedRunResources | None]:
-    """授权代次、在途工具集合或审批约束变化时重新复核固定资源。"""
-    used = await db.scalars(
-        select(ToolInvocation.tool_id)
-        .where(ToolInvocation.run_id == run.id, ToolInvocation.state == ToolInvocationState.RUNNING)
-        .distinct(),
-    )
-    tool_ids = session_tools.union(used)
-    if not tool_ids and not skill_names:
-        return False, None
-    revision = await db.scalar(select(RunAuthorizationRevision.revision).where(RunAuthorizationRevision.id == 1))
-    current_approval = approval_settings() if tool_ids else None
-    current = None if revision is None else (
-        revision,
-        frozenset(tool_ids),
-        bool(run.require_mcp_approval),
-        current_approval,
-    )
-    if current is not None and current == verified:
-        return False, current
-    if not await run_skill_paths_authorized(db, run.id, run.owner_id, skill_names):
-        return True, None
-    try:
-        await load_run_tools(db, run.id, run.owner_id, tool_ids=tool_ids, approval_settings=current_approval)
-    except CustomException:
-        return True, None
-    return False, current
 
 
 async def _finish_interrupted(

@@ -10,7 +10,7 @@ import json
 from collections import Counter
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolInvocationState, ToolKind, Visibility
@@ -18,6 +18,7 @@ from app.models.agent_run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.script_sandbox import ScriptPackage
 from app.services.skill_packages import execution_config, read_resource
 from app.services.skills import allowed_tool_names, skill_metadata
 from app.services.tool_environments import initial_environment_fields
@@ -79,7 +80,7 @@ async def renew_retired_script(
         tool_id=tool.id, version=tool.current_version, content_hash=binding.package_hash, effect=version.effect,
         requires_approval=version.requires_approval, recovery_policy=version.recovery_policy, verified=community,
         input_schema=version.input_schema, script_language=version.script_language, source_code=version.source_code,
-        requirements=version.requirements, **initial_environment_fields(version.requirements),
+        requirements=version.requirements, cache_ttl_seconds=version.cache_ttl_seconds, **initial_environment_fields(version.requirements),
     )
     db.add(replacement)
     return replacement
@@ -204,6 +205,7 @@ async def managed_script_resources(
     version: UserToolVersion,
     *,
     read_files: bool = True,
+    resource_sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict:
     """复核 Skill 当前授权和 Run 固定包，只读取该包的资源与脚本入口。"""
     skill = await db.get(Skill, tool.skill_id)
@@ -230,8 +232,20 @@ async def managed_script_resources(
         options["community_script"] = True
     if not read_files:
         return options
-    options["package_files"] = {path: await read_resource(db, skill.owner_id, item) for path, item in entries.items()}
-    options["entrypoint"] = binding.path
+    owner_id = skill.owner_id
+
+    async def load_files() -> dict[str, bytes]:
+        """为缺失或损坏的本地包加载并校验原始资源。"""
+        if resource_sessions is None:
+            return {path: await read_resource(db, owner_id, item) for path, item in entries.items()}
+        async with resource_sessions() as resources:
+            return {path: await read_resource(resources, owner_id, item) for path, item in entries.items()}
+
+    if resource_sessions is not None:
+        options["package"] = ScriptPackage(fixed.content_hash, binding.path, entries, load_files)
+    else:
+        options["package_files"] = await load_files()
+        options["entrypoint"] = binding.path
     return options
 
 

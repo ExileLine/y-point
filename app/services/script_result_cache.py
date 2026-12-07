@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : script_result_cache.py
 
-"""显式声明可缓存的私有脚本的短期加密结果缓存。"""
+"""按实际用户、固定版本与凭据隔离的短期加密工具结果缓存。"""
 
 import asyncio
 import base64
@@ -19,11 +19,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ScriptResultCacheOutcome, ToolEffect, ToolKind, Visibility
+from app.core.enums import McpAuthType, McpTransport, ScriptResultCacheOutcome, ToolEffect, ToolKind, Visibility
 from app.db.redis_client import get_redis_pool
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
+from app.models.skill import RunSkill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 
 CACHE_IO_TIMEOUT_SECONDS = 0.075
@@ -74,16 +75,84 @@ class ScriptResultCache:
 
 
 async def script_result_cache(db: AsyncSession, run: AgentRun, tool: UserTool, version: UserToolVersion, arguments: dict) -> ScriptResultCache | None:
-    """在正式执行授权之后，按当前用户、Agent 绑定及脚本版本构造缓存键。"""
+    """在正式执行授权之后固定脚本所属版本及沙箱身份。"""
+    if tool.kind != ToolKind.SCRIPT or version.cache_ttl_seconds is None:
+        return None
+    if tool.skill_id is None:
+        if tool.visibility != Visibility.PRIVATE or tool.owner_id != run.owner_id or run.agent_id is None:
+            return None
+        binding_id = await db.scalar(
+            select(AgentTool.id).join(AgentConfig, AgentConfig.id == AgentTool.agent_id).where(
+                AgentTool.agent_id == run.agent_id,
+                AgentConfig.owner_id == run.owner_id,
+                AgentTool.tool_id == tool.id,
+                AgentTool.tool_version == version.version,
+                AgentTool.status == 1,
+                AgentTool.is_deleted == 0,
+            ),
+        )
+        if binding_id is None:
+            return None
+        skill_scope = None
+    else:
+        skill_version = await db.scalar(
+            select(RunSkill.skill_version).where(
+                RunSkill.run_id == run.id,
+                RunSkill.skill_id == tool.skill_id,
+                RunSkill.body_only.is_(False),
+            ),
+        )
+        if skill_version is None:
+            return None
+        skill_scope = [tool.skill_id, skill_version, version.content_hash]
+    return await _result_cache(db, run, tool, version, arguments, [skill_scope, version.environment_image, version.environment_key])
+
+
+async def mcp_result_cache(
+    db: AsyncSession,
+    run: AgentRun,
+    tool: UserTool,
+    version: UserToolVersion,
+    arguments: dict,
+    credentials: str | None,
+) -> ScriptResultCache | None:
+    """按连接版本及用于实际调用的有效凭据隔离只读结果。"""
+    config = version.mcp_config or {}
+    if (
+        tool.kind != ToolKind.MCP
+        or version.cache_ttl_seconds is None
+        or version.mcp_connection_id is None
+        or version.mcp_connection_version is None
+        or config.get("transport") != McpTransport.STREAMABLE_HTTP
+        or config.get("stateful", True)
+    ):
+        return None
+    credential_owner = run.owner_id if config.get("auth_type") == McpAuthType.OAUTH else tool.owner_id
+    return await _result_cache(
+        db,
+        run,
+        tool,
+        version,
+        arguments,
+        [version.mcp_connection_id, version.mcp_connection_version, credential_owner, credentials],
+    )
+
+
+async def _result_cache(
+    db: AsyncSession,
+    run: AgentRun,
+    tool: UserTool,
+    version: UserToolVersion,
+    arguments: dict,
+    execution_scope: list,
+) -> ScriptResultCache | None:
+    """构造有界且不可直接解读的 Redis 键，用户与 Agent 共同隔离。"""
     config = get_config()
+    ttl = version.cache_ttl_seconds
     if (
         not config.REDIS_ENABLED
-        or version.cache_ttl_seconds is None
+        or ttl is None
         or tool.current_version != version.version
-        or tool.kind != ToolKind.SCRIPT
-        or tool.skill_id is not None
-        or tool.visibility != Visibility.PRIVATE
-        or tool.owner_id != run.owner_id
         or run.agent_id is None
         or version.effect != ToolEffect.READ
     ):
@@ -97,30 +166,22 @@ async def script_result_cache(db: AsyncSession, run: AgentRun, tool: UserTool, v
         return None
     if len(parameters) > 64 * 1024:
         return None
-
     scope = (
         await db.execute(
             select(AgentConfig.version, Admin.update_time)
-            .join(Admin, Admin.id == AgentConfig.owner_id)
-            .join(AgentTool, AgentTool.agent_id == AgentConfig.id)
+            .join(Admin, Admin.id == run.owner_id)
             .where(
                 AgentConfig.id == run.agent_id,
-                AgentConfig.owner_id == run.owner_id,
                 AgentConfig.enabled.is_(True),
                 AgentConfig.status == 1,
                 AgentConfig.is_deleted == 0,
                 Admin.status == 1,
                 Admin.is_deleted == 0,
-                AgentTool.tool_id == tool.id,
-                AgentTool.tool_version == version.version,
-                AgentTool.status == 1,
-                AgentTool.is_deleted == 0,
             )
         )
     ).one_or_none()
     if scope is None:
         return None
-    ttl = version.cache_ttl_seconds
     scope_bytes = json.dumps(
         [
             run.owner_id,
@@ -128,13 +189,14 @@ async def script_result_cache(db: AsyncSession, run: AgentRun, tool: UserTool, v
             run.agent_id,
             scope.version,
             tool.id,
+            tool.kind,
             version.version,
             version.content_hash,
-            version.environment_image,
-            version.environment_key,
+            execution_scope,
             ttl,
-        ]
+        ],
     ).encode()
     key = "yp:script-result:v1:" + hmac.digest(secret, scope_bytes + parameters, "sha256").hex()
     cipher = AESGCM(hmac.digest(secret, b"yp:script-result:v1:encryption", "sha256"))
-    return ScriptResultCache(key, cipher, ttl, min(CACHE_MAX_BYTES, config.SCRIPT_RESULT_PREVIEW_BYTES))
+    preview_bytes = config.SCRIPT_RESULT_PREVIEW_BYTES if tool.kind == ToolKind.SCRIPT else config.MCP_RESULT_PREVIEW_BYTES
+    return ScriptResultCache(key, cipher, ttl, min(CACHE_MAX_BYTES, preview_bytes))

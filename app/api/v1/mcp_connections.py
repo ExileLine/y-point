@@ -88,8 +88,10 @@ async def create_connection(body: McpConnectionCreateIn, actor: Admin = Depends(
     data = body.model_dump(exclude_none=True, exclude_unset=True)
     data.setdefault("transport", body.transport)
     try:
-        await validate_connection_endpoint(data)
+        registered_ips = await validate_connection_endpoint(data, actor)
         config = connection_config(data)
+        if registered_ips:
+            config["registered_ips"] = registered_ips
         secret = credentials_for(data, config)
         if config["transport"] == "streamable_http":
             _, headers = decrypt_credentials(secret)
@@ -135,12 +137,14 @@ async def update_connection(
     if item.version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
     try:
+        registered_ips = await validate_connection_endpoint(data, actor)
         if body.transport == McpTransport.STREAMABLE_HTTP:
-            await validate_connection_endpoint(data)
             item = await owned_connection(db, connection_id, actor.id, lock=True)
             if item.version != body.expected_version:
                 raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
         config = connection_config(data, item)
+        if registered_ips:
+            config["registered_ips"] = registered_ips
         secret = credentials_for(data, config, item)
         # 保留凭据时仍需按新配置核对环境变量白名单。
         _, env = decrypt_credentials(secret)
@@ -161,6 +165,8 @@ async def update_connection(
         old_key, _ = decrypt_credentials(item.encrypted_credentials)
         scope_changed = config.get("auth_type", "bearer" if old_key else "none") != ("bearer" if old_key else "none") or bool(config.get("headers"))
     scope_changed = scope_changed or (item.config.get("stateful", True) is False and config.get("stateful", True) is True)
+    if item.config.get("registered_ips"):
+        scope_changed = scope_changed or any(config.get(key) != item.config.get(key) for key in ("url", "registered_ips"))
     oauth_changed = McpAuthType.OAUTH in (config.get("auth_type"), item.config.get("auth_type"))
     scope_changed = scope_changed or oauth_changed
     tightened = not body.enabled or rotated or scope_changed

@@ -172,7 +172,7 @@ CPU/内存、监听端口、镜像名、日志阈值通过 `compose.env` 的 `YP
 
 默认镜像为 `redis:7.4-alpine`，可用 `YPOINT_REDIS_IMAGE` 指定标签或 digest。服务仅在 Compose 网络监听 6379，不映射宿主端口。应用使用 `REDIS_ENABLED=True`、`REDIS_HOST=redis`、`REDIS_PORT=6379`、`REDIS_DB=0`，密码由初始化随机生成，与 PostgreSQL 密码独立。
 
-Redis 为显式声明 `cache_ttl_seconds` 的私有脚本工具提供可选的结果缓存。同轮缓存仍可复用，跨轮缓存不可用时按正常规则执行工具。Run 领取、租约、心跳和工作区预算使用业务数据库，生产环境的事件流由 PostgreSQL 提交通知唤醒。
+Redis 为显式声明 `cache_ttl_seconds` 的私有脚本、Skill 脚本和 MCP 只读工具提供可选的结果缓存。同轮缓存仍可复用，跨轮缓存不可用时按正常规则执行工具。Run 领取、租约、心跳和工作区预算使用业务数据库，生产环境的事件流由 PostgreSQL 提交通知唤醒。
 
 应用密码保存在 `application.env` 的 `REDIS_PWD`，Redis 使用独立 `redis.env` 中的 `REDISCLI_AUTH`；两者必须一致。文件权限为 0600，不提交到 Git。启动脚本以普通 `redis` 用户生成 `/tmp/y-point-redis.conf`，配置位于 tmpfs，不把密码拼到进程参数。Redis 使用 `redis-cli` 自动读取认证环境变量，健康检查只有返回 `PONG` 才算通过。API/worker 同时等待数据库迁移成功和 Redis 健康；Redis 不是 Run 队列或检查点的存储后端。
 

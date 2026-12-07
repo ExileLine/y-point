@@ -17,7 +17,10 @@ class McpConnectionCreateIn(BaseModel):
     transport: McpTransport = Field(description="标准传输方式", examples=["streamable_http"])
     stateful: bool = Field(default=True, strict=True, description="是否依赖会话状态，仅 HTTP 可关闭，省略时保留现有配置", examples=[True])
     url: str | None = Field(
-        default=None, max_length=512, description="HTTP/HTTPS 地址，带凭据时必须使用 HTTPS", examples=["https://mcp.example.com/mcp"]
+        default=None,
+        max_length=512,
+        description="HTTP/HTTPS 地址，静态凭据可用于 HTTPS 或管理员登记的内网 HTTP 地址，OAuth 要求 HTTPS",
+        examples=["https://mcp.example.com/mcp", "http://10.0.0.8/mcp"],
     )
     stdio_profile: str | None = Field(default=None, max_length=64, description="管理员配置的 stdio 启动配置名", examples=["local_tools"])
     args: list[Annotated[str, Field(max_length=512)]] = Field(

@@ -240,7 +240,7 @@ uv run python -m scripts.report_tool_reuse --ttl-seconds 300 .logs/worker.log
 
 报告给出成功样本数、潜在命中数、估算命中率、沙箱执行 P95 及潜在可省的累计沙箱耗时。估算从首次未命中执行成功完成时起算有效期。先于该完成时间发起的并发请求计为未命中，命中也不会延长有效期。报告范围是所给日志里的成功样本。以相同负载对比多个候选有效期时，使用同一组日志。启用缓存后，还应结合授权和读缓存的开销、整轮延迟评估实际收益。
 
-### 启用私有脚本结果缓存
+### 启用只读工具结果缓存
 
 在 Worker 使用的私有配置中设置以下变量，部署包含缓存实现的 Worker 版本并重启。每个环境生成自己的密钥。同一环境的 Worker 使用同一组配置。
 
@@ -249,11 +249,27 @@ uv run python -m scripts.report_tool_reuse --ttl-seconds 300 .logs/worker.log
 | `REDIS_ENABLED` | 设为 `true` 并沿用部署的 Redis 连接配置。 |
 | `TOOL_RESULT_CACHE_KEY` | 使用 `openssl rand -hex 32` 生成缓存专用密钥。 |
 
-Tool 创建或更新请求可传 `cache_ttl_seconds`，范围 1～300 秒，从首次填充起算。省略时创建版本默认关闭，更新沿用该版本声明。用 `null` 关闭。适用对象是所有者本人通过其自有 Agent 直接绑定并调用的私有独立只读脚本。选择仅依赖工具版本内固定数据及显式输入的确定性脚本，例如按地区汇总编入脚本版本的订单快照。快照更新时发布 Tool 新版本并升级 Agent 的绑定，新版本的缓存键会随版本变化。缓存键包含用户、Agent 配置、当前 Tool 版本、固定镜像和依赖环境、脚本收到的 JSON 参数及有效期。
+缓存有效期为 1～300 秒，从首次填充起算。适合在有效期内对同一输入返回相同结果的工具，例如根据固定订单快照按地区汇总。
 
-每次调用沿用正式 Run 的参数、审批、环境和授权检查。命中后再次复核租约、授权和绑定版本才交付。Tool 删除、停用、转为共享或发布新版本时，旧条目立即停止用于该 Tool。Agent 删除、禁用或修改绑定也会使旧条目失效。历史 Run 的固定版本沿用正常的执行规则。缓存只保存符合模型预览上限且不超过 8 KiB 的成功 JSON，键使用 HMAC，内容采用带完整性校验的密文。Redis 过期回收不可再访问的条目。
+- 私有独立脚本由所有者通过自有 Agent 直接绑定。Tool 创建或更新时可传 `cache_ttl_seconds`，更新省略时继承原声明，传 `null` 关闭。
+- Skill 脚本在包的 `y-point.yaml` 中为每个脚本单独声明。缓存键包含固定 Skill 版本、包哈希、镜像及依赖环境。
+- MCP 由连接所有者在创建或更新无状态 Streamable HTTP 只读工具时提交 `cache_ttl_seconds`。例如 `PUT /api/v1/tools/42` 提交 `{"expected_version":3,"cache_ttl_seconds":60}`，并将 Agent 绑定升级到版本 4。新版本省略该字段或传 `null` 时关闭缓存，同步发布也默认关闭。远端 `readOnlyHint` 单独出现时缓存保持关闭。键包含固定连接版本、凭据归属及实际调用凭据。
 
-并发冷请求可以各自执行，第一个填充完成的请求通过 Redis `SET NX EX` 确定有效期。后续填充和命中均保持原期限。Redis 查询和填充各有 75 ms 等待上限。连接失败、超时或密文认证失败时走正常脚本执行与结果交付。清空 `TOOL_RESULT_CACHE_KEY` 并重启 Worker 可关闭部署上的全部缓存，现有密文按原有效期到期。
+```yaml
+scripts:
+  scripts/summarize.py:
+    cache_ttl_seconds: 60
+    input_schema:
+      type: object
+      properties:
+        region:
+          type: string
+      required: [region]
+```
+
+每次调用经过正式 Run 的参数、审批和实时授权检查。缓存按实际用户、Agent、工具版本和参数隔离，命中后再次复核有效键。缓存只保存符合模型预览上限且不超过 8 KiB 的完整成功结果。MCP 结果先脱敏，发生表单交互或仅能交付部分预览时跳过填充。Redis 键使用 HMAC，内容采用带完整性校验的密文，条目到期后由 Redis 回收。
+
+并发冷请求可以各自执行，第一个填充完成的请求通过 Redis `SET NX EX` 确定有效期。后续填充和命中均保持原期限。Redis 查询和填充各有 75 ms 等待上限。连接失败、超时或密文认证失败时继续执行工具。清空 `TOOL_RESULT_CACHE_KEY` 并重启 Worker 可关闭部署上的全部缓存，现有密文按原有效期到期。
 
 Worker 事件 `script_result_cache` 的 `outcome` 记录命中、未命中、读取后失效和缓存不可用。对成功取得结果的缓存调用，以 `hit / (hit + miss + invalidated + unavailable)` 计算实际命中率。`elapsed_ms` 计算缓存查找、命中后的复核或沙箱执行及填充耗时。整轮耗时读取 Run 诊断。命中仍记一条正常工具调用并计入工具调用预算，模型费用继续按实际模型调用的用量计量。模型响应缓存应单独评估。
 
@@ -319,9 +335,9 @@ Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策
 
 实际调用以持久化调用记录为准：`remote_error` 表示远端返回工具错误，不等于连接或服务不可用。只读纠错使用新的调用 ID，旧结果保留；外部写入结果未知时先核实副作用。
 
-连接使用 SDK 的 `streamable_http_client` 和显式管理的 `httpx.AsyncClient`。支持 HTTP 和 HTTPS，默认端口分别为 80 和 443，也可显式指定端口。地址禁止内嵌用户名、密码或 fragment。Bearer、API Key 与敏感 Headers 通过独立字段填写，并要求 HTTPS。历史 HTTP 连接带有凭据时，发现和 Worker 调用会在出站前被拒绝。更换 HTTPS 地址或清除凭据后，重新同步发布并升级 Agent 的绑定版本。
+连接使用 SDK 的 `streamable_http_client` 和显式管理的 `httpx.AsyncClient`。支持 HTTP 和 HTTPS，默认端口分别为 80 和 443，也可显式指定端口。地址禁止内嵌用户名、密码或 fragment。Bearer、API Key 与敏感 Headers 通过独立字段填写，可用于 HTTPS，或用于管理员登记且所有批准地址均为私有网段或回环的 HTTP 端点。HTTP 在传输中以明文发送这些凭据。OAuth 要求 HTTPS。管理员可重新保存旧连接以登记地址，再重新同步已发布的工具并升级 Agent 的绑定版本。
 
-默认允许公网地址。内网和回环需在 API 与 Worker 的 `MCP_PRIVATE_ENDPOINTS` 中同时登记完整端点 URL 及允许的 IP。创建或更新连接时，服务端在线程中完成一次 DNS 解析，更新连接会在解析完成后锁定记录并重新核对版本。发现、执行和回收建立新 HTTP 连接时重新解析并复核地址，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
+默认允许公网地址。管理员可在 MCP 连接页面保存内网或回环 URL，例如 `http://127.0.0.1:8000/mcp`，系统会把解析到的 IP 写入该连接版本。也可使用部署级配置 `MCP_PRIVATE_ENDPOINTS` 提前登记。创建或更新连接时，服务端在线程中完成一次 DNS 解析，更新在解析后锁定记录并重新核对版本。发现、执行和回收在建立新 HTTP 连接时重新解析并复核地址，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
 
 同时支持以下受控 stdio 传输；两种传输共用 SDK `ClientSession` 的初始化协商、工具发现、Schema 复核、审批、读写治理和结果处理。协议版本由所安装 SDK 与服务端协商，不以传输名称推断协议版本。每次连接在 SDK 解析前累计限制接收 1 MiB，拒绝压缩响应及超预算的声明长度；结果解析后仍保留 64 KiB 上限。发现支持有界分页，默认最多 128 个工具、总量 256 KiB，单个名称/描述/Schema 分别限制为 128 B/4 KiB/16 KiB，并拒绝重复工具名和循环游标。
 

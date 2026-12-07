@@ -108,6 +108,8 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             elif tool_name == "search_knowledge_base":
                 kind = RunCallKind.KNOWLEDGE
                 name = "、".join(knowledge_names.get(event.run_id, [])) or "知识库检索"
+            elif tool_name == "read_knowledge_context":
+                kind, name = RunCallKind.KNOWLEDGE, "知识片段前后文"
             elif tool_name == "search_personal_memory":
                 kind, name = RunCallKind.MEMORY, "个人记忆检索"
             elif tool_name == "load_skill":

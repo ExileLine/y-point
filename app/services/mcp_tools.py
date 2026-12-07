@@ -225,7 +225,8 @@ async def mcp_http_client(
         raise ValueError("不支持的 MCP HTTP 传输方式")
     headers = assemble_headers(config, credentials)
     url = config["url"]
-    address = await validate_mcp_url(url)
+    registered_ips = config.get("registered_ips")
+    address = await validate_mcp_url(url, registered_ips=registered_ips) if registered_ips else await validate_mcp_url(url)
     parts = urlsplit(url)
     transport = _PinnedMcpTransport(parts.hostname, address, scheme=parts.scheme, port=parts.port, response_bytes=limits.response_bytes)
     async with httpx.AsyncClient(

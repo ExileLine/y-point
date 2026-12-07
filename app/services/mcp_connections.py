@@ -13,14 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.run_manager import request_cancel
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import McpAuthType, McpTransport, RunState, Visibility
+from app.core.enums import McpAuthType, McpTransport, RunState, UserRole, Visibility
+from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserToolVersion
 from app.services.mcp_access import connection_valid
-from app.services.outbound_http import resolve_http_endpoint
+from app.services.outbound_http import resolve_http_addresses, resolve_http_endpoint
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
-from app.services.mcp_auth import auth_config, http_credentials
+from app.services.mcp_auth import auth_config, http_credentials, mcp_approved_ips
 
 
 def stdio_profiles() -> dict[str, dict]:
@@ -47,9 +48,12 @@ def stdio_profiles() -> dict[str, dict]:
     return profiles
 
 
-async def validate_mcp_url(url: str) -> str:
+async def validate_mcp_url(url: str, *, registered_ips: list[str] | None = None) -> str:
     """调用共享出站策略，按管理员登记校验 MCP 的实际连接地址。"""
-    return await resolve_http_endpoint(url, get_config().MCP_PRIVATE_ENDPOINTS, label="MCP")
+    endpoints = {
+        url: mcp_approved_ips(url, registered_ips),
+    }
+    return await resolve_http_endpoint(url, endpoints, label="MCP")
 
 
 def _connection_http_url(data: dict) -> str:
@@ -59,10 +63,16 @@ def _connection_http_url(data: dict) -> str:
     return data["url"]
 
 
-async def validate_connection_endpoint(data: dict) -> None:
-    """在连接事务锁定记录前完成一次 HTTP 出站解析。"""
-    if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        await validate_mcp_url(_connection_http_url(data))
+async def validate_connection_endpoint(data: dict, actor: Admin) -> list[str]:
+    """管理员可登记当前解析的内网地址，部署配置有显式规则时优先应用。"""
+    if data["transport"] != McpTransport.STREAMABLE_HTTP:
+        return []
+    url = _connection_http_url(data)
+    if actor.role != UserRole.ADMIN or url in get_config().MCP_PRIVATE_ENDPOINTS:
+        await validate_mcp_url(url)
+        return []
+    addresses = await resolve_http_addresses(url, label="MCP")
+    return sorted(str(address) for address in addresses) if any(not address.is_global for address in addresses) else []
 
 
 def connection_config(data: dict, previous: McpConnection | None = None) -> dict:

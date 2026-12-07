@@ -223,6 +223,8 @@ async def publish_selection(db: AsyncSession, connection: McpConnection, selecti
         },
         previous,
     )
+    # 同步发布是新版本，缓存声明由所有者编辑该版本时显式开启。
+    fields["cache_ttl_seconds"] = None
     await bind_connection(db, fields, connection.owner_id, previous=previous, credentials_revoked_through=tool.credentials_revoked_through or 0)
     prepare_mcp_effect(fields, remote, connection.owner_id, previous)
     effect, _, approval, definition_hash = validate_tool_definition(ToolKind.MCP, tool.name, fields)

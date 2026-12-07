@@ -12,9 +12,12 @@ import stat
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -29,6 +32,8 @@ from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services import skill_packages as packages, skill_publish
+from app.services.script_sandbox import _script_mount
+from app.services.tool_resources import ToolStorageSettings
 from app.services.artifact_store import ArtifactValidationError
 from app.services.skill_package_runtime import managed_script_resources, snapshot_skill_scripts
 from app.services.skill_reports import template_for_version
@@ -309,6 +314,42 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 assert resources["package_files"]["references/policy.md"] == b"v1"
                 assert (await db.scalar(select(RunTool))).content_hash == version.content_hash
                 tool_id = tool.id
+            storage = replace(ToolStorageSettings.capture(), sandbox_root=tmp_path / "sandbox", dependency_root=tmp_path / "packages")
+            from app.services import skill_package_runtime
+
+            read_resource = skill_package_runtime.read_resource
+            reads = []
+
+            async def record_read(db, owner_id, entry):
+                """统计正式运行从原始资源存储发起的读取。"""
+                reads.append(entry["sha256"])
+                return await read_resource(db, owner_id, entry)
+
+            monkeypatch.setattr(skill_package_runtime, "read_resource", record_read)
+
+            async def mount():
+                """每次先复核固定授权，再尝试复用实际挂载目录。"""
+                async with sessions() as db:
+                    tool = await db.get(UserTool, tool_id)
+                    version = await db.scalar(select(UserToolVersion))
+                    options = await managed_script_resources(db, "script-run", 1, tool, version, resource_sessions=sessions)
+                package = options["package"]
+                async with _script_mount("main.py", version.source_code, None, None, 5, storage, package=package) as (_, bind):
+                    path = Path(bind.split(",")[1].removeprefix("src="))
+                    assert (path / "references/policy.md").read_bytes() == b"v1"
+                    return path, len(package.entries)
+
+            assert not reads
+            (path, file_count), (other, _) = await asyncio.gather(mount(), mount())
+            assert path == other and len(reads) == file_count
+            await mount()
+            assert len(reads) == file_count
+            damaged = path / "references/policy.md"
+            damaged.chmod(0o644)
+            damaged.write_bytes(b"v0")
+            damaged.chmod(0o444)
+            assert (await mount())[0] == path
+            assert len(reads) == 2 * file_count
             catalog = await client.get("/api/v1/tools/catalog")
             assert not any(item["id"] == tool_id for item in catalog.json()["data"]["user_tools"])
             assert (await client.get(f"/api/v1/tools/{tool_id}")).status_code == 404
@@ -477,6 +518,8 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from langchain_core.messages import AIMessage
     from app.models.agent_config import AgentConfig
     from app.models.tool import ToolInvocation
+    from app.core.config import get_config
+    from app.services import script_result_cache
     from app.services.run_calls import load_run_calls
     from app.services.run_executor import execute_text_run
     from app.services.run_manager import create_run
@@ -487,6 +530,19 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
 
     async def exercise():
         """运行完整图、包内相对导入与资源读取，不调用外部模型或网络服务。"""
+        config = get_config()
+        monkeypatch.setattr(config, "REDIS_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("c1" * 32))
+        redis = AsyncMock()
+        redis.get.return_value = None
+
+        async def remember(key, value, *, ex, nx):
+            """为真实沙箱调用计数测试保留加密结果。"""
+            assert ex == 60 and nx
+            redis.get.return_value = value
+
+        redis.set.side_effect = remember
+        monkeypatch.setattr(script_result_cache, "get_redis_pool", AsyncMock(return_value=redis))
         async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
             identifier = await create(client)
             prefix = f"/api/v1/skills/{identifier}"
@@ -504,7 +560,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                         "scripts/helper.py": 'def multiply(value, factor):\n    """按固定因子计算结果。"""\n    return value * factor\n',
                         "references/factor.txt": "2",
                         "y-point.yaml": (
-                            "scripts:\n  scripts/check.py:\n    input_schema:\n      type: object\n"
+                            "scripts:\n  scripts/check.py:\n    cache_ttl_seconds: 60\n    input_schema:\n      type: object\n"
                             "      properties:\n        value:\n          type: integer\n      required: [value]\n"
                         ),
                     },
@@ -579,6 +635,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                             },
                         ],
                     ),
+                    AIMessage(content="", tool_calls=[{"name": name, "args": {"value": 21}, "id": "call-script-again"}]),
                     AIMessage(content="固定包结果为42"),
                 ],
             )
@@ -609,9 +666,10 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     "result": 42,
                 },
             ]
+            assert redis.get.await_count == 2 and redis.set.await_count == 1
             async with sessions() as db:
-                invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
-                assert invocation.state == "completed"
+                invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
+                assert [invocation.state for invocation in invocations] == ["completed", "completed"]
                 calls = await load_run_calls(db, 1, [run.id])
                 assert any(item.name == "review-package@v1 / scripts/check.py" and item.status == "succeeded" for item in calls[run.id])
 

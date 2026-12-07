@@ -8,7 +8,7 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from contextlib import suppress
 from types import MappingProxyType
 from time import perf_counter
@@ -61,7 +61,7 @@ from app.services.skill_package_runtime import managed_script_resources
 from app.services.mcp_tool_provider import McpToolProvider
 from app.services.mcp_tool_search import make_tool_search
 from app.services.fixed_tools import confirm_tool_success, fixed_tool_specs, prepare_fixed_tool
-from app.services.knowledge_tool import knowledge_search_tool
+from app.services.knowledge_tool import knowledge_context_tool, knowledge_search_tool
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool
 from app.services.skill_reports import skill_document_tool
 from app.services.tool_arguments import ScriptInputToolError, validate_tool_arguments
@@ -80,8 +80,6 @@ from app.services.workspace_handoff import (
 from app.services.workspace_coordination import FOLLOWUP_TOOL, eligible_followup_members, workspace_evidence_tool
 
 from app.services.message_attachments import load_model_attachment_context
-
-ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
 
 
 async def _session_files(db: AsyncSession, run: AgentRun, artifact_id: str | None = None) -> list[Artifact]:
@@ -328,23 +326,27 @@ def _create_presentation_artifact(context: ToolContext) -> BaseTool:
 
 async def _knowledge_specs(db: AsyncSession, run: AgentRun, context: ToolSourceContext) -> list[ToolSpec]:
     """给引用知识库的 Run 注册有界检索。"""
-    specs = []
     knowledge_enabled = await db.scalar(select(RunKnowledgeBase.id).where(RunKnowledgeBase.run_id == run.id).limit(1)) is not None
-    if knowledge_enabled:
-        specs.append(
-            ToolSpec(
-                name="search_knowledge_base",
-                factory=knowledge_search_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                trace_kind=RunCallKind.KNOWLEDGE,
-                trace_name="知识库检索",
-                result_source=PromptDataSource.KNOWLEDGE,
-            ),
+    if not knowledge_enabled:
+        return []
+    return [
+        ToolSpec(
+            name=name,
+            factory=factory,
+            enabled=lambda current: current.id == run.id,
+            requires_approval=False,
+            effect=ToolEffect.READ,
+            recovery=RecoveryPolicy.SAFE,
+            trace_kind=RunCallKind.KNOWLEDGE,
+            trace_name=trace_name,
+            result_source=PromptDataSource.KNOWLEDGE,
         )
-    return specs
+        for name, factory, trace_name in (
+            ("search_knowledge_base", knowledge_search_tool, "知识库检索"),
+            ("read_knowledge_context", knowledge_context_tool, "知识片段前后文"),
+        )
+    ]
+
 
 
 def attachment_page_tool(context: ToolContext) -> BaseTool:
@@ -582,7 +584,7 @@ async def _invoke_script(context: ToolContext, tool_id: int, tool_name: str, arg
         storage = context.sandbox_limits.storage
         options = {}
         if selected.skill_id is not None:
-            options.update(await managed_script_resources(db, run.id, run.owner_id, selected, version))
+            options.update(await managed_script_resources(db, run.id, run.owner_id, selected, version, resource_sessions=context.sessions))
         if options.pop("community_script", False):
             options["argv"] = arguments.get("argv", [])
             await pin_script_image(db, version, community_script=True)
@@ -668,7 +670,7 @@ def builtin_tool_catalog() -> list[tuple[str, str]]:
     factories = (
         *(factory for _, factory, _ in (*SESSION_FILE_TOOLS, *ARTIFACT_CREATION_TOOLS)),
         *(factory for _, factory in SKILL_DISCOVERY_TOOLS),
-        ask_user_tool, attachment_page_tool, result_reader_tool, knowledge_search_tool,
+        ask_user_tool, attachment_page_tool, result_reader_tool, knowledge_search_tool, knowledge_context_tool,
         memory_search_tool, skill_document_tool, workspace_delivery_tool, workspace_evidence_tool,
     )
     tools = [factory(None) for factory in factories]
@@ -710,13 +712,23 @@ def make_worker_tool_resolver(
     mcp_sessions=None,
     sources: tuple[ToolSource, ...] | None = None,
     mcp_provider: McpToolProvider | None = None,
-) -> ToolResolver:
+) -> "WorkerToolResolver":
     """按来源收集声明并解析本轮工具。"""
-
     provider = mcp_provider if mcp_provider is not None else McpToolProvider(mcp_sessions)
     configured_sources = (*DEFAULT_TOOL_SOURCES, provider.specs) if sources is None else sources
+    return WorkerToolResolver(sessions, configured_sources, provider)
+
+
+@dataclass(frozen=True)
+class WorkerToolResolver:
+    """解析本轮工具并提供执行器所需的 MCP 会话监视与暂停接口。"""
+
+    sessions: async_sessionmaker[AsyncSession]
+    sources: tuple[ToolSource, ...]
+    provider: McpToolProvider
 
     async def resolve_authorized(
+        self,
         db: AsyncSession,
         run: AgentRun,
         user_tools: list[tuple[UserTool, UserToolVersion]],
@@ -733,16 +745,19 @@ def make_worker_tool_resolver(
             approval_policies=MappingProxyType(dict(approvals.all())),
         )
         registry = ToolRegistry()
-        for source in configured_sources:
+        for source in self.sources:
             for spec in await source(db, run, context):
                 registry.register(spec)
-        return await registry.resolve(db, run, execution or ToolContext(sessions, run.id, run.owner_id, run.lease_token), preflight=preflight)
+        return await registry.resolve(db, run, execution or ToolContext(self.sessions, run.id, run.owner_id, run.lease_token), preflight=preflight)
 
-    async def resolve_tools(db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
         """允许调用方用同一解析器独立准备一个 Run。"""
-        return await resolve_authorized(db, run, await load_run_tools(db, run.id, run.owner_id))
+        return await self.resolve_authorized(db, run, await load_run_tools(db, run.id, run.owner_id))
 
-    resolve_tools.pause_for_approval = provider.pause
-    resolve_tools.watched_tool_ids = provider.watched_tool_ids
-    resolve_tools.resolve_authorized = resolve_authorized
-    return resolve_tools
+    def pause_for_approval(self, run_id: str) -> None:
+        """通知会话池暂存等待审批的会话。"""
+        self.provider.pause(run_id)
+
+    def watched_tool_ids(self, run_id: str) -> set[int]:
+        """列出由当前 Worker 持有会话的工具。"""
+        return self.provider.watched_tool_ids(run_id)

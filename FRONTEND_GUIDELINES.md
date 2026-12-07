@@ -403,7 +403,7 @@ npm run verify:<相关脚本>          # 见 package.json，例如改了导航�
 | 布局 | 无整页横向滚动，长内容只在自身容器内滚动 |
 | 控制台 | 没有未捕获的异常 |
 
-- 浏览器回归脚本用 Playwright 拦截接口（`page.route`），适合复现失败、竞态和少见的协议状态。新增页面或新增交互路径时，补充或新增对应的 `verify:*` 脚本，并在 `package.json` 注册。
+- 浏览器回归脚本用 Playwright 拦截接口（`page.route`），适合复现失败、竞态和少见的协议状态。新增页面或新增交互路径时，补充或新增对应的 `verify:*` 脚本，并在 `package.json` 注册。`verify:navigation` 和 `verify:workspace` 默认使用本机 Chrome，可设置 `YP_VERIFY_BROWSER=webkit` 或 `firefox` 改用 Playwright 浏览器；改动布局、焦点或键盘交互时建议三种都跑一遍。
 - 拦截接口的回归只证明前端契约。真实账号、模型、工具的联调要单独验证，并分开记录。
 
 ### 15.3 PR 自检清单
@@ -426,7 +426,6 @@ npm run verify:<相关脚本>          # 见 package.json，例如改了导航�
 
 | 项目 | 现状 | 规范 | 关联 |
 | --- | --- | --- | --- |
-| Ant Design 中文语言包 | `ThemeProvider.tsx:154` 的 `ConfigProvider` 没有设置 `locale` | 设置 `locale={zhCN}` | 优化清单 FE-01 |
 | 过期的 Token 草稿 | `docs/web-design-tokens.css` 声称与源码同步，但主色、画布色等取值已不同 | 删除该文件，或改为指向 `web/src/styles/design-tokens.css` | — |
 | 硬编码颜色 | `knowledge.css:65,67`（PDF 页白底、高亮框颜色）、`artifact-preview.css:7`（HTML 预览白底） | 白底属于“外部文档原貌”的例外，补注释即可；PDF 高亮色改为新增的 Token（需要深色值） | §11.2 |
 | 硬编码像素值 | 页面 CSS 中有约 350 处裸 `px`，多数是 `1px` 边框，也有 `agent-studio.css:45,53,89` 的栏宽和偏移量 | `1px` 改为 `var(--yp-border-width)`；栏宽、偏移改为 Token | §11.2 |
@@ -434,6 +433,4 @@ npm run verify:<相关脚本>          # 见 package.json，例如改了导航�
 | 断点分散 | CSS 中除 768 外还有 1260、1230、1040、900、800、650、600、580、575 等宽度；`(max-width: 767px)` 与 `(width < 768px)` 两种写法混用 | 收敛到 768 / 1280；组件级断点补注释；写法统一为 `(max-width: 767px)` | §4.3 |
 | 图标尺寸分散 | 共用了 13、14、15、16、17、18、19、20、27、32 十种尺寸 | 收敛到 14 / 16 / 18 / 20+ | §8 |
 | 时间格式不统一 | 同时存在无参数的 `toLocaleString()` 和带 `zh-CN` 参数的写法 | 抽一个共用的时间格式函数，统一 `zh-CN`、24 小时制 | §9 |
-| 跨标签页登录 | 一个标签页登录会让其他标签页退回登录页（`api.ts:148,232`） | 区分登录和退出广播 | 优化清单 FE-02 |
-| EventSource 重连 | 重连没有指数退避 | 指数退避加随机抖动 | 优化清单 FE-03 |
 | 文件头 | 92 个源文件中只有 2 个带作者 / 时间文件头 | 前端不要求文件头，新文件不必添加 | §14 |

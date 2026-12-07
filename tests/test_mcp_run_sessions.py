@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from dataclasses import replace
 import json
+from ipaddress import ip_address
 from pathlib import Path
 import socket
 import sys
@@ -21,7 +22,9 @@ from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.responses import Response
 import uvicorn
 
 from tests.mcp_helpers import http_snapshot
@@ -33,6 +36,7 @@ from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services import mcp_tools, mcp_stdio
 from app.services.mcp_sessions import McpSessionLostError, McpSessionSettings, RunMcpSessions, expire_mcp_owners
+from app.services.provider_credentials import encrypt_credentials
 from app.services.run_manager import claim_run, create_run, create_approval_request, decide_approval, resume_approved_run, request_cancel
 from app.services.tool_delivery import ToolNotSentError
 
@@ -59,10 +63,52 @@ async def running(sessions, owner=1):
         return await claim_run(db, run.id, lease_seconds=60)
 
 
+def loopback_tls(directory, monkeypatch):
+    """为带凭据的协议测试生成并信任一次性本机证书。"""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = shanghai_now()
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = directory / "mcp-cert.pem", directory / "mcp-key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
+    return {"ssl_certfile": str(cert_path), "ssl_keyfile": str(key_path)}
+
+
 @asynccontextmanager
-async def http_server(monkeypatch, *, change_notifications=False, structured_results=False, progress=False, elicitation=False):
-    """真实 TCP + 官方有状态 MCP Server；记录握手、调用、取消与 DELETE。"""
-    remote = FastMCP("stateful", json_response=not progress, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+async def http_server(
+    monkeypatch,
+    *,
+    change_notifications=False,
+    structured_results=False,
+    progress=False,
+    elicitation=False,
+    stateless=False,
+    tls=None,
+    verify_endpoint=False,
+    expected_headers=None,
+):
+    """使用官方 MCP Server 记录实际握手、调用、取消与 DELETE。"""
+    remote = FastMCP(
+        "test-mcp", json_response=not progress, stateless_http=stateless,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
     counters, requests, deleted = {}, [], []
     entered = asyncio.Event()
     entered.release = asyncio.Event()
@@ -136,6 +182,9 @@ async def http_server(monkeypatch, *, change_notifications=False, structured_res
         """观察真实收包，不替换 SDK 或协议消息。"""
         if scope["type"] != "http":
             return await application(scope, receive, send)
+        headers = dict(scope["headers"])
+        if expected_headers and any(headers.get(name) != value for name, value in expected_headers.items()):
+            return await Response(status_code=401)(scope, receive, send)
         body = bytearray()
 
         async def traced_receive():
@@ -187,16 +236,18 @@ async def http_server(monkeypatch, *, change_notifications=False, structured_res
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(observe, log_level="critical", lifespan="on", timeout_graceful_shutdown=0.5))
+    server = uvicorn.Server(uvicorn.Config(observe, log_level="critical", lifespan="on", timeout_graceful_shutdown=0.5, **(tls or {})))
     task = asyncio.create_task(server.serve(sockets=[sock]))
     async with asyncio.timeout(5):
         while not server.started:
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
+    if not verify_endpoint:
+        monkeypatch.setattr(mcp_tools, "validate_mcp_url", AsyncMock(return_value="127.0.0.1"))
     try:
-        yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
+        scheme = "https" if tls else "http"
+        yield f"{scheme}://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, 5)
@@ -253,7 +304,7 @@ def test_http_mcp_progress_uses_request_token_and_omits_remote_text(tmp_path, mo
     assert "private-progress-text" not in str(logs) and "private-complete-text" not in str(logs)
 
 
-def test_http_mcp_delivers_only_valid_structured_output(tmp_path, monkeypatch):
+def test_mcp_sdk_contract_validates_structured_output(tmp_path, monkeypatch):
     """用真实 MCP SDK 和 HTTP 服务校验成功输出，错误结果不重复发送写操作。"""
 
     async def exercise():
@@ -275,6 +326,107 @@ def test_http_mcp_delivers_only_valid_structured_output(tmp_path, monkeypatch):
                 assert sum(item["method"] == "initialize" for item in requests) == 1
             finally:
                 await pool.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_explicit_stateless_mcp_cache_uses_fixed_version_and_credentials(tmp_path, monkeypatch):
+    """通过 Tool HTTP 更新和正式 MCP Provider 验证缓存声明、命中及撤权。"""
+    from pydantic import SecretStr
+
+    from app.models.agent_config import AgentConfig
+    from app.models.mcp_connection import McpConnection
+    from app.models.tool import RunTool, UserTool, UserToolVersion
+    from app.services import script_result_cache
+    from app.services.mcp_tool_provider import McpToolProvider
+    from app.services.provider_credentials import encrypt_credentials
+    from app.services.tool_registry import ToolContext
+    from tests.test_knowledge import _seed_models
+    from tests.test_m51_governance import _database, _http_platform
+
+    async def exercise():
+        """对相同输入计数实际 HTTP 业务调用，缓存存储由进程内测试替身提供。"""
+        config = get_config()
+        monkeypatch.setattr(config, "REDIS_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("d1" * 32))
+        pending = {}
+        redis = AsyncMock()
+        redis.get.side_effect = pending.get
+
+        async def store(key, value, *, ex, nx):
+            """记录加密负载，复现 Redis SET NX 的行为。"""
+            assert ex == 60 and nx
+            pending.setdefault(key, value)
+
+        redis.set.side_effect = store
+        monkeypatch.setattr(script_result_cache, "get_redis_pool", AsyncMock(return_value=redis))
+        tls = loopback_tls(tmp_path, monkeypatch)
+        async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers), http_server(monkeypatch, stateless=True, tls=tls) as server:
+            url, requests, _, _ = server
+            owner, other = headers
+            snapshot = {**http_snapshot(url), "stateful": False, "auth_type": "bearer"}
+            await _seed_models(sessions)
+            async with sessions.begin() as db:
+                db.add(AgentConfig(id=7, owner_id=1, name="MCP cache Agent", default_model_id=1, enabled=True, version=1))
+                db.add(McpConnection(
+                    id=11, owner_id=1, name="Read only", config=snapshot, version=1, enabled=True,
+                    encrypted_credentials=encrypt_credentials("isolated-token-1", {}),
+                ))
+            response = await client.post("/api/v1/tools", headers=owner, json={
+                "name": "snapshot", "description": "查询固定快照", "kind": "mcp", "mcp_connection_id": 11, "mcp_tool_name": "inspect",
+            })
+            assert response.status_code == 201, response.text
+            tool_id = response.json()["data"]["id"]
+            path = f"/api/v1/tools/{tool_id}"
+            assert response.json()["data"]["cache_ttl_seconds"] is None
+
+            async def context(version_number):
+                """为测试建立正式执行所需的固定版本与运行租约。"""
+                async with sessions.begin() as db:
+                    version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == version_number))
+                    run = await create_run(db, 1, agent_id=7, input_text="查询快照")
+                    db.add(RunTool(run_id=run.id, tool_id=tool_id, tool_version=version_number, content_hash=version.content_hash))
+                    await db.flush()
+                    run = await claim_run(db, run.id, lease_seconds=60)
+                    return ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+
+            provider = McpToolProvider()
+
+            async def invoke(current):
+                """通过实际客户端与固定工具检查查询远端。"""
+                return await provider.call(current, tool_id, "snapshot", {"value": "snapshot"})
+
+            unconfigured = await context(1)
+            await invoke(unconfigured)
+            await invoke(unconfigured)
+            assert redis.get.await_count == 0
+            assert (await client.put(path, headers=other, json={"expected_version": 1, "cache_ttl_seconds": 60})).status_code == 404
+            update = await client.put(path, headers=owner, json={"expected_version": 1, "cache_ttl_seconds": 60})
+            assert update.status_code == 200 and update.json()["data"]["cache_ttl_seconds"] == 60, update.text
+            configured = await context(2)
+            first = await invoke(configured)
+            assert await invoke(configured) == first and redis.set.await_count == 1
+            assert sum(request.get("method") == "tools/call" for request in requests) == 3
+
+            async with sessions.begin() as db:
+                version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 2))
+                version.encrypted_credentials = encrypt_credentials("isolated-token-2", {})
+            await invoke(configured)
+            assert redis.set.await_count == 2 and len(pending) == 2
+            assert sum(request.get("method") == "tools/call" for request in requests) == 4
+            upgraded = await client.put(path, headers=owner, json={"expected_version": 2, "cache_ttl_seconds": 60})
+            assert upgraded.status_code == 200, upgraded.text
+            await invoke(await context(3))
+            assert redis.set.await_count == 3
+            reset = await client.put(path, headers=owner, json={"expected_version": 3, "description": "新版本"})
+            assert reset.status_code == 200 and reset.json()["data"]["cache_ttl_seconds"] is None, reset.text
+            disabled = await client.put(path, headers=owner, json={"expected_version": 4, "cache_ttl_seconds": None})
+            assert disabled.status_code == 200 and disabled.json()["data"]["cache_ttl_seconds"] is None, disabled.text
+            async with sessions.begin() as db:
+                (await db.get(UserTool, tool_id)).enabled = False
+            with pytest.raises(ToolNotSentError):
+                await invoke(configured)
+            assert sum(request.get("method") == "tools/call" for request in requests) == 5
 
     asyncio.run(exercise())
 
@@ -429,7 +581,7 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
     asyncio.run(exercise())
 
 
-def test_http_timeout_sends_cancel_and_keeps_session(tmp_path, monkeypatch):
+def test_mcp_sdk_contract_cancels_actual_request_id(tmp_path, monkeypatch):
     """真实慢调用超时后取消对应请求，同一会话仍可继续执行。"""
 
     async def exercise():
@@ -444,7 +596,7 @@ def test_http_timeout_sends_cancel_and_keeps_session(tmp_path, monkeypatch):
                 assert entered.is_set()
                 calls = [item for item in requests if item.get("method") == "tools/call"]
                 cancelled = [item for item in requests if item.get("method") == "notifications/cancelled"]
-                assert len(calls) == 1 and cancelled[0]["params"]["requestId"] == calls[0]["id"]
+                assert len(calls) == len(cancelled) == 1 and cancelled[0]["params"]["requestId"] == calls[0]["id"]
                 assert len(deleted) == 0 and len(pool.entries) == 1
                 assert ":2:next" in text(await call(pool, run, url, schema, "next"))
                 assert sum(item["method"] == "initialize" for item in requests) == 2
@@ -668,7 +820,7 @@ def test_http_session_idle_400_seconds(tmp_path, monkeypatch, stateful):
 
 
 def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monkeypatch):
-    """正式工具解析、图检查点与调度共同验证：另一 Worker 不抢，原 Worker 复用。"""
+    """Worker 可在已登记的 HTTP 端点使用 Bearer 凭据，并跨审批复用会话。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from app.models.tool import RunTool, UserTool, UserToolVersion
@@ -683,8 +835,18 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
             return self
 
     async def exercise():
-        async with database(tmp_path / "worker.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+        headers = {
+            b"authorization": b"Bearer isolated-worker-token",
+        }
+        secret = encrypt_credentials("isolated-worker-token", {})
+        async with database(tmp_path / "worker.db") as sessions, http_server(monkeypatch, verify_endpoint=True, expected_headers=headers) as server:
+            url, requests, deleted, _ = server
+            snapshot = {
+                **http_snapshot(url),
+                "registered_ips": ["127.0.0.1"],
+                "auth_type": "bearer",
+            }
+            schema = (await mcp_tools.discover_mcp_tools(snapshot, secret))[0]["input_schema"]
             async with sessions.begin() as db:
                 # 两个固定 Tool 共享同一远端连接，但审批策略不同。
                 from app.models.mcp_connection import McpConnection
@@ -694,10 +856,8 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                         id=11,
                         owner_id=1,
                         name="browser",
-                        config={
-                            "transport": "streamable_http",
-                            "url": url,
-                        },
+                        config=snapshot,
+                        encrypted_credentials=secret,
                         version=1,
                         enabled=True,
                     )
@@ -727,7 +887,8 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                             verified=True,
                             mcp_connection_id=11,
                             mcp_connection_version=1,
-                            mcp_config=http_snapshot(url),
+                            mcp_config=snapshot,
+                            encrypted_credentials=secret,
                             mcp_tool_name="inspect",
                         )
                     )
@@ -952,7 +1113,8 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
     from app.services.mcp_sessions import _cipher, cleanup_abandoned_sessions
 
     async def exercise():
-        async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
+        tls = loopback_tls(tmp_path, monkeypatch) if mode == "legacy" else None
+        async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch, tls=tls) as (url, requests, deleted, _):
             schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
             deleted.clear()
             settings = replace(McpSessionSettings.capture(), signing_key=b"isolated-test-cleanup-key")
@@ -1144,7 +1306,7 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel", "timeout"])
-def test_form_response_continues_one_remote_request(monkeypatch, tmp_path, action):
+def test_mcp_sdk_contract_advertises_form_and_continues_one_request(monkeypatch, tmp_path, action):
     """真实 MCP SSE 表单等待运行所有者，答复或超时后从同一请求退出。"""
     from app.core.security import get_current_admin
     from app.db.session import get_db_session

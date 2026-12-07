@@ -87,7 +87,10 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
         if name in {"list_session_artifacts", "list_session_files"} or has_skills and name.startswith("skill:"):
             continue
         # 历史/产物回读和知识检索只产生读取或检索审计；成功或明确失败均不会产生外部写副作用。
-        if name in {"read_file", "read_generated_artifact", "read_session_file", "read_attachment_page", "search_knowledge_base", "search_personal_memory"} and ending is not None:
+        if ending is not None and name in {
+            "read_file", "read_generated_artifact", "read_session_file", "read_attachment_page",
+            "search_knowledge_base", "read_knowledge_context", "search_personal_memory",
+        }:
             continue
         if name in read_tools and ending is not None:
             expected_state = ToolInvocationState.COMPLETED if ending == RunEventType.TOOL_COMPLETED else ToolInvocationState.FAILED

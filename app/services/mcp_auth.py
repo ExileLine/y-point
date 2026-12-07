@@ -6,10 +6,15 @@
 """MCP HTTP 专用鉴权与 Header 校验，发现和执行共用同一组装入口。"""
 
 import re
+from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
+from app.core.config import get_config
 from app.core.enums import McpAuthType
+from app.services.outbound_http import OutboundEndpointDenied
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+
+_PRIVATE_NETWORKS = tuple(ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 
 _RESERVED = {
     "authorization",
@@ -31,6 +36,20 @@ _RESERVED = {
     "referer",
     "user-agent",
 }
+
+
+def mcp_approved_ips(url: str, registered_ips: list[str] | None = None) -> list[str]:
+    """同一 URL 采用部署登记的 IP，未配置时使用连接版本中的登记地址。"""
+    return get_config().MCP_PRIVATE_ENDPOINTS.get(url, registered_ips or [])
+
+
+def _allows_plaintext_credentials(config: dict) -> bool:
+    """HTTP 静态凭据只发送到登记列表完全位于内网或回环的端点。"""
+    url = config["url"]
+    if urlsplit(url).scheme != "http" or config.get("auth_type") == McpAuthType.OAUTH:
+        return False
+    approved = [ip_address(value) for value in mcp_approved_ips(url, config.get("registered_ips"))]
+    return bool(approved) and all(address.is_loopback or any(address in network for network in _PRIVATE_NETWORKS) for address in approved)
 
 
 def header_name(value: str) -> str:
@@ -115,8 +134,8 @@ def http_credentials(data: dict, config: dict, previous_secret: str | None = Non
 
 def assemble_headers(config: dict, secret: str | None, *, require_key: bool = True) -> dict[str, str]:
     """复核固定配置并组装唯一的最终请求头，不允许覆盖 SDK 协议字段。"""
-    if secret and urlsplit(config["url"]).scheme != "https":
-        raise ValueError("带凭据的 MCP 连接必须使用 HTTPS，请更换地址或清除凭据")
+    if secret and urlsplit(config["url"]).scheme != "https" and not _allows_plaintext_credentials(config):
+        raise OutboundEndpointDenied("带凭据的 MCP 连接必须使用 HTTPS，或使用管理员登记的内网 HTTP 端点")
     key, secrets = decrypt_credentials(secret)
     mode = config.get("auth_type", McpAuthType.BEARER if key else McpAuthType.NONE)
     headers = normalize_headers(config.get("headers") or {})

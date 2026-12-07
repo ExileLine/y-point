@@ -11,10 +11,14 @@ import hashlib
 import json
 import os
 import re
-from contextlib import asynccontextmanager
+import shutil
+import stat
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from app.core.enums import RunCallFailure, ScriptLanguage
 from app.services.tool_resources import (
@@ -108,7 +112,7 @@ def _stage_script(directory: str, filename: str, source: str) -> str:
     return f"type=bind,src={script},dst=/app/{filename},readonly"
 
 
-def _package_identity(source: str, package_files: dict[str, bytes], entrypoint: str | None) -> tuple[str, str, int]:
+def _package_identity(source: str, package_files: dict[str, bytes], entrypoint: str | None) -> tuple[str, str, int, dict]:
     """校验入口、路径及大小，并计算与 Skill 发布清单一致的内容指纹。"""
     # 延迟导入：包服务经报表和工具注册表依赖沙箱执行。
     from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, check_entries, package_digest, package_path
@@ -128,7 +132,78 @@ def _package_identity(source: str, package_files: dict[str, bytes], entrypoint: 
             "sha256": hashlib.sha256(raw).hexdigest(),
         }
     check_entries(entries)
-    return filename, package_digest(entries), size
+    return filename, package_digest(entries), size, entries
+
+
+@dataclass(frozen=True)
+class ScriptPackage:
+    """提供固定包清单及仅在本地目录不可用时读取资源的加载器。"""
+
+    digest: str
+    entrypoint: str
+    entries: dict[str, dict]
+    load_files: Callable[[], Awaitable[dict[str, bytes]]]
+
+
+_PACKAGE_LOCKS: WeakValueDictionary[tuple[Path, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _verify_package(directory: Path, package: ScriptPackage) -> None:
+    """从只读目录核对完整文件集合与摘要，拒绝链接及其他文件类型。"""
+    root = directory / "files"
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError("脚本包目录无效")
+    seen = set()
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        name = path.relative_to(root).as_posix()
+        entry = package.entries.get(name)
+        if entry is None or not stat.S_ISREG(mode) or mode & 0o222 or path.stat().st_size != entry["bytes"]:
+            raise ValueError("本地脚本包文件无效")
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != entry["sha256"]:
+                raise ValueError("本地脚本包校验失败")
+        seen.add(name)
+    if seen != package.entries.keys():
+        raise ValueError("本地脚本包文件不完整")
+    marker = directory / RESOURCE_MARKER
+    if not stat.S_ISREG(marker.lstat().st_mode):
+        raise ValueError("本地脚本包标记无效")
+    os.utime(marker, None, follow_symlinks=False)
+
+
+def _remove_invalid_package(directory: Path, package: ScriptPackage) -> None:
+    """等待下一次调用处理仍被其他进程使用的目录，当前调用可用临时副本。"""
+    try:
+        with lock_resource_directory(directory):
+            try:
+                _verify_package(directory, package)
+            except (OSError, ValueError):
+                shutil.rmtree(directory)
+    except (FileNotFoundError, BlockingIOError):
+        pass
+
+
+@asynccontextmanager
+async def _verified_package_mount(directory: Path, package: ScriptPackage):
+    """校验通过后把共享锁交给调用者，运行期间防止回收或替换。"""
+    lease = lock_resource_directory(directory, shared=True)
+    try:
+        await resource_io(lease.__enter__)
+        await resource_io(_verify_package, directory, package)
+    except (OSError, ValueError):
+        await resource_io(lease.__exit__, None, None, None)
+        yield False
+        return
+    except BaseException:
+        await resource_io(lease.__exit__, None, None, None)
+        raise
+    try:
+        yield True
+    finally:
+        await resource_io(lease.__exit__, None, None, None)
 
 
 def _write_package(directory: Path, package_files: dict[str, bytes]) -> None:
@@ -155,43 +230,75 @@ def _publish_package(staging: Path, destination: Path, files: dict[str, bytes], 
 
 @asynccontextmanager
 async def _script_mount(
-    filename: str, source: str, package_files: dict[str, bytes] | None, entrypoint: str | None, timeout_seconds: int, storage: ToolStorageSettings,
+    filename: str,
+    source: str,
+    package_files: dict[str, bytes] | None,
+    entrypoint: str | None,
+    timeout_seconds: int,
+    storage: ToolStorageSettings,
+    *,
+    package: ScriptPackage | None = None,
 ):
-    """复用按内容寻址的只读包，运行期间持有共享回收锁。"""
-    if package_files is None:
+    """按固定指纹复用已验证包，首次落盘时再读取原始资源。"""
+    if package is None and package_files is None:
         async with async_managed_workspace(storage.sandbox_root, "run-", timeout_seconds, storage=storage) as directory:
             yield filename, await resource_io(_stage_script, directory, filename, source)
         return
 
-    filename, digest, size = await resource_io(_package_identity, source, package_files, entrypoint)
-    root = storage.dependency_root
-    cached = root / f"package-{digest}"
-    for attempt in range(2):
-        lease = lock_resource_directory(cached, shared=True)
-        try:
-            try:
-                await resource_io(lease.__enter__)
-            except (FileNotFoundError, BlockingIOError):
-                pass
-            else:
-                await resource_io(os.utime, cached / RESOURCE_MARKER, None)
-                yield filename, f"type=bind,src={cached / 'files'},dst=/app,readonly"
-                return
-        finally:
-            await resource_io(lease.__exit__, None, None, None)
-        if attempt:
-            break
-        try:
-            async with async_managed_workspace(root, "package-stage-", timeout_seconds, reserve_bytes=size + 4096, storage=storage) as directory:
-                await resource_io(_publish_package, Path(directory) / "cache", cached, package_files, timeout_seconds, storage)
-        except ToolStorageCapacityError:
-            break
+    if package is None:
+        filename, digest, _, entries = await resource_io(_package_identity, source, package_files, entrypoint)
 
-    # 缓存容量受限或目录正在被回收时，用临时目录继续执行。
-    async with async_managed_workspace(storage.sandbox_root, "run-", timeout_seconds, storage=storage) as directory:
-        files = Path(directory) / "files"
-        await resource_io(_write_package, files, package_files)
-        yield filename, f"type=bind,src={files},dst=/app,readonly"
+        async def load_files() -> dict[str, bytes]:
+            """草稿试运行直接使用已读取的快照。"""
+            return package_files
+
+        package = ScriptPackage(digest, filename, entries, load_files)
+
+    # 延迟导入：包服务经工具注册表依赖脚本沙箱。
+    from app.services.skill_packages import check_entries, package_digest, package_path
+
+    check_entries(package.entries)
+    filename = package_path(package.entrypoint)
+    source_entry = package.entries.get(filename)
+    if (
+        not filename.startswith("scripts/")
+        or source_entry is None
+        or source_entry["sha256"] != hashlib.sha256(source.encode()).hexdigest()
+        or package.digest != package_digest(package.entries)
+    ):
+        raise ValueError("包内脚本入口或清单与固定版本不一致")
+    root = storage.dependency_root
+    cached = root / f"package-{package.digest}"
+    lock = _PACKAGE_LOCKS.setdefault((root, package.digest), asyncio.Lock())
+    async with AsyncExitStack() as resources:
+        async with lock:
+            mounted = await resources.enter_async_context(_verified_package_mount(cached, package))
+            if not mounted:
+                files = await package.load_files()
+                _, digest, size, _ = await resource_io(_package_identity, source, files, filename)
+                if digest != package.digest:
+                    raise ValueError("脚本资源与固定包清单不一致")
+                try:
+                    await resource_io(_remove_invalid_package, cached, package)
+                    async with async_managed_workspace(
+                        root,
+                        "package-stage-",
+                        timeout_seconds,
+                        reserve_bytes=size + 4096,
+                        storage=storage,
+                    ) as directory:
+                        await resource_io(_publish_package, Path(directory) / "cache", cached, files, timeout_seconds, storage)
+                    mounted = await resources.enter_async_context(_verified_package_mount(cached, package))
+                except (ToolStorageCapacityError, OSError):
+                    pass
+                if not mounted:
+                    directory = await resources.enter_async_context(
+                        async_managed_workspace(storage.sandbox_root, "run-", timeout_seconds, storage=storage),
+                    )
+                    fallback = Path(directory) / "files"
+                    await resource_io(_write_package, fallback, files)
+        path = cached / "files" if mounted else fallback
+        yield filename, f"type=bind,src={path},dst=/app,readonly"
 
 
 async def run_script(
@@ -203,6 +310,7 @@ async def run_script(
     environment: ScriptEnvironment | None = None,
     package_files: dict[str, bytes] | None = None,
     entrypoint: str | None = None,
+    package: ScriptPackage | None = None,
     argv: list[str] | None = None,
     limits: ScriptSandboxLimits | None = None,
 ) -> str:
@@ -214,11 +322,11 @@ async def run_script(
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
-    if argv is not None and (package_files is None or entrypoint is None or any("\x00" in arg for arg in argv)):
+    if argv is not None and (package is None and (package_files is None or entrypoint is None) or any("\x00" in arg for arg in argv)):
         raise ValueError("命令行参数只能传给固定包脚本，且不能含空字符")
     filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
     container_name = f"yp-tool-{uuid4().hex}"
-    async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds, storage) as (filename, mount):
+    async with _script_mount(filename, source, package_files, entrypoint, timeout_seconds, storage, package=package) as (filename, mount):
         interpreter = [ScriptLanguage.PYTHON, "-B", f"/app/{filename}"] if language == ScriptLanguage.PYTHON else [ScriptLanguage.BASH, f"/app/{filename}"]
         dependency_mounts = []
         if environment is not None and environment.site is not None:

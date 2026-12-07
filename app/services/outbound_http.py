@@ -7,7 +7,7 @@
 
 import asyncio
 from collections.abc import Mapping
-from ipaddress import ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import socket
 from urllib.parse import urlsplit
 
@@ -16,8 +16,8 @@ class OutboundEndpointDenied(ValueError):
     """部署出站策略拒绝网络目标。"""
 
 
-async def resolve_http_endpoint(url: str, private_endpoints: Mapping[str, list[str]], *, label: str) -> str:
-    """解析实际端口并固定到公网地址，内网端点必须匹配管理员登记的 URL 和 IP。"""
+async def resolve_http_addresses(url: str, *, label: str) -> tuple[IPv4Address | IPv6Address, ...]:
+    """校验端点格式、解析实际端口并排除禁止访问的网络目标。"""
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -45,14 +45,21 @@ async def resolve_http_endpoint(url: str, private_endpoints: Mapping[str, list[s
         raise ValueError(f"{label} 域名无法解析") from exc
     if not addresses:
         raise ValueError(f"{label} 域名无法解析")
-    approved = {ip_address(value) for value in private_endpoints.get(url, [])}
     resolved = [ip_address(entry[4][0].split("%", 1)[0]) for entry in addresses]
-    resolved = [getattr(address, "ipv4_mapped", None) or address for address in resolved]
+    resolved = tuple(dict.fromkeys(getattr(address, "ipv4_mapped", None) or address for address in resolved))
     for address in resolved:
         if address.is_link_local or address.is_unspecified or address.is_multicast or (address.is_reserved and not address.is_loopback):
             raise OutboundEndpointDenied(f"{label} 地址解析到禁止访问的网络目标")
-        if not address.is_global and address not in approved:
-            raise OutboundEndpointDenied(f"{label} 内网端点须由管理员批准")
+    return resolved
+
+
+async def resolve_http_endpoint(url: str, private_endpoints: Mapping[str, list[str]], *, label: str) -> str:
+    """固定到合法地址，内网端点须匹配管理员登记的 URL 和 IP。"""
+    resolved = await resolve_http_addresses(url, label=label)
+    approved = {ip_address(value) for value in private_endpoints.get(url, [])}
+    for address in resolved:
         if approved and address not in approved:
             raise OutboundEndpointDenied(f"{label} 端点解析地址与管理员登记不一致")
+        if not address.is_global and address not in approved:
+            raise OutboundEndpointDenied(f"{label} 内网端点须由管理员批准")
     return str(resolved[0])

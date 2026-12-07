@@ -48,7 +48,7 @@ npm --prefix web run build
 
 沙箱镜像管理页面可运行 `WEB_BASE_URL=http://127.0.0.1:5173 npm --prefix web run verify:sandbox-images`，覆盖桌面/手机下 Python 与 Bash 的镜像展示和新版本准备；接口由浏览器拦截，不执行真实脚本。
 
-工作台变更可按范围选择 `verify:navigation`、`verify:appearance`、`verify:agents`、`verify:overview` 或 `verify:run-trace`。Workflow 编辑页的额度提示与运行弹窗用 `verify:workflows`，工作区对话的目录翻页、轮次编号、状态流重连和同一请求 ID 重试用 `verify:workspace`；两者都覆盖多种视口和浅色/深色主题。Workflow 的发布与幂等串行派发由下表的后端测试验证。
+工作台变更可按范围选择 `verify:navigation`、`verify:appearance`、`verify:agents`、`verify:overview` 或 `verify:run-trace`。Workflow 编辑页的额度提示与运行弹窗用 `verify:workflows`，工作区对话的目录翻页、轮次编号、路由理由标签、摘录原文定位、状态流重连和同一请求 ID 重试用 `verify:workspace`；两者都覆盖多种视口和浅色/深色主题。`verify:navigation` 和 `verify:workspace` 默认使用本机 Chrome，可用 `YP_VERIFY_BROWSER=webkit` 或 `YP_VERIFY_BROWSER=firefox` 改用 Playwright 自带的浏览器，例如 `YP_VERIFY_BROWSER=webkit WEB_BASE_URL=http://127.0.0.1:5173 npm --prefix web run verify:workspace`。Workflow 的发布与幂等串行派发由下表的后端测试验证。
 
 数据库方言、真实模型、Docker、OCR 或对象存储相关测试需要对应依赖或显式启用；跳过项应与通过项分别记录。优先使用临时数据库和文件目录，不直接用个人业务数据执行破坏性场景。
 
@@ -58,7 +58,10 @@ npm --prefix web run build
 
 ```bash
 uvx --from import-linter==2.5.2 lint-imports --no-cache
+python scripts/check_app_imports.py
 ```
+
+第二条命令检查 `app/` 中跨模块导入私有名称（以下划线开头）的位置，以及没有在上一行写明 `# 延迟导入：原因` 的应用内延迟导入。
 
 修改知识检索、索引或嵌入复用后运行检索评测，任一通道低于固定基线时返回非零：
 
@@ -66,7 +69,7 @@ uvx --from import-linter==2.5.2 lint-imports --no-cache
 uv run --locked python -m scripts.benchmark_knowledge_retrieval --check
 ```
 
-两项检查分别由 `.github/workflows/import-layers.yml` 和 `knowledge-retrieval.yml` 在相关路径变更的 Pull Request 中自动运行。
+依赖分层的两条命令由 `.github/workflows/import-layers.yml`、检索评测由 `knowledge-retrieval.yml` 在相关路径变更的 Pull Request 中自动运行。
 
 纯文档变更核对相对路径、锚点、代码块和实际命令入口即可，无需为排版变更运行整个业务测试集。
 
@@ -105,13 +108,14 @@ uv run python -m scripts.evaluate_workspace_followup --owner-id <账号 ID> --pa
 | MCP 连接共享与固定版本 | `test_mcp_connection_sharing.py`、`test_agents.py`、`test_user_tools.py` |
 | MCP 审批与对话放行 | `test_mcp_policy.py`、`test_mcp_execution_policy.py`、`test_mcp_session_approval.py`、`test_mcp_approval_continue.py` |
 | 脚本沙箱、镜像引用与部署清理 | `test_sandbox_safety.py`、`test_sandbox_image_retention.py`、`test_tool_environments.py`、`test_deploy_all.py` |
-| MCP Run 会话与资源回收 | `test_mcp_run_sessions.py`、`test_m51_governance.py` |
+| MCP Run 会话、授权复核与资源回收 | `test_mcp_run_sessions.py`、`test_m51_governance.py`。升级 `mcp` SDK 前后运行 `uv run pytest -q tests/test_mcp_run_sessions.py -k mcp_sdk_contract`，核对取消通知的请求 ID、结构化输出校验和表单询问协商。 |
 | MCP 上下文、结果与动态搜索 | `test_mcp_context_budget.py`、`test_mcp_results.py`、`test_mcp_tool_search.py` |
 | 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_tool_failure_recovery.py`、`test_session_models.py`、`test_runtime_checkpoint.py` |
 | AG-UI 提交与公开历史 | `test_ag_ui.py`、`test_ag_ui_version_history.py`、`test_agent_sessions.py`、`test_session_models.py` |
 | Workflow 与运行观测 | `test_workflow_observability.py` 覆盖发布、串行派发、同键重试、平台窗口、模型调用分页和权限。 |
 | 知识格式、PDF/OCR 与删除 | `test_knowledge_formats.py`、`test_knowledge_pdf_acceptance.py`、`test_knowledge_deletion.py`。OCR 用例需要 Tesseract 及 `chi_sim`/`eng` 语言包，缺失时跳过，跳过不计为通过。 |
 | 知识检索、模型重排与按文档增量索引 | `test_knowledge.py`、`test_knowledge_lifecycle.py` |
+| 知识回答模式与前后文补读 | `test_knowledge_answer_policy.py` |
 | 认证、会话轮换与登录限流 | `test_auth.py` |
 | 个人 API Key 与执行接口范围 | `test_ag_ui.py`、`test_auth.py` |
 | 凭据主密钥轮换 | `test_credential_rotation.py` |
@@ -122,7 +126,7 @@ uv run python -m scripts.evaluate_workspace_followup --owner-id <账号 ID> --pa
 | 提示组装与不可信资料封装 | `test_prompt_assembly.py` |
 | Agent 配置版本与指令评测数据集 | `test_prompt_history.py` |
 | Skill 文件包、标准格式兼容与按需加载 | `test_skills.py`、`test_skill_packages.py`、`test_skill_reports.py` |
-| 脚本试运行任务、结果缓存与版本退役 | `test_user_tools.py`、`test_sandbox_image_retention.py` |
+| 脚本试运行任务、结果缓存与版本退役 | `test_user_tools.py`、`test_sandbox_image_retention.py`；Skill 脚本缓存与包副本复用见 `test_skill_packages.py`，MCP 只读工具缓存见 `test_mcp_run_sessions.py` |
 | MCP OAuth 授权与表单询问 | `test_mcp_connections.py`、`test_mcp_run_sessions.py` |
 | 个人记忆提炼、冲突确认、别名与导出 | `test_personal_memory.py`、`test_memory_extraction.py`、`test_memory_retrieval.py`、`test_memory_embeddings.py` |
 | 备份恢复与统一 CLI | `test_cli.py` |

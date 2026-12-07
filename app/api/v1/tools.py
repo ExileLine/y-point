@@ -294,8 +294,11 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
     if tool.current_version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
-    if any(value is None for value in changes.values()):
+    if any(value is None for key, value in changes.items() if key != "cache_ttl_seconds"):
         raise CustomException(status_code=400, custom_code=10005, detail="更新字段不能为空")
+    if tool.kind == ToolKind.MCP:
+        # 所有者按固定版本声明缓存，发布新版本时重新确认。
+        changes.setdefault("cache_ttl_seconds", None)
     previous = await _version(db, tool)
     visibility = changes.get("visibility", tool.visibility)
     try:

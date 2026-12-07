@@ -90,6 +90,7 @@ class Admin(CustomBaseModel):
 - 每个新路由写中文 `summary` 和中文函数文档字符串。
 - 成功响应使用 `api_response`，业务异常使用 `CustomException`，并保持 HTTP 状态和业务码语义一致。
 - 路由优先使用 `GET`、`POST`、`PUT`、`DELETE`；只有明确的业务场景需要其他 HTTP 方法时才使用，并记录原因。
+- 路由只做参数转换、依赖注入和响应，查询与事务放在 `app/services` 的对应模块（如 `agent_catalog`、`knowledge_management`、`skill_workspace`），路由中不直接 `commit`、`rollback`、`refresh` 或 `flush`。
 
 ---
 
@@ -110,6 +111,8 @@ class Admin(CustomBaseModel):
 
 - 每个新定义的函数（含异步函数、方法、迁移和测试函数）写中文文档字符串，说明用途，并按需说明参数和返回值。
 - 代码中使用注释时优先使用中文；仅在术语、协议、工具要求等特殊情况下使用其他语言。
+- 应用内导入默认写在文件头。确需在函数内或条件分支中导入 `app` 模块以打破循环依赖时，在上一行写 `# 延迟导入：原因`。
+- 不从其他模块导入以下划线开头的名称；需要跨模块复用时改为公开名称。导入公开名称后用 `as _别名` 在本模块内重命名不受限。以上两条由 `scripts/check_app_imports.py` 在 CI 中检查。
 
 ---
 

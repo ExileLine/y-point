@@ -22,12 +22,11 @@ from uuid import uuid4
 
 from app.core.config import BaseConfig, get_config
 from app.core.enums import McpTransport, RunState
-from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.run_mcp_resource import RunMcpSessionLease
 from app.models.base import shanghai_now
-from app.services.agent_access import can_access_run_agent
-from app.services.model_availability import can_use_run_model
+from app.services.mcp_policy import McpApprovalSettings
+from app.services.run_access_monitor import revalidate_run_access
 from app.services.mcp_sdk import McpHttpSessionExpired, is_mcp_timeout
 from app.services import mcp_tools
 from app.services.provider_credentials import encrypt_credentials
@@ -354,12 +353,15 @@ class RunMcpSessions:
                 elif run.state == RunState.WAITING_FOR_APPROVAL or run.state == RunState.QUEUED:
 
                     try:
-                        for tool_id in {tool_id for entry in entries for tool_id in entry.tool_ids}:
-                            await load_run_tool(db, run_id, run.owner_id, tool_id)
-                        user = await db.get(Admin, run.owner_id)
-                        close = user is None or user.status != 1 or user.is_deleted != 0
-                        close = close or not await can_access_run_agent(db, run.agent_id, run.owner_id)
-                        close = close or not await can_use_run_model(db, run.model_id)
+                        close, _ = await revalidate_run_access(
+                            db,
+                            run,
+                            {tool_id for entry in entries for tool_id in entry.tool_ids},
+                            frozenset(),
+                            None,
+                            lambda: McpApprovalSettings.capture(get_config()),
+                            running=False,
+                        )
                     except Exception:
                         close = True
                 else:

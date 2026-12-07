@@ -7,15 +7,18 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import McpAuthType, RecoveryPolicy, RunCallKind, ToolEffect, ToolKind
+from app.core.enums import McpAuthType, RecoveryPolicy, RunCallKind, ScriptResultCacheOutcome, ToolEffect, ToolKind
 from app.models.agent_run import AgentRun
+from app.models.tool import UserToolVersion
 from app.services.fixed_tools import confirm_tool_success, fixed_tool_specs, prepare_fixed_tool
 from app.services.mcp_access import can_borrow_credentials
+from app.services.mcp_auth import assemble_headers
 from app.services.mcp_elicitation import elicit_form
 from app.services.mcp_oauth import oauth_connection, oauth_token
 from app.services.mcp_results import deliver_mcp_result
 from app.services.mcp_sessions import RunMcpSessions
 from app.services.mcp_tools import invoke_mcp_tool
+from app.services.script_result_cache import ScriptResultCache, mcp_result_cache
 from app.services.tool_arguments import validate_tool_arguments
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext, ToolSourceContext, ToolSpec
@@ -33,8 +36,10 @@ class McpToolProvider:
         selected = [(tool, version) for tool, version in context.user_tools if tool.kind == ToolKind.MCP]
         return await fixed_tool_specs(db, run, context.approval_policies, selected, self.call, trace_kind=RunCallKind.MCP)
 
-    async def call(self, context: ToolContext, tool_id: int, tool_name: str, arguments: dict) -> str:
-        """通过固定连接调用远端工具并按审批和恢复契约交付。"""
+    async def _prepare(
+        self, context: ToolContext, tool_id: int, arguments: dict
+    ) -> tuple[UserToolVersion, str | None, int, dict, ScriptResultCache | None]:
+        """查找固定执行定义，校验参数及当前凭据，再确定可用的缓存键。"""
         async with prepare_fixed_tool(context, tool_id) as (db, run, selected, version):
             timeout = context.timeouts.effective(run.tool_timeout_seconds, kind=ToolKind.MCP)
             if version.effect == ToolEffect.WRITE:
@@ -60,15 +65,40 @@ class McpToolProvider:
                 await oauth_connection(db, version.mcp_connection_id, context.owner_id)
                 credentials = await oauth_token(db, version.mcp_connection_id, version.mcp_connection_version, context.owner_id)
             validate_tool_arguments(version.input_schema, arguments)
+            cache = await mcp_result_cache(db, run, selected, version, arguments, credentials)
+            if cache is not None:
+                # 命中也要验证本次凭据仍可解密且能用于固定连接。
+                assemble_headers(config, credentials)
+            return version, credentials, timeout, arguments, cache
+
+    async def call(self, context: ToolContext, tool_id: int, tool_name: str, arguments: dict) -> str:
+        """通过固定连接调用远端工具并按审批和恢复契约交付。"""
+        version, credentials, timeout, arguments, cache = await self._prepare(context, tool_id, arguments)
+        fill = None
+        if cache is not None:
+            outcome, output = await cache.read()
+            if output is not None:
+                version, credentials, timeout, arguments, checked = await self._prepare(context, tool_id, arguments)
+                if checked is not None and checked.key == cache.key:
+                    await confirm_tool_success(context)
+                    return output
+            elif outcome == ScriptResultCacheOutcome.MISS:
+                fill = cache.fill
+        config = version.mcp_config
+        elicited = False
 
         async def elicit(params):
             """让运行所有者回答远端表单，并维持当前调用。"""
+            nonlocal elicited
+            elicited = True
             return await elicit_form(context, tool_name, params, timeout)
 
         async def deliver(response):
             """在留存或预览前记录远端已确认成功。"""
             await confirm_tool_success(context)
-            return await deliver_mcp_result(response, context, tool_name=tool_name, config=config, credentials=credentials)
+            return await deliver_mcp_result(
+                response, context, tool_name=tool_name, config=config, credentials=credentials, on_complete=None if elicited else fill,
+            )
 
         return await invoke_mcp_tool(
             config,

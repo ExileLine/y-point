@@ -292,7 +292,12 @@ def _citation(chunk: KnowledgeChunk, version: KnowledgeDocumentVersion, index: K
 
 
 async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_base_id: int, chunk_id: int, *, index_id: int | None = None) -> dict:
-    """片段读取始终重新核对知识库与文档删除状态，旧引用不能绕过撤权。"""
+    """片段读取始终重新核对知识库与文档删除状态。"""
+    return _citation(*await _knowledge_citation_row(db, actor_id, knowledge_base_id, chunk_id, index_id=index_id))
+
+
+async def _knowledge_citation_row(db: AsyncSession, actor_id: int, knowledge_base_id: int, chunk_id: int, *, index_id: int | None):
+    """查询通过当前授权和固定索引状态复核的原文。"""
     await require_knowledge_base(db, knowledge_base_id, actor_id)
     if index_id is not None:
         index = await db.get(KnowledgeIndex, index_id)
@@ -325,7 +330,79 @@ async def read_knowledge_citation(db: AsyncSession, actor_id: int, knowledge_bas
     ).first()
     if row is None:
         raise CustomException(status_code=404, custom_code=10002, detail="知识引用不存在")
-    return _citation(*row)
+    return row
+
+
+async def read_run_knowledge_context(db: AsyncSession, run: AgentRun, chunk_id: int, before: int, after: int) -> dict:
+    """补读本轮已交付的命中附近片段，固定同一文档版本并记录实际可引用项。"""
+    if not 0 <= before <= 3 or not 0 <= after <= 3 or chunk_id < 1:
+        raise CustomException(status_code=400, custom_code=10006, detail="知识片段读取范围无效")
+    started = time.monotonic()
+    batches = await db.scalars(
+        select(KnowledgeRetrieval.references).where(KnowledgeRetrieval.run_id == run.id, KnowledgeRetrieval.owner_id == run.owner_id),
+    )
+    ref = next((ref for batch in batches for ref in batch if ref["chunk_id"] == chunk_id), None)
+    if ref is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="本轮知识检索未返回此片段")
+    index_id = await db.scalar(
+        select(RunKnowledgeBase.index_id).where(
+            RunKnowledgeBase.run_id == run.id,
+            RunKnowledgeBase.knowledge_base_id == ref["knowledge_base_id"],
+            RunKnowledgeBase.index_id == ref["index_id"],
+        ),
+    )
+    if index_id is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="知识引用不存在")
+    anchor, version, index = await _knowledge_citation_row(db, run.owner_id, ref["knowledge_base_id"], chunk_id, index_id=index_id)
+    neighbors = await db.scalars(
+        select(KnowledgeChunk)
+        .where(
+            KnowledgeChunk.index_id == index_id,
+            KnowledgeChunk.document_id == anchor.document_id,
+            KnowledgeChunk.document_version_id == anchor.document_version_id,
+            KnowledgeChunk.position.between(anchor.position - before, anchor.position + after),
+            KnowledgeChunk.is_deleted == 0,
+            KnowledgeChunk.status == 1,
+        )
+        .order_by(KnowledgeChunk.position),
+    )
+    hits = []
+    remaining = 12000
+    truncated = False
+    # 优先交付命中，再按距离交付邻段，最终恢复原文顺序。
+    for chunk in sorted(neighbors, key=lambda item: (abs(item.position - anchor.position), item.position)):
+        chars = len(chunk.content)
+        if chars > remaining:
+            truncated = True
+            continue
+        hit = _citation(chunk, version, index)
+        hit["position"] = chunk.position
+        hit.pop("knowledge_notes", None)
+        hits.append(hit)
+        remaining -= chars
+    hits.sort(key=lambda item: item["position"])
+    byte_count = sum(len(hit["content"].encode()) for hit in hits)
+    db.add(
+        KnowledgeRetrieval(
+            run_id=run.id,
+            owner_id=run.owner_id,
+            query_hash=hashlib.sha256(f"context:{chunk_id}:{before}:{after}".encode()).hexdigest(),
+            references=_retrieval_references(hits),
+            hit_count=len(hits),
+            byte_count=byte_count,
+            latency_ms=round((time.monotonic() - started) * 1000),
+        ),
+    )
+    return {
+        "hits": hits,
+        "truncated": truncated,
+        "untrusted_data": True,
+    }
+
+
+def _retrieval_references(hits: list[dict]) -> list[dict]:
+    """保存实际交付的固定引用标识。"""
+    return [{key: hit[key] for key in ("knowledge_base_id", "index_id", "chunk_id", "document_id", "document_version")} for hit in hits]
 
 
 async def _candidate_rows(db: AsyncSession, ranks: dict[int, float], index_ids: list[int]):
@@ -443,7 +520,7 @@ async def search_knowledge(
                     run_id=run_id,
                     owner_id=actor_id,
                     query_hash=hashlib.sha256(body.query.encode()).hexdigest(),
-                    references=[{key: hit[key] for key in ("knowledge_base_id", "index_id", "chunk_id", "document_id", "document_version")} for hit in hits],
+                    references=_retrieval_references(hits),
                     embedding_usage=embedding_usage,
                     hit_count=len(hits),
                     byte_count=byte_count,

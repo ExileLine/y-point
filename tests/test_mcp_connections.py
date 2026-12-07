@@ -97,6 +97,111 @@ def test_discovery_checks_oauth_resource_without_forwarding_credentials(monkeypa
     ])
 
 
+@pytest.mark.parametrize("mode", ["bearer", "api_key", "none"])
+def test_admin_can_register_and_use_private_mcp_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """管理员可保存并使用带静态凭据的 HTTP 连接，公网或未登记地址仍受校验。"""
+    from app.core.enums import UserRole
+    from tests.test_m51_governance import _database, _http_platform
+    from tests.test_mcp_run_sessions import http_server
+
+    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {})
+    real_resolve = socket.getaddrinfo
+    resolved_ip = "127.0.0.1"
+    secret_value = "isolated-mcp-credential"
+    credentials = {
+        "auth_type": mode,
+        "sensitive_headers": {
+            "X-Private": secret_value,
+        },
+    }
+    expected_headers = {
+        b"x-private": secret_value.encode(),
+    }
+    if mode == "bearer":
+        credentials["bearer_token"] = secret_value
+        expected_headers[b"authorization"] = f"Bearer {secret_value}".encode()
+    elif mode == "api_key":
+        credentials["api_key"] = secret_value
+        expected_headers[b"x-api-key"] = secret_value.encode()
+
+    def resolve(host, port, *args, **kwargs):
+        """测试域名才使用可切换地址，底层 HTTP 连接仍走真实回环。"""
+        if host == "mcp.internal.test":
+            host = resolved_ip
+        return real_resolve(host, port, *args, **kwargs)
+
+    async def exercise():
+        """真实 HTTP 认证和 MCP 协议验证数据库中的固定连接配置。"""
+        nonlocal resolved_ip
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        async with (
+            _database(tmp_path) as sessions,
+            _http_platform(sessions) as (client, headers),
+            http_server(monkeypatch, verify_endpoint=True, expected_headers=expected_headers) as server,
+        ):
+            url, requests, _, _ = server
+            admin, member = headers
+            async with sessions.begin() as db:
+                (await db.get(Admin, 1)).role = UserRole.ADMIN
+            payload = {
+                "name": "local-mcp",
+                "transport": "streamable_http",
+                "url": url.replace("127.0.0.1", "mcp.internal.test"),
+                **credentials,
+            }
+            base = "/api/v1/mcp-connections"
+            denied = await client.post(base, headers=member, json=payload)
+            assert denied.status_code == 400 and "内网端点须由管理员批准" in denied.text
+            injected = await client.post(base, headers=member, json={**payload, "registered_ips": ["127.0.0.1"]})
+            assert injected.status_code == 400 and not requests
+            public = await client.post(base, headers=admin, json={**payload, "url": "http://1.1.1.1/mcp"})
+            assert public.status_code == 400 and "必须使用 HTTPS" in public.text
+            oauth = await client.post(base, headers=admin, json={**payload, "auth_type": "oauth"})
+            assert oauth.status_code == 400 and "OAuth 连接需要" in oauth.text
+            created = await client.post(base, headers=admin, json=payload)
+            assert created.status_code == 201, created.text
+            connection_id = created.json()["data"]["id"]
+            endpoint = f"{base}/{connection_id}"
+            assert "registered_ips" not in created.json()["data"] and secret_value not in created.text
+            discover = await client.post(endpoint + "/discover", headers=admin)
+            assert discover.status_code == 200 and discover.json()["data"][0]["name"] == "inspect", discover.text
+            published = await client.post("/api/v1/tools", headers=admin, json={
+                "name": "inspect_local", "description": "检查已登记的本机服务", "kind": "mcp", "mcp_connection_id": connection_id, "mcp_tool_name": "inspect",
+            })
+            assert published.status_code == 201, published.text
+            async with sessions() as db:
+                version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == published.json()["data"]["id"]))
+                assert version.mcp_config["registered_ips"] == ["127.0.0.1"]
+                output = await mcp_tools.invoke_mcp_tool(
+                    version.mcp_config,
+                    version.mcp_tool_name,
+                    {"value": f"stored:{secret_value}"},
+                    version.encrypted_credentials,
+                    5,
+                    version.input_schema,
+                    expected_read_only=True,
+                )
+                assert "stored" in output and "已脱敏" in output and secret_value not in output
+            sent = len(requests)
+            with monkeypatch.context() as settings:
+                # 即使旧连接已登记回环，当前优先规则包含公网地址时也不得发送凭据。
+                settings.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {payload["url"]: ["127.0.0.1", "1.1.1.1"]})
+                denied = await client.post(endpoint + "/discover", headers=admin)
+                assert denied.status_code == 409 and "必须使用 HTTPS" in denied.text and len(requests) == sent
+            resolved_ip = "127.0.0.2"
+            denied = await client.post(endpoint + "/discover", headers=admin)
+            assert denied.status_code == 409 and "登记不一致" in denied.text and len(requests) == sent
+            update_payload = {key: val for key, val in payload.items() if key not in {"bearer_token", "api_key", "sensitive_headers"}}
+            updated = await client.put(endpoint, headers=admin, json={**update_payload, "expected_version": 1})
+            assert updated.status_code == 200 and updated.json()["data"]["config_revoked_through"] == 1, updated.text
+            async with sessions() as db:
+                assert (await db.get(McpConnection, connection_id)).config["registered_ips"] == ["127.0.0.2"]
+            denied = await client.post(base, headers=admin, json={**payload, "url": "http://169.254.0.1/mcp"})
+            assert denied.status_code == 400 and "禁止访问" in denied.text
+
+    asyncio.run(exercise())
+
+
 def test_http_connection_dns_runs_once_before_version_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """模拟慢 DNS 和并发更新，验证每次发布只解析一次并重新核对版本。"""
 
