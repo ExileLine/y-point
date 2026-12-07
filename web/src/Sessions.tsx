@@ -75,9 +75,12 @@ const failureLabels: Record<string, string> = {
 };
 
 function RunStateLabel({ state }: { state: string }) {
-  if (state === "queued") return <span className="sessions-queue-loading" role="status" aria-label="等待回复">
-    <span aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
-  </span>;
+  if (state === "queued") return <>
+    <span className="sessions-queue-label">{stateLabels.queued}</span>
+    <span className="sessions-queue-loading" aria-hidden="true">
+      <span><span>.</span><span>.</span><span>.</span></span>
+    </span>
+  </>;
   return <>{stateLabels[state] || state}</>;
 }
 
@@ -967,14 +970,21 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
                 onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
               {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id)
                 && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} resourceSequence={embedded ? resourceSequence ?? 0 : undefined} />}
-              {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
-                <RunDiagnosticStatus run={currentRun} />
-                {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
-                {!task && activeRun && ["queued", "running"].includes(activeRun.state)
-                  && (!activeRun.human_pause || activeRun.human_pause.status === "resumed")
-                  && <Button size="small" loading={busy} onClick={() => void changePause()}>请求暂停</Button>}
-                {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
-              </div>}
+              <div className={currentRun ? "sessions-run-status" : undefined}>
+                <span className="sessions-run-announcement" role="status" aria-atomic="true">
+                  {currentRun && <Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}>
+                    <RunStateLabel state={currentRun.state} />
+                  </Tag>}
+                </span>
+                {currentRun && <>
+                  <RunDiagnosticStatus run={currentRun} />
+                  {currentRun.failure_code && <span>{failureLabels[currentRun.failure_code] || currentRun.failure_code}</span>}
+                  {!task && activeRun && ["queued", "running"].includes(activeRun.state)
+                    && (!activeRun.human_pause || activeRun.human_pause.status === "resumed")
+                    && <Button size="small" loading={busy} onClick={() => void changePause()}>请求暂停</Button>}
+                  {activeRun && <Button size="small" icon={<Square size={13} />} loading={busy} onClick={() => void stopRun()}>取消</Button>}
+                </>}
+              </div>
               {activeRun && diagnosticError && <Alert className="sessions-alert" type="warning" showIcon message="运行诊断暂未更新"
                 description={`当前为上次可用状态。${diagnosticError}`}
                 action={<Button size="small" onClick={() => diagnosticPoll.current?.refresh()}>重试诊断</Button>} />}
@@ -1075,10 +1085,10 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
                   disabled={!canSend || Boolean(pendingDraft)} onChange={setRequireMcpApproval} />
               </div>
               {selectedModelIssue && <Alert className="sessions-alert" type="error" showIcon message={`${selectedModelIssue.display_name} 暂不可用`} description={selectedModelIssue.notice || "请管理员检查模型部署和授权，并测试文本调用。"} action={<Button size="small" loading={modelsLoading} onClick={() => setModelsRevision(value => value + 1)}>刷新模型状态</Button>} />}
-              <ChatAttachments key={selected.id} items={files} disabled={!canSend} onChange={update => {
+              <ChatAttachments key={`attachments:${selected.id}`} items={files} disabled={!canSend} onChange={update => {
                 const target = selected.id; setChatFiles(current => ({ ...current, [target]: update(current[target] || []) }));
               }} />
-              <RunCapabilityPicker key={selected.id} agentId={agentId} disabled={!canSend}
+              <RunCapabilityPicker key={`capabilities:${selected.id}`} agentId={agentId} disabled={!canSend}
                 value={capabilityDraft?.sessionId === selected.id ? capabilityDraft.value : {}}
                 onChange={value => setCapabilityDraft({ sessionId: selected.id, value })} />
               {pendingDraft && <div className="sessions-retry"><Button size="small" loading={submitting} onClick={() => void send(pendingDraft)}>重试提交</Button><Button size="small" onClick={() => { setPendingDraft(null); setRunError(""); }}>放弃重试</Button></div>}
@@ -1089,7 +1099,10 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
               if (viewKey && sessionViews) sessionViews.set(viewKey, { ...sessionViews.get(viewKey), draft: draft || undefined });
             }} placeholder={selected.archived ? "会话已归档" : "输入消息，Enter 发送，Shift + Enter 换行"} autoSize={{ minRows: 3, maxRows: 6 }}
               disabled={!canSend} canSubmit={canSend && Boolean(composer.trim()) && !attachmentPending} onSubmit={() => void send()} />
-            <div className="sessions-composer-footer"><span>{selected.archived ? "已归档" : activeRun ? <RunStateLabel state={activeRun.state} /> : "Enter 发送 · Shift + Enter 换行"}</span><Button type="primary" icon={<SendHorizontal size={17} />} loading={submitting} disabled={!canSend || !composer.trim() || attachmentPending} onClick={() => void send()}>发送</Button></div>
+            <div className="sessions-composer-footer">
+              <span className="sessions-composer-hint">{selected.archived ? "已归档" : activeRun ? <RunStateLabel state={activeRun.state} /> : "Enter 发送 · Shift + Enter 换行"}</span>
+              <Button type="primary" icon={<SendHorizontal size={17} />} loading={submitting} disabled={!canSend || !composer.trim() || attachmentPending} onClick={() => void send()}>发送</Button>
+            </div>
           </div>
         </>}
       </section>

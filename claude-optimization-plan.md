@@ -208,6 +208,14 @@
   3. 模型和 Schema 中的默认值改为由入口注入，不在校验阶段读取全局配置；
   4. `get_config()` 只保留在入口和组装根（API 依赖、Worker 启动、CLI），其余位置列入白名单并注明原因。
 - **验收**：`get_config()` 的调用位置都在入口或白名单内；涉及模块的测试不再修改全局配置。
+- **2026-12-07 配置读取复核**：`app/services/` 仍有 42 个文件共 69 处 `get_config()`。Agent、Run ORM 和 Agent、Provider Schema 已转由 API 依赖与 Worker 入口注入。剩余位置按用途核对如下。
+
+| 用途 | 位置和处理 |
+| --- | --- |
+| 组装入口 | `app/api/dependencies.py:17` 由 FastAPI 取得部署配置，`app/cli/run_worker.py:279` 组装 Worker，`app/main.py`、`app/core/lifespan.py`、`app/db/session.py` 与 `app/db/redis_client.py` 负责应用与连接资源初始化。 |
+| 兼容回退 | `current_agent_runtime_settings` 保留独立构建 Schema 或 ORM 的动态默认值。`RunDefaults.capture`、`RunExecutionSettings.capture`、`ArtifactSettings.capture`、`ScriptJobSettings.capture`、`ToolEnvironmentSettings.capture`、`ToolStorageSettings.capture`、`ToolResourceSettings.capture` 等在直接调用省略设置时采用部署默认值。`complete_run`、`create_approval_request`、`reserve_workspace_slot`、`workspace_dispatch_eligible`、`prune_deleted_workspace_threads`、`retire_script_versions` 采用同样约定，正式 Worker 已传入对应设置。 |
+| 执行时策略与密钥 | `RunExecutionSettings.capture` 提供 MCP 审批策略读取回调，`RunMcpSessions.sweep` 用当前策略复核待处理交互。会话授权与连接校验仍有独立读取，后续可从入口传入策略读取器并保留执行时复核。JWT 签验、供应商凭据加解密需在应用或 Worker 组装密钥材料，避免把密钥写进 Run 快照。 |
+| 待注入的业务读取 | `initialize_workspace_budget`、`_has_shared_token_limit`、`_reserve_shared_tokens` 读取计次及共享额度。`require_workspace_dispatch`、`plan_workspace_tasks`、`workspace_text_models`、`dispatch_workspace_turn` 读取启用开关与路由阈值。`create_agent_session_branch`、`check_session_request` 读取检查点与上下文策略。`search_knowledge`、`keyword_candidates`、`_build_knowledge_index`、`embed_texts`、`pdf_runtime_configuration`、`memory_embedding_model`、`process_next_memory_embedding`、`_semantic_rank`、`invoke_model_with_connection_retry` 等仍读取检索、向量后端或遥测配置。待入口注入和逐调用点确认后整理最终白名单。 |
 
 ### ARCH-11 剩余路由事务下沉 · P2 · #32 · `[x]`
 
@@ -1453,11 +1461,11 @@ analyze §4 主表里唯一的“过度设计”结论是“多数据库支持�
 | KB-05 | B8 | 以前 PG 逐条把 JSON 向量转为原生向量再做精确排序。现已支持发布事务双写，按维度建 HNSW，旧代和稀疏授权候选有精确回退。隔离 PostgreSQL 16、pgvector 0.8.7 验证了上传、Worker 发布、复制、检索和 `alembic check`。8000 条 64 维合成数据的 HNSW 查询中位 5.48 ms，旧路径 27.94 ms，Top-80 重合 79 条。见 `app/services/knowledge_backend.py:151`、`docs/knowledge-base.md` | 用目标嵌入维度、真实业务文档和上游模型延迟验证整轮构建与召回，再调高当前每代 2000 片段、180 秒上限。 |
 | VAL-03 | 持续 | 以前只有开启补证的历史轮次，无法配对比较。新增 `scripts/evaluate_workspace_followup.py:42`，核对两组首轮分工与成员模型配置，统计结论变化、正确率、补证率和成员成本。真实 DeepSeek 跑两组模拟对账，两组开启侧均派发了补证及复核。销售 100 元、净收入 80 元的可判读样本，两侧均为 `GAP`，成员调用 3→8 次，供应商报告 Token 10,342→39,901。另一组关闭侧交付互相矛盾且开启侧汇总上游失败，标为无法判读。评测文件格式见 `docs/testing.md`「工作区补证对照」 | 同一批真实部门样本的开关配对、人工标注和成本复核。 |
 | VAL-04 | 持续 | 以前只有目标验收清单。现在逐项记录本机证据与待测条件。PDF 和扫描件可经上传、索引、检索返回引用，Ollama `gemma4:31b-cloud` 的 M4 文档任务在上游失败。现有 Compose 的 HTTP/SPA、API、Worker、Redis 探针通过，迁移 084 有结构差异，隔离 PostgreSQL 16 完成迁移 122。当前定向回归合计 183 通过、3 跳过。八类结果见 §13.7 | 目标环境供应商、第三方 MCP 与方言、S3、ClamAV、真实业务文档和记忆样本、运行诊断、真实容量与缓存、历史库升级及故障演练。 |
-| WS-23 | B10 | 以前默认一次普通 Run 请求执行 5 条额度账本 SQL，工作区路由执行 8 条。现分别为 0 条和 2 条，后者只读整轮预算快照并更新调用次数。隔离 SQLite 中用并发写事务持锁 100 ms，原结算耗时 118.42 ms，默认路径跳过结算，耗时低于 0.01 ms。任一已配置额度继续保留预留、结算与结果未知状态，Run 仍记录实报用量。见 `app/services/workspace_budget.py:220`、`tests/test_workspace_chat.py:575`。`test_workspace_chat.py`、`test_ag_ui.py` 和 `test_run_executor.py` 合计 182 通过、2 跳过，覆盖实际用量、Run 成本上限、整轮与用户组织额度、并发和未知结果。 | 确认各部署未配置整轮 Token 或成本额度，再删除该维度及其配置与表，并实现可降级迁移。 |
-| ARCH-10 | B10 | 以前脚本试运行、依赖环境与回收在执行中多次从全局取配置。现在 Worker 启动时组装并传入超时、存储、并发与容器限制。以本地 wheel 为例，候选筛选和占用租约使用同一并发限制，准备容器的时限与目录标记使用同一配置。真实 Docker 回归用固定依赖环境跑出 42，换依赖后跑出 90，并覆盖缓存复用和损坏后的失败与重建。上传也复用一次 `ArtifactSettings` 处理大小、扫描、额度与回滚，Worker 产物补发和清理共用已注入的存储配置。见 `app/cli/run_worker.py`、`app/services/artifact_store.py`、`tool_environments.py`、`tool_resources.py`。 | Agent、Run 模型默认值和 Agent、Provider Schema 的动态默认值及上限仍读取全局配置。需保留字段省略与显式 `null` 的语义、HTTP 校验错误格式及旧调用方式，再核对其余服务读取点并记录有理由的例外。 |
-| FE-07 | B9 | 以前导航和工作区脚本只跑 Chrome。现在用 `YP_VERIFY_BROWSER` 选择浏览器。Chrome 158.0.8127.108、Playwright WebKit 27.2、Linux Firefox 157.0 均通过 22 条导航路由及工作区五种视口的双主题回归。以手机侧栏为例，用 Enter 打开，按 Escape 后焦点回到导航按钮。测试还覆盖跳转到主内容和当前页面标记。见 `web/scripts/verify-navigation.mjs`、`verify-workspace.mjs`。 | macOS Firefox 因 profile 初始化失败，Firefox 结果来自 Playwright 1.64.1 Linux 容器内的 Vite 预览。原始品牌矢量素材尚未找到，待替换两个品牌 PNG。待用原生 Safari 环境和 VoiceOver 等读屏软件核对登录、导航、输入与流式回复、审批等流程，再确认发布支持矩阵。 |
+| WS-23 | B10 | 默认普通 Run 的账本 SQL 从 5 条降到 0 条，工作区路由从 8 条降到 2 条，后者读预算快照并更新调用次数。隔离 SQLite 中并发事务持锁 100 ms 时，原结算耗时 118.42 ms，默认路径跳过结算，耗时低于 0.01 ms。本轮复验无额度路径和历史成本快照。配置 0.0048 USD 后创建轮次，再清空部署上限，旧轮次仍容许三次各 0.0016 USD 的预留，拒绝第四次。只读盘点显示本机 SQLite 40 条快照有 2 条旧上限，关联的非终态 Run 和待结算预留均为 0。Compose PostgreSQL 没有带上限的快照，本机两种部署均未设置整轮 Token 或成本上限。见 `tests/test_workspace_chat.py:577`、`tests/test_workspace_chat.py:885`。 | D13 要求确认其他部署的整轮 Token 或成本上限均未使用。删除维度前须确定历史快照的升级与降级处理，并为整轮及路由调用次数保留持久化计数，为 Run、用户日、个人 API Key 月和组织日额度保留预留与结算。 |
+| ARCH-10 | B10 | 以前 Agent、Provider 校验和 ORM 默认值各自取全局配置。现在 API 在校验前绑定设置，AG-UI、工作区和 Worker 注入 `RunDefaults`。例如默认 83 秒时，创建 Agent 省略字段得 83 秒，显式 `null` 关闭平台倒计时，省略更新保留原值，超过 100 秒仍返回 HTTP 400 及原字段错误。两轮并发、第三轮补位的回归直接核对 Worker 注入的设置。工作区回收也由 Worker 启动时传入保留天数。以 30 天为例，清理 32 天前的已删除派发，保留刚满 30 天的快照和原有文件授权。此前脚本与依赖环境的注入已用 Docker 回归验证，同一脚本换依赖后输出由 42 变为 90。见 `app/api/dependencies.py:22`、`app/cli/run_worker.py:281`。 | 已盘点服务层 69 处读取，见正文 ARCH-10。工作区路由与额度、知识与记忆等配置仍需注入，最终白名单仍需逐调用点确认。 |
+| FE-07 | B9 | 以前单会话 Run 状态依赖视觉标签。现在预先挂载一个状态区域，从空状态更新到「运行中」和「已完成」，流式正文独立标记忙碌。Chrome 通过 148 项对话断言，验证同一状态节点贯穿流式到最终回复。审批回归改用 Enter 提交，在 Chrome 158.0.8127.108、Playwright WebKit 27.2 和 Linux Firefox 157.0 通过。三个引擎也已有 22 条导航路由及工作区五种视口双主题的通过记录，含移动端 Enter 打开导航、Escape 后恢复焦点。浏览器脚本拦截后端响应。见 `web/src/Sessions.tsx:974`、`web/scripts/verify-approvals.mjs:122`。 | Firefox 验证在 Linux Playwright 容器运行。原始品牌图标及字标矢量待提供，随后替换两个 PNG。原生 Safari 的 WebDriver 要求先启用远程自动化，原生 Safari 与 VoiceOver 的登录、导航、流式回复和审批待实机验收，发布支持矩阵待确认。 |
 
-本轮后端定向回归为 388 通过、5 跳过，涵盖四组路由、脚本试运行与依赖环境、工具回收和文件存储。前端类型检查和生产构建通过。
+前一轮后端定向回归为 388 通过、5 跳过，涵盖四组路由、脚本试运行与依赖环境、工具回收和文件存储。本轮 Agent、Provider、AG-UI、工作区、Run 与 Worker 回归 241 通过、4 跳过。最后定向复验 5 项通过。前端类型检查和生产构建通过。
 
 ### 13.4 未开始（4）
 
@@ -1734,3 +1742,10 @@ WORKSPACE_CHAT_ROUTING_EMBEDDING_MODEL_ID=3 WORKSPACE_CHAT_ROUTING_TOP_K=8 uv ru
 | 2026-12-06 | ARCH-05 | #30 | `[~]` 进行中，应用内延迟导入降至 28 处，待 GitHub Actions 验收 | 本地工作区 | `uv run pytest -q tests/test_ag_ui.py tests/test_agents.py tests/test_knowledge.py tests/test_run_api.py tests/test_skill_packages.py tests/test_mcp_connections.py tests/test_user_tools.py`，107 通过、7 跳过。AST 统计 45 → 28，`uvx --from import-linter==2.5.2 lint-imports --no-cache` 通过 | 以前首次读取 Skill 资源预览、应用 MCP 工具升级、处理会话审批或重试知识索引时才导入对应服务。现在这六个 API 模块统一在文件头声明依赖，首次请求直接使用已装载的服务。本地工作流对应的 GitHub Actions 运行待验收。 |
 
 </details>
+
+### 13.10 交互优化
+
+| 交互 | 状态 | 实现前后对比与验证 |
+| --- | --- | --- |
+| MCP 工具发现与检查更新 | 已完成 | 以前发现 30 个函数、其中 8 个已发布时，其余 22 个需要逐个发布。现在「一键添加全部」批量发布这 22 个私有工具，逐项显示结果。「一键检查更新」打开连接级预览，勾选后可确认发布或停用。浏览器在 4 种视口通过，130 项用例按 128 和 2 项提交，覆盖同请求重试和单项失败。连接浏览器回归 144 项断言通过，后端同步回归 17 项通过。见 `web/src/McpConnections.tsx`、`web/src/McpToolSync.tsx` 和 `web/scripts/verify-mcp-sync.mjs`。 |
+| Agent 对话发送与附件 | 已完成 | 以前输入消息后，「发送」文字被输入提示的灰色样式覆盖，浏览器测得浅色主题文字与蓝色按钮对比度约 1.11:1。现在提示样式只作用于提示文字，按钮采用主题的主色文字。附件入口与能力选择器使用不同的 React key，主题切换后只剩一个附件入口，附件文字在悬停与拖入时也清晰可见。Chrome 对话回归 184 项断言通过，覆盖浅色与深色下的按钮对比度，附件上传回归 52 项通过。见 `web/src/Sessions.tsx`、`web/src/styles/sessions.css` 和 `web/scripts/verify-chat.mjs`。 |

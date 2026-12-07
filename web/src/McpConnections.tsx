@@ -5,7 +5,7 @@ import { createMcpConnection, deleteMcpConnection, discoverMcpConnection, listMc
   type DiscoveredTool, type McpConnection, type McpConnectionDraft, type UserTool } from "./api";
 
 import { useResourceQuery } from "./hooks/useResourceQuery";
-import { McpConnectionSync } from "./McpToolSync";
+import { McpAddDiscoveredTools, McpConnectionSync } from "./McpToolSync";
 import { McpConnectionShares } from "./McpConnectionAccess";
 import { EnabledStatus } from "./components/ResourcePage";
 import "./styles/mcp-connections.css";
@@ -161,18 +161,20 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
                 }
               }}><Button disabled={!item.enabled || authorizing !== null}>撤销我的授权</Button></Popconfirm>
             </>}
-            <McpConnectionSync connectionId={item.id} onChanged={onRefreshTools} />
             <Button disabled={!item.enabled || discovering !== null} loading={discovering === item.id} onClick={async () => {
               setDiscovering(item.id); setDiscovery(null); setError("");
               try { const found = await discoverMcpConnection(item.id); setDiscovery({ connection: item, tools: found }); }
               catch (failure) { setError(errorText(failure)); } finally { setDiscovering(null); }
             }}>测试连接并发现工具</Button>
+            <McpConnectionSync connectionId={item.id} onChanged={onRefreshTools} disabled={!item.enabled || discovering === item.id} />
             <Popconfirm title="删除连接会停止相关运行，确定删除？" onConfirm={async () => {
               try { await deleteMcpConnection(item.id); setDiscovery(null); await reload(); onRefreshTools(); } catch (failure) { setError(errorText(failure)); }
             }}><Button danger>删除连接</Button></Popconfirm>
           </Space>
           {discovery?.connection.id === item.id && discovery.connection.version === item.version && <Space direction="vertical" size={12} className="mcp-discovered">
             <Alert type="success" showIcon message={discovery.tools.length ? `已发现 ${discovery.tools.length} 个远端函数` : "连接成功，未发现远端函数"} />
+            {discovery.tools.length > 0 && <McpAddDiscoveredTools connectionId={item.id} connectionVersion={discovery.connection.version}
+              tools={discovery.tools} disabled={!item.enabled} onChanged={onRefreshTools} />}
             {catalogError && <Alert type="warning" showIcon message={`无法核对工具发布状态：${catalogError}`}
               action={<Button onClick={onRefreshTools}>重试目录</Button>} />}
             {discovery.tools.map(tool => {

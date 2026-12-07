@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
-from app.core.config import get_config
+from app.core.agent_runtime_settings import current_agent_runtime_settings
 from app.schemas.runtime_limits import ModelTimeout
 from app.core.enums import ModelCapability, ModelProbeFailure, ProviderKind
 
@@ -45,7 +45,7 @@ class ProviderCreateIn(BaseModel):
     api_version: str | None = Field(default=None, max_length=64, description="接口版本", examples=["2024-01-01"])
     region: str | None = Field(default=None, max_length=64, description="服务区域", examples=["us-east-1"])
     timeout_seconds: ModelTimeout = Field(
-        default_factory=lambda: min(15, get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS),
+        default_factory=lambda: current_agent_runtime_settings().provider_timeout_seconds,
         description="请求超时时间（秒）",
         examples=[15],
     )

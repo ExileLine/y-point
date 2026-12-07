@@ -1,18 +1,11 @@
 import assert from "node:assert/strict";
-import { chromium, firefox, webkit } from "playwright";
 import { emptySessionApprovalPolicy } from "./ag-ui-fixtures.mjs";
 import { screenshotPath } from "./screenshot-paths.mjs";
+import { launchVerificationBrowser } from "./verify-browser.mjs";
 
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
 const browserName = process.env.YP_VERIFY_BROWSER || "chrome";
-const engines = { chrome: chromium, chromium, firefox, webkit };
-const engine = engines[browserName];
-assert.ok(Object.hasOwn(engines, browserName), `未知的浏览器 ${browserName}`);
-const browser = await engine.launch({
-  headless: true,
-  ...(browserName === "chrome" && (process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" })),
-});
-console.log(`浏览器 ${browserName} ${browser.version()}`);
+const browser = await launchVerificationBrowser(browserName);
 const now = "2026-12-01T12:00:00";
 const agent = { id: 11, name: "需求分析助手", enabled: true, default_model_id: 1, update_time: now };
 const session = { id: "session-a", agent_id: agent.id, title: "发布前检查", archived: false, version: 1, update_time: now };

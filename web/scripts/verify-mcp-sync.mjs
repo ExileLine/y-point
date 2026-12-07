@@ -20,20 +20,55 @@ try {
       { tool_id: 3, remote_name: "removed", display_name: "旧工具", current_version: 1, state: "removed", changes: [], schema: null, previous_schema: schema },
       { tool_id: 4, remote_name: "same", display_name: "不变工具", current_version: 1, state: "unchanged", changes: [], schema, previous_schema: schema },
     ];
+    const partialFailure = width === 1440;
+    const discovered = partialFailure ? 130 : 2;
+    const added = Array.from({ length: discovered }, (_, index) => ({
+      ...items[1], remote_name: `import-${index + 1}`, display_name: `导入工具 ${index + 1}`,
+    }));
+    const published = new Map();
+    const imports = [];
     await page.route("**/api/v1/**", async route => {
       const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
       const send = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code: status, message: status === 200 ? "操作成功" : data, data: status === 200 ? data : null }) });
       if (path === "/api/v1/auth/me") return send({ id: 1, username: "tester", role: "admin" });
       if (path === "/api/v1/tools/catalog") return send({ builtin: [], user_tools: [
         { id: 1, owner_id: 1, kind: "mcp", name: "search", display_name: "工单查询", current_version: 1, enabled: true, mcp_connection_id: 1, mcp_tool_name: "search" },
+        ...Array.from(published, ([name, id]) => ({
+          id, owner_id: 1, kind: "mcp", name, display_name: name, current_version: 1, enabled: true, mcp_connection_id: 1, mcp_tool_name: name,
+        })),
       ] });
       if (path === "/api/v1/mcp-connections/stdio-profiles") return send([]);
       if (path === "/api/v1/mcp-connections") return send([connection]);
       if (path === "/api/v1/mcp-connections/1" && method === "PUT") { const body = req.postDataJSON(); saved.push(body); connection = { ...connection, version: connection.version + 1 }; return send(connection); }
-      if (path === "/api/v1/mcp-connections/1/discover") return send([{ name: "search", description: "查找工单", input_schema: schema }]);
-      if (path === "/api/v1/mcp-connections/1/sync-preview") return send({ connection_id: 1, connection_version: connection.version, preview_hash: "a".repeat(64), items });
+      if (path === "/api/v1/mcp-connections/1/discover") return send(
+        [items[0], ...added].map(row => ({ name: row.remote_name, description: row.display_name, input_schema: schema })),
+      );
+      const previewHash = String(published.size).padStart(64, "0");
+      if (path === "/api/v1/mcp-connections/1/sync-preview") return send({
+        connection_id: 1, connection_version: connection.version, preview_hash: previewHash,
+        items: [...items, ...added.map(row => published.has(row.remote_name) ? {
+          ...row, tool_id: published.get(row.remote_name), current_version: 1, state: "unchanged",
+        } : row)],
+      });
       if (path === "/api/v1/mcp-connections/1/sync") {
-        requests.push(req.postDataJSON());
+        const body = req.postDataJSON();
+        if (body.selections.every(row => row.remote_name.startsWith("import-"))) {
+          imports.push(body);
+          if (imports.length === 1) return send("连接暂时中断", 503);
+          if (imports.length === 2) assert.deepEqual(body, imports[0], "批量添加应使用原请求安全重试");
+          assert.equal(body.preview_hash, previewHash, "后续批次应根据新的预览摘要提交");
+          assert.ok(body.selections.length <= 128);
+          const results = body.selections.map(row => {
+            assert.deepEqual(row, { remote_name: row.remote_name, tool_id: null, expected_version: null, action: "publish" });
+            assert.equal(published.has(row.remote_name), false);
+            if (partialFailure && row.remote_name === `import-${discovered}`) return { remote_name: row.remote_name, status: "failed", message: "模拟单项失败" };
+            const id = 100 + published.size;
+            published.set(row.remote_name, id);
+            return { remote_name: row.remote_name, status: "published", tool_id: id, version: 1 };
+          });
+          return send({ request_id: body.request_id, items: results });
+        }
+        requests.push(body);
         if (requests.length === 1) return send("响应丢失，请重试", 503);
         assert.deepEqual(requests[1], requests[0], "提交失败后的重试必须保留原 ID 与选择");
         return send({ request_id: requests[0].request_id, items: [{ tool_id: 1, remote_name: "search", version: 2, status: "published" },
@@ -73,7 +108,18 @@ try {
     assert.deepEqual(saved[0].headers, { "X-Tenant": "team-b" }); assert.equal(saved[0].sensitive_headers["X-Secret"], null);
     const sync = page.getByRole("dialog", { name: "MCP 工具同步预览", exact: true });
     await manager.getByRole("button", { name: "测试连接并发现工具", exact: true }).click();
-    await manager.getByRole("button", { name: "检查更新", exact: true }).click();
+    const addAll = page.getByRole("dialog", { name: "批量添加 MCP 工具", exact: true });
+    await manager.getByRole("button", { name: "一键添加全部", exact: true }).click();
+    await addAll.getByText("连接暂时中断", { exact: true }).waitFor();
+    await addAll.getByRole("button", { name: "重试批量添加", exact: true }).click();
+    const outcome = partialFailure ? `已添加 ${discovered - 1} 个工具，1 个未完成` : `已添加 ${discovered} 个工具`;
+    await addAll.getByText(outcome, { exact: true }).waitFor();
+    if (partialFailure) await addAll.getByText(`import-${discovered} · 未完成`, { exact: true }).waitFor();
+    assert.deepEqual(imports.map(body => body.selections.length), discovered > 128 ? [128, 128, 2] : [2, 2]);
+    await addAll.getByRole("button", { name: "关闭", exact: true }).click();
+    await addAll.waitFor({ state: "hidden" });
+    await manager.getByText("import-1 · v1", { exact: true }).waitFor();
+    await manager.locator(".mcp-discovered-tool").filter({ hasText: "工单查询" }).getByRole("button", { name: "检查更新", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
     await sync.getByText("查看远端描述差异", { exact: true }).press("Enter");
     await sync.getByText("原版本 按编号查询", { exact: true }).waitFor();
@@ -81,8 +127,9 @@ try {
     assert.equal(await sync.getByRole("checkbox", { name: /创建工单|旧工具|不变工具/ }).count(), 0);
     await sync.getByRole("button", { name: "关闭", exact: true }).click();
     await sync.waitFor({ state: "hidden" });
-    await manager.getByRole("button", { name: "同步差异", exact: true }).click();
+    await manager.getByRole("button", { name: "一键检查更新", exact: true }).click();
     await sync.getByText("工单查询 · 有变化 · v1", { exact: true }).waitFor();
+    assert.equal(requests.length, 0, "一键检查只预览差异");
     assert.equal(await sync.getByRole("checkbox", { name: /不变工具/ }).isDisabled(), true);
     await sync.getByRole("checkbox", { name: /工单查询 · 有变化/ }).check();
     await sync.getByLabel("工单查询 只读确认理由").fill("已核对只执行查询");
@@ -111,6 +158,6 @@ try {
     await page.getByRole("button", { name: "检查已绑定工具版本" }).click();
     await page.getByText(/已绑定 v2 · 审批后可调用/).waitFor();
     assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
-    await context.close(); console.log(`${width}px: API Key、Headers、差异确认、部分失败稳定重试、移除停用和 Agent 显式升级通过`);
+    await context.close(); console.log(`${width}px: ${discovered} 项发现工具的一键添加、原请求重试、部分失败，以及一键检查更新和 Agent 显式升级通过`);
   }
 } finally { await browser.close(); }

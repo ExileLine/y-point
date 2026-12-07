@@ -9,12 +9,12 @@ from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, Field
 
-from app.core.config import get_config
+from app.core.agent_runtime_settings import current_agent_runtime_settings
 
 
 def validate_model_timeout(value: int) -> int:
     """按当前部署配置校验单次模型或供应商请求超时。"""
-    maximum = get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS
+    maximum = current_agent_runtime_settings().max_model_timeout_seconds
     if value > maximum:
         raise ValueError(f"单次模型或供应商请求超时不能超过 {maximum} 秒")
     return value
@@ -22,7 +22,7 @@ def validate_model_timeout(value: int) -> int:
 
 def validate_tool_timeout(value: int) -> int:
     """按当前部署配置校验单次工具超时。"""
-    maximum = get_config().AGENT_MAX_TOOL_TIMEOUT_SECONDS
+    maximum = current_agent_runtime_settings().max_tool_timeout_seconds
     if value > maximum:
         raise ValueError(f"单次工具执行超时不能超过 {maximum} 秒")
     return value
@@ -30,7 +30,7 @@ def validate_tool_timeout(value: int) -> int:
 
 def validate_output_tokens(value: int) -> int:
     """按当前部署配置校验单次输出 Token 上限。"""
-    maximum = get_config().AGENT_MAX_OUTPUT_TOKENS
+    maximum = current_agent_runtime_settings().max_output_tokens
     if value > maximum:
         raise ValueError(f"单次最大输出 Token 数不能超过 {maximum}")
     return value

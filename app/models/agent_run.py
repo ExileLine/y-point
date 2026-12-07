@@ -11,7 +11,7 @@ from decimal import Decimal
 from sqlalchemy import JSON, Boolean, Index, Integer, Numeric, String, Text, UniqueConstraint, func, select, text
 from sqlalchemy.orm import Mapped, column_property, mapped_column
 
-from app.core.config import get_config
+from app.core.agent_runtime_settings import current_agent_runtime_settings
 from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 from app.models.run_event_cursor import RunEventCursor
@@ -71,13 +71,13 @@ class AgentRun(CustomBaseModel):
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,
-        default=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+        default=lambda: current_agent_runtime_settings().model_timeout_seconds,
         comment="单次模型生成超时秒数，空值不设置平台倒计时",
     )
     tool_timeout_seconds: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
-        default=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+        default=lambda: current_agent_runtime_settings().tool_timeout_seconds,
         comment="单次工具执行超时秒数",
     )
     max_queue_wait_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="排队等待最长秒数")

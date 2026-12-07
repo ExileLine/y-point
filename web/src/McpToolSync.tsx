@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Alert, Button, Checkbox, Drawer, Empty, Input, Space, Tag, Typography } from "antd";
-import { applyAgentToolUpgrades, applyMcpSync, previewAgentToolUpgrades, previewMcpSync,
-  type AgentToolUpgradePreview, type AgentToolUpgradeRequest, type McpBatchResult, type McpSyncPreview, type McpSyncRequest } from "./api";
+import { ApiError, applyAgentToolUpgrades, applyMcpSync, previewAgentToolUpgrades, previewMcpSync,
+  type AgentToolUpgradePreview, type AgentToolUpgradeRequest, type DiscoveredTool, type McpBatchResult, type McpSyncPreview, type McpSyncRequest } from "./api";
+import { createClientId } from "./browser-compat";
 
 import "./styles/mcp-tool-sync.css";
 
@@ -15,13 +16,107 @@ function SchemaDiff({ previous, current }: { previous: unknown; current: unknown
     <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(previous, null, 2)}</pre>
     <Typography.Paragraph>目标版本</Typography.Paragraph><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(current, null, 2)}</pre></details>;
 }
-function Results({ result }: { result: McpBatchResult | null }) {
-  if (!result) return null;
-  return <Space direction="vertical" style={{ width: "100%" }}>{result.items.map((row, index) => <Alert key={index} showIcon
+function Results({ items }: { items?: McpBatchResult["items"] }) {
+  if (!items?.length) return null;
+  return <Space direction="vertical" style={{ width: "100%" }}>{items.map((row, index) => <Alert key={index} showIcon
     type={row.status === "failed" ? "error" : "success"} message={`${row.remote_name || `Tool #${row.tool_id}`} · ${row.status === "failed" ? "未完成" : row.status === "disabled" ? "已停用" : "已完成"}`}
     description={row.message || (row.version ? `版本 v${row.version}` : undefined)} />)}</Space>;
 }
-export function McpConnectionSync({ connectionId, toolId, onChanged }: { connectionId: number; toolId?: number; onChanged: () => void }) {
+
+const maxSyncSelections = 128;
+
+type AddProgress = {
+  remaining: string[];
+  items: McpBatchResult["items"];
+  pending?: McpSyncRequest;
+};
+
+export function McpAddDiscoveredTools({ connectionId, connectionVersion, tools, disabled, onChanged }: {
+  connectionId: number;
+  connectionVersion: number;
+  tools: DiscoveredTool[];
+  disabled: boolean;
+  onChanged: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [progress, setProgress] = useState<AddProgress | null>(null);
+  const [error, setError] = useState("");
+  const [stale, setStale] = useState(false);
+
+  async function add(resume?: AddProgress) {
+    let current: AddProgress = resume ?? { remaining: tools.map(tool => tool.name), items: [] };
+    setOpen(true);
+    setAdding(true);
+    setError("");
+    setStale(false);
+    setProgress(current);
+    try {
+      while (current.remaining.length) {
+        if (!current.pending) {
+          const plan = await previewMcpSync(connectionId);
+          if (plan.connection_version !== connectionVersion) {
+            setError("连接已更新，请重新发现工具后再添加。");
+            setStale(true);
+            break;
+          }
+          const names = new Set(current.remaining);
+          const additions = plan.items.filter(row => row.state === "added" && names.has(row.remote_name));
+          current = { ...current, remaining: additions.map(row => row.remote_name) };
+          if (!additions.length) break;
+          current.pending = {
+            request_id: createClientId(),
+            expected_version: plan.connection_version,
+            preview_hash: plan.preview_hash,
+            selections: additions.slice(0, maxSyncSelections).map(row => ({
+              remote_name: row.remote_name, tool_id: null, expected_version: null, action: "publish",
+            })),
+          };
+        }
+        const result = await applyMcpSync(connectionId, current.pending);
+        const submitted = new Set(current.pending.selections.map(row => row.remote_name));
+        current = {
+          remaining: current.remaining.filter(name => !submitted.has(name)),
+          items: [...current.items, ...result.items],
+        };
+        setProgress(current);
+      }
+    } catch (failure) {
+      const conflict = failure instanceof ApiError && failure.status === 409;
+      setStale(conflict);
+      setError(conflict ? `${text(failure)}。请重新发现工具后再添加。` : text(failure));
+    } finally {
+      setProgress(current);
+      setAdding(false);
+      onChanged();
+    }
+  }
+
+  const succeeded = progress?.items.filter(row => row.status === "published").length ?? 0;
+  const failed = progress?.items.filter(row => row.status === "failed").length ?? 0;
+  return <>
+    <Button type="primary" loading={adding} disabled={disabled || stale}
+      onClick={() => void add(error && progress ? progress : undefined)}>一键添加全部</Button>
+    <Drawer rootClassName="resource-editor" title="批量添加 MCP 工具" open={open} width="min(100vw, 680px)" zIndex={1300}
+      closable={!adding} keyboard={!adding} maskClosable={!adding} onClose={() => { if (!adding) setOpen(false); }}>
+      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        {adding && <Typography.Text role="status">正在添加工具，已添加 {succeeded} 个…</Typography.Text>}
+        {error && <Alert type="error" showIcon message={error} />}
+        {!adding && !error && <Alert type={failed ? "warning" : "success"} showIcon
+          message={failed ? `已添加 ${succeeded} 个工具，${failed} 个未完成` : succeeded ? `已添加 ${succeeded} 个工具` : "没有待添加的工具"} />}
+        <Results items={progress?.items} />
+        {!adding && error && !stale && progress && <Button type="primary" onClick={() => void add(progress)}>重试批量添加</Button>}
+      </Space>
+    </Drawer>
+  </>;
+}
+
+export function McpConnectionSync({ connectionId, toolId, onChanged, disabled = false }: {
+  connectionId: number;
+  toolId?: number;
+  onChanged: () => void;
+  disabled?: boolean;
+}) {
   const [open, setOpen] = useState(false), [plan, setPlan] = useState<McpSyncPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]), [reasons, setReasons] = useState<Record<string, string>>({});
   const [writes, setWrites] = useState<Record<string, boolean>>({}), [loading, setLoading] = useState(false), [saving, setSaving] = useState(false);
@@ -36,7 +131,7 @@ export function McpConnectionSync({ connectionId, toolId, onChanged }: { connect
   }
   async function confirm() {
     if (!plan) return;
-    const body = pending || { request_id: crypto.randomUUID(), expected_version: plan.connection_version, preview_hash: plan.preview_hash,
+    const body = pending || { request_id: createClientId(), expected_version: plan.connection_version, preview_hash: plan.preview_hash,
       selections: rows.filter(row => selected.includes(key(row))).map(row => ({ tool_id: row.tool_id, remote_name: row.remote_name,
         expected_version: row.current_version, action: row.state === "removed" ? "disable" as const : "publish" as const,
         ...(reasons[key(row)] ? { read_only_reason: reasons[key(row)] } : {}), ...(writes[key(row)] ? { effect: "write" as const, recovery_policy: "manual" as const } : {}) })) };
@@ -45,7 +140,7 @@ export function McpConnectionSync({ connectionId, toolId, onChanged }: { connect
     catch (failure) { setError(`${text(failure)}。可重试本次提交；状态已变化时请重新预览。`); }
     finally { setSaving(false); }
   }
-  return <><Button onClick={() => void preview()}>{toolId === undefined ? "同步差异" : "检查更新"}</Button><Drawer rootClassName="resource-editor" title="MCP 工具同步预览" open={open} width={680} zIndex={1300}
+  return <><Button loading={loading} disabled={disabled || saving} onClick={() => void preview()}>{toolId === undefined ? "一键检查更新" : "检查更新"}</Button><Drawer rootClassName="resource-editor" title="MCP 工具同步预览" open={open} width="min(100vw, 680px)" zIndex={1300}
     onClose={() => { if (!saving) setOpen(false); }}><Space direction="vertical" size={16} style={{ width: "100%" }}>
       <Typography.Paragraph>选择后才发布新版本；新工具默认私有，需再关联 Agent。已有 Agent 和历史运行保留原工具版本。远端移除项确认后停用并停止相关运行。</Typography.Paragraph>
       <Button loading={loading} disabled={saving} onClick={() => void preview()}>重新预览</Button>{error && <Alert type="error" showIcon message={error} />}
@@ -69,7 +164,7 @@ export function McpConnectionSync({ connectionId, toolId, onChanged }: { connect
       </div>)}
       {plan && !loading && !rows.length && <Empty description={toolId === undefined ? "没有远端或已绑定工具" : "该工具已不在此连接下，请刷新工具目录"} />}
       {!result && <Button type="primary" loading={saving} disabled={loading || (!pending && !selected.length)} onClick={() => void confirm()}>{pending ? "重试本次提交" : "确认发布或停用所选工具"}</Button>}
-      <Results result={result} />{result && <Typography.Paragraph>未完成项修复后请重新预览；成功项已保存。Agent 版本升级需在 Agent 详情中单独确认。</Typography.Paragraph>}
+      <Results items={result?.items} />{result && <Typography.Paragraph>未完成项修复后请重新预览；成功项已保存。Agent 版本升级需在 Agent 详情中单独确认。</Typography.Paragraph>}
     </Space></Drawer></>;
 }
 export function AgentToolUpgrades({ agentId, onChanged, disabled = false, showPinnedVersions = false }: {
@@ -107,6 +202,6 @@ export function AgentToolUpgrades({ agentId, onChanged, disabled = false, showPi
     </ul>}
     {plan && !plan.items.some(row => row.changed) && <Typography.Paragraph>已关联工具暂无版本更新。</Typography.Paragraph>}
     {plan && !result && <Button type="primary" disabled={disabled || (!pending && !selected.length)} loading={saving} onClick={() => void confirm()}>{pending ? "重试工具升级" : "确认升级所选工具"}</Button>}
-    <Results result={result} />
+    <Results items={result?.items} />
   </Space>;
 }

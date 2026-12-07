@@ -1,10 +1,10 @@
 import { agUiData, agUiPost, agUiFrames } from './ag-ui-fixtures.mjs';
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
 import { screenshotPath } from "./screenshot-paths.mjs";
+import { launchVerificationBrowser } from "./verify-browser.mjs";
 
 const baseURL = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
-const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" }) });
+const browser = await launchVerificationBrowser();
 
 async function fixture(page, options = {}) {
   const now = new Date().toISOString();
@@ -119,7 +119,7 @@ try {
     await page.getByText("等待你的决定，不设审批时限", { exact: true }).waitFor();
     await page.screenshot({ path: screenshotPath(`web-approval-pending-${width}.png`), animations: "disabled" });
     assert.equal(await approve.count(), 1, "等待审批时必须提供同意/拒绝入口");
-    await approve.click();
+    await approve.press("Enter");
     await page.waitForFunction(() => document.querySelector('button[aria-label="同意执行"]')?.disabled === true);
     assert.equal(await page.getByRole("button", { name: "停止整个任务", exact: true }).isDisabled(), true);
     state.releaseDecision();

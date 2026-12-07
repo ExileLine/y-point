@@ -10,6 +10,56 @@ const rawHtml = '<!doctype html><html><body><script>window.chatInjected=true</sc
 const rawJson = '{"ok":true,"count":3}';
 const message = (id, role, text, run='old') => ({id,role,content:text,run_id:run,create_time:now,attachments:[],artifacts:[]});
 function deferred() { let resolve; const promise=new Promise(r=>resolve=r); return {promise,resolve}; }
+async function labelContrast(label) {
+  return label.evaluate(node => {
+    const rgba = color => color.match(/[\d.]+/g).map(Number);
+    const luminance = rgb => {
+      const [red, green, blue] = rgb.map(channel => channel / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+      return red * 0.2126 + green * 0.7152 + blue * 0.0722;
+    };
+    const backgrounds = [];
+    for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+      const [red, green, blue, alpha = 1] = rgba(getComputedStyle(ancestor).backgroundColor);
+      if (alpha) backgrounds.push([red, green, blue, alpha]);
+      if (alpha === 1) break;
+    }
+    const background = backgrounds.reverse().reduce((under, fill) => under.map((channel, index) => channel * (1 - fill[3]) + fill[index] * fill[3]), [255, 255, 255]);
+    const foreground = getComputedStyle(node).color;
+    const values = [luminance(rgba(foreground).slice(0, 3)), luminance(background)].sort((left, right) => right - left);
+    return { foreground, background, ratio: (values[0] + 0.05) / (values[1] + 0.05) };
+  });
+}
+async function assertComposerContrast(page) {
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const composer = page.locator(".sessions-composer").filter({ has: send });
+  const uploadBox = composer.locator(".ant-upload-drag");
+  const attachment = uploadBox.locator(".chat-upload-label");
+  await send.locator(":scope:not(:disabled)").waitFor();
+  for (const theme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.waitForFunction(value => document.documentElement.dataset.theme === value, theme);
+    assert.equal(await uploadBox.count(), 1, `${theme} 输入区只应有一个附件入口`);
+    for (const [control, label] of [[send, send.getByText("发送", { exact: true })], [attachment, attachment]]) {
+      await page.mouse.move(0, 0);
+      for (const state of ["默认", "悬停"]) {
+        if (state === "悬停") await control.hover();
+        await control.evaluate(async node => {
+          const target = node.closest(".ant-upload-drag") || node;
+          await Promise.allSettled(target.getAnimations({ subtree: true }).map(animation => animation.finished));
+        });
+        const contrast = await labelContrast(label);
+        assert.ok(contrast.ratio >= 4.5, `${theme} ${await label.textContent()} ${state} ${JSON.stringify(contrast)}`);
+      }
+    }
+    await uploadBox.dispatchEvent("dragover");
+    await uploadBox.and(page.locator(".ant-upload-drag-hover")).waitFor();
+    const drag = await labelContrast(attachment);
+    assert.ok(drag.ratio >= 4.5, `${theme} 附件拖入 ${JSON.stringify(drag)}`);
+    await uploadBox.dispatchEvent("dragleave");
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+}
 async function fixture(page) {
   await page.addInitScript(()=>sessionStorage.setItem('yp.access_token','fixture'));
   const session={id:'session-a',agent_id:11,thread_id:'thread-a',title:'交互验证',archived:false,version:1,create_time:now,update_time:now};
@@ -97,12 +147,22 @@ try {
     await history.evaluate(el=>el.scrollTop=el.scrollHeight);
     await page.locator('[data-message-id="1"]').evaluate(el=>el.dataset.retained='yes');
     await page.evaluate(()=>{window.streamLengths=[];window.streamWatch=new MutationObserver(()=>{const n=document.querySelector('.message-streaming .message-markdown')?.textContent?.length;if(n)window.streamLengths.push(n);});window.streamWatch.observe(document.querySelector('.sessions-history'),{childList:true,characterData:true,subtree:true});});
+    const runStatus = page.getByRole("status").and(page.locator(".sessions-run-announcement"));
+    assert.equal(await runStatus.textContent(), "");
+    await runStatus.evaluate(node => { node.dataset.retained = "yes"; });
+    assertions++;
     await page.getByRole('textbox',{name:'消息内容'}).fill('新消息');
+    await assertComposerContrast(page);
+    assertions += 12;
     await page.getByRole('button',{name:'发送',exact:true}).click();
     await f.historySeen;
     assert.ok(await page.locator('.session-message').count()>=31,'发送后的后台消息同步不应卸载已有消息或替换为骨架屏');
     assert.ok(await history.evaluate(el=>el.scrollTop>0),'发送后的后台同步不应让历史消息滚回顶部'); assertions+=2;
     await page.waitForFunction(length=>{const text=document.querySelector('.message-streaming .message-markdown')?.textContent;return text&&text.length>0&&text.length<length;},f.streamText.length); assertions++;
+    assert.equal(await runStatus.getAttribute("aria-atomic"), "true");
+    assert.equal(await runStatus.textContent(), "运行中");
+    assert.equal(await page.locator(".message-streaming").getAttribute("aria-busy"), "true");
+    assertions += 3;
     const streamLeft=await page.locator('[data-stream-run="run-chat"] .session-message-avatar').evaluate(el=>el.getBoundingClientRect().left);
     const historyLeft=await page.locator('.sessions-history-content').evaluate(el=>el.getBoundingClientRect().left);
     assert.ok(Math.abs(streamLeft-historyLeft)<2,'生成中的回复与历史回复保持靠左对齐'); assertions++;
@@ -118,6 +178,9 @@ try {
     assert.equal(await page.locator('[data-message-id="1"]').getAttribute('data-retained'),'yes'); assertions++;
     await page.evaluate(()=>{window.replyDisappeared=false;window.replyWatch=new MutationObserver(()=>{if(!document.querySelector('[data-stream-run="run-chat"]')&&!document.querySelector('[data-message-id="33"]'))window.replyDisappeared=true;});window.replyWatch.observe(document.querySelector('.sessions-history'),{childList:true,subtree:true});});
     f.complete();await page.locator('[data-message-id="33"]').waitFor({timeout:8000});
+    await runStatus.getByText("已完成", { exact: true }).waitFor();
+    assert.equal(await runStatus.getAttribute("data-retained"), "yes");
+    assertions += 2;
     assert.equal(await page.evaluate(()=>{window.replyWatch.disconnect();return window.replyDisappeared;}),false,'终态同步期间不应移除回复');
     assert.equal(await page.locator('[data-stream-run="run-chat"]').count(),0);assert.equal(await page.locator('[data-message-id="33"]').count(),1); assertions+=3;
     const statusLeft=await page.locator('.sessions-run-status').evaluate(el=>el.getBoundingClientRect().left);

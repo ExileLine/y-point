@@ -121,7 +121,16 @@ async def record_workspace_catalog(db: AsyncSession, thread: WorkspaceThread, bo
     return dict(turn=body.expected_version), True
 
 
-async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, actor: Admin, body: DispatchIn, fingerprint: str, turn: int) -> tuple[dict, bool]:
+async def continue_workspace_turn(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    actor: Admin,
+    body: DispatchIn,
+    fingerprint: str,
+    turn: int,
+    *,
+    defaults: RunDefaults | None = None,
+) -> tuple[dict, bool]:
     """创建关联续跑轮次，保留已完成的阶段和匹配计划。"""
     if not await claim_thread(db, thread, body.expected_version):
         existing = await dispatch_response(db, thread.id, body, fingerprint)
@@ -177,6 +186,7 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
             db,
             thread,
             body.model_copy(update=dict(message=text, artifact_ids=attachments, context_artifact_ids=context)),
+            defaults=defaults,
         )
         fallback.workspace_source_ids = retries[0].workspace_source_ids
         dispatch.fallback_run_id = fallback.id
@@ -220,6 +230,7 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
                     **body.model_dump(include={"skill_ids", "mcp_connection_ids"}, exclude_none=True),
                 },
                 bounded=coordinating,
+                defaults=defaults,
             )
             new_run.workspace_step = previous.workspace_step
             new_run.workspace_predecessor_id = prior.id if prior else None
@@ -232,7 +243,14 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
     return dict(turn=dispatch.turn), True
 
 
-async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin, body: DispatchIn) -> tuple[dict, bool]:
+async def dispatch_workspace_turn(
+    db: AsyncSession,
+    thread_id: str,
+    actor: Admin,
+    body: DispatchIn,
+    *,
+    defaults: RunDefaults | None = None,
+) -> tuple[dict, bool]:
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
     thread = await owned_thread(db, thread_id, actor.id)
     legacy_fields = {"member_ids", "consult_all"} if not body.member_ids and not body.consult_all else set()
@@ -263,11 +281,11 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         if body.resume_turn is not None:
             if body.resume_turn not in targets:
                 raise protocol_conflict("该轮次已继续或当前无法继续，请刷新后查看")
-            return await continue_workspace_turn(db, thread, actor, body, fingerprint, body.resume_turn)
+            return await continue_workspace_turn(db, thread, actor, body, fingerprint, body.resume_turn, defaults=defaults)
         if len(targets) > 1:
             return dict(question="有多个未完成的轮次，请展开对应轮次并选择「继续执行」。", continuation_options=targets), False
         if targets:
-            return await continue_workspace_turn(db, thread, actor, body, fingerprint, targets[0])
+            return await continue_workspace_turn(db, thread, actor, body, fingerprint, targets[0], defaults=defaults)
         history = await workspace_history(db, thread_id, actor.id, body.expected_version, limit=3)
         latest_agent_turn = max((item["turn"] for item in history), default=0)
         latest_model_turn = await latest_workspace_model_turn(db, thread, latest_agent_turn)
@@ -372,7 +390,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
     db.add(dispatch)
     await initialize_workspace_budget(db, thread.id, dispatch.turn)
     if not decision.assignments:
-        run = await create_fallback_run(db, thread, body)
+        run = await create_fallback_run(db, thread, body, defaults=defaults)
         run.workspace_source_ids = source_ids or None
         dispatch.fallback_run_id = run.id
     agents = {}
@@ -409,6 +427,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
             context_artifact_ids=body.context_artifact_ids,
             capability_selection=capability_selection,
             bounded=coordinating,
+            defaults=defaults,
         )
         if sequential:
             run.workspace_step = position
@@ -418,7 +437,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
     return dict(turn=body.expected_version), True
 
 
-async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: DispatchIn) -> AgentRun:
+async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: DispatchIn, *, defaults: RunDefaults | None = None) -> AgentRun:
     """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
     if body.skill_ids or body.mcp_connection_ids:
         raise protocol_conflict("按轮选择 Skill 或 MCP 连接须指定可用的智能体")
@@ -439,7 +458,7 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
         model_id=model.id,
         input_text=body.message,
         enable_text_artifact_tool=ModelCapability.TOOLS in (model.verified_capabilities or []),
-        defaults=RunDefaults.capture(),
+        defaults=defaults,
     )
     run.ag_ui_run_id = str(body.request_id)
     if artifacts:

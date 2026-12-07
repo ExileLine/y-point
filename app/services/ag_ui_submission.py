@@ -22,7 +22,7 @@ from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection
 from app.services.session_models import inherited_messages
 from app.services.ag_ui_history import load_session_message_details, protocol_conflict, public_history, public_message_id_exists
-from app.services.run_manager import RunConflictError, decide_approval
+from app.services.run_manager import RunConflictError, RunDefaults, decide_approval
 from app.services.session_approval import session_policy_output
 from app.services.agent_access import can_use_agent
 from app.services.user_tools import shared_run_connection_ids
@@ -107,6 +107,7 @@ async def submit_agent_run(
     uses_personal_key: bool,
     actor: Admin,
     db: AsyncSession,
+    defaults: RunDefaults | None = None,
 ):
     """按可选会话版本或旧完整历史校验提交，继续由服务器管理执行上下文。"""
     if body.protocol_version not in (None, "1.0"):
@@ -173,6 +174,7 @@ async def submit_agent_run(
         db,
         protocol_run_id=body.run_id,
         protocol_user_message_id=body.messages[-1].id,
+        defaults=defaults,
     )
     return run.id, 0
 

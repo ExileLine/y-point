@@ -10,12 +10,14 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import run_defaults
 from app.api.v1.runs import build_run_stream
 from app.core.response import api_response
 from app.core.security import get_execution_admin
 from app.db.session import get_db_session
 from app.services import ag_ui_submission
 from app.models.admin import Admin
+from app.services.run_manager import RunDefaults
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 
@@ -42,6 +44,7 @@ async def run_agent(
     request: Request,
     actor: Admin = Depends(get_execution_admin),
     db: AsyncSession = Depends(get_db_session),
+    defaults: RunDefaults = Depends(run_defaults),
 ):
     """按可选会话版本或旧完整历史校验提交，继续由服务器管理执行上下文。"""
     run_id, cursor = await ag_ui_submission.submit_agent_run(
@@ -50,6 +53,7 @@ async def run_agent(
         uses_personal_key=bool(getattr(request.state, "personal_api_key_id", None)),
         actor=actor,
         db=db,
+        defaults=defaults,
     )
     response = await build_run_stream(run_id, request, actor, db, after=cursor, stop_at_interrupt=True)
     response.headers["X-Y-Point-Run-ID"] = run_id

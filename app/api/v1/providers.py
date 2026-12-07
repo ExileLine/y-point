@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import agent_runtime_settings
 from app.core.enums import ProviderKind
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -80,7 +81,7 @@ async def list_provider_kinds(actor: Admin = Depends(require_admin)):
     return api_response(data=[provider_kind.model_dump(mode="json") for provider_kind in PROVIDER_KINDS], is_pop=False)
 
 
-@router.post("", summary="创建模型供应商连接")
+@router.post("", summary="创建模型供应商连接", dependencies=[Depends(agent_runtime_settings)])
 async def create_provider(body: ProviderCreateIn, actor: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
     """由管理员创建供应商连接，凭据加密后保存。"""
     name = body.name.strip()
@@ -129,7 +130,7 @@ async def get_provider(provider_id: int, actor: Admin = Depends(require_admin), 
     return api_response(data=ProviderOut.model_validate(provider).model_dump(mode="json"), datetime_format=False)
 
 
-@router.put("/{provider_id}", summary="修改模型供应商连接")
+@router.put("/{provider_id}", summary="修改模型供应商连接", dependencies=[Depends(agent_runtime_settings)])
 async def update_provider(provider_id: int, body: ProviderUpdateIn, actor: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
     """更新连接配置，未传入的凭据保持原值。"""
     provider = await get_provider_or_404(db, provider_id)

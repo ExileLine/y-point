@@ -119,6 +119,7 @@ async def create_session_run(
     commit: bool = True,
     protocol_run_id: str | None = None,
     protocol_user_message_id: str | None = None,
+    defaults: RunDefaults | None = None,
 ) -> AgentRun:
     """同事务保存 AG-UI 提交的配置快照、用户消息、Run 和调度意图。"""
     owner_id = actor.id
@@ -205,7 +206,7 @@ async def create_session_run(
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
-        run = await create_run(db, owner_id, defaults=RunDefaults.capture(), **options)
+        run = await create_run(db, owner_id, defaults=defaults, **options)
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))

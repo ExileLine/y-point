@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
-from app.core.config import get_config
+from app.core.agent_runtime_settings import current_agent_runtime_settings
 from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
 from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
 
@@ -44,7 +44,12 @@ class AgentCreateIn(BaseModel):
 
     name: AgentName = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
+    artifact_tools: list[ArtifactTool] | None = Field(
+        default=None,
+        max_length=4,
+        description="内置文件生成工具，空值启用全部，空列表禁用全部",
+        examples=[["create_text_artifact"]],
+    )
     workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
@@ -53,7 +58,7 @@ class AgentCreateIn(BaseModel):
     default_model_id: int = Field(gt=0, description="默认模型 ID", examples=[1])
     temperature: Decimal = Field(default=Decimal("1"), ge=0, le=2, decimal_places=2, description="生成温度", examples=["0.70"])
     max_output_tokens: OutputTokens | None = Field(
-        default_factory=lambda: get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
+        default_factory=lambda: current_agent_runtime_settings().output_tokens,
         description="单次最大输出 Token 数；null 表示不向供应商指定额度，创建时省略使用平台默认值",
         examples=[4096, None],
     )
@@ -68,12 +73,12 @@ class AgentCreateIn(BaseModel):
         examples=["auto"],
     )
     model_timeout_seconds: ModelTimeout | None = Field(
-        default_factory=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+        default_factory=lambda: current_agent_runtime_settings().model_timeout_seconds,
         description="单次模型生成超时秒数；null 不设置平台倒计时，创建时省略使用平台默认值",
         examples=[60, None],
     )
     tool_timeout_seconds: ToolTimeout = Field(
-        default_factory=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+        default_factory=lambda: current_agent_runtime_settings().tool_timeout_seconds,
         description="单次工具执行超时秒数",
         examples=[30],
     )
@@ -103,7 +108,12 @@ class AgentUpdateIn(BaseModel):
     expected_version: int = Field(ge=1, description="提交修改时读取到的配置版本号", examples=[1])
     name: AgentName | None = Field(default=None, description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
+    artifact_tools: list[ArtifactTool] | None = Field(
+        default=None,
+        max_length=4,
+        description="内置文件生成工具，空值启用全部，空列表禁用全部",
+        examples=[["create_text_artifact"]],
+    )
     workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="工作区别名，空列表清除", examples=[["产品负责人"]])
     workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账台账名称，空值清除，省略保留", examples=["销售台账", None])
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
@@ -154,7 +164,12 @@ class AgentOut(BaseModel):
     id: int = Field(description="智能体 ID", examples=[1])
     name: str = Field(description="智能体名称", examples=["需求分析助手"])
     description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(default=None, max_length=4, description="内置文件生成工具，空值启用全部，空列表禁用全部", examples=[["create_text_artifact"]])
+    artifact_tools: list[ArtifactTool] | None = Field(
+        default=None,
+        max_length=4,
+        description="内置文件生成工具，空值启用全部，空列表禁用全部",
+        examples=[["create_text_artifact"]],
+    )
     workspace_aliases: list[str] | None = Field(default=None, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
     workspace_ledger: str | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
     icon: str | None = Field(description="图标标识", examples=["bot"])

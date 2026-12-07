@@ -27,9 +27,11 @@ from app.models.workspace_thread import (
 WORKSPACE_RETENTION_BATCH_SIZE = 100
 
 
-async def prune_deleted_workspace_threads(session_factory: async_sessionmaker[AsyncSession]) -> int:
+async def prune_deleted_workspace_threads(session_factory: async_sessionmaker[AsyncSession], *, retention_days: int | None = None) -> int:
     """在同一事务保留文件授权所需的轮次归属，再回收过期元数据。"""
-    cutoff = shanghai_now() - timedelta(days=get_config().WORKSPACE_DELETED_THREAD_RETENTION_DAYS)
+    if retention_days is None:
+        retention_days = get_config().WORKSPACE_DELETED_THREAD_RETENTION_DAYS
+    cutoff = shanghai_now() - timedelta(days=retention_days)
     models = (WorkspaceDispatch, WorkspaceDispatchProjection, WorkspaceTurnBudget, WorkspaceModelReservation, WorkspaceTurnProjection, WorkspacePageProjection)
     async with session_factory.begin() as db:
         thread_ids = list(await db.scalars(

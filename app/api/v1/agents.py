@@ -9,7 +9,8 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
+from app.api.dependencies import agent_runtime_settings, deployment_config
+from app.core.config import BaseConfig
 from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.services.artifact_store import MAX_FILES
@@ -26,9 +27,8 @@ router = APIRouter(prefix="/agents", tags=["agents"])
 
 
 @router.get("/runtime-limits", summary="查询附件限额及运行参数默认值")
-async def runtime_limits(_admin: Admin = Depends(get_current_admin)):
+async def runtime_limits(_admin: Admin = Depends(get_current_admin), config: BaseConfig = Depends(deployment_config)):
     """仅向已登录用户返回页面所需的业务限额，不公开环境配置或密钥。"""
-    config = get_config()
     limits = RuntimeLimitsOut(
         upload_max_bytes=config.ARTIFACT_UPLOAD_MAX_BYTES,
         context_max_bytes=config.ATTACHMENT_CONTEXT_MAX_BYTES,
@@ -51,7 +51,7 @@ async def runtime_limits(_admin: Admin = Depends(get_current_admin)):
     return api_response(data=limits.model_dump())
 
 
-@router.post("", summary="创建私有智能体")
+@router.post("", summary="创建私有智能体", dependencies=[Depends(agent_runtime_settings)])
 async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """验证默认模型后保存当前用户的私有 Agent 配置。"""
     return api_response(http_code=201, code=201, datetime_format=False, data=await agent_catalog.create_agent(body, actor, db))
@@ -115,7 +115,7 @@ async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends
     return api_response(message='授权已撤销')
 
 
-@router.put("/{agent_id}", summary="修改我的智能体")
+@router.put("/{agent_id}", summary="修改我的智能体", dependencies=[Depends(agent_runtime_settings)])
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
     return api_response(data=await agent_catalog.update_agent(agent_id, body, actor, db), datetime_format=False)
@@ -145,7 +145,7 @@ async def get_agent_revision(agent_id: int, version: int, actor: Admin = Depends
     return _revision_response(await agent_catalog.get_agent_revision(agent_id, version, actor, db))
 
 
-@router.post("/{agent_id}/revisions/{version}/restore", summary="将智能体恢复为新配置版本")
+@router.post("/{agent_id}/revisions/{version}/restore", summary="将智能体恢复为新配置版本", dependencies=[Depends(agent_runtime_settings)])
 async def restore_agent_revision(
     agent_id: int,
     version: int,

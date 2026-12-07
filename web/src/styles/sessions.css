@@ -55,7 +55,7 @@
 .sessions-composer { padding: var(--yp-space-3) var(--yp-space-6); border-top: 1px solid var(--yp-color-border-subtle); }
 .sessions-composer .ant-input { resize: none; }
 .sessions-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--yp-space-2); margin-top: var(--yp-space-2); }
-.sessions-composer-footer span { color: var(--yp-color-text-secondary); }
+.sessions-composer-hint { color: var(--yp-color-text-secondary); }
 .sessions-retry { display: flex; gap: var(--yp-space-2); margin-bottom: var(--yp-space-2); }
 
 @media (max-width: 767px) {
@@ -124,6 +124,7 @@
 .run-calls-error { display: flex; align-items: center; gap: var(--yp-space-1); color: var(--yp-color-text-muted); font-size: var(--yp-font-size-xs); }
 
 /* 排队时以固定宽度的动态省略号提示，避免状态变化引起布局跳动。 */
+.sessions-queue-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .sessions-queue-loading { display: inline-flex; align-items: center; min-width: 20px; vertical-align: middle; }
 .sessions-queue-loading > span { display: inline-flex; gap: 2px; }
 .sessions-queue-loading > span > span { display: inline-block; font-weight: 700; animation: session-queue-dot 1.2s ease-in-out infinite; }
@@ -181,6 +182,8 @@
 .chat-attachments > .chat-file-list, .chat-attachments > .chat-file-notice, .chat-attachments > .ant-alert, .sessions-composer-context > .sessions-alert, .sessions-composer-context > .sessions-retry { grid-column: 1 / -1; }
 .chat-file-list:empty { display: none; }
 .chat-attachments .ant-upload-drag .ant-upload-btn { padding: 8px 10px; }
+.chat-attachments .ant-upload-drag:not(.ant-upload-disabled) .chat-upload-label { color: var(--yp-color-text); }
+.chat-attachments .ant-upload-drag:not(.ant-upload-disabled).ant-upload-drag-hover { background: var(--yp-color-brand-soft); }
 .chat-upload-label { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
 .chat-upload-label small, .chat-file-notice, .chat-file-info small { color: var(--yp-color-text-secondary); font-size: var(--yp-font-size-xs); }
 .chat-file { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin-top: 6px; border: var(--yp-border-width) solid var(--yp-color-border); border-radius: var(--yp-radius-lg); background: var(--yp-color-surface); }

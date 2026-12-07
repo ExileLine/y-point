@@ -883,7 +883,7 @@ def test_run_budget_reserves_before_concurrent_requests_and_reuses_settled_balan
 
 
 def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatch):
-    """SQLite 中连续预留到预算的精确边界时，最后一个名额仍可用。"""
+    """清除部署上限后，SQLite 旧轮次仍按其成本快照的精确边界预留。"""
     from decimal import Decimal
 
     from app.core.config import get_config
@@ -902,6 +902,7 @@ def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatc
             model = ModelCatalog(context_window=400, input_price=Decimal(1), output_price=Decimal(3), price_currency="USD")
             async with sessions.begin() as db:
                 assert await initialize_workspace_budget(db, *identity, before_claim=True)
+            monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_RESERVED_COST", None)
             for _ in range(3):
                 async with sessions.begin() as db:
                     await reserve_workspace_model(db, identity, model, max_output=400)
@@ -1883,6 +1884,7 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
     from app.core.enums import WorkspaceCoordination
     from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
     from app.services import workspace_coordination
+    from app.services.run_manager import RunDefaults
 
     async def exercise():
         """用持久化轮次验证并发上限、补位及租约发布。"""
@@ -1913,9 +1915,24 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
 
             monkeypatch.setattr(workspace_coordination, "summarize_workspace", summarize)
             monkeypatch.setattr(worker_module, "AsyncSessionLocal", sessions)
-            monkeypatch.setattr(worker_module.get_config(), "WORKER_WORKSPACE_COORDINATION_CONCURRENCY", 2)
+            config = worker_module.get_config().model_copy(
+                update={
+                    "WORKER_WORKSPACE_COORDINATION_CONCURRENCY": 2,
+                    "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS": 83,
+                },
+            )
+            coordinate = worker_module.coordinate_workspace_turn
+
+            async def coordinate_with_defaults(sessions, *, defaults):
+                """核对 Worker 传入的默认值，同时使用真实汇总流程。"""
+                assert defaults == RunDefaults.capture(config)
+                return await coordinate(sessions, defaults=defaults)
+
+            monkeypatch.setattr(worker_module, "coordinate_workspace_turn", coordinate_with_defaults)
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
-                worker = tasks.create_task(worker_module.run_worker(tmp_path / "checkpoint.db", idle_seconds=0.05, artifact_path=tmp_path / "artifacts"))
+                worker = tasks.create_task(
+                    worker_module.run_worker(tmp_path / "checkpoint.db", idle_seconds=0.05, artifact_path=tmp_path / "artifacts", config=config),
+                )
                 first, second, third = turn_ids
                 assert {await arrived.get(), await arrived.get()} == {first, second}
                 async with sessions() as db:

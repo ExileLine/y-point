@@ -59,7 +59,7 @@ from app.services.run_executor import RunExecutionSettings, ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
 from app.services.workspace_retention import prune_deleted_workspace_threads
 from app.services.run_pause import expire_human_pauses
-from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
+from app.services.run_manager import RunDefaults, expire_approvals, expire_queued_runs, recover_expired_runs
 from app.services.workspace_budget import close_unknown_workspace_model_calls
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer, setup_async_checkpointer
@@ -144,11 +144,11 @@ async def _memory_cleanup_loop(idle_seconds: float) -> None:
             await asyncio.sleep(60)
 
 
-async def _workspace_cleanup_loop() -> None:
+async def _workspace_cleanup_loop(retention_days: int) -> None:
     """分批清理工作区到期元数据，避免影响 Run 调度。"""
     while True:
         try:
-            removed = await prune_deleted_workspace_threads(AsyncSessionLocal)
+            removed = await prune_deleted_workspace_threads(AsyncSessionLocal, retention_days=retention_days)
             if removed:
                 logger.info("已清理 {} 个已删除主对话的派发和预算记录", removed)
         except Exception as exc:
@@ -278,6 +278,7 @@ async def run_worker(
         raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
     config = config if config is not None else get_config()
     settings = RunExecutionSettings.capture(config)
+    coordinate_turn = partial(coordinate_workspace_turn, defaults=RunDefaults.capture(config))
     process_script_job = partial(process_next_script_test, settings=ScriptJobSettings.capture(config))
     prepare_environment = partial(prepare_next_tool_environment, settings=ToolEnvironmentSettings.capture(config))
     if artifact_path is not None:
@@ -360,7 +361,7 @@ async def run_worker(
                         _log_run_result(run)
                     await process_script_job(AsyncSessionLocal)
                     await _publish_answers(root, settings.artifacts)
-                    await coordinate_workspace_turn(AsyncSessionLocal)
+                    await coordinate_turn(AsyncSessionLocal)
                     return
                 if dispatch_task is None:
                     dispatch_task = asyncio.create_task(
@@ -379,10 +380,10 @@ async def run_worker(
                         asyncio.create_task(_answer_publication_loop(root, idle_seconds, settings.artifacts)),
                         asyncio.create_task(_knowledge_cleanup_loop(idle_seconds)),
                         asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
-                        asyncio.create_task(_workspace_cleanup_loop()),
+                        asyncio.create_task(_workspace_cleanup_loop(config.WORKSPACE_DELETED_THREAD_RETENTION_DAYS)),
                     ))
                     queues = [
-                        (coordinate_workspace_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
+                        (coordinate_turn, "工作区汇总", config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY),
                         (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
                         (process_next_knowledge_job, "知识索引", config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY),
                         (process_script_job, "脚本试运行", 1),

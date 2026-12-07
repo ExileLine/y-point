@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.core.config import get_config
 from app.core.enums import ArtifactOrigin, ArtifactState, RunState, WorkspaceMode
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
@@ -25,7 +24,6 @@ from tests.test_workspace_chat import enable_workspace_snapshot_revisions
 
 def test_prune_workspace_metadata_preserves_export_authorization(tmp_path, monkeypatch):
     """跨过保留期只清理删除记录，并保留派发前后的文件授权结果。"""
-    monkeypatch.setattr(get_config(), "WORKSPACE_DELETED_THREAD_RETENTION_DAYS", 30)
     monkeypatch.setattr(workspace_retention, "WORKSPACE_RETENTION_BATCH_SIZE", 1)
     now = shanghai_now()
     monkeypatch.setattr(workspace_retention, "shanghai_now", lambda: now)
@@ -95,14 +93,14 @@ def test_prune_workspace_metadata_preserves_export_authorization(tmp_path, monke
                 return [(await client.get(f"/api/v1/artifacts/{identity}", headers=headers)).status_code for identity in artifact_ids]
 
             assert await artifact_statuses() == [200, 404]
-            assert await workspace_retention.prune_deleted_workspace_threads(sessions) == 1
-            assert await workspace_retention.prune_deleted_workspace_threads(sessions) == 1
+            assert await workspace_retention.prune_deleted_workspace_threads(sessions, retention_days=30) == 1
+            assert await workspace_retention.prune_deleted_workspace_threads(sessions, retention_days=30) == 1
             async with sessions.begin() as db:
                 assert await db.get(WorkspaceTurnBudget, (orphan_id, 1)) is None
                 assert await db.get(WorkspaceDispatch, (thread_id, 2)) is not None
                 (await db.get(WorkspaceThread, thread_id)).updated_at = now - timedelta(days=31)
-            assert await workspace_retention.prune_deleted_workspace_threads(sessions) == 1
-            assert await workspace_retention.prune_deleted_workspace_threads(sessions) == 0
+            assert await workspace_retention.prune_deleted_workspace_threads(sessions, retention_days=30) == 1
+            assert await workspace_retention.prune_deleted_workspace_threads(sessions, retention_days=30) == 0
             assert await artifact_statuses() == [200, 404]
             async with sessions() as db:
                 assert (await db.get(WorkspaceThread, thread_id)).is_deleted == 1

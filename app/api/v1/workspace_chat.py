@@ -18,12 +18,14 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import run_defaults
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, stream_session_active
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.schemas.workspace_chat import DispatchIn, ThreadCreateIn, ThreadUpdateIn, WorkspaceApprovalIn
+from app.services.run_manager import RunDefaults
 from app.services.workspace_dispatch import dispatch_workspace_turn
 from app.services.workspace_handoff import visible_workspace_run_origins
 from app.services.workspace_process_stream import WorkspaceProcessStream
@@ -261,8 +263,14 @@ async def approve_workspace_run(
 
 
 @router.post("/threads/{thread_id}/dispatch", summary="识别工作区意图并派发本轮任务")
-async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def route_turn(
+    thread_id: str,
+    body: DispatchIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+    defaults: RunDefaults = Depends(run_defaults),
+):
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
-    data, created = await dispatch_workspace_turn(db, thread_id, actor, body)
+    data, created = await dispatch_workspace_turn(db, thread_id, actor, body, defaults=defaults)
     status = 201 if created else 200
     return api_response(http_code=status, code=status, data=data)

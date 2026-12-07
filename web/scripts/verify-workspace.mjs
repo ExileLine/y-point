@@ -1,16 +1,8 @@
 import assert from "node:assert/strict";
-import { chromium, firefox, webkit } from "playwright";
+import { launchVerificationBrowser } from "./verify-browser.mjs";
 
 const baseURL = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
-const browserName = process.env.YP_VERIFY_BROWSER || "chrome";
-const engines = { chrome: chromium, chromium, firefox, webkit };
-const engine = engines[browserName];
-assert.ok(Object.hasOwn(engines, browserName), `未知的浏览器 ${browserName}`);
-const browser = await engine.launch({
-  headless: true,
-  ...(browserName === "chrome" && (process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" })),
-});
-console.log(`浏览器 ${browserName} ${browser.version()}`);
+const browser = await launchVerificationBrowser();
 const cursor = { updated_at: "2026-12-05T10:00:00.123456", id: "3968f1a3-2918-4816-a480-0ac857ac87cb" };
 const envelope = (data) => ({ code: 200, message: "操作成功", data });
 const thread = (id, title) => ({ id, title, archived: false, model_id: null, version: 1 });

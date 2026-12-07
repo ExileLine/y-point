@@ -44,7 +44,7 @@ from app.services.knowledge_policy import markdown_literal
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.prompt_assembly import UNTRUSTED_DATA_RULE, wrap_prompt_data
-from app.services.run_manager import TERMINAL_STATES, RunConflictError
+from app.services.run_manager import TERMINAL_STATES, RunConflictError, RunDefaults
 from app.services.tool_registry import ToolContext
 from app.services.workspace_handoff import workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace_routing import workspace_text_models
@@ -143,6 +143,7 @@ async def create_workspace_run(
     context_artifact_ids: list[str] | None = None,
     capability_selection: dict[str, list[int]] | None = None,
     bounded: bool = False,
+    defaults: RunDefaults | None = None,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
     session_id = session_id or str(uuid4())
@@ -167,7 +168,17 @@ async def create_workspace_run(
         context_artifact_ids=context_artifact_ids or [],
         **(capability_selection or {}),
     )
-    run = await create_session_run(agent.id, session_id, draft, actor, db, protocol_run_id=session_id, protocol_user_message_id=str(uuid4()), commit=False)
+    run = await create_session_run(
+        agent.id,
+        session_id,
+        draft,
+        actor,
+        db,
+        protocol_run_id=session_id,
+        protocol_user_message_id=str(uuid4()),
+        commit=False,
+        defaults=defaults,
+    )
     run.workspace_source_ids = source_ids or None
     run.workspace_ledger = workspace_ledger
     if bounded:
@@ -343,7 +354,7 @@ async def workspace_prompt_context(db: AsyncSession, run: AgentRun, input_text: 
     return dispatch.message, guidance, wrap_prompt_data(data, PromptDataSource.WORKSPACE_ASSIGNMENT, run_id=run.id, agent_id=run.agent_id)
 
 
-async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner: Admin, runs: list[AgentRun]) -> bool:
+async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner: Admin, runs: list[AgentRun], *, defaults: RunDefaults | None = None) -> bool:
     """同事务保存补证与复核，两者各只创建一次。"""
     request = dispatch.followup
     if not request or request["state"] != WorkspaceFollowup.REQUESTED:
@@ -388,6 +399,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 source_ids=[source.id, target.id],
                 capability_selection=target.capability_selection,
                 bounded=True,
+                defaults=defaults,
             )
             evidence.request_id = source.request_id
             evidence.workspace_step = max((run.workspace_step or 0 for run in runs), default=0) + 1
@@ -404,6 +416,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 source_ids=[source.id, target.id],
                 capability_selection=source.capability_selection,
                 bounded=True,
+                defaults=defaults,
             )
             review.request_id = source.request_id
             review.workspace_step = evidence.workspace_step + 1
@@ -707,7 +720,7 @@ async def summarize_workspace(
     )
 
 
-async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession], *, defaults: RunDefaults | None = None) -> bool:
     """Worker 拾取可推进的主轮次，补证原子派发，汇总按租约恢复。"""
     now = shanghai_now(naive=True)
     child_busy = (
@@ -747,7 +760,7 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
             dispatch.coordination = WorkspaceCoordination.CANCELLED
             return True
         runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
-        if await dispatch_followup(db, dispatch, owner, runs):
+        if await dispatch_followup(db, dispatch, owner, runs, defaults=defaults):
             dispatch.lease_token = None
             dispatch.lease_until = None
             return True

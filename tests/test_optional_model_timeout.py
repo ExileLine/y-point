@@ -14,10 +14,12 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.dependencies import deployment_config
 from app.core.config import BaseConfig, get_config
+from app.core.exception_handlers import register_exception_handlers
 from app.core.security import get_current_admin, get_execution_admin
 from app.db.session import get_db_session
-from app.main import app
+from app.main import create_app
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -25,7 +27,7 @@ from app.models.base import Base
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, create_run
+from app.services.run_manager import RunConflictError, RunDefaults, create_run
 from tests.ag_ui_helpers import submit_agent_run
 
 
@@ -43,9 +45,10 @@ def test_optional_model_timeout_environment(monkeypatch: pytest.MonkeyPatch) -> 
         BaseConfig(_env_file=None, AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS=301, AGENT_MAX_MODEL_TIMEOUT_SECONDS=300)
 
 
-def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path) -> None:
     """显式清空覆盖非空部署默认值，省略更新保留原值，AG-UI 提交固定空值快照。"""
-    monkeypatch.setattr(get_config(), "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", 300)
+    config = BaseConfig(_env_file=None, AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS=83, AGENT_MAX_MODEL_TIMEOUT_SECONDS=100)
+    defaults = RunDefaults.capture(config)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'optional-timeout.db'}")
@@ -56,7 +59,8 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
             async with sessions() as db:
                 yield db
 
-        previous = app.dependency_overrides.copy()
+        api = create_app()
+        register_exception_handlers(api, debug=True)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -66,11 +70,12 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                     ProviderConnection(id=1, name="测试连接", name_key="timeout", kind="openai_compatible", base_url="http://127.0.0.1:9/v1", creator_id=1),
                     ModelCatalog(id=1, provider_id=1, external_id="test-model", display_name="测试模型", verified_capabilities=["text"], creator_id=1),
                 ])
-            app.dependency_overrides[get_db_session] = session_override
-            app.dependency_overrides[get_current_admin] = lambda: actor
-            app.dependency_overrides[get_execution_admin] = lambda: actor
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                for supplied, expected in (({}, 300), ({"model_timeout_seconds": None}, None)):
+            api.dependency_overrides[get_db_session] = session_override
+            api.dependency_overrides[get_current_admin] = lambda: actor
+            api.dependency_overrides[get_execution_admin] = lambda: actor
+            api.dependency_overrides[deployment_config] = lambda: config
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+                for supplied, expected in (({}, 83), ({"model_timeout_seconds": None}, None)):
                     response = await client.post("/api/v1/agents", json={"name": "时限测试", "default_model_id": 1, **supplied})
                     assert response.status_code == 201, response.text
                     agent = response.json()["data"]
@@ -81,9 +86,18 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                     assert response.status_code == 200, response.text
                     agent = response.json()["data"]
                     assert agent["model_timeout_seconds"] == expected
-                for value in (0, -1, get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS + 1):
+                for value in (0, -1, 101):
                     response = await client.put(url, json={"expected_version": agent["version"], "model_timeout_seconds": value})
                     assert response.status_code == 400, response.text
+                    if value == 101:
+                        assert response.json()["data"] == [
+                            {
+                                "type": "validation_error",
+                                "msg": "Value error, 单次模型或供应商请求超时不能超过 100 秒",
+                                "loc": ["body", "model_timeout_seconds"],
+                                "input": "value_error",
+                            },
+                        ]
                 response = await client.post(f"{url}/sessions", json={})
                 assert response.status_code == 201, response.text
                 session_id = response.json()["data"]["id"]
@@ -94,8 +108,8 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 assert (await db.get(AgentConfig, agent["id"])).model_timeout_seconds is None
                 assert (await db.get(AgentRun, run_id)).model_timeout_seconds is None
             async with sessions.begin() as db:
-                default_run = await create_run(db, 1, input_text="默认时限")
-                assert default_run.model_timeout_seconds == 300
+                default_run = await create_run(db, 1, input_text="默认时限", defaults=defaults)
+                assert default_run.model_timeout_seconds == 83
                 empty_run = await create_run(db, 1, input_text="空时限", request_key="optional-timeout", model_timeout_seconds=None)
                 assert empty_run.model_timeout_seconds is None
                 replay = await create_run(db, 1, input_text="空时限", request_key="optional-timeout", model_timeout_seconds=None)
@@ -103,8 +117,6 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 with pytest.raises(RunConflictError):
                     await create_run(db, 1, input_text="空时限", request_key="optional-timeout", model_timeout_seconds=60)
         finally:
-            app.dependency_overrides.clear()
-            app.dependency_overrides.update(previous)
             await engine.dispose()
 
     asyncio.run(exercise())
