@@ -59,18 +59,10 @@ body { font-family: var(--yp-font-family); color: var(--yp-color-text); backgrou
 .app-load-error h1 { margin: 0 0 var(--yp-space-4); font-size: var(--yp-font-size-page-title); }
 .page-loading { display: grid; place-items: center; flex: 1; }
 
-.login-page { display: grid; place-items: center; min-height: 100dvh; padding: var(--yp-space-6); background: var(--yp-color-page); }
-.login-panel { width: min(100%, var(--yp-login-width)); padding: var(--yp-space-8); background: var(--yp-color-surface); border: var(--yp-border-width) solid var(--yp-color-border); border-radius: var(--yp-radius-lg); }
-.login-brand { display: flex; align-items: center; gap: var(--yp-space-3); }
-.login-icon { display: block; width: var(--yp-agent-avatar-size); height: var(--yp-agent-avatar-size); object-fit: contain; }
-.login-wordmark { display: block; width: var(--yp-brand-wordmark-width); height: var(--yp-brand-wordmark-height); object-fit: contain; }
-.login-panel h1 { margin: var(--yp-space-8) 0 var(--yp-space-2); font-size: var(--yp-font-size-page-title); }
-.login-description { margin: 0 0 var(--yp-space-6); color: var(--yp-color-text-secondary); line-height: var(--yp-line-height-body); }
-:root[data-theme="dark"] :is(.brand-wordmark, .login-wordmark) { filter: brightness(0) invert(.93); }
+:root[data-theme="dark"] .brand-wordmark { filter: brightness(0) invert(.93); }
 .skip-link { position: fixed; top: var(--yp-space-2); left: var(--yp-space-2); z-index: var(--yp-z-skip-link); transform: translateY(calc(-100% - var(--yp-space-4))); padding: var(--yp-space-3) var(--yp-space-4); background: var(--yp-color-surface); color: var(--yp-color-brand); box-shadow: var(--yp-shadow-popover); border-radius: var(--yp-radius-md); }
 .skip-link:focus { transform: translateY(0); }
 :where(button, a, input, textarea, [tabindex]):focus-visible { outline: var(--yp-focus-width) solid var(--yp-color-focus); outline-offset: var(--yp-focus-width); }
-.login-error { margin-bottom: var(--yp-space-4); }
 
 @media (width < 768px) {
   .app-header { padding: 0 var(--yp-space-1); gap: var(--yp-space-1); }
@@ -82,7 +74,6 @@ body { font-family: var(--yp-font-family); color: var(--yp-color-text); backgrou
   .app-content { padding: var(--yp-content-pad-mobile); }
   .workspace-heading { min-height: var(--yp-workspace-heading-height-mobile); padding-bottom: var(--yp-space-3); }
   .workspace-body { min-height: var(--yp-workspace-min-height-mobile); }
-  .login-panel { padding: var(--yp-space-6); }
 }
 
 @media (prefers-reduced-motion: reduce) {

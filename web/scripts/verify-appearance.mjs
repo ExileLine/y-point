@@ -30,7 +30,7 @@ async function checkButtonContrast(button) {
 }
 
 try {
-  for (const [size, width, height] of [["desktop", 1440, 900], ["tablet", 768, 1024], ["mobile", 375, 812]]) {
+  for (const [size, width, height] of [["desktop", 1440, 900], ["compact-desktop", 1280, 800], ["tablet", 768, 1024], ["mobile", 375, 812]]) {
     const context = await browser.newContext({ viewport: { width, height }, colorScheme: "light", reducedMotion: "reduce" });
     const page = await context.newPage();
     const exceptions = [];
@@ -79,16 +79,31 @@ try {
       const expectedSurface = mode === "dark" ? "rgb(28, 31, 36)" : "rgb(255, 255, 255)";
       const expectedPrimary = mode === "dark" ? "rgb(147, 183, 255)" : "rgb(23, 93, 205)";
       const identifier = page.getByLabel("用户名或邮箱");
-      assert.equal(await identifier.locator("..").evaluate(node => getComputedStyle(node).backgroundColor), expectedSurface);
+      assert.equal(await identifier.evaluate(node => getComputedStyle(node).backgroundColor), expectedSurface);
       assert.equal(await loginButton.evaluate(node => getComputedStyle(node).backgroundColor), expectedPrimary);
       await checkButtonContrast(loginButton);
       await page.screenshot({ path: screenshotPath(`m3-login-${size}-${mode}.png`) });
     }
+    await page.keyboard.press("Tab");
+    assert.equal(await page.getByRole("link", { name: "跳转到主内容" }).evaluate(node => node === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.getByRole("heading", { name: "登录" }).evaluate(node => node === document.activeElement), true);
+    assert.equal(new URL(page.url()).hash, "");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.getByLabel("用户名或邮箱").evaluate(node => node === document.activeElement), true);
     await loginButton.click();
     await page.getByText("请输入用户名或邮箱", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.activeElement?.getAttribute("autocomplete") === "username");
     assert.equal(loginInputs.length, 0);
     await page.getByLabel("用户名或邮箱").fill("developer");
-    await page.getByLabel("密码", { exact: true }).fill("appearance-fixture");
+    const password = page.getByLabel("密码", { exact: true });
+    await password.fill("appearance-fixture");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.getByRole("button", { name: "显示密码" }).evaluate(node => node === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await password.getAttribute("type"), "text");
+    await page.keyboard.press("Space");
+    assert.equal(await password.getAttribute("type"), "password");
     await loginButton.click();
     await page.getByText("用户名或密码错误", { exact: true }).waitFor();
     await loginButton.click();
