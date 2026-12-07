@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
-from math import isfinite
+from math import ceil, isfinite
 from urllib.parse import urlsplit
 
 import httpx
@@ -104,9 +104,11 @@ async def open_mcp_session(url, bearer_token, timeout, *, limits: McpTransportLi
             return await session.dispatch_elicitation(context, params)
 
         options = {"elicitation_callback": on_elicitation} if elicitation else {}
-        async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout), message_handler=catalog.receive, **options) as session:
+        default_read_timeout = None if mcp_run_id is not None else timedelta(seconds=timeout)
+        async with ClientSession(read, write, read_timeout_seconds=default_read_timeout, message_handler=catalog.receive, **options) as session:
             session.remote_control = cancel_remote
-            initialized = await session.initialize()
+            async with asyncio.timeout(timeout):
+                initialized = await session.initialize()
             session.protocol_version = getattr(initialized, "protocolVersion", None)
             if cancel_remote is not None:
                 cancel_remote.protocol_version = session.protocol_version
@@ -263,7 +265,7 @@ async def _mcp_connection(
     """管理固定解析 IP 的 HTTP 客户端及 MCP 连接生命周期。"""
     if config["transport"] == McpTransport.STDIO:
         _, env = decrypt_credentials(credentials)
-        async with stdio_connection(config, env, read_timeout, response_bytes=limits.response_bytes, mcp_run_id=mcp_run_id, storage=limits.storage) as streams:
+        async with stdio_connection(config, env, ceil(read_timeout), response_bytes=limits.response_bytes, mcp_run_id=mcp_run_id, storage=limits.storage) as streams:
             yield streams
         return
     # 受管连接的观察流可跨越任意长审批等待；业务操作继续受单次调用预算约束。
@@ -540,7 +542,7 @@ async def invoke_mcp_tool(
                             factory=lambda: open_mcp_session(
                                 config,
                                 credentials,
-                                session_pool.settings.lifetime_seconds,
+                                timeout,
                                 limits=limits,
                                 mcp_run_id=session_identity["run_id"],
                                 **options,

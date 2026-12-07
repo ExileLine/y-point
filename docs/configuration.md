@@ -37,8 +37,8 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `MCP_RESULT_MAX_PER_RUN` | 20，1–100。 | 每 Run 的 MCP 与脚本共用大结果留存数量，沿用原配置键。计入 Artifact 用户容量和数量配额，删除不返还本轮名额。 |
 | `SCRIPT_RESULT_MAX_BYTES` | 65536（64 KiB），1–256 KiB。 | 正式 Run 的脚本 JSON 序列化后留存上限，与 stdout/stderr 各自的 64 KiB 采集硬上限独立。 |
 | `SCRIPT_RESULT_PREVIEW_BYTES` | 8192（8 KiB），1–32 KiB。 | 正式 Run 的脚本模型可见预览正文预算，元数据另计。每个分页最多返回此值四分之一的 Unicode 字符。 |
-| `MCP_SESSION_IDLE_SECONDS` | 300 秒，5–3600。 | 同一 Run 的 MCP 会话空闲预算，不包含人工审批等待；恢复后继续使用原连接及剩余预算。 |
-| `MCP_SESSION_MAX_SECONDS` | 3600 秒，10–86400。 | 协议会话累计有效存活预算，不包含人工审批等待；等待中保留有健康拥有者的容器与目录，失主仍由资源核对回收。 |
+| `MCP_SESSION_IDLE_SECONDS` | 0 秒，0–3600。 | 默认为 0，关闭本地空闲回收。正整数限制同一 Run 的 MCP 会话空闲时间，人工审批等待不占用预算。 |
+| `MCP_SESSION_MAX_SECONDS` | 0 秒，0–86400。 | 默认为 0，关闭本地累计存活上限。正整数限制协议会话累计存活时间，人工审批等待不占用预算。 |
 | `MCP_SESSION_MAX_PER_RUN` | 8，1–64。 | 每个 Run 同时保留的会话上限；按实际用户、Run、连接及配置/凭据版本隔离。 |
 | `MCP_SESSION_MAX_PER_WORKER` | 64，1–1024。 | 每个 Worker 的会话资源上限，达到后在发送业务请求前拒绝。 |
 | `KNOWLEDGE_SEARCH_TIMEOUT_SECONDS` | `60` | 一次知识检索，HTTP 检索与 Agent 检索共用。 |

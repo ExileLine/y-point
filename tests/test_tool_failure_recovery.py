@@ -32,13 +32,122 @@ from app.models.skills.skill import RunSkill, Skill, SkillVersion
 from app.models.skills.skill_template import SkillTemplate
 from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.runs.run_executor import _can_rewind_failed_run, execute_text_run
-from app.services.runs.run_manager import claim_run, create_run
+from app.services.runs.run_manager import claim_run, create_run, replay_events
 from app.services.skills.skill_reports import skill_document_tool
 from app.services.runs.runtime_adapter import RuntimeRunConfig
 from app.services.tools.tool_registry import ToolContext
 from app.services.tools.worker_tools import _read_session_file
 from app.services.tools.user_tools import model_tool_name
 from tests.test_skills import SkillModel, skill_text
+from tests.test_run_executor import FailingAfterAnyToolCall, ScriptedModel
+
+
+@pytest.mark.parametrize("audited", [True, False])
+def test_session_followup_after_completed_write_and_pending_artifact(tmp_path: Path, audited: bool) -> None:
+    """核对历史写入后，以公开上下文继续同一会话并防止旧工具重放。"""
+
+    async def exercise() -> None:
+        """用真实检查点、工具调用和审计构造首轮失败后的继续对话。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'write-recovery.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        checkpoint = tmp_path / "write-recovery-checkpoint.db"
+        executions = []
+        captured = []
+        definition = UserTool(id=13, owner_id=1, name="test_browser", description="模拟浏览器操作", kind=ToolKind.MCP, visibility=Visibility.PRIVATE)
+
+        @tool(model_tool_name(definition))
+        async def browser_action() -> str:
+            """模拟一次有副作用的浏览器操作。"""
+            executions.append("browser")
+            return "私有工具结果"
+
+        @tool
+        async def create_presentation_artifact() -> str:
+            """模拟生成文件，文件记录随后由测试补入业务库。"""
+            executions.append("pptx")
+            return "待发布"
+
+        async def resolve_tools(db, run):
+            """为两轮提供工具，检查重放是否实际调用。"""
+            return [browser_action, create_presentation_artifact], {}
+
+        class FollowupModel(ScriptedModel):
+            """记录新轮真正收到的模型消息。"""
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                """捕获下游模型上下文。"""
+                captured.extend(messages)
+                return super()._generate(messages, stop, run_manager, **kwargs)
+
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="write-recovery", password="unused"))
+                db.add(AgentConfig(id=1, owner_id=1, name="Recovery Agent", default_model_id=1, enabled=True))
+                session = AgentSession(id=str(uuid4()), thread_id=str(uuid4()), owner_id=1, agent_id=1, title="文档")
+                db.add(session)
+                snapshot = {
+                    "agent_id": 1,
+                    "session_id": session.id,
+                    "thread_id": session.thread_id,
+                    "agent_config_version": 1,
+                    "agent_system_prompt": "",
+                    "agent_temperature": Decimal("0.7"),
+                    "agent_max_output_tokens": None,
+                }
+                run = await create_run(db, 1, input_text="请整理研究提纲", **snapshot)
+                db.add(definition)
+                db.add(UserToolVersion(tool_id=13, version=1, content_hash="a" * 64, input_schema={}, effect=ToolEffect.WRITE, verified=True, requires_approval=False))
+                db.add(RunTool(run_id=run.id, tool_id=13, tool_version=1, content_hash="a" * 64))
+            failed = await execute_text_run(
+                sessions,
+                run.id,
+                FailingAfterAnyToolCall(
+                    responses=[
+                        AIMessage(
+                            content="资料已经整理。",
+                            tool_calls=[
+                                {"name": browser_action.name, "args": {}, "id": "browser-write"},
+                                {"name": "create_presentation_artifact", "args": {}, "id": "create-slides"},
+                            ],
+                        )
+                    ],
+                ),
+                checkpoint,
+                resolve_tools=resolve_tools,
+            )
+            assert failed.state == RunState.FAILED and failed.failure_code == "model_error"
+            async with sessions.begin() as db:
+                events = await replay_events(db, run.id, 1)
+                write = next(event for event in events if event.event_type == RunEventType.TOOL_COMPLETED and event.tool_name == browser_action.name)
+                audit = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id, ToolInvocation.call_id == write.tool_call_id))
+                assert audit is not None and audit.state == ToolInvocationState.COMPLETED
+                if not audited:
+                    audit.call_id = str(uuid4())
+                db.add(
+                    Artifact(id=str(uuid4()), owner_id=1, run_id=run.id, filename="汇报.pptx", media_type="application/octet-stream",
+                             byte_size=10, sha256="a" * 64, storage_key=uuid4().hex, source=ArtifactOrigin.GENERATED, state=ArtifactState.PENDING),
+                )
+                followup = await create_run(db, 1, input_text="继续", **snapshot)
+            resumed = await execute_text_run(
+                sessions, followup.id, FollowupModel(responses=[AIMessage(content="已接续对话。")]), checkpoint, resolve_tools=resolve_tools,
+            )
+            assert sorted(executions) == ["browser", "pptx"]
+            if audited:
+                assert resumed.state == RunState.COMPLETED, resumed.failure_code
+                context = "\n".join(str(message.content) for message in captured)
+                for word in ("请整理研究提纲", "资料已经整理。", "汇报.pptx", "待发布", "继续"):
+                    assert word in context
+                assert "私有工具结果" not in context
+                assert all(not isinstance(message, ToolMessage) and not getattr(message, "tool_calls", []) for message in captured)
+            else:
+                assert resumed.failure_code == "checkpoint_mismatch"
+                assert not captured
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("other_skill_exists", [False, True])

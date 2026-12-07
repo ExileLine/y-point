@@ -698,7 +698,8 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
 
     async def exercise():
         async with database(tmp_path / "stdio.db") as sessions:
-            pool = RunMcpSessions(sessions, "stdio-worker")
+            settings = replace(McpSessionSettings.capture(), lifetime_seconds=60) if stop == "expired" else None
+            pool = RunMcpSessions(sessions, "stdio-worker", settings=settings)
             run = await running(sessions)
             try:
                 assert text(await call(pool, run, url, schema, "open", limits=limits)) == "stdio:1:open"
@@ -748,7 +749,7 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                         (await db.get(Admin, 1)).status = 0
                     await pool.sweep()
                 else:
-                    next(iter(pool.entries.values())).created -= get_config().MCP_SESSION_MAX_SECONDS + 1
+                    next(iter(pool.entries.values())).created -= pool.settings.lifetime_seconds + 1
                     await pool.sweep()
                 if stop in {"timeout", "cancel"}:
                     assert len(pool.entries) == 1 and processes[0].returncode is None
@@ -766,7 +767,7 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                     assert len(calls) == 3 and cancellations[0]["params"]["requestId"] == calls[-1]["id"]
                 assert "--network=none" in commands[0] and "--pull=never" in commands[0]
                 deadline = next(item for item in commands[0] if item.startswith("y-point.deadline="))
-                assert int(deadline.split("=")[1]) > __import__("time").time() + get_config().MCP_CALL_TIMEOUT_SECONDS
+                assert int(deadline.split("=")[1]) > __import__("time").time()
             finally:
                 await pool.aclose()
 
@@ -815,8 +816,9 @@ def test_http_session_404_rebuilds_only_safe_operations(tmp_path, monkeypatch, m
 
 
 @pytest.mark.parametrize("stateful", [True, False])
-def test_http_session_idle_400_seconds(tmp_path, monkeypatch, stateful):
-    """使用真实连接并移动空闲计时，验证经过 400 秒后的两种会话语义。"""
+@pytest.mark.parametrize("limited", [True, False])
+def test_http_session_idle_400_seconds(tmp_path, monkeypatch, stateful, limited):
+    """使用真实 HTTP 会话验证默认长期复用与显式空闲回收。"""
 
     async def exercise():
         """让巡检处理空闲会话，再通过正式调用入口验证结果。"""
@@ -824,13 +826,24 @@ def test_http_session_idle_400_seconds(tmp_path, monkeypatch, stateful):
             config = http_snapshot(url)
             schema = (await mcp_tools.discover_mcp_tools(config))[0]["input_schema"]
             config["stateful"] = stateful
-            pool = RunMcpSessions(sessions, "worker-idle")
+            settings = McpSessionSettings.capture()
+            if limited:
+                settings = replace(settings, idle_seconds=300)
+            pool = RunMcpSessions(sessions, "worker-idle", settings=settings)
             run = await running(sessions)
             try:
                 await call(pool, run, config, schema)
                 deleted.clear()
-                next(iter(pool.entries.values())).touched -= 400
+                entry = next(iter(pool.entries.values()))
+                entry.touched -= 400
+                entry.created -= 7200
                 await pool.sweep()
+                if not limited:
+                    assert len(deleted) == 0
+                    entry.touched -= 400
+                    assert ":2:page" in text(await call(pool, run, config, schema))
+                    assert sum(item["method"] == "initialize" for item in requests) == 2
+                    return
                 assert len(deleted) == 1
                 if stateful:
                     with pytest.raises(ToolNotSentError) as lost:
@@ -993,9 +1006,9 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 assert len(pool.entries) == 1 and len(deleted) == deletions_before_wait
                 assert await cleanup_abandoned_sessions(sessions) == 0
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpSessionLease))
-                    assert receipt.expires_at > shanghai_now(naive=True)
-                    assert (await db.get(AgentRun, run.id)).state == "waiting_for_approval"
+                    stored_run = await db.get(AgentRun, run.id)
+                    assert stored_run.mcp_owner_expires_at > shanghai_now(naive=True)
+                    assert stored_run.state == "waiting_for_approval"
                     await decide_approval(db, run.id, 1, "approve")
                 assert (
                     await dispatch_next_run(
@@ -1162,6 +1175,8 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
                     if mode == "retired":
                         receipt.retired = True
                     else:
+                        if mode == "retry":
+                            receipt.expires_at = shanghai_now(naive=True) - timedelta(days=2)
                         row = await db.get(AgentRun, run.id)
                         row.mcp_owner_expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
                         await db.flush()

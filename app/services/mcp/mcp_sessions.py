@@ -36,6 +36,10 @@ from app.services.tools.tool_registry import require_active_tool_run
 from app.services.tools.user_tools import load_run_tool
 
 
+_OWNER_LEASE = timedelta(seconds=30)
+_CLEANUP_RETRY_WINDOW = timedelta(hours=24)
+
+
 class McpSessionLostError(ToolNotSentError):
     """会话状态不可恢复；本次未发送业务请求，不能悄悄新建会话继续原任务。"""
 
@@ -79,6 +83,13 @@ class _Entry:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tool_ids: set[int] = field(default_factory=set)
 
+    def exceeded_time_limit(self, settings: McpSessionSettings, now: float, *, check_idle: bool) -> bool:
+        """判断启用的会话预算是否耗尽，调用进行中只检查累计存活预算。"""
+        return (
+            settings.lifetime_seconds > 0 and now - self.created >= settings.lifetime_seconds
+            or check_idle and settings.idle_seconds > 0 and now - self.touched >= settings.idle_seconds
+        )
+
 
 class RunMcpSessions:
     """小接口封装连接归属、审批保活、资源配额、调用顺序与退出回收。"""
@@ -112,7 +123,7 @@ class RunMcpSessions:
                     (AgentRun.mcp_worker_id.is_(None) | (AgentRun.mcp_owner_expires_at > now)),
                     (AgentRun.mcp_worker_id.is_(None)) | (AgentRun.mcp_worker_id == self.worker_id),
                 )
-                .values(mcp_worker_id=self.worker_id, mcp_owner_expires_at=now + timedelta(seconds=30))
+                .values(mcp_worker_id=self.worker_id, mcp_owner_expires_at=now + _OWNER_LEASE)
             )
             if result.rowcount != 1:
                 raise RunConflictError("MCP 会话归属竞争失败")
@@ -175,8 +186,7 @@ class RunMcpSessions:
             self._resume_after_approval(run_id, now)
             if entry.task is not None and (
                 entry.task.done()
-                or now - entry.touched >= self.settings.idle_seconds
-                or now - entry.created >= self.settings.lifetime_seconds
+                or entry.exceeded_time_limit(self.settings, now, check_idle=True)
             ):
                 if entry.stateful:
                     await self.close_run(run_id, lost=True)
@@ -242,7 +252,7 @@ class RunMcpSessions:
                                 run_id=entry.run_id,
                                 encrypted_payload=_cipher(self.settings.signing_key).encrypt(payload.encode()).decode(),
                                 retired=False,
-                                expires_at=now + timedelta(seconds=self.settings.lifetime_seconds),
+                                expires_at=now + _OWNER_LEASE,
                                 next_attempt_at=now,
                             )
                         )
@@ -287,7 +297,11 @@ class RunMcpSessions:
                         if getattr(control, "terminated", False):
                             await db.execute(delete(RunMcpSessionLease).where(RunMcpSessionLease.id == resource_id))
                         else:
-                            await db.execute(update(RunMcpSessionLease).where(RunMcpSessionLease.id == resource_id).values(retired=True))
+                            await db.execute(
+                                update(RunMcpSessionLease)
+                                .where(RunMcpSessionLease.id == resource_id)
+                                .values(retired=True, expires_at=shanghai_now(naive=True))
+                            )
 
     def pause_for_approval(self, run_id: str) -> None:
         """人工审批等待不消耗既有协议会话的空闲或累计预算。"""
@@ -386,11 +400,7 @@ class RunMcpSessions:
                     entry.task.done()
                     or not waiting
                     and (entry.stateful or not entry.lock.locked())
-                    and (
-                        now - entry.created >= self.settings.lifetime_seconds
-                        or not entry.lock.locked()
-                        and now - entry.touched >= self.settings.idle_seconds
-                    )
+                    and entry.exceeded_time_limit(self.settings, now, check_idle=not entry.lock.locked())
                 )
             ]
             if any(entry.stateful for entry in expired):
@@ -404,22 +414,15 @@ class RunMcpSessions:
                             await self._close_entries([entry])
                 async with self.sessions.begin() as db:
                     heartbeat_at = shanghai_now(naive=True)
-                    renewed = await db.execute(
+                    await db.execute(
                         update(AgentRun)
                         .where(
                             AgentRun.id == run_id,
                             AgentRun.mcp_worker_id == self.worker_id,
                             AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
                         )
-                        .values(mcp_owner_expires_at=heartbeat_at + timedelta(seconds=30))
+                        .values(mcp_owner_expires_at=heartbeat_at + _OWNER_LEASE)
                     )
-                    if waiting and renewed.rowcount == 1:
-                        # 长期审批后仍保留失主清理的重试窗口；实际连接预算继续由本地计时控制。
-                        await db.execute(
-                            update(RunMcpSessionLease)
-                            .where(RunMcpSessionLease.run_id == run_id, RunMcpSessionLease.retired.is_(False))
-                            .values(expires_at=heartbeat_at + timedelta(seconds=self.settings.lifetime_seconds))
-                        )
 
     async def maintain(self) -> None:
         """独立于 Worker 执行循环轮询，长调用期间也核对资源状态。"""
@@ -455,8 +458,8 @@ async def cleanup_abandoned_sessions(sessions, *, signing_key: bytes | None = No
     now = shanghai_now(naive=True)
     async with sessions() as db:
         rows = (
-            await db.scalars(
-                select(RunMcpSessionLease)
+            await db.execute(
+                select(RunMcpSessionLease, AgentRun.state, AgentRun.update_time, AgentRun.mcp_owner_expires_at)
                 .join(AgentRun, AgentRun.id == RunMcpSessionLease.run_id)
                 .where(
                     RunMcpSessionLease.next_attempt_at <= now,
@@ -473,7 +476,14 @@ async def cleanup_abandoned_sessions(sessions, *, signing_key: bytes | None = No
     cleaned = 0
     cipher = _cipher(signing_key if signing_key is not None else get_config().SECRET_KEY.encode())
 
-    for resource in rows:
+    for resource, run_state, run_updated_at, owner_expires_at in rows:
+        # 正常退役记录退役时间，崩溃和终态使用 Run 的时间，即使连接已存活多日。
+        cleanup_started_at = resource.expires_at
+        if not resource.retired:
+            if run_state in TERMINAL_STATES:
+                cleanup_started_at = run_updated_at
+            elif owner_expires_at is not None:
+                cleanup_started_at = owner_expires_at
         succeeded = False
         try:
             payload = json.loads(cipher.decrypt(resource.encrypted_payload.encode()))
@@ -492,7 +502,7 @@ async def cleanup_abandoned_sessions(sessions, *, signing_key: bytes | None = No
         except Exception:
             pass
         async with sessions.begin() as db:
-            if succeeded or resource.expires_at + timedelta(hours=24) <= now:
+            if succeeded or cleanup_started_at + _CLEANUP_RETRY_WINDOW <= now:
                 if not succeeded:
                     logger.warning("MCP 远端会话回收已超过重试期限 run_id={} resource_id={}", resource.run_id, resource.id)
                 await db.execute(delete(RunMcpSessionLease).where(RunMcpSessionLease.id == resource.id))

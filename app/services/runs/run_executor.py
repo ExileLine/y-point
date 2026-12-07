@@ -75,7 +75,7 @@ from app.services.memory.memory_retrieval import prepare_memory_request, record_
 from app.models.memory.personal_memory import MemorySettings
 from app.models.models.provider_connection import ProviderConnection
 from app.services.runs.run_pause import HumanPauseMiddleware, human_pause_interrupt, save_human_pause
-from app.services.runs.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
+from app.services.runs.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since, failed_run_messages
 from app.services.tools.tool_delivery import request_not_sent
 from app.services.tools.tool_execution import CURRENT_TOOL_CALL_ID, ToolAdmissionLimits, ToolCapacityError, tool_execution_slot
 from app.core.config import BaseConfig, get_config
@@ -1701,7 +1701,7 @@ async def _reconcile_checkpoint(
         if isinstance(checkpoint_run_id, str):
             checkpoint_run_id = checkpoint_run_id.removesuffix(":retry")
         checkpoint_run = await db.get(AgentRun, checkpoint_run_id) if isinstance(checkpoint_run_id, str) else None
-        safe_rewind = await _can_rewind_failed_run(db, checkpoint_run) if checkpoint_run is not None else False
+    recovered_messages = []
     if (
         not resume
         and actual_checkpoint_id != expected_checkpoint_id
@@ -1711,18 +1711,29 @@ async def _reconcile_checkpoint(
         and checkpoint_run.session_id == run.session_id
         and checkpoint_run.thread_id == thread_id
         and checkpoint_run.state in {RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT}
-        and safe_rewind
         and checkpoint_run.create_time < run.create_time
         and (expected_run is None or expected_run.create_time < checkpoint_run.create_time)
     ):
-        if expected_run is not None:
-            runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
-            snapshot = await runtime.state()
-            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-        elif await runtime.rewind_to_empty_start():
-            snapshot = await runtime.state()
-            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-            expected_checkpoint_id = actual_checkpoint_id
+        async with sessions() as db:
+            safe_rewind = await _can_rewind_failed_run(db, checkpoint_run)
+            if (
+                not safe_rewind
+                and run.session_id is not None
+                and run.workspace_step is None
+                and workspace_thread_id is None
+                and checkpoint_run.state in {RunState.FAILED, RunState.TIMED_OUT}
+                and await _can_rewind_failed_run(db, checkpoint_run, allow_completed_effects=True)
+            ):
+                recovered_messages = await failed_run_messages(db, checkpoint_run)
+        if safe_rewind or recovered_messages:
+            if expected_run is not None:
+                runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
+                snapshot = await runtime.state()
+                actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+            elif await runtime.rewind_to_empty_start():
+                snapshot = await runtime.state()
+                actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+                expected_checkpoint_id = actual_checkpoint_id
     # 检查点可能先于业务事务提交；恢复审批还须核对已批准动作与当前工具授权。
     pause = run.human_pause or {}
     if resume and pause.get("status") == HumanPauseStatus.READY:
@@ -1771,6 +1782,7 @@ async def _reconcile_checkpoint(
                 history_seed = await handoff_messages(db, run, workspace_thread_id=workspace_thread_id)
             else:
                 history_seed = await cancelled_messages_since(db, run, expected_run)
+        history_seed.extend(recovered_messages)
     if resume and approval.decisions:
         async with sessions.begin() as db:
             for index, (action, decision) in enumerate(zip(approval.actions, approval.decisions, strict=True)):

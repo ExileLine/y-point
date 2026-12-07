@@ -3,15 +3,16 @@
 # @Author  : yangyuexiong
 # @File    : run_recovery.py
 
-"""证明中断轮次可安全回退，并为主动取消重建有界公开文字上下文，不重放工具或修改原检查点。"""
+"""核对中断轮次的工具审计，从持久化的公开内容重建对话上下文。"""
 
 from collections import Counter
+import json
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactOrigin, MessageRole, RunEventType, RunState, ToolEffect, ToolInvocationState
+from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunEventType, RunState, ToolEffect, ToolInvocationState
 from app.models.runs.agent_run import AgentRun
 from app.models.runs.agent_run_event import AgentRunEvent
 from app.models.runs.agent_run_message import AgentRunMessage
@@ -31,8 +32,8 @@ CANCELLED_CONTEXT_NOTE = (
 )
 
 
-async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
-    """允许有结束事件的历史/产物回读和知识检索、完整审计只读调用及无产物失败报告退回干净检查点。"""
+async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun, *, allow_completed_effects: bool = False) -> bool:
+    """核对可放弃的读取和可确认的已完成副作用，未知结果继续阻止检查点回退。"""
     events = (
         await db.scalars(
             select(AgentRunEvent)
@@ -48,7 +49,7 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     has_skills = bool(await db.scalar(select(RunSkill.id).where(RunSkill.run_id == failed_run.id).limit(1)))
     definitions = (
         await db.execute(
-            select(UserTool, RunTool.tool_version)
+            select(UserTool, RunTool.tool_version, UserToolVersion.effect)
             .join(
                 RunTool,
                 RunTool.tool_id == UserTool.id,
@@ -59,13 +60,13 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
             )
             .where(
                 RunTool.run_id == failed_run.id,
-                UserToolVersion.effect == ToolEffect.READ,
+                UserToolVersion.effect.in_((ToolEffect.READ, ToolEffect.WRITE) if allow_completed_effects else (ToolEffect.READ,)),
                 UserToolVersion.verified.is_(True),
                 UserToolVersion.content_hash == RunTool.content_hash,
             ),
         )
     ).all()
-    read_tools = {model_tool_name(tool): (tool.id, version) for tool, version in definitions}
+    audited_tools = {model_tool_name(tool): (tool.id, version, effect) for tool, version, effect in definitions}
     calls = {}
     for event in events:
         if not event.tool_call_id or not event.tool_name:
@@ -82,8 +83,9 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     if len(calls) != failed_run.tool_call_count:
         return False
     expected_audits = Counter()
+    completed_writes = {}
     has_failed_report = False
-    for name, ending in calls.values():
+    for call_id, (name, ending) in calls.items():
         if name in {"list_session_artifacts", "list_session_files"} or has_skills and name.startswith("skill:"):
             continue
         # 历史/产物回读和知识检索只产生读取或检索审计；成功或明确失败均不会产生外部写副作用。
@@ -92,9 +94,18 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
             "search_knowledge_base", "read_knowledge_context", "search_personal_memory",
         }:
             continue
-        if name in read_tools and ending is not None:
+        if name in audited_tools and ending is not None:
+            tool_id, version, effect = audited_tools[name]
+            if effect == ToolEffect.WRITE:
+                if ending != RunEventType.TOOL_COMPLETED:
+                    return False
+                completed_writes[call_id] = (tool_id, version, ToolInvocationState.COMPLETED)
             expected_state = ToolInvocationState.COMPLETED if ending == RunEventType.TOOL_COMPLETED else ToolInvocationState.FAILED
-            expected_audits[(*read_tools[name], expected_state)] += 1
+            expected_audits[(tool_id, version, expected_state)] += 1
+        elif allow_completed_effects and ending == RunEventType.TOOL_COMPLETED and name in {
+            "create_text_artifact", "create_document_artifact", "create_presentation_artifact",
+        }:
+            continue
         elif has_skills and name == "render_skill_document" and ending == RunEventType.TOOL_FAILED:
             has_failed_report = True
         else:
@@ -105,6 +116,10 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     actual_audits = Counter((item.tool_id, item.tool_version, item.state) for item in audits)
     if actual_audits != expected_audits:
         return False
+    if completed_writes:
+        actual_calls = {item.call_id: (item.tool_id, item.tool_version, item.state) for item in audits}
+        if any(actual_calls.get(call_id) != expected for call_id, expected in completed_writes.items()):
+            return False
     if has_failed_report:
         artifact = await db.scalar(select(Artifact.id).where(Artifact.run_id == failed_run.id, Artifact.source == ArtifactOrigin.GENERATED).limit(1))
         if artifact is not None:
@@ -120,10 +135,58 @@ async def cancelled_run_messages(
     max_characters: int = MAX_CANCELLED_CONTEXT_CHARACTERS,
 ) -> list[BaseMessage]:
     """仅将取消轮的原提问、已公开正文及中断说明转换为普通文字消息，不导入检查点或工具消息。"""
-    if run.state != RunState.CANCELLED or user_message.run_id != run.id or user_message.owner_id != run.owner_id or user_message.role != MessageRole.USER:
+    if run.state != RunState.CANCELLED:
+        return []
+    return await _interrupted_run_messages(db, run, user_message, CANCELLED_CONTEXT_NOTE, max_characters=max_characters)
+
+
+async def failed_run_messages(db: AsyncSession, run: AgentRun) -> list[BaseMessage]:
+    """从已结束失败轮次重建原提问、公开正文及生成文件状态。"""
+    if run.state not in {RunState.FAILED, RunState.TIMED_OUT}:
+        return []
+    user_message = await db.scalar(
+        select(AgentRunMessage).where(
+            AgentRunMessage.run_id == run.id,
+            AgentRunMessage.owner_id == run.owner_id,
+            AgentRunMessage.role == MessageRole.USER,
+        ),
+    )
+    if user_message is None:
+        return []
+    artifacts = (
+        await db.execute(
+            select(Artifact.filename, Artifact.state)
+            .where(
+                Artifact.run_id == run.id,
+                Artifact.owner_id == run.owner_id,
+                Artifact.source == ArtifactOrigin.GENERATED,
+                Artifact.state.in_((ArtifactState.PENDING, ArtifactState.READY)),
+                Artifact.is_deleted == 0,
+            )
+            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
+            .limit(20),
+        )
+    ).all()
+    note = (
+        "[先前一轮执行中断。请结合原问题和已公开正文理解当前请求。"
+        "已完成的外部操作和文件生成不得因续聊而重复执行。待发布文件尚未交付给用户。]"
+    )
+    if artifacts:
+        note += "\n生成文件记录：" + json.dumps(
+            [{"文件名": name, "状态": "已发布" if state == ArtifactState.READY else "待发布"} for name, state in artifacts],
+            ensure_ascii=False,
+        )
+    return await _interrupted_run_messages(db, run, user_message, note, max_characters=MAX_CANCELLED_CONTEXT_CHARACTERS)
+
+
+async def _interrupted_run_messages(
+    db: AsyncSession, run: AgentRun, user_message: AgentRunMessage, note: str, *, max_characters: int,
+) -> list[BaseMessage]:
+    """保留已公开正文的顺序，并按字符预算截断中断轮次。"""
+    if user_message.run_id != run.id or user_message.owner_id != run.owner_id or user_message.role != MessageRole.USER:
         return []
     truncated_note = "[较长的已公开正文因上下文容量限制截断。]"
-    remaining = max_characters - len(user_message.content) - len(CANCELLED_CONTEXT_NOTE) - len(truncated_note) - 2
+    remaining = max_characters - len(user_message.content) - len(note) - len(truncated_note) - 2
     if remaining < 0:
         return []
     parts = []
@@ -157,8 +220,8 @@ async def cancelled_run_messages(
         await events.close()
     public_text = "".join(parts)
     return [
-        HumanMessage(content=user_message.content, id=f"cancelled:{run.id}:user"),
-        AIMessage(content=(public_text + "\n\n" if public_text else "") + CANCELLED_CONTEXT_NOTE, id=f"cancelled:{run.id}:assistant"),
+        HumanMessage(content=user_message.content, id=f"{run.state}:{run.id}:user"),
+        AIMessage(content=(public_text + "\n\n" if public_text else "") + note, id=f"{run.state}:{run.id}:assistant"),
     ]
 
 
