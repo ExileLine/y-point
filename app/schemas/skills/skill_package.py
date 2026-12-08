@@ -14,6 +14,8 @@ class SkillPackageCreateIn(BaseModel):
 
     name: str = Field(min_length=1, max_length=64, description="Skill 目录名称", examples=["contract-review"])
     description: str = Field(min_length=1, max_length=1024, description="Skill 适用场景", examples=["审查合同并生成报告"])
+    instructions: str | None = Field(default=None, min_length=1, max_length=64 * 1024, description="执行步骤 Markdown")
+    publish_when_ready: bool = Field(default=False, description="校验通过后保存为可关联版本")
 
 
 class SkillDraftStartIn(BaseModel):
@@ -44,3 +46,7 @@ class SkillDraftRevisionIn(BaseModel):
 class SkillScriptTestIn(SkillDraftRevisionIn):
     path: str = Field(max_length=255, description="待验证的包内脚本路径", examples=["scripts/validate.py"])
     arguments: dict = Field(default_factory=dict, description="符合脚本 Schema 的试运行输入", examples=[{}])
+
+
+class SkillDraftPublishIn(SkillDraftRevisionIn):
+    return_readiness: bool = Field(default=False, description="返回保留草稿的校验与准备状态")

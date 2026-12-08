@@ -23,12 +23,34 @@ try {
     const settings = { category: '审查', visibility: 'private', enabled: true };
     const draft = () => ({ revision, base_version: published, content_hash: 'fixed-hash', files: files(), settings });
     const skill = () => ({ id: 7, name: 'review-package', description: '审查合同并生成报告', owner_id: 1, category: '审查', visibility: 'private', enabled: true, current_version: published });
+    const readiness = () => ({ revision, content_hash: 'fixed-hash', valid: true, errors: [], warnings: [], config: { templates: texts['y-point.yaml'].startsWith('{') ? JSON.parse(texts['y-point.yaml']).templates || {} : {}, scripts: { 'scripts/check.py': { input_schema: { type: 'object', properties: {} } } }, required_tools: [] }, scripts: [{ path: 'scripts/check.py', verified, environment: { state: 'not_required' } }] });
+    const agent = { id: 12, name: '合同审查 Agent', skill_ids: [], version: 2 };
+    const agentCatalog = [
+      { id: 13, name: '归档 Agent', skill_ids: [] },
+      ...Array.from({ length: 20 }, (_, index) => ({ id: 20 + index, name: `合同录入 Agent ${index + 1}`, skill_ids: [] })),
+      { id: 14, name: '合同审查归档 Agent', skill_ids: [7] },
+      agent,
+    ];
     const versions = [{ version: 1, content_hash: 'original-hash', create_time: '2026-11-06T11:00:00', manifest: files() }];
     await page.route('**/api/v1/**', async route => {
       const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
       const send = (data, status = 200, message = '操作成功') => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ code: status < 400 ? status : 10005, message, data }) });
       if (path.endsWith('/auth/me')) return send({ id: 1, username: 'tester', role: 'admin' });
       if (path === '/api/v1/skills') return send([skill()]);
+      if (path === '/api/v1/agents') {
+        const query = url.searchParams.get('q') || '';
+        const page = Number(url.searchParams.get('page'));
+        const pageSize = Number(url.searchParams.get('page_size'));
+        const matches = agentCatalog.filter(item => item.name.includes(query));
+        return send({ items: matches.slice((page - 1) * pageSize, page * pageSize), total: matches.length, page, page_size: pageSize });
+      }
+      if (path === '/api/v1/agents/12') {
+        if (method === 'PUT') {
+          assert.deepEqual(request.postDataJSON(), { attach_skill_id: 7, expected_version: agent.version });
+          agent.skill_ids = [7];
+        }
+        return send(agent);
+      }
       if (path.endsWith('/workspace')) return send({ skill: skill(), draft: draft(), readonly: false, versions });
       if (path.endsWith('/files/preview')) return send({ artifact_id: 'template', filename: 'report.docx', media_type: 'docx', kind: 'html', content: '<h1>报告模板 {{ title }}</h1>', sheets: [], notice: '正文和表格内容预览', truncated: false });
       if (path.endsWith('/files') && method === 'GET') {
@@ -50,13 +72,13 @@ try {
         assert.equal(Number(form.get('expected_revision')), revision);
         const paths = JSON.parse(form.get('paths')); uploads.push(paths); paths.forEach(path => binaries.add(path)); revision++; return send(draft());
       }
-      if (path.endsWith('/draft/validate')) return send({ revision, content_hash: 'fixed-hash', valid: verified, errors: verified ? [] : ['scripts/check.py: 当前完整包尚未通过试运行'], warnings: [], config: { templates: texts['y-point.yaml'].startsWith('{') ? JSON.parse(texts['y-point.yaml']).templates || {} : {}, scripts: { 'scripts/check.py': { input_schema: { type: 'object', properties: {} } } }, required_tools: [] }, scripts: [{ path: 'scripts/check.py', verified, environment: { state: 'not_required' } }] });
+      if (path.endsWith('/draft/validate')) return send(readiness());
       if (path.endsWith('/scripts/prepare')) return send({ path: 'scripts/check.py', verified, environment: { state: 'not_required' } });
       if (path.endsWith('/scripts/test')) return send({ job_id: 'script-check-job', state: 'queued' }, 202);
       if (path.endsWith('/tools/script-tests/script-check-job')) {
         verified = true; return send({ path: 'scripts/check.py', state: 'completed', verified, result: '{"valid":true}' });
       }
-      if (path.endsWith('/draft/publish')) { published++; revision++; versions.unshift({ version: published, content_hash: 'fixed-hash', create_time: '2026-11-06T11:30:00', manifest: files() }); return send(skill(), 201); }
+      if (path.endsWith('/draft/publish')) { published++; revision++; versions.unshift({ version: published, content_hash: 'fixed-hash', create_time: '2026-11-06T11:30:00', manifest: files() }); return send({ ...skill(), readiness: readiness() }, 201); }
       if (path.endsWith('/export')) return route.fulfill({ contentType: 'application/zip', headers: { 'Content-Disposition': 'attachment; filename="skill.zip"' }, body: 'fixture-zip' });
       unexpected.push(`${method} ${path}`); return send(null, 404, 'unexpected');
     });
@@ -68,6 +90,57 @@ try {
     }
     await page.goto(`${base}/skills`);
     await page.getByRole('button', { name: '工作区', exact: true }).click();
+    const exportZip = page.getByRole('button', { name: '导出 ZIP', exact: true });
+    const category = page.getByRole('textbox', { name: 'Skill 分组', exact: true });
+    const visibility = page.locator('.ant-select').filter({
+      has: page.getByRole('combobox', { name: 'Skill 可见性', exact: true }),
+    });
+    const enabledLabel = page.getByText('启用 Skill', { exact: true });
+    const enabledSwitch = page.getByRole('switch', { name: '启用 Skill', exact: true });
+    await category.waitFor();
+    const [exportBox, categoryBox, visibilityBox, enabledLabelBox, enabledSwitchBox] =
+      await Promise.all([exportZip, category, visibility, enabledLabel, enabledSwitch].map(control => control.boundingBox()));
+    assert.ok(categoryBox.y > exportBox.y + exportBox.height, '分组输入框位于导出按钮下方'); checks++;
+    assert.ok(categoryBox.width <= 260 && visibilityBox.width <= 140, '分组和可见性控件限制宽度'); checks++;
+    assert.ok(enabledSwitchBox.x - enabledLabelBox.x - enabledLabelBox.width >= 8, '启用文字与开关之间留有间距'); checks++;
+    await page.screenshot({ path: screenshotPath(`y-point-skill-overview-${width}.png`), animations: 'disabled' });
+    await page.getByRole('button', { name: '添加到 Agent', exact: true }).click();
+    const attachDialog = page.getByRole('dialog', { name: '添加到 Agent' });
+    const agentPicker = attachDialog.getByRole('combobox', { name: '搜索并选择 Agent', exact: true });
+    const agentDropdown = page.locator('.ant-select-dropdown:visible');
+    await agentPicker.waitFor();
+    assert.equal(await attachDialog.getByRole('button', { name: /^(上一页|下一页)$/ }).count(), 0); checks++;
+    const dialogBox = await attachDialog.boundingBox();
+    assert.ok(dialogBox.x >= 0 && dialogBox.x + dialogBox.width <= width, '添加弹窗位于视口内'); checks++;
+    if (width >= 768) { assert.equal(dialogBox.width, 720, '桌面添加弹窗加宽'); checks++; }
+    assert.equal(await attachDialog.locator('input').count(), 1, '使用同一个输入框搜索和选择 Agent'); checks++;
+    await agentPicker.click();
+    await agentDropdown.getByText('归档 Agent', { exact: true }).waitFor(); checks++;
+    await agentPicker.fill('不存在的 Agent');
+    await agentDropdown.getByText('未找到 Agent', { exact: true }).waitFor(); checks++;
+    await agentPicker.fill('合同');
+    await agentDropdown.getByText('合同录入 Agent 1', { exact: true }).waitFor();
+    assert.equal(await agentDropdown.getByText('归档 Agent', { exact: true }).count(), 0); checks++;
+    const nextAgents = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/v1/agents' && url.searchParams.get('q') === '合同' && url.searchParams.get('page') === '2';
+    });
+    const agentList = agentDropdown.locator('.rc-virtual-list-holder');
+    await agentList.hover();
+    await page.mouse.wheel(0, 2400);
+    assert.equal((await nextAgents).ok(), true); checks++;
+    await agentList.evaluate(list => { list.scrollTop = list.scrollHeight; });
+    assert.equal(await agentPicker.inputValue(), '合同');
+    await agentDropdown.locator('.ant-select-item-option-disabled').getByText('合同审查归档 Agent（已添加）', { exact: true }).waitFor(); checks++;
+    await agentList.evaluate(list => { list.scrollTop = 0; });
+    await agentDropdown.getByText('合同录入 Agent 1', { exact: true }).waitFor(); checks++;
+    await agentPicker.fill('审查');
+    await agentDropdown.getByText('合同审查 Agent', { exact: true }).click();
+    await page.screenshot({ path: screenshotPath(`y-point-skill-attach-${width}.png`), animations: 'disabled' });
+    await attachDialog.getByRole('button', { name: /^添\s*加$/ }).click();
+    await page.getByText('已添加到 合同审查 Agent', { exact: true }).waitFor(); checks++;
+    assert.equal(await page.getByText('脚本试运行', { exact: true }).count(), 0); checks++;
+    await section('文件');
     await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).waitFor();
     assert.ok((await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).inputValue()).includes('审查步骤')); checks++;
     const pathFailures = [];
@@ -94,14 +167,14 @@ try {
     await page.locator('.ant-select-dropdown:visible').getByText('references/', { exact: true }).click();
     await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).fill('保留未保存正文');
     await page.getByText('有未保存修改', { exact: true }).waitFor();
-    await page.getByRole('button', { name: '保存草稿', exact: true }).click();
+    await page.getByRole('button', { name: '保存并使用', exact: true }).click();
     await page.getByText('草稿已变化，请刷新后比较修改', { exact: true }).waitFor();
     assert.equal(saves[0]?.expected_revision, 1);
     assert.deepEqual(saves[0]?.files, { 'SKILL.md': '保留未保存正文' });
     assert.equal(await page.getByRole('textbox', { name: '编辑 SKILL.md', exact: true }).inputValue(), '保留未保存正文'); checks++;
     conflict = false;
-    await page.getByRole('button', { name: '保存草稿', exact: true }).click();
-    await page.getByText('草稿 r2', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '保存并使用', exact: true }).click();
+    await page.getByText('可使用 · v2', { exact: true }).waitFor();
     assert.deepEqual(saves[1].files, { 'SKILL.md': '保留未保存正文' }); checks++;
     await page.getByRole('button', { name: '新建文件', exact: true }).click();
     await page.getByRole('textbox', { name: '新文件路径', exact: true }).fill('references/new.md');
@@ -110,37 +183,34 @@ try {
     await page.getByRole('textbox', { name: '编辑 references/new.md', exact: true }).fill('# 新参考资料\n\n- 校验事实\n- 生成报告');
     await page.locator('.ant-segmented').getByText('预览', { exact: true }).click();
     await page.getByRole('heading', { name: '新参考资料', exact: true }).waitFor(); checks++;
-    await page.getByRole('button', { name: '保存草稿', exact: true }).click();
-    await page.getByText('草稿 r4', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '保存并使用', exact: true }).click();
+    await page.getByText('可使用 · v3', { exact: true }).waitFor();
     const target = page.getByRole('combobox', { name: '上传目标目录', exact: true });
     await page.locator('.ant-select').filter({ has: target }).click();
     await page.locator('.ant-select-dropdown:visible').getByText('assets/templates/', { exact: true }).click();
     await page.locator('input[type=file]').first().setInputFiles(['summary.docx', 'detail.docx'].map(name => ({ name, mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from('fixture-docx') })));
     await page.getByText('2 个文件已保存到草稿', { exact: true }).waitFor();
     assert.deepEqual(uploads[0], ['assets/templates/summary.docx', 'assets/templates/detail.docx']); checks++;
-    await section('执行与资源配置');
-    const schemaSelect = page.getByRole('combobox', { name: 'assets/templates/summary.docx 字段契约', exact: true });
+    await section('产物模板');
+    const schemaSelect = page.getByRole('combobox', { name: 'assets/templates/summary.docx 字段文件', exact: true });
     await page.locator('.ant-select').filter({ has: schemaSelect }).click();
-    await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({ hasText: /^assets\/schemas\/report\.json$/ }).click();
-    await page.getByRole('button', { name: '保存配置并校验', exact: true }).click();
-    await page.getByText('scripts/check.py: 当前完整包尚未通过试运行', { exact: true }).waitFor();
+    await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({ hasText: /^report\.json$/ }).click();
+    await page.getByRole('button', { name: '保存并使用', exact: true }).click();
+    await page.getByText('可使用 · v4', { exact: true }).waitFor();
     assert.equal(JSON.parse(saves.at(-1).files['y-point.yaml']).templates['assets/templates/summary.docx'], 'assets/schemas/report.json'); checks++;
-    await section('文件工作区');
-    await page.getByText('report.docx', { exact: true }).click();
+    await section('文件');
+    await page.getByTitle('assets/templates/report.docx', { exact: true }).click();
     const frame = page.frameLocator('iframe[title="文档内容预览"]');
     await frame.getByRole('heading', { name: '报告模板 {{ title }}', exact: true }).waitFor(); checks++;
     const download = page.waitForEvent('download'); await page.getByRole('button', { name: '下载当前文件', exact: true }).click(); assert.equal((await download).suggestedFilename(), 'report.docx'); checks++;
     await page.screenshot({ path: screenshotPath(`y-point-skill-workspace-${width}.png`), fullPage: true, animations: 'disabled' });
+    await page.getByRole('button', { name: '高级设置', exact: true }).click();
     await section('脚本试运行');
-    await page.getByText('待试运行', { exact: true }).waitFor();
+    await page.getByText('待登记', { exact: true }).waitFor();
     await page.getByRole('button', { name: '试运行脚本', exact: true }).click();
-    await page.getByText('已验证', { exact: true }).waitFor(); checks++;
-    await page.getByRole('button', { name: '发布 Skill', exact: true }).click();
-    await page.locator('.ant-modal-confirm-title:visible').waitFor();
-    await page.getByRole('button', { name: '发布版本', exact: true }).click();
-    await page.getByText('完整文件包已发布', { exact: true }).waitFor(); checks++;
+    await page.getByText('已登记', { exact: true }).waitFor(); checks++;
     await section('版本历史');
-    await page.getByText('v2', { exact: true }).waitFor();
+    await page.getByText('v4', { exact: true }).waitFor();
     await page.getByRole('button', { name: '比较正文', exact: true }).first().click();
     await page.getByRole('heading', { name: '当前草稿正文', exact: true }).waitFor(); checks++;
     const comparison = page.getByRole('dialog', { name: /正文比较/ });

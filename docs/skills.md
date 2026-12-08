@@ -17,11 +17,11 @@ my-skill/
 │   ├── templates/                 # DOCX 产物模板
 │   ├── schemas/                   # 每个模板的 JSON Schema
 │   └── examples/                  # 示例输入或静态资源
-├── y-point.yaml                   # 需要模板或可执行脚本时提供
+├── y-point.yaml                   # 可选，模板字段、脚本参数和工具依赖
 └── README.md                      # 可选，使用说明
 ```
 
-**编辑与发布**：新建和 ZIP 导入先生成私有草稿，未发布不能关联 Agent。文本编辑、批量文件/目录上传、重命名、删除只影响草稿；`SKILL.md` 必须保留。每次写入使用 `expected_revision` 比较并交换，过期编辑返回 HTTP 409，界面保留未保存文字以便处理冲突。校验检查入口元信息、完整路径清单、模板字段和脚本验证状态；发布在同一事务中固定全部资源、模板及脚本，生成不可变版本。设置的可见性、分组和启用状态随发布生效。历史版本可查看、导出、与草稿比较正文，或恢复到草稿再发布。
+**保存并使用**。在 Skill 页面填写名称、适用场景和执行步骤，或导入包含 `SKILL.md` 的标准 ZIP。系统校验包内容并保存固定版本。就绪后可在工作区直接添加到 Agent。脚本声明的依赖由 Worker 准备，准备失败时可在工作区重试。产物模板可在页面选择字段文件，原始执行配置、脚本试运行和版本历史可在高级设置中查看。文件编辑和上传使用 `expected_revision` 保护并发修改，过期编辑返回 HTTP 409。
 
 **资源与存储**：包内名称是相对逻辑路径，不是服务器目录。正文仍使用 `.run-private/artifacts` 或私有 S3，文件元数据与摘要在 `yp_artifact`（`source=skill_resource`）；`yp_skill_draft` 保存草稿清单/修订号/基准版本，`yp_skill_version_file` 保存发布版本到文件的关联，`yp_skill_version.manifest` 固定完整文件摘要，`files` 保存运行所需的文本视图。本地正文以随机 `storage_key` 保存，实际路径为 `ARTIFACT_STORAGE_DIR/<storage_key>`；不会按页面文件名在磁盘直接创建同名目录树。草稿或发布清单把包内路径映射到 `artifact_id`，再由 `yp_artifact.storage_key` 定位文件；对象存储后端沿用相同关系。`yp_skill_script` 另外记录包摘要、脚本路径与内部 Tool/版本的关系。资源无普通会话附件的默认有效期。被替换且从未发布的草稿文件进入既有过期清理；已发布资源继续保留，支持历史 Agent/Run。下载和预览逐次核对 Skill 授权、文件状态、长度与 SHA-256，不暴露存储键；文本和代码可以编辑/复制，Markdown、DOCX/PDF/XLSX 内容及 PNG/JPEG 可预览，复杂版式以原件下载为准。
 
@@ -31,14 +31,14 @@ my-skill/
 
 | 接口 | 用途与关键参数 |
 | --- | --- |
-| `POST /api/v1/skills/packages` | 用 `name`、`description` 创建未发布草稿。 |
-| `POST /api/v1/skills/packages/import` | `file` 上传完整 ZIP，创建新草稿；同名返回冲突。 |
+| `POST /api/v1/skills/packages` | 用 `name`、`description` 和可选的 `instructions` 创建工作区。Web 提交 `publish_when_ready: true`，就绪后自动保存可关联版本。 |
+| `POST /api/v1/skills/packages/import` | `file` 上传完整 ZIP，可提交表单字段 `publish_when_ready=true` 自动保存可关联版本。同名返回冲突。 |
 | `GET /api/v1/skills/{id}/workspace` | 当前元数据、本人草稿和有权查看的发布历史。 |
 | `POST /api/v1/skills/{id}/draft` | 打开草稿；`from_version` 加当前 `expected_revision` 可恢复历史。 |
 | `PUT /api/v1/skills/{id}/draft` | 携带 `expected_revision`，批量更新 `files`、`renames`、`delete_paths` 和待发布设置。 |
 | `POST /api/v1/skills/{id}/draft/files` | 重复 `files`、按上传顺序的路径 JSON 数组 `paths`、`expected_revision`。 |
 | `POST /api/v1/skills/{id}/draft/import` | `file`、`expected_revision`，原子替换完整草稿。 |
-| `POST /api/v1/skills/{id}/draft/validate`、`/publish` | 携带 `expected_revision` 校验或原子发布；未通过校验时禁止发布。 |
+| `POST /api/v1/skills/{id}/draft/validate`、`/publish` | 携带 `expected_revision` 校验或原子发布。`/publish` 支持 `return_readiness: true` 返回校验和准备状态，暂未就绪时保留文件和草稿。 |
 | `GET /api/v1/skills/{id}/files`、`/files/preview` | `path` 指定资源，`version` 不填读本人草稿，填写则读获授权发布版本。`files` 支持 `download=true`。 |
 | `POST /api/v1/skills/{id}/draft/scripts/prepare`、`/test` | `expected_revision`、脚本 `path`、JSON 对象 `arguments`；准备依赖或试运行精确包。 |
 | `GET /api/v1/skills/{id}/versions/{version}/export` | 完整版本 ZIP；`GET /skills/{id}/export` 同样支持当前文件包完整导出。 |
@@ -47,7 +47,7 @@ my-skill/
 
 Skill 只通过上表的草稿、编辑和发布接口创建与修改。早期的 `POST /skills`、`POST /skills/import`、`PUT /skills/{id}` 和独立模板写接口已移除。
 
-早期文字版 Skill 已转为文件包，Agent 与 Run 继续引用原版本号。历史 DOCX 沿用原文件 ID，按原文件名或包内完整路径均可找到。原 `y-point.yaml` 以 `legacy-y-point-*.yaml` 参考文件保存，其中的工具和脚本声明需要经草稿编辑、试运行和发布后才生效。
+早期文字版 Skill 已转为文件包，Agent 与 Run 继续引用原版本号。历史 DOCX 沿用原文件 ID，按原文件名或包内完整路径均可找到。原 `y-point.yaml` 以 `legacy-y-point-*.yaml` 参考文件保存，其中的工具和脚本声明在工作区重新配置并保存后生效。
 
 ### 使用模式与产物选择
 
@@ -78,19 +78,19 @@ scripts:
     requires_approval: false
 ```
 
-该脚本的试运行和正式调用参数都是 `{}`。脚本通过标准输入读取 JSON，通过标准输出返回单个有界 JSON 值；统计和取数以实际返回为准。脚本试运行验证绑定整个包，即使只修改参考资料或 CSV，也需重新验证后发布。
+该脚本的试运行和正式调用参数都是 `{}`。脚本通过标准输入读取 JSON，通过标准输出返回单个有界 JSON 值；统计和取数以实际返回为准。脚本与资源按整个包摘要固定。可通过高级设置试运行当前修订并查看输出。
 
 用户脚本、Skill 受管脚本与 MCP 的执行前参数纠正规则见“Tool 管理与沙箱”。脚本字段由模型依据 Skill 组织，用户无需把内部字段添加到会话 `/runs` 请求中。
 
 “不需要用户传参”不表示内部工具没有参数：正文生成文档仍需模型传入 `filename` 与 `content`，模板生成仍需模型组织字段。通用文档生成适合固定章节及基础标题、段落、列表；严格复用既有 Word 版式时使用模板流程，当前不能把无占位符的静态 DOCX 放入 `assets/templates/` 后跳过字段契约自动写入任意正文。模板也可以只约定一个正文字符串字段，但仍需匹配的 Schema。脚本在临时目录写出的文件不会自动成为会话产物，需由内置文件生成或模板工具交付。
 
-创建时先保存正文与实际资源。显式登记的扩展脚本在发布前完成依赖准备和试运行。Agent 关联已发布启用版本，用户新建会话后直接描述任务，需要附件时再上传。以实际调用记录和可下载产物判断完成。
+需要附件时可在 Agent 对话中上传。可在执行详情查看脚本和模板调用，并下载交付文件。
 
 ### 执行配置与脚本
 
 `SKILL.md` 负责描述何时使用、取数步骤、参考路径、模板选择及缺失事实处理。可选的 `allowed-tools` 使用空白分隔 Tool 标识，按内部标识或精确的模型工具名匹配。例如 Agent 已授权 `lookup` 和 `delete`，声明 `allowed-tools: lookup unavailable` 的 Skill 会让本轮只保留 `lookup`。多份显式选中的 Skill 各有声明时取交集，缺省声明时沿用已授权集合。重名的内部标识须使用精确模型工具名。`Bash(git:*)` 等宿主工具选择器保留在原文中。平台内置的文件读取、发现等能力和包内脚本仍按各自的运行授权治理。
 
-标准包发布时会登记 `scripts/` 下通过静态校验的 UTF-8 Python 和 Bash 脚本。包内包含非空的 `y-point.yaml.scripts` 时由该列表显式指定入口，其他脚本仍可作为包内辅助文件。例如 `python scripts/check.py "A B"` 对应运行时映射中的脚本工具及参数 `{"argv":["A B"]}`，沙箱以固定入口运行，返回 `{"stdout":"..."}`。固定包只读挂载，脚本可使用镜像内依赖和 `/tmp`。Worker 在首次获准执行时固定镜像。当前用户批准并成功执行后，后续提交的 Run 可复用同一固定包脚本的审批结果，其他用户和内容变化后的包重新审批。已发布的历史包通过重新发布获得标准脚本登记。
+标准包发布时会登记 `scripts/` 下通过静态校验的 UTF-8 Python 和 Bash 脚本。包内包含非空的 `y-point.yaml.scripts` 时由该列表显式指定入口，其他脚本仍可作为包内辅助文件。例如 `python scripts/check.py "A B"` 对应运行时映射中的脚本工具及参数 `{"argv":["A B"]}`，沙箱以固定入口运行，返回 `{"stdout":"..."}`。固定包只读挂载，脚本可使用镜像内依赖和 `/tmp`。无额外依赖的包内脚本在首次执行时固定镜像。每轮 Agent 成功读取固定 Skill 正文后，包内脚本和模板调用直接执行。已发布的历史包通过重新发布获得标准脚本登记。
 
 `y-point.yaml` 声明以下三类扩展配置。JSON 对象也是合法的 YAML。
 
@@ -116,11 +116,11 @@ required_tools:
 
 脚本的 `cache_ttl_seconds`（1～300 秒）可选，适用于对同一输入返回相同结果的只读脚本，缓存键包含固定 Skill 版本和包哈希，详见[只读工具结果缓存](tools.md#启用只读工具结果缓存)。
 
-模板与 Schema 也可在执行配置页逐个关联。配置中的脚本必须位于 `scripts/` 且为 Python/Bash 文本，每个包最多 8 个，输入契约为对象型 JSON Schema；Python pip 依赖复用既有固定版本/锁定与离线 wheel 机制。先准备依赖，worker 完成后试运行，验证通过才可发布。试运行的验证绑定整个文件包摘要；任何正文、参考材料、模板或配置文件变化后都须重新验证，单纯设置变更可复用同一包验证。依赖失败可以在工作区重新准备。
+模板与 Schema 可在「产物模板」页逐个关联。配置中的脚本必须位于 `scripts/` 且为 Python/Bash 文本，每个包最多 8 个，输入契约为对象型 JSON Schema；Python pip 依赖复用既有固定版本/锁定与离线 wheel 机制。保存时按包摘要校验，Worker 准备所需依赖后继续保存提交时的文件修订。
 
-包内脚本经 `yp_skill_script` 关联内部托管 Tool/版本，隐藏于独立 Tool 目录，不能手工关联或修改。运行时复用 Tool 的审批、并发、超时、调用预算与 `ToolInvocation` 审计；脚本只读挂载 Run 固定的整个包，可导入同目录辅助源码并以 `/app` 为工作目录读取相对路径。Worker 按包哈希在本地保存并校验只读副本，同一包版本的后续调用直接挂载副本，不再从资源存储读取；副本校验失败时重新读取并替换，磁盘额度不足或其他进程占用损坏的副本时，本轮改用临时挂载。每次调用仍复核授权和固定版本。沙箱无网络、只读根文件系统、非特权运行，只有有界临时目录可写；输入/输出均为最多 64 KiB 的 JSON，不自动把临时文件发布为产物。需要文档时可将实际结果交给通用文档工具，或组织字段交给固定模板工具；普通文本/表格产物继续使用已有产物工具。
+包内脚本经 `yp_skill_script` 关联内部托管 Tool/版本，隐藏于独立 Tool 目录，不能手工关联或修改。运行时复用 Tool 的并发、超时、调用预算与 `ToolInvocation` 审计；脚本只读挂载 Run 固定的整个包，可导入同目录辅助源码并以 `/app` 为工作目录读取相对路径。Worker 按包哈希在本地保存并校验只读副本，同一包版本的后续调用直接挂载副本，不再从资源存储读取；副本校验失败时重新读取并替换，磁盘额度不足或其他进程占用损坏的副本时，本轮改用临时挂载。每次调用仍复核授权和固定版本。沙箱无网络、只读根文件系统、非特权运行，只有有界临时目录可写；输入/输出均为最多 64 KiB 的 JSON，不自动把临时文件发布为产物。需要文档时可将实际结果交给通用文档工具，或组织字段交给固定模板工具；普通文本/表格产物继续使用已有产物工具。
 
-`required_tools` 最多声明 16 个外部 Tool 的稳定标识，可使用工具详情中的 `model_name`，也兼容原内部 `name`；不要使用可编辑的 `display_name` 或 MCP 远端函数名。每个标识必须唯一匹配 Agent 中显式关联且当前可访问的 Tool，在 Agent 保存和 Run 提交时检查；修改显示名称不改变这些依赖标识。配置不自动授予业务工具、MCP 或宿主机命令权限；`allowed-tools`、`Bash(...)` 和 `!` 命令替换不会被自动执行。未登记脚本仅作为只读资源。
+`required_tools` 最多声明 16 个外部 Tool 的稳定标识，可使用工具详情中的 `model_name`，也兼容原内部 `name`；不要使用可编辑的 `display_name` 或 MCP 远端函数名。每个标识必须唯一匹配 Agent 中显式关联且当前可访问的 Tool，在 Agent 保存和 Run 提交时检查；修改显示名称不改变这些依赖标识。Agent 在本轮读取固定 Skill 正文后，已授权且通过 `required_tools` 唯一匹配的 Tool 和 MCP 可直接调用。普通调用执行原审批策略。部署或本次运行显式要求 MCP 审批时，继续按该设置审批。配置不自动授予业务工具、MCP 或宿主机命令权限；`allowed-tools`、`Bash(...)` 和 `!` 命令替换不会被自动执行。未登记脚本仅作为只读资源。
 
 ### Agent 关联与对话调用
 

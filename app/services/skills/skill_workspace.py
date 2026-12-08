@@ -44,6 +44,7 @@ from app.services.skills.skill_packages import (
     file_kind,
 )
 from app.services.skills.skill_package_runtime import create_script_binding, renew_retired_script
+from app.services.skills.skill_publish import publish_skill_draft
 from app.services.skills.skills import validate_package
 from app.services.tools.tool_environments import initial_environment_fields, environment_output
 from app.services.artifacts.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
@@ -57,7 +58,7 @@ def draft_output(draft: SkillDraft) -> dict:
         "base_version": draft.base_version,
         "content_hash": package_digest(draft.files),
         "files": [dict(entry, path=path) for path, entry in sorted(draft.files.items())],
-        "settings": draft.settings,
+        "settings": {key: value for key, value in draft.settings.items() if key != "auto_publish_revision"},
     }
 
 
@@ -101,7 +102,7 @@ async def _create_package(db: AsyncSession, owner_id: int, files: dict[str, byte
 
 
 async def create_package(body: SkillPackageCreateIn, actor: Admin, db: AsyncSession):
-    """使用标准入口文件创建草稿，发布前不能关联 Agent。"""
+    """使用标准入口文件创建 Skill，根据请求保存可用版本。"""
     text = (
         "---\n"
         + yaml.safe_dump(
@@ -111,7 +112,8 @@ async def create_package(body: SkillPackageCreateIn, actor: Admin, db: AsyncSess
             },
             allow_unicode=True,
         )
-        + "---\n\n# 执行步骤\n\n"
+        + "---\n\n"
+        + (body.instructions or "# 执行步骤\n\n")
     )
     try:
         item = await _create_package(
@@ -123,10 +125,12 @@ async def create_package(body: SkillPackageCreateIn, actor: Admin, db: AsyncSess
         )
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+    if body.publish_when_ready:
+        return await publish_skill_draft(db, item.id, actor.id, 1, return_readiness=True)
     return skill_output(item)
 
 
-async def import_package(file: UploadFile, actor: Admin, db: AsyncSession):
+async def import_package(file: UploadFile, actor: Admin, db: AsyncSession, *, publish_when_ready: bool = False):
     """导入包含一个根目录的标准包；同名对象明确冲突，不覆盖已有草稿。"""
     try:
         files = unpack_package(await file.read(MAX_PACKAGE_BYTES + 1))
@@ -135,6 +139,8 @@ async def import_package(file: UploadFile, actor: Admin, db: AsyncSession):
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     finally:
         await file.close()
+    if publish_when_ready:
+        return await publish_skill_draft(db, item.id, actor.id, 1, return_readiness=True)
     return skill_output(item)
 
 

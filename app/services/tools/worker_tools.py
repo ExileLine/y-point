@@ -582,9 +582,10 @@ async def _invoke_script(context: ToolContext, tool_id: int, tool_name: str, arg
         options = {}
         if selected.skill_id is not None:
             options.update(await managed_script_resources(db, run.id, run.owner_id, selected, version, resource_sessions=context.sessions))
+        if options.pop("auto_pin_image", False):
+            await pin_script_image(db, version, managed_skill=True, image_tag=context.sandbox_limits.image)
         if options.pop("community_script", False):
             options["argv"] = arguments.get("argv", [])
-            await pin_script_image(db, version, community_script=True)
         environment = await require_script_environment(version, dependency_dir=storage.dependency_dir if storage is not None else None)
         cache = await script_result_cache(db, run, selected, version, arguments)
         if environment is not None:

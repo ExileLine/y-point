@@ -219,12 +219,12 @@ def _environment_signature(path: Path) -> dict[str, tuple[int, int, int, int, in
 
 
 async def pin_script_image(
-    db: AsyncSession, version: UserToolVersion, *, community_script: bool = False, image_tag: str | None = None,
+    db: AsyncSession, version: UserToolVersion, *, managed_skill: bool = False, image_tag: str | None = None,
 ) -> None:
-    """在显式试运行或已放行的社区脚本执行前原子固定镜像。"""
+    """在试运行或包内脚本首次执行前原子固定镜像。"""
     if version.requirements or version.environment_image is not None:
         return
-    if version.verified and not community_script:
+    if version.verified and not managed_skill:
         raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
     try:
         tag = image_tag if image_tag is not None else get_config().SCRIPT_SANDBOX_IMAGE
@@ -757,4 +757,13 @@ async def prepare_next_tool_environment(
                 .values(**result, environment_lease_token=None, environment_lease_expires_at=None),
             )
         await release_tool_slot(sessions, slot_token)
+    if result.get("environment_state") == ToolEnvironmentState.READY:
+        # 延迟导入：Skill 发布流程复用 Tool 的环境准备状态。
+        from app.services.skills.skill_publish import publish_prepared_skill
+
+        try:
+            async with sessions() as db:
+                await publish_prepared_skill(db, version_id)
+        except Exception as exc:
+            logger.warning("依赖已就绪，Skill 自动保存待重试 version_id={} error_type={}", version_id, type(exc).__name__)
     return True

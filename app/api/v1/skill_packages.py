@@ -17,7 +17,9 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.services.skills import skill_workspace
 from app.models.identity.admin import Admin
-from app.schemas.skills.skill_package import SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn
+from app.schemas.skills.skill_package import (
+    SkillDraftPublishIn, SkillPackageCreateIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillDraftRevisionIn, SkillScriptTestIn,
+)
 from app.services.skills.skill_packages import (
     export_skill_version,
 )
@@ -26,20 +28,22 @@ from app.services.skills.skill_publish import publish_skill_draft
 router = APIRouter(prefix="/skills", tags=["skill-packages"])
 
 
-@router.post("/packages", summary="创建尚未发布的 Skill 文件工作区")
+@router.post("/packages", summary="创建 Skill 文件工作区")
 async def create_package(body: SkillPackageCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """使用标准入口文件创建草稿，发布前不能关联 Agent。"""
+    """使用标准入口文件创建 Skill，可在校验通过后直接关联。"""
     return api_response(http_code=201, code=201, datetime_format=False, data=await skill_workspace.create_package(body, actor, db))
 
 
-@router.post("/packages/import", summary="将含二进制资源的完整 ZIP 导入新 Skill 草稿")
+@router.post("/packages/import", summary="导入标准 Skill ZIP")
 async def import_package(
     file: UploadFile = File(description="最多 32 MiB 的单个 Skill ZIP"),
+    publish_when_ready: bool = Form(default=False, description="校验通过后保存为可关联版本"),
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """导入包含一个根目录的标准包；同名对象明确冲突，不覆盖已有草稿。"""
-    return api_response(http_code=201, code=201, datetime_format=False, data=await skill_workspace.import_package(file, actor, db))
+    data = await skill_workspace.import_package(file, actor, db, publish_when_ready=publish_when_ready)
+    return api_response(http_code=201, code=201, datetime_format=False, data=data)
 
 
 @router.get("/{skill_id}/workspace", summary="读取 Skill 文件工作区及发布版本目录")
@@ -112,10 +116,11 @@ async def check_draft(skill_id: int, body: SkillDraftRevisionIn, actor: Admin = 
 
 
 @router.post("/{skill_id}/draft/publish", summary="原子发布经过校验的完整 Skill 文件包")
-async def publish_draft(skill_id: int, body: SkillDraftRevisionIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def publish_draft(skill_id: int, body: SkillDraftPublishIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """发布与预期修订号匹配的 Skill 草稿。"""
-    data = await publish_skill_draft(db, skill_id, actor.id, body.expected_revision)
-    return api_response(http_code=201, code=201, data=data, datetime_format=False)
+    data = await publish_skill_draft(db, skill_id, actor.id, body.expected_revision, return_readiness=body.return_readiness)
+    status = 200 if data.get("readiness") and not data["readiness"]["valid"] else 201
+    return api_response(http_code=status, code=status, data=data, datetime_format=False)
 
 
 @router.get("/{skill_id}/versions/{version}/export", summary="导出包含二进制资源的完整 Skill 发布版本")

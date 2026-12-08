@@ -31,6 +31,29 @@
 .skill-workspace-panel > .resource-field { max-width: 600px; }
 .skill-workspace-panel > .resource-field > .ant-select { width: 100%; }
 .skill-workspace-panel > .ant-select { min-width: 250px; max-width: 100%; }
+.skill-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--yp-space-4);
+}
+.skill-overview-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--yp-space-2);
+}
+.skill-overview-category { width: min(100%, var(--yp-agent-search-width)); }
+.skill-overview-visibility { width: min(100%, var(--yp-filter-width)); }
+.skill-overview-enabled {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-3);
+}
+.skill-attach-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--yp-space-3);
+}
 .skill-config-editor { font-family: var(--yp-font-mono); margin-bottom: 16px; }
 .skill-contracts { margin: 20px 0; overflow-wrap: anywhere; }
 .skill-contracts > div { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

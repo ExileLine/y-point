@@ -195,7 +195,7 @@ async def version_entries(db: AsyncSession, skill: Skill, number: int) -> dict:
             return {}
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 版本不存在")
     return {
-        entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file", "community_script"}}
+        entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file", "community_script", "auto_pin_script"}}
         for entry in version.manifest
         if entry.get("package_file")
     }
@@ -314,11 +314,9 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                     {
                         "path": path,
                         "verified": bool(version and version.retired_at is None and version.verified),
-                        "environment": environment_output(version) if version else None,
+                        "environment": environment_output(version) if version and version.requirements else None,
                     },
                 )
-                if version is None or version.retired_at is not None or not version.verified:
-                    raise ValueError("当前文件包内容尚未通过脚本试运行，请准备依赖并重新试运行")
         except (ValueError, TypeError) as exc:
             errors.append(f"{path}: {exc}")
     community_scripts = []
@@ -332,7 +330,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
             try:
                 community_script_fields(path, texts)
                 community_scripts.append(path)
-                warnings.append(f"{path}: 可作为标准脚本调用，首次执行需要审批")
             except (ValueError, TypeError) as exc:
                 warnings.append(f"{path}: 作为包内只读文件保留（{exc}）")
     for path, text in texts.items():

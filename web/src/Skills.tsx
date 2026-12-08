@@ -2,7 +2,7 @@ import { useState } from "react";
 import { App as AntApp, Alert, Button, Input, Modal, Popconfirm, Select, Space, Tag, Tooltip, Upload } from "antd";
 import { Download, FileArchive, Plus, RefreshCw, Search, Trash2, Upload as UploadIcon } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { createSkillPackage, deleteSkill, downloadSkill, importSkillPackage, listSkills, type Skill } from "./api";
+import { createSkillPackage, deleteSkill, downloadSkill, importSkillPackage, listSkills, type Skill, type SkillSaveResult } from "./api";
 import { EnabledStatus, PageHeader, ResourceCard, ResourceCollection, ResourceEmpty } from "./components/ResourcePage";
 import { useResourceQuery } from "./hooks/useResourceQuery";
 import { useDirectoryParams } from "./hooks/useDirectoryParams";
@@ -22,6 +22,7 @@ export default function Skills({ userId }: { userId: number }) {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
   function openCreate() {
     setNewOpen(true);
@@ -36,23 +37,29 @@ export default function Skills({ userId }: { userId: number }) {
   function openWorkspace(id: number) {
     navigate(`/skills/${id}`, { state: { directorySearch: search } });
   }
+  function openSaved(item: SkillSaveResult) {
+    navigate(`/skills/${item.id}`, { state: { directorySearch: search, readiness: item.readiness } });
+  }
   async function download(id?: number) {
     try { await downloadSkill(id); } catch (failure) { message.error(failure instanceof Error ? failure.message : "下载失败"); }
   }
   async function create() {
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || !description.trim()) { setFormError("请填写小写字母、数字和连字符组成的名称，以及适用场景"); return; }
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || !description.trim() || !instructions.trim()) {
+      setFormError("请填写名称、适用场景和执行步骤。名称可使用小写字母、数字和连字符。");
+      return;
+    }
     setBusy(true); setFormError("");
-    try { const created = await createSkillPackage(name, description); openWorkspace(created.id); }
+    try { openSaved(await createSkillPackage(name, description.trim(), instructions.trim())); }
     catch (failure) { setFormError(failure instanceof Error ? failure.message : "创建失败"); }
     finally { setBusy(false); }
   }
   const filtered = items.filter((item) => `${item.name} ${item.description} ${item.category || ""}`.toLowerCase().includes(query.toLowerCase())
     && (scope === "all" || (scope === "mine" ? item.owner_id === userId : item.owner_id !== userId)) && (group === "all" || item.category === group));
   const groups = [...new Set(items.map((item) => item.category).filter((value): value is string => Boolean(value)))];
-  const tags = (item: Skill) => <><Tag>{item.visibility === "public" ? "公开" : "私有"}</Tag><Tag color={item.current_version ? "blue" : "warning"}>{item.current_version ? `v${item.current_version}` : "未发布"}</Tag>{item.current_version > 0 && <EnabledStatus enabled={item.enabled} />}</>;
+  const tags = (item: Skill) => <><Tag>{item.visibility === "public" ? "公开" : "私有"}</Tag><Tag color={item.current_version ? "blue" : "warning"}>{item.current_version ? `v${item.current_version}` : "待就绪"}</Tag>{item.current_version > 0 && <EnabledStatus enabled={item.enabled} />}</>;
   const actions = (item: Skill) => <Space size="small" wrap>
     <Button size="small" type="link" onClick={() => openWorkspace(item.id)}>{item.owner_id === userId ? "工作区" : "查看"}</Button>
-    <Tooltip title={item.current_version ? "导出完整发布版本" : "请先发布"}><Button size="small" disabled={!item.current_version} type="text" icon={<Download size={16} />} aria-label="导出" onClick={() => void download(item.id)} /></Tooltip>
+    <Tooltip title={item.current_version ? "导出完整版本" : "保存可用版本后可导出"}><Button size="small" disabled={!item.current_version} type="text" icon={<Download size={16} />} aria-label="导出" onClick={() => void download(item.id)} /></Tooltip>
     {item.owner_id === userId && <Popconfirm title="删除 Skill？" description="删除后将无法继续使用此 Skill。" onConfirm={async () => { try { await deleteSkill(item.id); await reload(); } catch (failure) { message.error(failure instanceof Error ? failure.message : "删除失败"); } }}>
       <Button size="small" type="text" danger icon={<Trash2 size={16} />} aria-label="删除" />
     </Popconfirm>}
@@ -85,18 +92,18 @@ export default function Skills({ userId }: { userId: number }) {
         renderCard={(item) => <ResourceCard icon={<FileArchive size={20} />} title={item.name} meta={`${item.owner_id === userId ? "我的" : "他人公开"} · ${item.category || "未分组"}`} description={item.description} tags={tags(item)} actions={actions(item)} />}
       />
     </section>
-    <Modal title="新建 Skill 工作区" open={newOpen} onCancel={() => !busy && setNewOpen(false)} confirmLoading={busy} cancelText="取消" cancelButtonProps={{ disabled: busy }} okText="创建草稿" onOk={() => void create()}>
+    <Modal title="新建 Skill" open={newOpen} onCancel={() => !busy && setNewOpen(false)} confirmLoading={busy} cancelText="取消" cancelButtonProps={{ disabled: busy }} okText="保存并使用" onOk={() => void create()}>
       {formError && <Alert type="error" showIcon message={formError} />}
       <label className="resource-field"><span>名称</span><Input aria-label="Skill 名称" maxLength={64} placeholder="例如：contract-review（合同审查）" value={name} onChange={(event) => setName(event.target.value)} /></label>
       <label className="resource-field"><span>适用场景</span><Input.TextArea aria-label="Skill 适用场景" placeholder="例如：审查合同条款，识别风险并生成审查报告" maxLength={1024} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
-      <p>先创建私有草稿。添加文件、校验并发布后，可关联 Agent。</p>
+      <label className="resource-field"><span>执行步骤</span><Input.TextArea aria-label="Skill 执行步骤" rows={6} maxLength={64 * 1024} placeholder="告诉 Agent 需要哪些输入、按什么步骤处理、最后交付什么。" value={instructions} onChange={(event) => setInstructions(event.target.value)} /></label>
     </Modal>
     <Modal title="导入 Skill 文件包" open={uploadOpen} onCancel={() => !busy && setUploadOpen(false)} footer={null}>
-      <p>ZIP 不超过 32 MiB，包含 SKILL.md，可携带 references、scripts 和二进制 assets。导入后先保存为私有草稿。</p>
+      <p>选择包含 SKILL.md 的 ZIP，最大 32 MiB。参考资料、脚本和资源会一并导入。就绪后可直接添加到 Agent。</p>
       {formError && <Alert type="error" showIcon message={formError} />}
       <Upload accept=".zip" showUploadList={false} disabled={busy} beforeUpload={(file) => {
         if (file.size > 32 * 1024 * 1024) { setFormError("ZIP 不可超过 32 MiB"); return false; }
-        setBusy(true); void importSkillPackage(file).then((item) => { if ("id" in item) openWorkspace(item.id); }).catch((failure) => setFormError(failure instanceof Error ? failure.message : "导入失败")).finally(() => setBusy(false)); return false;
+        setBusy(true); void importSkillPackage(file).then(openSaved).catch((failure) => setFormError(failure instanceof Error ? failure.message : "导入失败")).finally(() => setBusy(false)); return false;
       }}><Button loading={busy} icon={<UploadIcon size={16} />}>选择 ZIP</Button></Upload>
     </Modal>
   </div>;

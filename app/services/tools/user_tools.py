@@ -448,13 +448,13 @@ async def _validate_run_tool(
         or version.content_hash != row.content_hash
     ):
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
-    community_script = False
+    allow_unpinned_script = False
     if tool.skill_id is not None:
         # 延迟导入：Skill 脚本运行时依赖用户工具的验证和版本字段。
         from app.services.skills.skill_package_runtime import managed_script_resources
 
-        options = await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
-        community_script = bool(options.get("community_script"))
+        script_options = await managed_script_resources(db, row.run_id, actor_id, tool, version, read_files=False)
+        allow_unpinned_script = script_options.get("auto_pin_image", False)
     run = await db.get(AgentRun, row.run_id)
     decision = await tool_callability(
         db,
@@ -463,7 +463,7 @@ async def _validate_run_tool(
         actor_id,
         require_all=bool(run and run.require_mcp_approval),
         settings=approval_settings,
-        allow_unpinned_script=community_script and row.requires_approval is True,
+        allow_unpinned_script=allow_unpinned_script,
     )
     if decision["status"] == ToolCallability.BLOCKED:
         error = ScriptEnvironmentNotReady if decision["reason"] == ToolBlockReason.ENVIRONMENT_NOT_READY else CustomException

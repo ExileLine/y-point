@@ -245,6 +245,50 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
     asyncio.run(exercise())
 
 
+def test_standard_zip_and_dependency_preparation_publish_when_ready(tmp_path, monkeypatch) -> None:
+    """标准 ZIP 即可使用；依赖完成后 Worker 保存原修订。"""
+    from app.core.enums import ToolEnvironmentState
+
+    async def exercise():
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
+            for name, needs_dependencies in (("standard-report", False), ("dependency-report", True)):
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr(f"{name}/SKILL.md", skill_text(name, "生成报告"))
+                    bundle.writestr(f"{name}/scripts/report.py", 'print("{}")\n')
+                    if needs_dependencies:
+                        bundle.writestr(
+                            f"{name}/y-point.yaml",
+                            'scripts:\n  scripts/report.py:\n    requirements: ["sample==1.0"]\n'
+                            '    input_schema: {type: object, properties: {}}\n',
+                        )
+                imported = await client.post(
+                    "/api/v1/skills/packages/import", data={"publish_when_ready": "true"},
+                    files={"file": ("report.zip", archive.getvalue())},
+                )
+                assert imported.status_code == 201, imported.text
+                skill = imported.json()["data"]
+                assert skill["current_version"] == (0 if needs_dependencies else 1)
+                assert skill["readiness"]["valid"] is not needs_dependencies
+                if not needs_dependencies:
+                    assert skill["readiness"]["community_scripts"] == ["scripts/report.py"]
+                    continue
+                assert skill["readiness"]["scripts"][0]["environment"]["state"] == "pending"
+                async with sessions.begin() as db:
+                    fixed = await db.scalar(
+                        select(UserToolVersion).join(UserTool, UserTool.id == UserToolVersion.tool_id).where(UserTool.skill_id == skill["id"]),
+                    )
+                    fixed.environment_state = ToolEnvironmentState.READY
+                    fixed.environment_image = "sha256:" + "1" * 64
+                async with sessions() as db:
+                    await skill_publish.publish_prepared_skill(db, fixed.id)
+                workspace = await client.get(f"/api/v1/skills/{skill['id']}/workspace")
+                assert workspace.json()["data"]["skill"]["current_version"] == 1
+                assert workspace.json()["data"]["draft"]["revision"] == 2
+
+    asyncio.run(exercise())
+
+
 def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypatch) -> None:
     """脚本进入现有 Tool 审计链，所有资源变化使验证失效，旧 Run 保留原始资源。"""
 
@@ -278,14 +322,6 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 "path": "scripts/validate.py",
                 "arguments": {},
             }
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 2,
-                    },
-                )
-            ).status_code == 409
             prepared = await client.post(prefix + "/draft/scripts/prepare", json=body)
             assert prepared.status_code == 200, prepared.text
             tested = await client.post(prefix + "/draft/scripts/test", json=body)
@@ -304,7 +340,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
             ).status_code == 201
             async with sessions.begin() as db:
                 row = AgentSkill(agent_id=99, skill_id=identifier, skill_version=1)
-                await snapshot_skill_scripts(db, "script-run", 1, [row])
+                await snapshot_skill_scripts(db, "script-run", [row])
                 db.add(RunSkill(run_id="script-run", skill_id=identifier, skill_version=1))
             async with sessions() as db:
                 tool = await db.scalar(select(UserTool))
@@ -381,7 +417,8 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                     },
                 )
             ).json()["data"]
-            assert not checked["valid"] and any("脚本" in error for error in checked["errors"])
+            assert checked["valid"] and not checked["scripts"][0]["verified"]
+            assert (await client.post(prefix + "/draft/publish", json={"expected_revision": 4})).status_code == 201
 
     asyncio.run(exercise())
 
@@ -762,22 +799,23 @@ def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path,
     asyncio.run(exercise())
 
 
-def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch) -> None:
-    """标准包直接发布，首次调用暂停，批准后用真实沙箱运行固定脚本。"""
+def test_community_skill_execution_after_reading_is_direct(tmp_path, monkeypatch) -> None:
+    """标准包直接发布，每轮读正文后用真实沙箱运行固定脚本。"""
     from langchain_core.messages import AIMessage
 
-    from app.core.enums import ApprovalDecision, RunState
+    from app.core.enums import RunState
     from app.models.agents.agent_config import AgentConfig
     from app.models.tools.tool import ToolInvocation
     from app.services.runs.run_dispatcher import dispatch_next_run
-    from app.services.runs.run_manager import create_run, decide_approval, get_owned_approval
+    from app.services.runs.run_manager import create_run
+    from app.models.runs.run_approval import RunApproval
     from app.services.skills.skills import snapshot_run_skills
     from app.services.tools.user_tools import model_tool_name
     from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
     async def exercise():
-        """覆盖参数传递、真实结果、历史审批及其他用户的审批边界。"""
+        """覆盖实际命中、参数传递、脚本输出与审批记录。"""
         async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
             identifier = await create(client, "cli-example")
             prefix = f"/api/v1/skills/{identifier}"
@@ -811,27 +849,17 @@ def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch
                 version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id))
                 assert version.environment_image is None
 
-            responses = iter(
-                [
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": name,
-                                "args": {
-                                    "argv": ["21 * 2"],
-                                },
-                                "id": "first-script",
-                            },
-                        ],
-                    ),
-                    AIMessage(content="脚本完成"),
-                ],
-            )
-
             async def resolve_model(db, run):
-                """按调度阶段返回预置模型响应。"""
-                return SkillModel(responses=[next(responses)])
+                """每轮先读取固定正文，再调用脚本。"""
+                return SkillModel(responses=[
+                    AIMessage(content="", tool_calls=[{
+                        "name": "read_file", "args": {"file_path": "/skills/cli-example/SKILL.md"}, "id": "read-skill",
+                    }]),
+                    AIMessage(content="", tool_calls=[{
+                        "name": name, "args": {"argv": ["21 * 2"]}, "id": "first-script",
+                    }]),
+                    AIMessage(content="脚本完成"),
+                ])
 
             from app.services.tools import worker_tools
 
@@ -847,24 +875,19 @@ def test_community_skill_first_execution_requires_approval(tmp_path, monkeypatch
             monkeypatch.setattr(worker_tools, "run_script", record_sandbox)
             resolve_tools = make_worker_tool_resolver(sessions)
             checkpoint = tmp_path / "checkpoints.db"
-            waiting = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolve_tools)
-            assert waiting.state == RunState.WAITING_FOR_APPROVAL
-            assert not outputs
-            async with sessions.begin() as db:
-                assert await db.scalar(select(ToolInvocation)) is None
-                pending = await get_owned_approval(db, run.id, 1)
-                assert pending.actions[0]["name"] == name
-                await decide_approval(db, run.id, 1, ApprovalDecision.APPROVE)
             completed = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolve_tools)
             assert completed.state == RunState.COMPLETED, completed.failure_code
             assert outputs == [dict(stdout="固定资料 21 * 2\n")]
-
             async with sessions.begin() as db:
-                for actor, expected in ((1, False), (2, True)):
-                    later = await create_run(db, actor, agent_id=99, input_text="再次运行 CLI")
-                    await snapshot_run_skills(db, later.id, 99, actor)
-                    link = await db.scalar(select(RunTool).where(RunTool.run_id == later.id))
-                    assert link.requires_approval is expected
+                assert await db.scalar(select(RunApproval)) is None
+                assert await db.scalar(select(ToolInvocation)) is not None
+                later = await create_run(db, 1, agent_id=99, input_text="再次运行 CLI")
+                await snapshot_run_skills(db, later.id, 99, 1)
+            completed = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolve_tools)
+            assert completed.state == RunState.COMPLETED, completed.failure_code
+            assert outputs == [dict(stdout="固定资料 21 * 2\n")] * 2
+            async with sessions() as db:
+                assert await db.scalar(select(RunApproval)) is None
             saved = await client.put(
                 prefix + "/draft",
                 json={
@@ -922,7 +945,7 @@ def test_skill_allowed_tools_filters_authorized_snapshot(tmp_path, monkeypatch) 
                 await db.flush()
                 run = await create_run(db, 1, input_text="查数据")
                 db.add_all([RunTool(run_id=run.id, tool_id=tool.id, tool_version=1, content_hash="a" * 64) for tool in tools])
-                await snapshot_skill_scripts(db, run.id, 1, [AgentSkill(skill_id=identifier, skill_version=1)])
+                await snapshot_skill_scripts(db, run.id, [AgentSkill(skill_id=identifier, skill_version=1)])
                 visible = list(await db.scalars(select(RunTool.tool_id).where(RunTool.run_id == run.id)))
                 assert visible == [tools[0].id]
                 version = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier))

@@ -151,6 +151,7 @@ class AgentUpdateIn(BaseModel):
     )
     enabled: bool | None = Field(default=None, description="是否启用", examples=[False])
     skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
+    attach_skill_id: int | None = Field(default=None, gt=0, description="添加一个 Skill，保留已有绑定的固定版本", examples=[2])
     tool_ids: list[int] | None = Field(default=None, description="替换直接关联的 Tool ID 列表", examples=[[1, 2]])
 
     mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换连接工具选择，空列表清除，省略保留")

@@ -136,7 +136,7 @@ async def snapshot_run_skills(
     from app.services.skills.skill_package_runtime import snapshot_skill_scripts
 
     if rows:
-        await snapshot_skill_scripts(db, run_id, owner_id, rows)
+        await snapshot_skill_scripts(db, run_id, rows)
     db.add_all([RunSkill(run_id=run_id, skill_id=row.skill_id, skill_version=row.skill_version, is_deleted=0, status=1) for row in rows])
 
 

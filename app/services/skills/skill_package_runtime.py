@@ -13,11 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolInvocationState, ToolKind, Visibility
-from app.models.runs.agent_run import AgentRun
+from app.core.enums import ToolKind, Visibility
 from app.models.skills.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skills.skill_package import SkillScript
-from app.models.tools.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.tools.tool import RunTool, UserTool, UserToolVersion
 from app.services.tools.script_sandbox import ScriptPackage
 from app.services.skills.skill_packages import execution_config, read_resource
 from app.services.skills.skills import allowed_tool_names, skill_metadata
@@ -103,23 +102,31 @@ def restrict_external_tools(versions: list[SkillVersion], authorized: list[UserT
     return tools
 
 
-async def community_script_approved(db: AsyncSession, actor_id: int, binding: SkillScript) -> bool:
-    """仅复用当前用户对该固定脚本已批准且完成的执行记录。"""
-    completed = await db.scalar(
-        select(ToolInvocation.id)
-        .join(AgentRun, AgentRun.id == ToolInvocation.run_id)
-        .join(RunTool, (RunTool.run_id == ToolInvocation.run_id) & (RunTool.tool_id == ToolInvocation.tool_id))
-        .where(
-            AgentRun.owner_id == actor_id,
-            ToolInvocation.tool_id == binding.tool_id,
-            ToolInvocation.tool_version == binding.tool_version,
-            ToolInvocation.state == ToolInvocationState.COMPLETED,
-            RunTool.content_hash == binding.package_hash,
-            RunTool.requires_approval.is_(True),
-        )
-        .limit(1),
-    )
-    return completed is not None
+async def skill_tool_approval_sources(
+    db: AsyncSession, run_id: str, authorized: list[UserTool], *, require_mcp_approval: bool,
+) -> dict[str, set[str]]:
+    """将已授权工具名映射到可免审批的固定 Skill 正文事件。"""
+    versions = (await db.execute(
+        select(Skill.name, SkillVersion)
+        .join(RunSkill, RunSkill.skill_id == Skill.id)
+        .join(SkillVersion, (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version))
+        .where(RunSkill.run_id == run_id, RunSkill.body_only.is_(False)),
+    )).all()
+    external = [tool for tool in authorized if tool.skill_id is None]
+    sources: dict[str, set[str]] = {}
+    for name, version in versions:
+        event = f"skill:{name}@v{version.version}"
+        required = execution_config(version.files)["required_tools"]
+        for tool in authorized:
+            managed = tool.skill_id == version.skill_id
+            declared = tool.skill_id is None and (tool.kind != ToolKind.MCP or not require_mcp_approval) and any(
+                dependency in (tool.name, model_tool_name(tool))
+                and sum(dependency in (item.name, model_tool_name(item)) for item in external) == 1
+                for dependency in required
+            )
+            if managed or declared:
+                sources.setdefault(model_tool_name(tool), set()).add(event)
+    return sources
 
 
 async def require_dependencies(db: AsyncSession, versions: list[SkillVersion], tools: list[UserTool]) -> None:
@@ -144,7 +151,7 @@ async def check_agent_dependencies(db: AsyncSession, skills: list, tools: list[U
     await require_dependencies(db, versions, restrict_external_tools(versions, tools))
 
 
-async def snapshot_skill_scripts(db: AsyncSession, run_id: str, actor_id: int, skills: list[AgentSkill]) -> None:
+async def snapshot_skill_scripts(db: AsyncSession, run_id: str, skills: list[AgentSkill]) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
     external = (
         await db.execute(
@@ -177,16 +184,13 @@ async def snapshot_skill_scripts(db: AsyncSession, run_id: str, actor_id: int, s
             )
             if fixed is None or fixed.retired_at is not None or not fixed.verified or fixed.content_hash != version.content_hash:
                 raise CustomException(status_code=409, custom_code=10005, detail="Skill 包内脚本尚未验证")
-            requires_approval = fixed.requires_approval
-            if binding.path in community:
-                requires_approval = not await community_script_approved(db, actor_id, binding)
             db.add(
                 RunTool(
                     run_id=run_id,
                     tool_id=binding.tool_id,
                     tool_version=binding.tool_version,
                     content_hash=fixed.content_hash,
-                    requires_approval=requires_approval,
+                    requires_approval=binding.path in community or fixed.requires_approval,
                 ),
             )
     allowed = restrict_external_tools(versions, [tool for _, tool in external])
@@ -230,6 +234,8 @@ async def managed_script_resources(
     options = {}
     if entry.get("community_script"):
         options["community_script"] = True
+    if entry.get("community_script") or entry.get("auto_pin_script"):
+        options["auto_pin_image"] = True
     if not read_files:
         return options
     owner_id = skill.owner_id
@@ -265,7 +271,7 @@ async def package_instructions(db: AsyncSession, skill: Skill, version: SkillVer
         "\n\n## 本发布版本的文件包资源\n"
         f"虚拟根目录：/skills/{skill.name}/。参考资料可通过 read_file 按需读取；二进制模板由 render_skill_document 使用完整路径生成产物。\n"
         "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络。"
-        "标准脚本用 argv 逐项传入命令行参数，命令中的解释器和脚本路径由平台固定，首次执行等待审批。"
+        "标准脚本用 argv 逐项传入命令行参数，命令中的解释器和脚本路径由平台固定。"
         "扩展脚本使用 JSON 输入输出。"
         "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。\n"
         + json.dumps(

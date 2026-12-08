@@ -237,13 +237,23 @@ async def _save_agent(
     if requested_knowledge_ids is None and "knowledge_base_ids" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="知识库列表不能为空")
     requested_skill_ids = changes.pop("skill_ids", None)
+    attach_skill_id = changes.pop("attach_skill_id", None)
+    retained_skill_versions = {}
+    if attach_skill_id is not None:
+        if "skill_ids" in body.model_fields_set:
+            raise CustomException(status_code=400, custom_code=10005, detail="添加 Skill 与替换 Skill 列表不可同时提交")
+        retained_skill_versions = {row.skill_id: row.skill_version for row in await agent_skill_rows(db, agent_id)}
+        requested_skill_ids = list(dict.fromkeys([*retained_skill_versions, attach_skill_id]))
     selected = await selected_skills(db, requested_skill_ids, actor.id, lock=True) if requested_skill_ids is not None else None
     if selected is not None:
         selected = [
             AgentSkill(
                 agent_id=agent_id,
                 skill_id=item.id,
-                skill_version=item.current_version if restored is None else restored.config["skill_versions"][str(item.id)],
+                skill_version=(
+                    retained_skill_versions.get(item.id, item.current_version)
+                    if restored is None else restored.config["skill_versions"][str(item.id)]
+                ),
                 is_deleted=0,
                 status=1,
             )

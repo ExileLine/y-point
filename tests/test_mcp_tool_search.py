@@ -394,6 +394,53 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("read_body, declare_tool", [(True, True), (False, True), (True, False)])
+def test_skill_reading_exempts_only_declared_authorized_mcp(tmp_path, monkeypatch, read_body, declare_tool):
+    """命中的明确依赖直接走真实 MCP，单独调用和仅声明 allowed-tools 仍需审批。"""
+    from app.models.runs.run_approval import RunApproval
+    from app.models.skills.skill import RunSkill, Skill, SkillVersion
+    from tests.test_skills import skill_text
+
+    async def exercise():
+        monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "artifacts"))
+        settings = replace(RunExecutionSettings.capture(), mcp_schema_mode=McpToolSchemaMode.DYNAMIC)
+        async with database(tmp_path / "skill-mcp.db") as sessions, remote_server(monkeypatch) as (url, calls):
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, input_text="处理订单")
+                await fixed_tools(db, run, count=1, write=True, url=url)
+                body = skill_text("order-review", "处理订单").replace("---\n\n", "allowed-tools: query_1\n---\n\n", 1)
+                files = {"SKILL.md": body}
+                if declare_tool:
+                    files["y-point.yaml"] = "required_tools: [query_1]\n"
+                db.add_all([
+                    Skill(id=1, owner_id=1, name="order-review", description="处理订单", visibility="private", current_version=1, enabled=True),
+                    SkillVersion(skill_id=1, version=1, content_hash="a" * 64, files=files, manifest=[]),
+                    RunSkill(run_id=run.id, skill_id=1, skill_version=1),
+                ])
+                await db.flush()
+                version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 1))
+                version.input_schema = (await mcp_tools.discover_mcp_tools(http_snapshot(url)))[0]["input_schema"]
+            responses = [call("read_file", {"file_path": "/skills/order-review/SKILL.md"})] if read_body else []
+            model = SearchModel(responses=[
+                *responses,
+                call("tool_search", {"query": "create_orders"}),
+                call("user_tool_1_query_1"),
+                AIMessage(content="订单已处理"),
+            ])
+            result = await execute_text_run(
+                sessions, run.id, model, tmp_path / "checkpoint.db",
+                resolve_tools=make_worker_tool_resolver(sessions), settings=settings,
+            )
+            direct = read_body and declare_tool
+            assert result.state == (RunState.COMPLETED if direct else RunState.WAITING_FOR_APPROVAL), result.failure_code
+            assert calls == ([1] if direct else [])
+            async with sessions() as db:
+                approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run.id))
+                assert (approval is None) == direct
+
+    asyncio.run(exercise())
+
+
 def test_selection_is_scoped_to_run_and_search_handles_chinese():
     """检查点跨轮不得继承加载；中文用途、大小写名称和空白查询有确定含义。"""
     assert (

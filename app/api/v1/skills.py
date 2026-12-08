@@ -58,14 +58,10 @@ async def download_template(actor: Admin = Depends(get_current_admin)):
     return Response(
         export_zip(
             {
-                "SKILL.md": TEMPLATE + "\n参考资料见 [设计说明](references/architecture.md)。产物与脚本执行约定见 README.md。\n",
+                "SKILL.md": TEMPLATE + "\n参考资料见 [设计说明](references/architecture.md)。\n",
                 "references/architecture.md": "# 参考资料\n\n在此记录任务需要读取的规范、材料或接口说明。\n",
-                "scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n',
-                "assets/templates/README.md": "# 产物模板\n\n上传 DOCX 后，在 y-point.yaml 中关联此路径与 assets/schemas 中的字段契约。\n",
-                "assets/schemas/report.schema.json": '{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}',
-                "assets/examples/report.json": '{"title":"示例报告"}',
-                "y-point.yaml": "templates: {}\nscripts: {}\nrequired_tools: []\n",
-                "README.md": "# Skill 使用说明\n\n先编写 SKILL.md，再添加资料、模板和字段契约。脚本声明后必须试运行再发布。\n",
+                "scripts/validate.py": 'import sys\nprint("已读取参数：", *sys.argv[1:])\n',
+                "assets/README.md": "# 资源\n\n可在这里放置模板和示例。需要生成 DOCX 时，在 Skill 工作区绑定模板与字段契约。\n",
             },
         ),
         media_type="application/zip",

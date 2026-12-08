@@ -790,7 +790,7 @@ export function createAgent(draft: AgentDraft & { default_model_id: number }): P
   return request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) });
 }
 
-export function updateAgent(id: number, version: number, draft: Partial<AgentDraft>): Promise<Agent> {
+export function updateAgent(id: number, version: number, draft: Partial<AgentDraft> & { attach_skill_id?: number }): Promise<Agent> {
   return request<Agent>(`/agents/${id}`, {
     method: "PUT",
     body: JSON.stringify({ ...draft, expected_version: version }),
@@ -813,15 +813,19 @@ export type SkillFile = { path: string; artifact_id?: string; bytes: number; sha
 export type SkillDraft = { revision: number; base_version: number; content_hash: string; files: SkillFile[]; settings: { category: string | null; visibility: "private" | "public"; enabled: boolean } };
 export type SkillWorkspaceData = { skill: Skill; draft: SkillDraft | null; readonly: boolean; versions: { version: number; content_hash: string; create_time: string; manifest: SkillFile[] }[] };
 export type SkillValidation = { revision: number; valid: boolean; errors: string[]; warnings: string[]; content_hash: string; config: { templates?: Record<string, string>; scripts?: Record<string, { description?: string; input_schema?: Record<string, unknown>; requirements?: string[]; requires_approval?: boolean }>; required_tools?: string[] }; scripts?: { path: string; verified: boolean; environment: { state: string; message?: string | null } | null }[] };
-export const createSkillPackage = (name: string, description: string): Promise<Skill> => request("/skills/packages", { method: "POST", body: JSON.stringify({ name, description }) });
+export type SkillSaveResult = Skill & { readiness: SkillValidation };
+export const createSkillPackage = (name: string, description: string, instructions: string): Promise<SkillSaveResult> => request("/skills/packages", { method: "POST", body: JSON.stringify({ name, description, instructions, publish_when_ready: true }) });
 export const getSkillWorkspace = (id: number): Promise<SkillWorkspaceData> => request(`/skills/${id}/workspace`);
 export const startSkillDraft = (id: number, fromVersion?: number, expectedRevision?: number): Promise<SkillDraft> => request(`/skills/${id}/draft`, { method: "POST", body: JSON.stringify({ from_version: fromVersion, expected_revision: expectedRevision }) });
 export const saveSkillDraft = (id: number, body: { expected_revision: number; files?: Record<string, string>; renames?: Record<string, string>; delete_paths?: string[]; category?: string | null; visibility?: "private" | "public"; enabled?: boolean }): Promise<SkillDraft> => request(`/skills/${id}/draft`, { method: "PUT", body: JSON.stringify(body) });
 export const validateSkillDraft = (id: number, revision: number): Promise<SkillValidation> => request(`/skills/${id}/draft/validate`, { method: "POST", body: JSON.stringify({ expected_revision: revision }) });
-export const publishSkillDraft = (id: number, revision: number): Promise<Skill> => request(`/skills/${id}/draft/publish`, { method: "POST", body: JSON.stringify({ expected_revision: revision }) });
-export async function importSkillPackage(file: File, id?: number, revision?: number): Promise<Skill | SkillDraft> {
+export const publishSkillDraft = (id: number, revision: number): Promise<SkillSaveResult> => request(`/skills/${id}/draft/publish`, { method: "POST", body: JSON.stringify({ expected_revision: revision, return_readiness: true }) });
+export function importSkillPackage(file: File): Promise<SkillSaveResult>;
+export function importSkillPackage(file: File, id: number, revision: number): Promise<SkillDraft>;
+export async function importSkillPackage(file: File, id?: number, revision?: number): Promise<SkillSaveResult | SkillDraft> {
   const form = new FormData(); form.append("file", file);
   if (revision !== undefined) form.append("expected_revision", String(revision));
+  if (id === undefined) form.append("publish_when_ready", "true");
   return readResponse(await fileRequest(id ? `/skills/${id}/draft/import` : "/skills/packages/import", { method: "POST", body: form }));
 }
 export async function uploadSkillFiles(id: number, revision: number, files: { path: string; file: File }[]): Promise<SkillDraft> {

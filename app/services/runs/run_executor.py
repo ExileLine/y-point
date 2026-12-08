@@ -144,6 +144,7 @@ from app.services.tools.script_sandbox import ScriptSandboxLimits
 from app.services.skills.skill_reports import activate_skill_report, required_report_delivered, required_report_skill_ids
 from app.services.runs.run_access_monitor import VerifiedRunResources, revalidate_run_access
 from app.services.skills.skills import load_run_skill_files, require_run_skill
+from app.services.skills.skill_package_runtime import skill_tool_approval_sources
 from app.services.tools.user_tools import (
     ScriptEnvironmentNotReady,
     load_run_tool,
@@ -352,6 +353,7 @@ class RunContext:
     approved_call_ids: frozenset[str] = frozenset()
     skill_paths: frozenset[str] = frozenset()
     skill_names: frozenset[str] = frozenset()
+    skill_approval_sources: Mapping[str, set[str]] = field(default_factory=dict)
     tool_aliases: Mapping[str, str] = field(default_factory=dict)
     deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
     fixed_tool_ids: Mapping[str, int] = field(default_factory=dict)
@@ -375,6 +377,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         context: RunContext,
         *,
         session_allowed_names: set[str] | None = None,
+        activated_skills: set[str] | None = None,
         model_usage: list[AIMessage] | None = None,
         tool_metrics_endpoint: str | None = None,
     ) -> None:
@@ -385,6 +388,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.fixed_tool_ids = context.fixed_tool_ids
         self.memory_tool_names = context.memory_tool_names
         self.session_allowed_names = session_allowed_names if session_allowed_names is not None else set()
+        self.activated_skills = activated_skills if activated_skills is not None else set()
+        self.skill_approval_sources = context.skill_approval_sources
         self.approved_call_ids = context.approved_call_ids
         self.approval_signing_key = context.approval_signing_key
         self.sessions = context.execution.sessions
@@ -701,17 +706,28 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 except Exception as exc:
                     raise PermissionError("Skill 授权已失效") from exc
                 event_name = f"skill:{skill_name}@v{fixed_skill.skill_version}"
-                skill_phase = SkillActivityPhase.INSTRUCTIONS if path.endswith("/SKILL.md") else SkillActivityPhase.RESOURCE
+                skill_phase = SkillActivityPhase.INSTRUCTIONS if path == f"/skills/{skill_name}/SKILL.md" else SkillActivityPhase.RESOURCE
                 call_kind = RunCallKind.SKILL
                 display_name = f"{skill_name}@v{fixed_skill.skill_version}"
-                if path.endswith("/SKILL.md"):
+                if skill_phase == SkillActivityPhase.INSTRUCTIONS:
                     activated_skill_id = fixed_skill.skill_id
             elif fixed_tool_id is not None:
                 try:
                     item, version = await load_run_tool(db, self.run_id, run.owner_id, fixed_tool_id, approval_settings=self.mcp_approval())
                 except Exception as exc:
                     raise PermissionError("Tool 授权已失效") from exc
-                if tool_name in self.session_allowed_names and request.tool_call["id"] not in self.approved_call_ids:
+                skill_sources = self.activated_skills.intersection(self.skill_approval_sources.get(tool_name, ()))
+                if skill_sources and request.tool_call["id"] not in self.approved_call_ids:
+                    # 正文已读取后仍需复核对应 Skill，覆盖对话期间的撤权。
+                    for source in sorted(skill_sources):
+                        try:
+                            await require_run_skill(db, self.run_id, run.owner_id, source.removeprefix("skill:").rsplit("@v", 1)[0])
+                        except CustomException:
+                            continue
+                        break
+                    else:
+                        raise PermissionError("Skill 授权已失效")
+                elif tool_name in self.session_allowed_names and request.tool_call["id"] not in self.approved_call_ids:
                     allowed = await allowed_session_tools(db, run)
                     if tool_name not in allowed:
                         raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
@@ -874,6 +890,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     else ToolInvocationState.COMPLETED
                 )
                 invocation.failure_code = failure
+        if activated_skill_id is not None and event_type == RunEventType.TOOL_COMPLETED:
+            self.activated_skills.add(event_name)
         if result_unknown:
             raise ToolResultUnknownError(call_failure_message(RunCallFailure.RESULT_UNKNOWN))
         if failure is not None and not argument_error and failure not in (RunCallFailure.INPUT_REJECTED, RunCallFailure.ARTIFACT_UNAVAILABLE):
@@ -1408,6 +1426,7 @@ class PreparedRunContext:
     denied_names: set[str]
     original_calls: set[str | None]
     session_allowed_names: set[str]
+    activated_skills: set[str]
     catalog_model: ModelCatalog | None
     workspace_thread_id: str | None
     answer: RunAnswerPolicy
@@ -1586,6 +1605,19 @@ async def _prepare_run_context(
         denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
         original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
         session_allowed_names = set(await allowed_session_tools(db, run))
+        skill_approval_sources = await skill_tool_approval_sources(
+            db, run_id, available_tools, require_mcp_approval=run.require_mcp_approval or settings.mcp_approval().force_approval,
+        ) if skill_files else {}
+        activated_skills = set()
+        if skill_approval_sources:
+            completed_skill_reads = await db.execute(
+                select(AgentRunEvent.tool_name, AgentRunEvent.details).where(
+                    AgentRunEvent.run_id == run_id,
+                    AgentRunEvent.event_type == RunEventType.TOOL_COMPLETED,
+                    AgentRunEvent.tool_name.in_(set().union(*skill_approval_sources.values())),
+                )
+            )
+            activated_skills = {name for name, details in completed_skill_reads if (details or {}).get("skill_phase") == SkillActivityPhase.INSTRUCTIONS}
         knowledge_scope = await load_knowledge_scope(db, run) if any((tool.metadata or {}).get("trace_kind") == RunCallKind.KNOWLEDGE for tool in tools) else []
         catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
@@ -1640,6 +1672,7 @@ async def _prepare_run_context(
         approved_call_ids=frozenset(call_id for call_id in original_calls if call_id is not None),
         skill_paths=frozenset(skill_files),
         skill_names=frozenset(path.split("/", 3)[2] for path in skill_files),
+        skill_approval_sources=skill_approval_sources,
         tool_aliases=aliases,
         deferred_tools=deferred_tools,
         fixed_tool_ids=fixed_tool_ids,
@@ -1663,6 +1696,7 @@ async def _prepare_run_context(
         denied_names=denied_names,
         original_calls=original_calls,
         session_allowed_names=session_allowed_names,
+        activated_skills=activated_skills,
         catalog_model=catalog_model,
         workspace_thread_id=workspace_thread_id,
         answer=RunAnswerPolicy(verify=transform_knowledge_answer if strict_knowledge else None),
@@ -2205,6 +2239,9 @@ async def _execute_claimed_text_run(
                                 request.tool_call["id"] in original_calls
                                 or request.tool_call["name"] not in denied_names
                                 and request.tool_call["name"] not in session_allowed_names
+                                and not prepared.activated_skills.intersection(
+                                    prepared.middleware.skill_approval_sources.get(request.tool_call["name"], ()),
+                                )
                             ),
                         }
                         if enabled
@@ -2218,6 +2255,7 @@ async def _execute_claimed_text_run(
                             prepared.middleware,
                             model_usage=model_usage,
                             session_allowed_names=session_allowed_names,
+                            activated_skills=prepared.activated_skills,
                             tool_metrics_endpoint=settings.tool_metrics_endpoint,
                         ),
                     ],
