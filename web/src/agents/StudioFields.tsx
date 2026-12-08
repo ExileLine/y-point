@@ -146,11 +146,10 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         {toolDirectory.error && <Alert type="warning" showIcon message={`工具目录加载失败：${toolDirectory.error}`} description="已有选择及上次成功结果已保留，状态可能过期；请刷新工具状态后重试，也可移除关联。" />}
         <Form.Item name="tool_ids" label="Tool" extra={`目录展示当前发布版本的预检；现有关联保持固定版本，下方可检查并升级已保存的关联。${callabilityNotice} 不按固定数量限制；实际执行前按工具 Schema、系统提示、历史、附件及输出预留核对上下文预算。部署启用 MCP 按需加载时，模型先搜索本轮授权集合，再加载匹配工具的参数声明。`}>
           <Select mode="multiple" loading={toolDirectory.loading} optionFilterProp="label" placeholder="选择可用 Tool"
-            options={[...tools.map(item => ({ value: item.id,
+            labelRender={({ value, label }) => label ?? `工具 #${value} · ${toolDirectory.loading || toolDirectory.error ? "状态待核对，保留原关联" : "当前不可访问"}`}
+            options={tools.map(item => ({ value: item.id,
               disabled: (!item.callability || item.callability.status === "blocked" || toolDirectory.loading || Boolean(toolDirectory.error)) && !selectedToolIds.includes(item.id),
-              label: `${toolDisplayName(item)} · 当前发布 v${item.current_version} · ${callabilityText(item.callability)} · ${item.description}` })),
-              ...selectedToolIds.filter(id => !tools.some(item => item.id === id)).map(id => ({ value: id,
-                label: `工具 #${id} · ${toolDirectory.loading || toolDirectory.error ? "状态待核对，保留原关联" : "当前不可访问"}` }))]} />
+              label: `${toolDisplayName(item)} · 当前发布 v${item.current_version} · ${callabilityText(item.callability)} · ${item.description}` }))} />
         </Form.Item>
         {selectedToolIds.length > 0 && <details className="studio-disclosure"><summary>查看已选 Tool 的当前发布状态</summary>{selectedToolIds.map(id => {
           const tool = tools.find(item => item.id === id);

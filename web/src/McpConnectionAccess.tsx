@@ -44,11 +44,9 @@ export function McpConnectionPicker({ value = [], onChange, active }: {
         {connection && !uncertain && !choices.length && <Typography.Paragraph type="warning">当前仅可查看连接摘要，暂无可选工具；请所有者发布工具并授权子集，或移除此连接。</Typography.Paragraph>}
         <Select aria-label={`连接 ${group.connection_id} 的工具`} mode="multiple" loading={loading} style={{ width: "100%", marginTop: 12 }} optionFilterProp="label" placeholder="明确选择工具子集" value={group.tools.map(tool => tool.tool_id)}
           onChange={ids => update({ ...group, tools: ids.map((id: number) => group.tools.find(tool => tool.tool_id === id) || { tool_id: id, tool_version: choices.find(tool => tool.tool_id === id)!.tool_version }) })}
-          options={[
-            ...choices.map(tool => ({ value: tool.tool_id, disabled: (uncertain || tool.callability.status === "blocked") && !group.tools.some(selected => selected.tool_id === tool.tool_id),
-              label: `${tool.display_name} · v${group.tools.find(selected => selected.tool_id === tool.tool_id)?.tool_version || tool.tool_version} · ${group.tools.some(selected => selected.tool_id === tool.tool_id && selected.tool_version !== tool.tool_version) ? `已固定旧版；当前发布 v${tool.tool_version}：${callabilityText(tool.callability)}；旧版提交时复核` : callabilityText(tool.callability)}${tool.mcp_connection_version != null ? ` · 当前发布固定连接配置 v${tool.mcp_connection_version}` : ""}` })),
-            ...group.tools.filter(tool => !choices.some(choice => choice.tool_id === tool.tool_id)).map(tool => ({ value: tool.tool_id, label: `工具 #${tool.tool_id} · v${tool.tool_version} · ${uncertain ? "状态待核对" : "当前不可访问"}` })),
-          ]} />
+          labelRender={({ value, label }) => label ?? `工具 #${value} · v${group.tools.find(tool => tool.tool_id === value)?.tool_version} · ${uncertain ? "状态待核对" : "当前不可访问"}`}
+          options={choices.map(tool => ({ value: tool.tool_id, disabled: (uncertain || tool.callability.status === "blocked") && !group.tools.some(selected => selected.tool_id === tool.tool_id),
+            label: `${tool.display_name} · v${group.tools.find(selected => selected.tool_id === tool.tool_id)?.tool_version || tool.tool_version} · ${group.tools.some(selected => selected.tool_id === tool.tool_id && selected.tool_version !== tool.tool_version) ? `已固定旧版；当前发布 v${tool.tool_version}：${callabilityText(tool.callability)}；旧版提交时复核` : callabilityText(tool.callability)}${tool.mcp_connection_version != null ? ` · 当前发布固定连接配置 v${tool.mcp_connection_version}` : ""}` }))} />
         {group.tools.length > 0 && <details><summary>查看已选工具状态</summary>{group.tools.map(selected => {
           const tool = choices.find(item => item.tool_id === selected.tool_id);
           return <Typography.Paragraph key={selected.tool_id}>

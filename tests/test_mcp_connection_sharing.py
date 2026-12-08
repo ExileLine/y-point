@@ -737,6 +737,34 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                 )
                 assert sorted(response.status_code for response in concurrent) == [200, 409]
 
+                only_deleted = await request(
+                    "POST", "/agents",
+                    {"name": "仅绑定即将删除的工具", "default_model_id": 1,
+                     "mcp_connections": [{"connection_id": cid, "tools": [{"tool_id": tid, "tool_version": 2}]}]},
+                    status=201,
+                )
+                await request("DELETE", f"/tools/{tid}")
+                assert tid not in {item["id"] for item in (await request("GET", "/tools/catalog"))["user_tools"]}
+                directory = await request("GET", "/mcp-connections/catalog")
+                assert tid not in {tool["tool_id"] for tool in directory[0]["tools"]}
+                remaining = {entry["tool_id"] for entry in chosen} - {tid}
+                async with sessions() as db:
+                    assert not await requires_tools(db, only_deleted["id"])
+                for target_id, expected_ids in ((aid, remaining), (only_deleted["id"], set())):
+                    edited = await request("GET", f"/agents/{target_id}")
+                    for suffix, props in (("default", {}), ("explicit", {"mcp_connection_ids": [cid]})):
+                        chat = await request("POST", f"/agents/{target_id}/sessions", {}, status=201)
+                        submitted = await request(
+                            "POST", f"/agents/{target_id}/ag-ui",
+                            {"threadId": chat["id"], "runId": f"deleted-tool-{target_id}-{suffix}", "protocolVersion": "1.0",
+                             "forwardedProps": props, "messages": [{"id": "user", "role": "user", "content": "继续对话"}]},
+                        )
+                        async with sessions() as db:
+                            fixed = await db.scalars(select(RunTool).where(RunTool.run_id == submitted["run_id"]))
+                            assert {row.tool_id for row in fixed} == expected_ids
+                    assert edited["tool_ids"] == []
+                    assert {tool["tool_id"] for group in edited["mcp_connections"] for tool in group["tools"]} == expected_ids
+
         finally:
             app.dependency_overrides.clear()
             await engine.dispose()

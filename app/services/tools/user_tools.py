@@ -229,12 +229,15 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int, *
     return items
 
 
-async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool = False) -> list:
+async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool = False, include_deleted_tools: bool = False) -> list:
     """展开直接关联与连接选择；相同版本去重，不同版本明确拒绝。"""
-    rows = list(await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id)))
+    statement = select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id)
+    if not include_deleted_tools:
+        statement = statement.join(UserTool, UserTool.id == AgentTool.tool_id).where(UserTool.is_deleted == 0)
+    rows = list(await db.scalars(statement))
     if direct_only:
         return rows
-    grouped = await connection_bindings(db, agent_id)
+    grouped = await connection_bindings(db, agent_id, include_deleted_tools=include_deleted_tools)
     validate_binding_versions({row.tool_id: row.tool_version for row in rows}, grouped)
     merged = {row.tool_id: row for row in rows}
     for row in grouped:
@@ -248,8 +251,9 @@ async def _select_run_connections(
     """筛选固定工具，允许所有者按授权挂载尚未绑定的连接。"""
     requested = set(connection_ids)
     direct = []
-    grouped = [row for row in await connection_bindings(db, agent_id) if row.connection_id in requested]
-    for row in await agent_tool_rows(db, agent_id, direct_only=True):
+    # 保留已删除工具对应的连接，避免把原有固定子集当成新连接挂载。
+    grouped = [row for row in await connection_bindings(db, agent_id, include_deleted_tools=True) if row.connection_id in requested]
+    for row in await agent_tool_rows(db, agent_id, direct_only=True, include_deleted_tools=True):
         tool = await db.get(UserTool, row.tool_id)
         if tool is None:
             continue
@@ -301,7 +305,8 @@ async def shared_run_connection_ids(db: AsyncSession, agent_id: int, actor_id: i
         await db.execute(
             select(UserToolVersion.mcp_connection_id, AgentTool.tool_id)
             .join(UserToolVersion, (UserToolVersion.tool_id == AgentTool.tool_id) & (UserToolVersion.version == AgentTool.tool_version))
-            .where(AgentTool.agent_id == agent_id, UserToolVersion.mcp_connection_id.is_not(None))
+            .join(UserTool, UserTool.id == AgentTool.tool_id)
+            .where(AgentTool.agent_id == agent_id, UserToolVersion.mcp_connection_id.is_not(None), UserTool.is_deleted == 0)
         )
     ).all()
     for connection_id, tool_id in direct:
@@ -326,11 +331,7 @@ async def snapshot_run_tools(
         grouped_rows = await connection_bindings(db, agent_id)
     else:
         direct, grouped_rows = await _select_run_connections(db, agent_id, actor_id, connection_ids, shared_agent)
-        validate_binding_versions({row.tool_id: row.tool_version for row in direct}, grouped_rows)
         rows = list({row.tool_id: row for row in [*direct, *grouped_rows]}.values())
-    grouped_ids = {row.tool_id for row in grouped_rows}
-    for grouped in grouped_rows:
-        await require_group_access(db, grouped.connection_id, grouped.tool_id, actor_id)
     if not rows:
         return
     items = (
@@ -338,23 +339,30 @@ async def snapshot_run_tools(
             select(UserTool).where(
                 UserTool.id.in_([row.tool_id for row in rows]),
                 UserTool.is_deleted == 0,
-                UserTool.skill_id.is_(None),
-                UserTool.enabled.is_(True),
             ),
         )
     ).all()
     by_id = {item.id: item for item in items}
+    grouped_rows = [row for row in grouped_rows if row.tool_id in by_id]
+    grouped_ids = {row.tool_id for row in grouped_rows}
+    if connection_ids is not None:
+        validate_binding_versions({row.tool_id: row.tool_version for row in direct if row.tool_id in by_id}, grouped_rows)
+    for grouped in grouped_rows:
+        await require_group_access(db, grouped.connection_id, grouped.tool_id, actor_id)
     for row in rows:
-        if row.tool_id not in by_id:
+        tool = by_id.get(row.tool_id)
+        if tool is None:
+            continue
+        if tool.skill_id is not None or not tool.enabled:
             if row.tool_id in grouped_ids:
                 raise CustomException(status_code=409, custom_code=10005, detail=f"连接工具 #{row.tool_id} 已停用或移除，请修复关联后重试")
             continue
         version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
-        if version is None or not version.verified or not await can_access_tool(db, by_id[row.tool_id], version, actor_id):
+        if version is None or not version.verified or not await can_access_tool(db, tool, version, actor_id):
             if row.tool_id in grouped_ids:
                 raise CustomException(status_code=409, custom_code=10005, detail=f"连接工具 #{row.tool_id} 的授权或固定版本已失效，请修复关联后重试")
             continue
-        current_number = by_id[row.tool_id].current_version
+        current_number = tool.current_version
         policy = (
             version
             if version.version == current_number
@@ -365,7 +373,7 @@ async def snapshot_run_tools(
         if policy is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Tool 当前审批配置不可用")
         run = await db.get(AgentRun, run_id)
-        decision = await tool_callability(db, by_id[row.tool_id], version, actor_id, policy_version=policy, require_all=run.require_mcp_approval)
+        decision = await tool_callability(db, tool, version, actor_id, policy_version=policy, require_all=run.require_mcp_approval)
         if decision["status"] == ToolCallability.BLOCKED:
             raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
         db.add(

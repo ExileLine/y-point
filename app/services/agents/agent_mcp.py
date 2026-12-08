@@ -23,9 +23,12 @@ def binding_conflict(tool_id: int) -> CustomException:
     )
 
 
-async def connection_bindings(db: AsyncSession, agent_id: int) -> list[AgentMcpTool]:
+async def connection_bindings(db: AsyncSession, agent_id: int, *, include_deleted_tools: bool = False) -> list[AgentMcpTool]:
     """读取 Agent 明确固定的连接工具子集。"""
-    return list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id).order_by(AgentMcpTool.id)))
+    statement = select(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id).order_by(AgentMcpTool.id)
+    if not include_deleted_tools:
+        statement = statement.join(UserTool, UserTool.id == AgentMcpTool.tool_id).where(UserTool.is_deleted == 0)
+    return list(await db.scalars(statement))
 
 
 async def connection_selection_output(db: AsyncSession, agent_id: int) -> list[dict]:
