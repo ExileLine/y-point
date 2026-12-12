@@ -1,0 +1,679 @@
+# @Time    : 2026-12-10 17:30:00
+# @Author  : yangyuexiong
+# @File    : agent_service.py
+
+from typing import Any
+
+import shortuuid
+from sqlalchemy import delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.custom_exception import CustomException
+from app.core.enums import ApprovalPolicy, ToolCallability
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.agents.agent_profile import AgentProfile
+from app.models.knowledge.agent_kb_binding import AgentKbBinding
+from app.models.knowledge.kb_document import KbDocument
+from app.models.knowledge.knowledge_base import KnowledgeBase
+from app.models.llm.model_config import ModelConfig
+from app.models.llm.model_provider import ModelProvider
+from app.models.skills.agent_skill_binding import AgentSkillBinding
+from app.models.skills.skill_definition import SkillDefinition
+from app.models.tools.agent_mcp_binding import AgentMcpBinding
+from app.models.tools.agent_tool_binding import AgentToolBinding
+from app.models.tools.mcp_server import McpServer
+from app.models.tools.tool_definition import ToolDefinition
+from app.runtime.engine.kb_matcher import resolve_kb_candidates_for_turn
+from app.runtime.engine.mcp_matcher import resolve_mcp_candidates_for_turn
+from app.runtime.engine.skill_matcher import resolve_skill_candidates_for_turn
+from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
+from app.runtime.engine.tool_matcher import resolve_tool_candidates_for_turn
+from app.schemas.agents.agent import (
+    AgentCreateIn,
+    AgentRuntimeSettings,
+    AgentUpdateIn,
+    KbBindingItemIn,
+    McpBindingItemIn,
+    SkillBindingItemIn,
+    ToolBindingItemIn,
+)
+
+
+def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True) -> dict[str, Any]:
+    """序列化 Agent 配置主记录；列表接口可裁剪 system_prompt 等大字段。"""
+    settings = AgentRuntimeSettings.model_validate(item.runtime_settings_json or {}).model_dump()
+    data: dict[str, Any] = {
+        "agent_uid": item.agent_uid,
+        "code": item.code,
+        "name": item.name,
+        "avatar_url": item.avatar_url,
+        "description": item.description,
+        "tags_json": item.tags_json or [],
+        "is_default": item.is_default,
+        "visibility": item.visibility,
+        "is_enabled": item.is_enabled,
+        "config_version": item.config_version,
+        "model_uid": item.model_uid,
+        "fallback_model_uid": item.fallback_model_uid,
+        "model_params_override_json": item.model_params_override_json or {},
+        "prompt_merge_strategy": item.prompt_merge_strategy,
+        "runtime_settings_json": settings,
+        "update_time": item.update_time.strftime("%Y-%m-%d %H:%M:%S") if item.update_time else None,
+    }
+    if include_prompt:
+        data["system_prompt"] = item.system_prompt or ""
+        data["prompt_variables_schema_json"] = item.prompt_variables_schema_json or {}
+    return data
+
+
+def resolve_effective_approval(
+    *,
+    approval_policy: str,
+    binding_override: bool | None,
+    default_requires_approval: bool,
+    risk_level: str = "",
+) -> bool:
+    """按优先级判定单次工具调用是否需要人工审批（遵循工具自身的 default_requires_approval 开关）。"""
+    _ = risk_level
+    if binding_override is not None:
+        return binding_override
+    if approval_policy == ApprovalPolicy.ALWAYS:
+        return True
+    if approval_policy == ApprovalPolicy.ON_RISKY_TOOLS:
+        return bool(default_requires_approval)
+    return False
+
+
+async def list_agents(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除的 Agent 列表（列表态裁剪 system_prompt 大字段）。"""
+    stmt = select(AgentProfile).where(AgentProfile.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                AgentProfile.name.ilike(pat),
+                AgentProfile.code.ilike(pat),
+                AgentProfile.description.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.create_time.desc(), AgentProfile.id.desc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result(
+        [_serialize_agent(r, include_prompt=False) for r in rows],
+        total=total,
+        page=safe_page,
+        page_size=safe_size,
+    )
+
+
+async def get_agent_detail(db: AsyncSession, agent_uid: str) -> dict:
+    """查询单个 Agent 完整配置及全部关联绑定。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    tool_rows = (
+        await db.execute(select(AgentToolBinding).where(AgentToolBinding.agent_uid == agent_uid).order_by(AgentToolBinding.sort_order.asc()))
+    ).scalars().all()
+    mcp_rows = (
+        await db.execute(select(AgentMcpBinding).where(AgentMcpBinding.agent_uid == agent_uid).order_by(AgentMcpBinding.sort_order.asc()))
+    ).scalars().all()
+    skill_rows = (
+        await db.execute(select(AgentSkillBinding).where(AgentSkillBinding.agent_uid == agent_uid).order_by(AgentSkillBinding.sort_order.asc()))
+    ).scalars().all()
+    kb_rows = (
+        await db.execute(select(AgentKbBinding).where(AgentKbBinding.agent_uid == agent_uid).order_by(AgentKbBinding.sort_order.asc()))
+    ).scalars().all()
+
+    data = _serialize_agent(agent)
+    data["bindings"] = {
+        "tools": [
+            {
+                "tool_uid": r.tool_uid,
+                "is_enabled": r.is_enabled,
+                "requires_approval_override": r.requires_approval_override,
+                "parameter_overrides_json": r.parameter_overrides_json or {},
+                "sort_order": r.sort_order,
+            }
+            for r in tool_rows
+        ],
+        "mcp_servers": [
+            {
+                "mcp_uid": r.mcp_uid,
+                "is_enabled": r.is_enabled,
+                "allowed_tool_names_json": r.allowed_tool_names_json,
+                "blocked_tool_names_json": r.blocked_tool_names_json or [],
+                "approval_tool_names_json": r.approval_tool_names_json or [],
+                "sort_order": r.sort_order,
+            }
+            for r in mcp_rows
+        ],
+        "skills": [
+            {
+                "skill_uid": r.skill_uid,
+                "load_mode": r.load_mode,
+                "is_enabled": r.is_enabled,
+                "sort_order": r.sort_order,
+            }
+            for r in skill_rows
+        ],
+        "knowledge_bases": [
+            {
+                "kb_uid": r.kb_uid,
+                "retrieval_mode_override": r.retrieval_mode_override,
+                "top_k": r.top_k,
+                "score_threshold": r.score_threshold,
+                "is_enabled": r.is_enabled,
+                "sort_order": r.sort_order,
+            }
+            for r in kb_rows
+        ],
+    }
+    return data
+
+
+async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int) -> dict:
+    """新增业务 Agent 配置记录（默认主 Agent 全局唯一由系统初始化，新建 Agent 恒为普通业务 Agent）。"""
+    dup = (await db.execute(select(AgentProfile).where(AgentProfile.code == payload.code, AgentProfile.is_deleted == 0))).scalars().first()
+    if dup:
+        raise CustomException(status_code=400, detail=f"Agent 编码 {payload.code} 已存在", custom_code=10003)
+
+    item = AgentProfile(
+        agent_uid=f"agt_{shortuuid.uuid()[:16]}",
+        code=payload.code.strip(),
+        name=payload.name.strip(),
+        avatar_url=payload.avatar_url,
+        description=payload.description,
+        tags_json=payload.tags_json,
+        is_default=False,
+        visibility=payload.visibility.value,
+        is_enabled=payload.is_enabled,
+        config_version=1,
+        model_uid=payload.model_uid,
+        fallback_model_uid=payload.fallback_model_uid,
+        model_params_override_json=payload.model_params_override_json,
+        system_prompt=payload.system_prompt,
+        prompt_variables_schema_json=payload.prompt_variables_schema_json,
+        prompt_merge_strategy=payload.prompt_merge_strategy.value,
+        runtime_settings_json=payload.runtime_settings.model_dump(),
+        owner_id=owner_id,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return await get_agent_detail(db, item.agent_uid)
+
+
+async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn) -> dict:
+    """更新 Agent 配置并执行 config_version 乐观锁校验（禁止停用或篡改默认主 Agent）。"""
+    item = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    if payload.config_version != item.config_version:
+        raise CustomException(
+            status_code=409,
+            detail=f"配置版本冲突：当前服务端版本为 v{item.config_version}，请刷新核对后重新提交",
+            custom_code=409,
+        )
+
+    data = payload.model_dump(exclude_unset=True)
+    data.pop("config_version", None)
+    if item.is_default and data.get("is_enabled") is False:
+        raise CustomException(status_code=400, detail="默认主 Agent 为全局入口，不允许停用", custom_code=10005)
+
+    runtime_settings = data.pop("runtime_settings", None)
+    if runtime_settings is not None:
+        item.runtime_settings_json = AgentRuntimeSettings.model_validate(runtime_settings).model_dump()
+
+    for key, value in data.items():
+        if hasattr(value, "value"):
+            setattr(item, key, value.value)
+        else:
+            setattr(item, key, value)
+
+    item.config_version += 1
+    await db.commit()
+    await db.refresh(item)
+    return await get_agent_detail(db, item.agent_uid)
+
+
+async def delete_agent(db: AsyncSession, agent_uid: str) -> None:
+    """逻辑删除 Agent（不允许删除全局唯一默认主 Agent）。"""
+    item = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    if item.is_default:
+        raise CustomException(status_code=400, detail="默认主 Agent 全局唯一，不允许删除", custom_code=10005)
+    item.is_deleted = 1
+    item.is_enabled = False
+    await db.commit()
+
+
+async def replace_tool_bindings(db: AsyncSession, agent_uid: str, items: list[ToolBindingItemIn]) -> dict:
+    """原子替换 Agent 的工具绑定列表。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    await db.execute(delete(AgentToolBinding).where(AgentToolBinding.agent_uid == agent_uid))
+    for idx, entry in enumerate(items):
+        db.add(
+            AgentToolBinding(
+                agent_uid=agent_uid,
+                tool_uid=entry.tool_uid,
+                is_enabled=entry.is_enabled,
+                requires_approval_override=entry.requires_approval_override,
+                parameter_overrides_json=entry.parameter_overrides_json,
+                sort_order=entry.sort_order if entry.sort_order is not None else idx,
+            )
+        )
+    agent.config_version += 1
+    await db.commit()
+    return await get_agent_detail(db, agent_uid)
+
+
+async def replace_mcp_bindings(db: AsyncSession, agent_uid: str, items: list[McpBindingItemIn]) -> dict:
+    """原子替换 Agent 的 MCP Server 绑定列表。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    await db.execute(delete(AgentMcpBinding).where(AgentMcpBinding.agent_uid == agent_uid))
+    for idx, entry in enumerate(items):
+        db.add(
+            AgentMcpBinding(
+                agent_uid=agent_uid,
+                mcp_uid=entry.mcp_uid,
+                is_enabled=entry.is_enabled,
+                allowed_tool_names_json=entry.allowed_tool_names_json,
+                blocked_tool_names_json=entry.blocked_tool_names_json,
+                approval_tool_names_json=entry.approval_tool_names_json,
+                sort_order=entry.sort_order if entry.sort_order is not None else idx,
+            )
+        )
+    agent.config_version += 1
+    await db.commit()
+    return await get_agent_detail(db, agent_uid)
+
+
+async def replace_skill_bindings(db: AsyncSession, agent_uid: str, items: list[SkillBindingItemIn]) -> dict:
+    """原子替换 Agent 的技能绑定列表。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    await db.execute(delete(AgentSkillBinding).where(AgentSkillBinding.agent_uid == agent_uid))
+    for idx, entry in enumerate(items):
+        db.add(
+            AgentSkillBinding(
+                agent_uid=agent_uid,
+                skill_uid=entry.skill_uid,
+                load_mode=entry.load_mode.value,
+                is_enabled=entry.is_enabled,
+                sort_order=entry.sort_order if entry.sort_order is not None else idx,
+            )
+        )
+    agent.config_version += 1
+    await db.commit()
+    return await get_agent_detail(db, agent_uid)
+
+
+async def replace_kb_bindings(db: AsyncSession, agent_uid: str, items: list[KbBindingItemIn]) -> dict:
+    """原子替换 Agent 的知识库绑定列表。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    await db.execute(delete(AgentKbBinding).where(AgentKbBinding.agent_uid == agent_uid))
+    for idx, entry in enumerate(items):
+        db.add(
+            AgentKbBinding(
+                agent_uid=agent_uid,
+                kb_uid=entry.kb_uid,
+                retrieval_mode_override=entry.retrieval_mode_override.value if entry.retrieval_mode_override else None,
+                top_k=entry.top_k,
+                score_threshold=entry.score_threshold,
+                is_enabled=entry.is_enabled,
+                sort_order=entry.sort_order if entry.sort_order is not None else idx,
+            )
+        )
+    agent.config_version += 1
+    await db.commit()
+    return await get_agent_detail(db, agent_uid)
+
+
+async def build_agent_config_snapshot(
+    db: AsyncSession,
+    agent_uid: str,
+    *,
+    user_message: str | None = None,
+    exclude_agent_uids: set[str] | None = None,
+    model_uid_override: str | None = None,
+    extra_skill_uids: list[str] | None = None,
+    extra_mcp_uids: list[str] | None = None,
+    extra_kb_uids: list[str] | None = None,
+    extra_tool_uids: list[str] | None = None,
+) -> dict:
+    """构建无明文密钥的完整 Agent 运行时配置快照，并按用户消息动态匹配候选子 Agent。"""
+    agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
+    if not agent:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+
+    model = None
+    if model_uid_override:
+        model = (
+            await db.execute(
+                select(ModelConfig).where(
+                    ModelConfig.model_uid == model_uid_override,
+                    ModelConfig.is_enabled.is_(True),
+                    ModelConfig.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+    if model is None:
+        model = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == agent.model_uid, ModelConfig.is_deleted == 0))).scalars().first()
+    provider = None
+    if model:
+        provider = (
+            await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == model.provider_uid, ModelProvider.is_deleted == 0))
+        ).scalars().first()
+
+    runtime_settings = AgentRuntimeSettings.model_validate(agent.runtime_settings_json or {}).model_dump()
+    approval_policy = runtime_settings["approval_policy"]
+
+    # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派）
+    excluded = {agent_uid} | set(exclude_agent_uids or set())
+    available = await load_available_subagents(db, exclude_agent_uids=excluded)
+    routing = match_subagents_for_message(user_message, available)
+    subagents = routing["matched_candidates"]
+    subagent_routing = {
+        "strategy": routing["strategy"],
+        "total_available": routing["total_available"],
+        "selected_count": routing["selected_count"],
+        "recommended_uids": routing["recommended_uids"],
+    }
+
+    agent_bound_tools: list[dict] = []
+    tool_bindings = (
+        await db.execute(
+            select(AgentToolBinding)
+            .where(AgentToolBinding.agent_uid == agent_uid, AgentToolBinding.is_enabled.is_(True))
+            .order_by(AgentToolBinding.sort_order.asc())
+        )
+    ).scalars().all()
+    for tb in tool_bindings:
+        tool = (
+            await db.execute(
+                select(ToolDefinition).where(
+                    ToolDefinition.tool_uid == tb.tool_uid,
+                    ToolDefinition.is_enabled.is_(True),
+                    ToolDefinition.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not tool or tool.callability in {ToolCallability.DISABLED, ToolCallability.MISCONFIGURED}:
+            continue
+        effective_approval = resolve_effective_approval(
+            approval_policy=approval_policy,
+            binding_override=tb.requires_approval_override,
+            default_requires_approval=tool.default_requires_approval,
+            risk_level=tool.risk_level,
+        )
+        agent_bound_tools.append(
+            {
+                "tool_uid": tool.tool_uid,
+                "code": tool.code,
+                "name": tool.name,
+                "description": tool.description,
+                "source_type": tool.source_type,
+                "execution_type": tool.execution_type,
+                "risk_level": tool.risk_level,
+                "default_requires_approval": bool(tool.default_requires_approval),
+                "effective_requires_approval": effective_approval,
+                "timeout_seconds": tool.timeout_seconds,
+                "input_schema_json": tool.input_schema_json or {},
+                "execution_config_json": tool.execution_config_json or {},
+                "parameter_overrides": tb.parameter_overrides_json or {},
+                "tags": list(tool.tags_json or []),
+            }
+        )
+
+    all_enabled_tools = (
+        await db.execute(
+            select(ToolDefinition)
+            .where(
+                ToolDefinition.is_enabled.is_(True),
+                ToolDefinition.is_deleted == 0,
+                ToolDefinition.is_builtin.is_(False),
+            )
+            .order_by(ToolDefinition.id.asc())
+        )
+    ).scalars().all()
+    tool_route_result = resolve_tool_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_tools,
+        pinned_user_uids=extra_tool_uids,
+        all_enabled_tools=list(all_enabled_tools),
+        approval_policy=approval_policy,
+    )
+    tools = tool_route_result["selected_tools"]
+    tool_routing = tool_route_result["tool_routing"]
+
+    agent_bound_mcps: list[dict] = []
+    mcp_bindings = (
+        await db.execute(
+            select(AgentMcpBinding)
+            .where(AgentMcpBinding.agent_uid == agent_uid, AgentMcpBinding.is_enabled.is_(True))
+            .order_by(AgentMcpBinding.sort_order.asc())
+        )
+    ).scalars().all()
+    for mb in mcp_bindings:
+        mcp = (
+            await db.execute(
+                select(McpServer).where(
+                    McpServer.mcp_uid == mb.mcp_uid,
+                    McpServer.is_enabled.is_(True),
+                    McpServer.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not mcp:
+            continue
+        agent_bound_mcps.append(
+            {
+                "mcp_uid": mcp.mcp_uid,
+                "code": mcp.code,
+                "name": mcp.name,
+                "description": mcp.description or "",
+                "transport_type": mcp.transport_type,
+                "endpoint_url": mcp.endpoint_url,
+                "allowed_tool_names": mb.allowed_tool_names_json,
+                "blocked_tool_names": mb.blocked_tool_names_json or [],
+                "approval_tool_names": mb.approval_tool_names_json or [],
+                "default_requires_approval": mcp.default_requires_approval,
+                "timeout_seconds": mcp.timeout_seconds,
+            }
+        )
+
+    all_enabled_mcps = (
+        await db.execute(
+            select(McpServer)
+            .where(McpServer.is_enabled.is_(True), McpServer.is_deleted == 0)
+            .order_by(McpServer.id.asc())
+        )
+    ).scalars().all()
+    mcp_route_result = resolve_mcp_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_mcps,
+        pinned_user_uids=extra_mcp_uids,
+        all_enabled_mcps=list(all_enabled_mcps),
+    )
+    mcp_servers = mcp_route_result["selected_mcps"]
+    mcp_routing = mcp_route_result["mcp_routing"]
+
+    agent_bound_skills: list[dict] = []
+    skill_bindings = (
+        await db.execute(
+            select(AgentSkillBinding)
+            .where(AgentSkillBinding.agent_uid == agent_uid, AgentSkillBinding.is_enabled.is_(True))
+            .order_by(AgentSkillBinding.sort_order.asc())
+        )
+    ).scalars().all()
+    for sb in skill_bindings:
+        skill = (
+            await db.execute(
+                select(SkillDefinition).where(
+                    SkillDefinition.skill_uid == sb.skill_uid,
+                    SkillDefinition.is_enabled.is_(True),
+                    SkillDefinition.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if skill:
+            agent_bound_skills.append(
+                {
+                    "skill_uid": skill.skill_uid,
+                    "code": skill.code,
+                    "name": skill.name,
+                    "load_mode": sb.load_mode,
+                    "description": skill.description or "",
+                    "instructions_markdown": skill.instructions_markdown,
+                    "package_uri": skill.package_uri,
+                    "package_manifest": list(skill.package_manifest_json or []),
+                    "scripts_require_approval": bool(skill.scripts_require_approval),
+                    "tags": list(skill.tags_json or []),
+                }
+            )
+
+    all_enabled_skills = (
+        await db.execute(
+            select(SkillDefinition)
+            .where(SkillDefinition.is_enabled.is_(True), SkillDefinition.is_deleted == 0)
+            .order_by(SkillDefinition.id.asc())
+        )
+    ).scalars().all()
+    skill_route_result = resolve_skill_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_skills,
+        pinned_user_uids=extra_skill_uids,
+        all_enabled_skills=list(all_enabled_skills),
+    )
+    skills = skill_route_result["selected_skills"]
+    skill_routing = skill_route_result["skill_routing"]
+
+    agent_bound_kbs: list[dict] = []
+    kb_bindings = (
+        await db.execute(
+            select(AgentKbBinding)
+            .where(AgentKbBinding.agent_uid == agent_uid, AgentKbBinding.is_enabled.is_(True))
+            .order_by(AgentKbBinding.sort_order.asc())
+        )
+    ).scalars().all()
+    for kb_b in kb_bindings:
+        kb = (
+            await db.execute(
+                select(KnowledgeBase).where(
+                    KnowledgeBase.kb_uid == kb_b.kb_uid,
+                    KnowledgeBase.is_enabled.is_(True),
+                    KnowledgeBase.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if kb:
+            agent_bound_kbs.append(
+                {
+                    "kb_uid": kb.kb_uid,
+                    "code": kb.code,
+                    "name": kb.name,
+                    "description": kb.description or "",
+                    "retrieval_mode": kb_b.retrieval_mode_override or kb.default_retrieval_mode,
+                    "top_k": kb_b.top_k,
+                    "score_threshold": kb_b.score_threshold,
+                }
+            )
+
+    all_enabled_kbs = (
+        await db.execute(
+            select(KnowledgeBase)
+            .where(KnowledgeBase.is_enabled.is_(True), KnowledgeBase.is_deleted == 0)
+            .order_by(KnowledgeBase.id.asc())
+        )
+    ).scalars().all()
+    doc_filenames_by_kb: dict[str, list[str]] = {}
+    if all_enabled_kbs:
+        enabled_kb_uids = [k.kb_uid for k in all_enabled_kbs]
+        doc_rows = (
+            await db.execute(
+                select(KbDocument.kb_uid, KbDocument.filename).where(
+                    KbDocument.kb_uid.in_(enabled_kb_uids),
+                    KbDocument.is_deleted == 0,
+                )
+            )
+        ).all()
+        for doc_kb_uid, doc_filename in doc_rows:
+            doc_filenames_by_kb.setdefault(str(doc_kb_uid), []).append(str(doc_filename))
+
+    kb_route_result = resolve_kb_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_kbs,
+        pinned_user_uids=extra_kb_uids,
+        all_enabled_kbs=list(all_enabled_kbs),
+        doc_filenames_by_kb=doc_filenames_by_kb,
+    )
+    knowledge_bases = kb_route_result["selected_kbs"]
+    kb_routing = kb_route_result["kb_routing"]
+
+    effective_params = {}
+    if model and model.default_params_json:
+        effective_params.update(model.default_params_json)
+    if agent.model_params_override_json:
+        effective_params.update(agent.model_params_override_json)
+
+    return {
+        "schema_version": 1,
+        "agent": {
+            "agent_uid": agent.agent_uid,
+            "code": agent.code,
+            "name": agent.name,
+            "is_default": agent.is_default,
+            "config_version": agent.config_version,
+        },
+        "model": {
+            "model_uid": model.model_uid if model else agent.model_uid,
+            "provider_uid": provider.provider_uid if provider else "",
+            "provider_code": provider.code if provider else "",
+            "provider_type": provider.provider_type if provider else "openai_compatible",
+            "base_url": provider.base_url if provider else None,
+            "model_code": model.model_code if model else "yp-demo-multi-agent",
+            "display_name": model.display_name if model else agent.model_uid,
+            "supports_reasoning": model.supports_reasoning if model else True,
+            "supports_tools": model.supports_tools if model else True,
+            "supports_vision": model.supports_vision if model else False,
+            "max_output_tokens": model.max_output_tokens if model else None,
+            "effective_params": effective_params,
+            "fallback_model_uid": agent.fallback_model_uid,
+        },
+        "instructions": {
+            "system_prompt": agent.system_prompt or "",
+            "prompt_merge_strategy": agent.prompt_merge_strategy,
+        },
+        "runtime_settings": runtime_settings,
+        "subagent_routing": subagent_routing,
+        "subagents": subagents,
+        "tool_routing": tool_routing,
+        "tools": tools,
+        "mcp_routing": mcp_routing,
+        "mcp_servers": mcp_servers,
+        "skill_routing": skill_routing,
+        "skills": skills,
+        "kb_routing": kb_routing,
+        "knowledge_bases": knowledge_bases,
+    }

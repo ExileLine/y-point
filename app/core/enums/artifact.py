@@ -1,41 +1,33 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-05 21:23:08
+# @Time    : 2026-12-10 15:50:00
 # @Author  : yangyuexiong
 # @File    : artifact.py
-
-"""产物状态、来源和预览类型。"""
 
 from enum import StrEnum
 
 
-class ArtifactState(StrEnum):
-    """附件和生成文件的生命周期。"""
-
-    PENDING = "pending"
-    READY = "ready"
-    DELETED = "deleted"
-
-
-class ArtifactCleanupResult(StrEnum):
-    """开发文件清理的逐项物理删除结果。"""
-
-    DELETED = "deleted"
-    ALREADY_MISSING = "already_missing"
-    FAILED = "failed"
-
-
-class ArtifactPreviewKind(StrEnum):
-    """私有文件内容预览的展示方式。"""
+class ArtifactKind(StrEnum):
+    """产物内容类型枚举。"""
 
     TEXT = "text"
     MARKDOWN = "markdown"
+    CODE = "code"
+    JSON = "json"
     HTML = "html"
-    SHEETS = "sheets"
+    TABLE = "table"
+    FILE = "file"
+    IMAGE = "image"
 
 
-class ArtifactOrigin(StrEnum):
-    """文件进入平台的来源。"""
+class ArtifactStorageType(StrEnum):
+    """产物存储介质枚举。"""
 
-    UPLOAD = "upload"
-    SKILL_RESOURCE = "skill_resource"
-    GENERATED = "generated"
+    INLINE_DB = "inline_db"
+    LOCAL_FS = "local_fs"
+    OBJECT_STORAGE = "object_storage"
+
+
+class ArtifactState(StrEnum):
+    """产物生命周期状态枚举。"""
+
+    READY = "ready"
+    DELETED = "deleted"

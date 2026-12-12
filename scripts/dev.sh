@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
-
-uvicorn app.main:app --reload
+cd "$(dirname "$0")/.."
+exec uv run local_run.py

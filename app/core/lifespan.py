@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : lifespan.py
 
-import asyncio
 import datetime
-import hashlib
 import os
 import platform
 import threading
@@ -13,13 +11,16 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 
-import app.db.redis_client as redis_module
-from app.core.config import get_config
-from app.core.logging import configure_application_logging
+from app.core.config import get_config, normalize_env
+from app.core.enums import Environment
+from app.core.telemetry import init_telemetry
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.db.run_event_notifications import RunEventNotifications
-from app.db.session import close_db, init_db
+from app.db.session import AsyncSessionLocal, close_db, init_db
+from app.runtime.executor.run_executor import run_executor
+from app.services.system.seed_service import ensure_default_coordinator_agent, seed_dev_defaults
+from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
 
@@ -40,22 +41,50 @@ def _log_startup_info() -> None:
 
 
 async def _init_db() -> None:
-    """初始化数据库连接池并检查迁移结构。"""
+    """初始化数据库连接池、核对迁移结构并保证全局唯一默认主 Agent 已就绪。"""
     logger.info(">>> 数据库连接池初始化")
     await init_db()
+    async with AsyncSessionLocal() as db:
+        try:
+            if project_config.DEV_SEED_ENABLED:
+                await seed_dev_defaults(db)
+            await ensure_default_coordinator_agent(db)
+        except IntegrityError:
+            await db.rollback()
+            logger.info(">>> 检测到多 Worker 并发初始化，已跳过重复种子写入")
 
 
 async def _init_redis() -> None:
-    """初始化 Redis 连接池并记录连接状态。"""
+    """初始化 Redis 连接池并启动多节点取消信号监听。"""
     logger.info(">>> Redis连接池初始化")
-    await create_redis_connection_pool()
-    logger.debug(f"redis_pool: {redis_module.redis_pool!r}")
+    pool = await create_redis_connection_pool()
+    await pool.ping()
+    await run_executor.start_cancel_listener()
     logger.info(">>> Redis 连接池初始化完成")
 
 
-async def _shutdown_redis() -> None:
-    """关闭 Redis 连接池并记录关闭异常。"""
+async def _init_scheduler() -> None:
+    """加载并启动定时任务调度器。"""
+    started = await scheduler_init(project_config)
+    if started:
+        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
+    else:
+        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
+
+
+async def _shutdown_scheduler() -> None:
+    """关闭已启动的调度器并释放调度锁。"""
     try:
+        await scheduler_shutdown()
+        logger.info(">>> 定时任务已关闭")
+    except Exception:
+        logger.exception(">>> 定时任务关闭失败")
+
+
+async def _shutdown_redis() -> None:
+    """停止跨节点取消监听、关闭 Redis 连接池并记录关闭异常。"""
+    try:
+        await run_executor.stop_cancel_listener()
         await close_redis_connection_pool()
         logger.info(">>> Redis 连接池已关闭")
     except Exception:
@@ -77,21 +106,21 @@ async def startup_event(app: FastAPI) -> None:
     _log_startup_info()
     logger.info(f">>> Config初始化: {project_config.ENV}")
 
-    if project_config.ENV_NAME in {"production", "staging"}:
-        secret = project_config.SECRET_KEY
-        # 只保留已公开过的开发密钥的摘要，用于拒绝旧配置。
-        if len(secret) < 32 or hashlib.sha256(secret.encode()).hexdigest() == "5faccb452ab2ece763c9a4bec685947a996b17783a11cf3c7698b5c0f2a7cdc5":
-            raise RuntimeError("生产和预发布环境必须配置独立的 SECRET_KEY，且至少 32 字符")
-    if project_config.IS_PROD and (project_config.DEBUG or project_config.DOCS_ENABLE):
-        raise RuntimeError("生产环境必须关闭 DEBUG 和 DOCS_ENABLE")
+    protected = {Environment.PRODUCTION, Environment.STAGING}
+    if protected.intersection((project_config.ENV_NAME, normalize_env(os.getenv("FAST_API_ENV")))) and len(project_config.SECRET_KEY.strip()) < 32:
+        raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
 
     try:
         app.state.project_config = project_config.model_dump()
+        init_telemetry(project_config)
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
+        if project_config.SCHEDULER_ENABLED:
+            await _init_scheduler()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
+        await _shutdown_scheduler()
         await _shutdown_redis()
         await _shutdown_db()
         raise
@@ -101,6 +130,7 @@ async def shutdown_event(app: FastAPI) -> None:
     """应用关闭事件"""
 
     logger.info(">>> shutdown")
+    await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()
 
@@ -109,18 +139,8 @@ async def shutdown_event(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     """应用生命周期"""
 
-    configure_application_logging(project_config.LOG_FORMAT, "api")
     await startup_event(app)
-    listener = None
-    if project_config.DB_BACKEND.lower() in {"postgres", "postgresql"}:
-        notifications = RunEventNotifications()
-        app.state.run_event_notifications = notifications
-        listener = asyncio.create_task(notifications.listen(project_config.database_url))
     try:
         yield
     finally:
-        if listener is not None:
-            listener.cancel()
-            await asyncio.gather(listener, return_exceptions=True)
-            del app.state.run_event_notifications
         await shutdown_event(app)

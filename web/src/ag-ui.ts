@@ -1,273 +1,342 @@
-import "./ag-ui-schema-config";
-import type { Event } from "@ag-ui/core";
-import { EventSchema } from "@ag-ui/core/schemas";
 import { createParser } from "eventsource-parser";
-import { ApiError, getAgUiSnapshot, issueRunStreamTicket, openWorkspaceStream, runStreamUrl, type AgUiStream, type SessionRun } from "./api";
 
-export type CallActivity = {
-  version: number; toolCallId: string; name: string; kind: "skill" | "knowledge" | "memory" | "mcp" | "tool";
-  status: "running" | "succeeded" | "failed" | "interrupted"; startedAt: number;
-  finishedAt?: number; failureCode?: string; failureReason?: string; summary?: string;
-};
-export type ProcessEntry =
-  | { id: string; kind: "reasoning"; active: boolean }
-  | { id: string; kind: "text"; text: string; active: boolean }
-  | { id: string; kind: "call"; call: CallActivity };
-export type ProcessState = {
-  cursor: number; entries: ProcessEntry[]; protocolRunId: string | null;
-  status: "queued" | "running" | "interrupted" | "succeeded" | "cancelled" | "failed";
-  answerId: string | null; previewId: string | null; errorCode?: string;
-  usedAutomaticMemory?: boolean;
-};
-export type AgUiFrame = { sequence: number; event: Event };
-export type WorkspaceRunUpdate = {
-  run_id: string;
-  frames: AgUiFrame[];
-  run: SessionRun | null;
-  resource_sequence: number;
-  approval_revision: string | null;
-};
-export type WorkspaceRunObservation = {
-  process: ProcessState;
-  run?: SessionRun;
-  resourceSequence: number;
-  approvalRevision: string | null;
-};
+import { getAuthToken, type ArtifactMeta, type InterruptItem, type KbCitationItem, type PlanTaskItem } from "./api";
 
-export async function readWorkspaceStream<T>(
-  path: string,
-  cursor: string | undefined,
-  signal: AbortSignal,
-  callbacks: { onOpen: () => void; onSnapshot: (snapshot: T) => void; onRun: (update: WorkspaceRunUpdate) => void },
-) {
-  const body = await openWorkspaceStream(path, cursor, signal);
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const parser = createParser({
-    onEvent: frame => {
-      if (signal.aborted) return;
-      if (frame.event === "workspace.closed") {
-        const status = Number(frame.data);
-        throw new ApiError(status === 404 ? "主对话不存在" : "登录状态已失效", status);
-      }
-      if (frame.event === "workspace.snapshot") callbacks.onSnapshot(JSON.parse(frame.data));
-      if (frame.event === "workspace.run") {
-        const update: WorkspaceRunUpdate = JSON.parse(frame.data);
-        update.frames = update.frames.map(({ sequence, event }) => ({ sequence, event: EventSchema.parse(event) }));
-        callbacks.onRun(update);
-      }
-    },
-  });
-  try {
-    if (!signal.aborted) callbacks.onOpen();
-    while (!signal.aborted) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      parser.feed(decoder.decode(chunk.value, { stream: true }));
-    }
-  } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+export interface LiveToolCall {
+  toolCallId: string;
+  toolCallName: string;
+  argsText: string;
+  resultText?: string;
+  state: "running" | "completed";
 }
 
-export const emptyProcess = (): ProcessState => ({
-  cursor: 0, entries: [], protocolRunId: null, status: "queued", answerId: null, previewId: null,
-});
+export interface LiveSubagentView {
+  subagentRunId: string;
+  parentRunId: string;
+  agentUid: string;
+  agentName: string;
+  depth: number;
+  task: string;
+  state: "running" | "completed" | "failed";
+  reasoningText: string;
+  contentText: string;
+  toolCalls: LiveToolCall[];
+  summary?: string;
+  error?: string;
+}
 
-/** Consume the supported AG-UI 1.0 subset without treating TOOL_CALL_END as execution success. */
-export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessState {
-  if (frame.sequence <= state.cursor) return state;
-  if (frame.sequence !== state.cursor + 1) throw new Error("过程事件不连续，正在从快照恢复");
-  const event = frame.event;
-  if (["succeeded", "cancelled", "failed", "interrupted"].includes(state.status)
-    && event.type !== "RUN_STARTED" && event.type !== "RUN_ERROR") return { ...state, cursor: frame.sequence };
-  const next = { ...state, cursor: frame.sequence, entries: [...state.entries] };
-  if (event.type === "RUN_STARTED") {
-    next.protocolRunId = event.runId;
-    next.status = "running";
-  } else if (event.type === "RUN_ERROR") {
-    next.status = "failed";
-    next.errorCode = event.code;
-  } else if (event.type === "RUN_FINISHED") {
-    next.status = state.status === "failed" ? "failed" : event.outcome?.type === "interrupt" ? "interrupted"
-      : event.outcome?.type === "cancelled" ? "cancelled" : "succeeded";
-  } else if ((event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START")) {
-    if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push(event.type === "TEXT_MESSAGE_START"
-      ? { id: event.messageId, kind: "text", text: "", active: true }
-      : { id: event.messageId, kind: "reasoning", active: true });
-    if (event.type === "TEXT_MESSAGE_START") next.previewId = event.messageId;
-  } else if (event.type === "TEXT_MESSAGE_CONTENT") {
-    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind === "text"
-      ? { ...entry, text: entry.text + event.delta } : entry);
-  } else if (event.type === "TEXT_MESSAGE_END" || event.type === "REASONING_MESSAGE_END") {
-    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind !== "call" ? { ...entry, active: false } : entry);
-  } else if (event.type === "TOOL_CALL_START") {
-    next.previewId = null;
-  } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.call") {
-    const call = event.content as unknown as CallActivity;
-    if (call.version !== 1 || typeof call.toolCallId !== "string" || typeof call.name !== "string"
-      || !["running", "succeeded", "failed", "interrupted"].includes(call.status)
-      || typeof call.startedAt !== "number" || !Number.isFinite(call.startedAt)
-      || !["skill", "knowledge", "memory", "mcp", "tool"].includes(call.kind)) return next;
-    const existing = next.entries.findIndex(entry => entry.id === event.messageId);
-    const entry: ProcessEntry = { id: event.messageId, kind: "call", call };
-    if (existing < 0) next.entries.push(entry);
-    else next.entries[existing] = entry;
-  } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.memory") {
-    next.usedAutomaticMemory = event.content.version === 1 && event.content.mode === "automatic";
-  } else if (event.type === "CUSTOM" && event.name === "y-point.answer") {
-    const value = event.value as { messageId?: string };
-    next.answerId = value.messageId || null;
-    next.previewId = next.answerId;
-  }
-  if (["succeeded", "cancelled", "failed", "interrupted"].includes(next.status)) {
-    next.entries = next.entries.map(entry => entry.kind !== "call" ? { ...entry, active: false } : entry);
+export interface LiveRunState {
+  runUid: string | null;
+  lastEventId: number;
+  status: "idle" | "streaming" | "waiting_resume" | "completed" | "error";
+  reasoningText: string;
+  contentText: string;
+  toolCalls: LiveToolCall[];
+  subagents: LiveSubagentView[];
+  plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
+  artifacts: ArtifactMeta[];
+  interrupts: InterruptItem[];
+  citations: KbCitationItem[];
+  errorMessage: string | null;
+}
+
+export function createInitialLiveRunState(): LiveRunState {
+  return {
+    runUid: null,
+    lastEventId: 0,
+    status: "idle",
+    reasoningText: "",
+    contentText: "",
+    toolCalls: [],
+    subagents: [],
+    plans: {},
+    artifacts: [],
+    interrupts: [],
+    citations: [],
+    errorMessage: null,
+  };
+}
+
+function applyJsonPatch(
+  state: LiveRunState,
+  deltas: Array<{ op: string; path: string; value?: unknown }>,
+): LiveRunState {
+  const next = {
+    ...state,
+    plans: { ...state.plans },
+    artifacts: [...state.artifacts],
+    interrupts: [...state.interrupts],
+    citations: [...state.citations],
+  };
+
+  for (const patch of deltas) {
+    if (patch.path.startsWith("/plans/")) {
+      const key = patch.path.slice("/plans/".length);
+      if (patch.value && typeof patch.value === "object") {
+        next.plans[key] = patch.value as { run_uid: string; agent_name: string; tasks: PlanTaskItem[] };
+      }
+    } else if (patch.path === "/artifacts" && Array.isArray(patch.value)) {
+      next.artifacts = patch.value as ArtifactMeta[];
+    } else if (patch.path === "/interrupts" && Array.isArray(patch.value)) {
+      next.interrupts = patch.value as InterruptItem[];
+    } else if (patch.path === "/citations" && Array.isArray(patch.value)) {
+      next.citations = patch.value as KbCitationItem[];
+    }
   }
   return next;
 }
 
-export function processAnswer(state: ProcessState): string {
-  const entry = state.entries.find(item => item.id === (state.answerId || state.previewId));
-  return entry && entry.kind === "text" ? entry.text : "";
+/** 将单条 AG-UI 事件归约到前端实时视图状态。 */
+export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknown>, eventId?: number): LiveRunState {
+  const type = String(event.type || "");
+  const subagentRunId = typeof event.subagentRunId === "string" ? event.subagentRunId : null;
+  const next: LiveRunState = {
+    ...prev,
+    lastEventId: eventId && eventId > prev.lastEventId ? eventId : prev.lastEventId,
+    toolCalls: [...prev.toolCalls],
+    subagents: prev.subagents.map((s) => ({ ...s, toolCalls: [...s.toolCalls] })),
+  };
+
+  if (type === "RUN_STARTED") {
+    next.runUid = typeof event.runId === "string" ? event.runId : next.runUid;
+    next.status = "streaming";
+    next.errorMessage = null;
+    return next;
+  }
+
+  if (type === "STATE_SNAPSHOT" && event.snapshot && typeof event.snapshot === "object") {
+    const snap = event.snapshot as Record<string, unknown>;
+    if (snap.plans && typeof snap.plans === "object") {
+      next.plans = snap.plans as LiveRunState["plans"];
+    }
+    if (Array.isArray(snap.artifacts)) {
+      next.artifacts = snap.artifacts as ArtifactMeta[];
+    }
+    if (Array.isArray(snap.interrupts)) {
+      next.interrupts = snap.interrupts as InterruptItem[];
+    }
+    if (Array.isArray(snap.citations)) {
+      next.citations = snap.citations as KbCitationItem[];
+    }
+    return next;
+  }
+
+  if (type === "STATE_DELTA" && Array.isArray(event.delta)) {
+    return applyJsonPatch(next, event.delta as Array<{ op: string; path: string; value?: unknown }>);
+  }
+
+  if (type === "SUBAGENT_STARTED" && subagentRunId) {
+    const existing = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+    if (!existing) {
+      next.subagents.push({
+        subagentRunId,
+        parentRunId: String(event.parentRunId || ""),
+        agentUid: String(event.agentUid || ""),
+        agentName: String(event.agentName || "子 Agent"),
+        depth: Number(event.depth || 1),
+        task: String(event.task || ""),
+        state: "running",
+        reasoningText: "",
+        contentText: "",
+        toolCalls: [],
+      });
+    }
+    return next;
+  }
+
+  if (type === "SUBAGENT_FINISHED" && subagentRunId) {
+    const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+    if (target) {
+      target.state = "completed";
+      target.summary = typeof event.summary === "string" ? event.summary : target.summary;
+    }
+    return next;
+  }
+
+  if (type === "SUBAGENT_ERROR" && subagentRunId) {
+    const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+    if (target) {
+      target.state = "failed";
+      target.error = typeof event.message === "string" ? event.message : "子 Agent 执行失败";
+    }
+    return next;
+  }
+
+  if (type === "REASONING_MESSAGE_CONTENT") {
+    const delta = String(event.delta || "");
+    if (subagentRunId) {
+      const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+      if (target) {
+        target.reasoningText += delta;
+      }
+    } else {
+      next.reasoningText += delta;
+    }
+    return next;
+  }
+
+  if (type === "TEXT_MESSAGE_CONTENT") {
+    const delta = String(event.delta || "");
+    if (subagentRunId) {
+      const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+      if (target) {
+        target.contentText += delta;
+      }
+    } else {
+      next.contentText += delta;
+    }
+    return next;
+  }
+
+  if (type === "TOOL_CALL_START") {
+    const tcId = String(event.toolCallId || "");
+    const tc: LiveToolCall = {
+      toolCallId: tcId,
+      toolCallName: String(event.toolCallName || "tool"),
+      argsText: "",
+      state: "running",
+    };
+    if (subagentRunId) {
+      const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
+      if (target && !target.toolCalls.some((item) => item.toolCallId === tcId)) {
+        target.toolCalls.push(tc);
+      }
+    } else if (!next.toolCalls.some((item) => item.toolCallId === tcId)) {
+      next.toolCalls.push(tc);
+    }
+    return next;
+  }
+
+  if (type === "TOOL_CALL_ARGS") {
+    const tcId = String(event.toolCallId || "");
+    const delta = String(event.delta || "");
+    const list = subagentRunId
+      ? next.subagents.find((s) => s.subagentRunId === subagentRunId)?.toolCalls || []
+      : next.toolCalls;
+    const target = list.find((t) => t.toolCallId === tcId);
+    if (target) {
+      target.argsText += delta;
+    }
+    return next;
+  }
+
+  if (type === "TOOL_CALL_RESULT") {
+    const tcId = String(event.toolCallId || "");
+    const content = String(event.content || "");
+    const list = subagentRunId
+      ? next.subagents.find((s) => s.subagentRunId === subagentRunId)?.toolCalls || []
+      : next.toolCalls;
+    const target = list.find((t) => t.toolCallId === tcId);
+    if (target) {
+      target.resultText = content;
+      target.state = "completed";
+    }
+    return next;
+  }
+
+  if (type === "RUN_FINISHED") {
+    const result = event.result as Record<string, unknown> | undefined;
+    next.status = result?.outcome === "waiting_resume" ? "waiting_resume" : "completed";
+    return next;
+  }
+
+  if (type === "RUN_ERROR") {
+    next.status = "error";
+    next.errorMessage = String(event.message || "运行失败");
+    return next;
+  }
+
+  return next;
 }
 
-/** Durable replay is a Y-Point extension. A disconnected observer never cancels the worker. */
-export function observeProcess(runId: string, callbacks: {
-  onFrame: (frame: AgUiFrame, replay: boolean) => void; onRun: (run: SessionRun) => void;
-  onConnection?: (fallback: boolean) => void; onResource?: () => void; onDenied?: () => void;
-  shouldSubscribe?: (snapshot: { run: SessionRun; resources_complete?: boolean }) => boolean;
-}, live = true, resourcesOnly = false, initial?: AgUiStream): () => void {
-  let active = true;
-  let cursor = 0;
-  let stream: EventSource | null = null;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let timer: number | undefined;
-  let retryAttempt = 0;
-  let openedAt: number | undefined;
-  const controller = new AbortController();
-  const apply = (frame: AgUiFrame, replay = false) => {
-    if (!active || frame.sequence <= cursor) return;
-    if (frame.sequence !== cursor + 1) throw new Error("AG-UI cursor gap");
-    callbacks.onFrame(frame, replay);
-    cursor = frame.sequence;
-  };
-  const readFrame = (id: string, data: string): AgUiFrame => {
-    const prefix = `${runId}:`;
-    if (!id.startsWith(prefix)) throw new Error("AG-UI event identity mismatch");
-    const value = id.slice(prefix.length);
-    if (!/^[1-9]\d*$/.test(value)) throw new Error("AG-UI invalid cursor");
-    const sequence = Number(value);
-    if (!Number.isSafeInteger(sequence)) throw new Error("AG-UI invalid cursor");
-    return { sequence, event: EventSchema.parse(JSON.parse(data)) };
-  };
-  const retry = () => {
-    stream?.close();
-    stream = null;
-    if (active) {
-      if (openedAt !== undefined && performance.now() - openedAt >= 10_000) retryAttempt = 0;
-      openedAt = undefined;
-      const ceiling = Math.min(30_000, 1500 * 2 ** retryAttempt);
-      const delay = ceiling * (0.5 + Math.random() * 0.5);
-      retryAttempt = Math.min(retryAttempt + 1, 5);
-      callbacks.onConnection?.(true);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void connect(), delay);
-    }
-  };
-  async function connect() {
-    try {
-      let through: number | undefined;
-      let snapshot;
-      do {
-        snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
-        if (!active) return;
-        through = snapshot.through;
-        snapshot.events.forEach(frame => apply(frame, true));
-      } while (snapshot.has_more);
-      callbacks.onRun(snapshot.run);
-      if (resourcesOnly && snapshot.resources_complete) { callbacks.onResource?.(); return; }
-      if (!live || !active || callbacks.shouldSubscribe?.(snapshot) === false) return;
-      await issueRunStreamTicket(runId);
-      if (!active) return;
-      stream = new EventSource(runStreamUrl(runId, cursor));
-      stream.onopen = () => {
-        if (!active) return;
-        openedAt = performance.now();
-        callbacks.onConnection?.(false);
-      };
-      stream.onmessage = message => {
-        if (!active) return;
-        try {
-          const frame = readFrame(message.lastEventId, message.data);
-          const progressed = frame.sequence > cursor;
-          apply(frame);
-          if (progressed) retryAttempt = 0;
-        } catch { retry(); }
-      };
-      stream.addEventListener("y-point.run-state", message => {
-        if (!active) return;
-        try { callbacks.onRun(JSON.parse((message as MessageEvent).data) as SessionRun); } catch { retry(); }
-      });
-      stream.addEventListener("y-point.resource", () => {
-        if (!active) return;
-        callbacks.onResource?.();
-        if (resourcesOnly) { active = false; stream?.close(); }
-      });
-      stream.onerror = retry;
-    } catch (error) {
-      if (!active) return;
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        callbacks.onDenied?.();
-        active = false;
+async function consumeSseResponse(
+  response: Response,
+  onEvent: (event: Record<string, unknown>, eventId?: number) => void,
+): Promise<void> {
+  if (!response.body) {
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const parser = createParser({
+    onEvent(ev) {
+      if (!ev.data) {
         return;
       }
-      retry();
-    }
-  }
-  async function consumePost(connection: AgUiStream) {
-    try {
-      // A resumed attempt starts after its durable interrupt. Rebuild that prefix first.
-      if (connection.after > 0) {
-        let through: number | undefined;
-        do {
-          const snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
-          if (!active) return;
-          through = snapshot.through;
-          snapshot.events.filter(frame => frame.sequence <= connection.after).forEach(frame => apply(frame, true));
-          if (!snapshot.has_more && cursor < connection.after) throw new Error("审批恢复游标缺少历史事件");
-        } while (cursor < connection.after);
+      try {
+        const parsed = JSON.parse(ev.data) as Record<string, unknown>;
+        const idNum = ev.id && /^\d+$/.test(ev.id) ? Number(ev.id) : undefined;
+        onEvent(parsed, idNum);
+      } catch {
+        // 忽略非 JSON 心跳数据
       }
-      if (!active) return;
-      callbacks.onConnection?.(false);
-      let finished = false;
-      const parser = createParser({ onEvent: message => {
-        if (!active || finished) return;
-        if (message.event && message.event !== "message") throw new Error("标准流包含非协议通知");
-        const frame = readFrame(message.id || "", message.data);
-        apply(frame);
-        finished = frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR";
-      } });
-      reader = connection.response.body!.getReader();
-      const decoder = new TextDecoder();
-      while (active && !finished) {
-        const chunk = await reader.read();
-        if (chunk.done) { parser.feed(decoder.decode()); break; }
-        parser.feed(decoder.decode(chunk.value, { stream: true }));
-      }
-      if (active && !finished) retry();
-    } catch {
-      if (active) retry();
-    } finally {
-      await reader?.cancel().catch(() => undefined);
-      if (!connection.response.body?.locked) await connection.response.body?.cancel().catch(() => undefined);
+    },
+  });
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
     }
+    parser.feed(decoder.decode(value, { stream: true }));
   }
-  if (initial) void consumePost(initial);
-  else void connect();
-  return () => {
-    active = false; controller.abort(); stream?.close(); window.clearTimeout(timer);
-    void reader?.cancel().catch(() => undefined);
-    if (initial && !initial.response.body?.locked) void initial.response.body?.cancel().catch(() => undefined);
-  };
+}
+
+/** 统一经 AG-UI 标准端点提交或恢复运行，并返回流消费 Promise。 */
+export async function streamAgUiRun(params: {
+  payload: Record<string, unknown>;
+  signal?: AbortSignal;
+  onRunUid?: (runUid: string) => void;
+  onEvent: (event: Record<string, unknown>, eventId?: number) => void;
+}): Promise<void> {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  });
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch("/api/v1/ag-ui/runs", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(params.payload),
+    signal: params.signal,
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `AG-UI 提交失败（HTTP ${resp.status}）`);
+  }
+  const runUid = resp.headers.get("X-Run-Uid");
+  if (runUid && params.onRunUid) {
+    params.onRunUid(runUid);
+  }
+  await consumeSseResponse(resp, params.onEvent);
+}
+
+/** 凭 Last-Event-ID 断线重连并补推历史与实时 AG-UI 事件。 */
+export async function reconnectRunEvents(params: {
+  runUid: string;
+  afterSeq: number;
+  signal?: AbortSignal;
+  onEvent: (event: Record<string, unknown>, eventId?: number) => void;
+}): Promise<void> {
+  const headers = new Headers({
+    Accept: "text/event-stream",
+    "Last-Event-ID": String(params.afterSeq),
+  });
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(`/api/v1/runs/${params.runUid}/events?after_seq=${params.afterSeq}`, {
+    method: "GET",
+    headers,
+    signal: params.signal,
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `SSE 恢复失败（HTTP ${resp.status}）`);
+  }
+  await consumeSseResponse(resp, params.onEvent);
 }

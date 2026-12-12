@@ -1,0 +1,4150 @@
+import {
+  Alert,
+  App as AntdApp,
+  Button,
+  Checkbox,
+  Drawer,
+  Empty,
+  Input,
+  InputNumber,
+  Modal,
+  Popover,
+  Progress,
+  Select,
+  Skeleton,
+  Space,
+  Spin,
+  Tag,
+  Tooltip,
+} from "antd";
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  BookOpen,
+  Bot,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  CornerDownRight,
+  Cpu,
+  Database,
+  Download,
+  FileText,
+  GitBranch,
+  Image as ImageIcon,
+  ListChecks,
+  Minimize2,
+  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Paperclip,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+} from "lucide-react";
+import { type ComponentRef, Fragment, isValidElement, type ReactNode, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import { useSearchParams } from "react-router-dom";
+import remarkGfm from "remark-gfm";
+
+import {
+  createInitialLiveRunState,
+  reconnectRunEvents,
+  reduceAgUiEvent,
+  streamAgUiRun,
+  type LiveRunState,
+  type LiveSubagentView,
+  type LiveToolCall,
+} from "../ag-ui";
+import {
+  ApiError,
+  createClientId,
+  downloadAuthenticatedUrl,
+  fetchAttachmentOutline,
+  isEmbeddingModel,
+  request,
+  triggerAttachmentOcr,
+  uploadAttachment,
+  type AgentItem,
+  type ArtifactMeta,
+  type AttachmentOutlineResult,
+  type KbChunkItem,
+  type KbCitationItem,
+  type KbSummaryItem,
+  type McpSummaryItem,
+  type MessageFeedback,
+  type MessagePageResult,
+  type MessagePartItem,
+  type ModelConfigItem,
+  type PaginatedResult,
+  type PlanTaskItem,
+  type RunToolInvocationItem,
+  type RunTreeDetail,
+  type SessionDetail,
+  type SessionItem,
+  type SessionMessageItem,
+  type SkillSummaryItem,
+  type ToolSummaryItem,
+  type TurnUsageMetrics,
+  type UploadedAttachment,
+} from "../api";
+import { BrandLogo } from "../components/BrandLogo";
+import { StatusBadge } from "../components/StatusBadge";
+import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
+
+function formatDurationMs(ms: number | undefined): string {
+  const val = Math.max(0, Math.round(ms || 0));
+  if (val < 1000) {
+    return `${val.toLocaleString()} ms`;
+  }
+  return `${(val / 1000).toFixed(2)} s`;
+}
+
+function extractDateKey(ts?: string | null): string | null {
+  if (!ts || ts.length < 10) return null;
+  const key = ts.slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(key) ? key : null;
+}
+
+function formatTimeHM(ts?: string | null): string | null {
+  if (!ts || ts.length < 16) return null;
+  const hm = ts.slice(11, 16);
+  return /^\d{2}:\d{2}$/.test(hm) ? hm : null;
+}
+
+function formatDateDividerLabel(dateKey: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const todayKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  if (dateKey === todayKey) {
+    return "今天";
+  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yesterdayKey = `${yesterday.getFullYear()}-${pad(yesterday.getMonth() + 1)}-${pad(yesterday.getDate())}`;
+  if (dateKey === yesterdayKey) {
+    return "昨天";
+  }
+  const [yStr, mStr, dStr] = dateKey.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (y === now.getFullYear()) {
+    return `${m}月${d}日`;
+  }
+  return `${y}年${m}月${d}日`;
+}
+
+function PlanChecklist({ title, tasks }: { title: string; tasks: PlanTaskItem[] }) {
+  const [open, setOpen] = useState(true);
+  if (!tasks.length) {
+    return null;
+  }
+  const doneCount = tasks.filter((t) => t.state === "completed").length;
+  const pct = Math.round((doneCount / tasks.length) * 100);
+  return (
+    <div className="yp-process-box">
+      <div className="yp-process-header" onClick={() => setOpen((v) => !v)}>
+        <Space size={6}>
+          <ListChecks size={15} />
+          <span>{title}</span>
+          <span className="yp-mono" style={{ color: "var(--yp-color-text-muted)", fontSize: 12 }}>
+            {doneCount}/{tasks.length}
+          </span>
+        </Space>
+        <Space size={8}>
+          <div style={{ width: 72 }}>
+            <Progress percent={pct} size="small" showInfo={false} />
+          </div>
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </Space>
+      </div>
+      {open ? (
+        <div className="yp-plan-list">
+          {tasks.map((task) => (
+            <div key={task.task_uid} className="yp-plan-row">
+              <span>{task.title}</span>
+              <StatusBadge value={task.state} />
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ReasoningPanel({
+  text,
+  defaultOpen = false,
+  streaming = false,
+}: {
+  text: string;
+  defaultOpen?: boolean;
+  streaming?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  if (!text.trim()) {
+    return null;
+  }
+  return (
+    <div className="yp-process-box">
+      <div className="yp-process-header" onClick={() => setOpen((v) => !v)}>
+        <Space size={6}>
+          <Brain size={15} />
+          <span>{streaming ? "正在思考…" : "思考过程"}</span>
+          {streaming ? <span className="yp-live-pulse-ring" aria-hidden="true" /> : null}
+        </Space>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </div>
+      {open ? <div className="yp-reasoning-body">{text}</div> : null}
+    </div>
+  );
+}
+
+function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRootPlan: boolean }) {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    const startAt = Date.now();
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [live.runUid]);
+
+  const runningTool = [...live.toolCalls].reverse().find((tc) => tc.state === "running");
+  const runningSub = live.subagents.find((s) => s.state === "running");
+
+  let phaseText = "正在连接模型并准备上下文…";
+  if (runningTool) {
+    const info = formatToolDisplay(runningTool.toolCallName);
+    phaseText = info.badge ? `正在调用 ${info.badge} / ${info.label}…` : `正在调用工具 ${info.label}…`;
+  } else if (runningSub) {
+    phaseText = `子 Agent「${runningSub.agentName}」协同处理中…`;
+  } else if (live.contentText) {
+    phaseText = "正在流式生成回复…";
+  } else if (live.reasoningText) {
+    phaseText = "正在深度思考…";
+  } else if (hasRootPlan) {
+    phaseText = "正在按步骤执行任务…";
+  }
+
+  return (
+    <div className="yp-live-status" role="status" aria-live="polite">
+      <span className="yp-live-dots" aria-hidden="true">
+        <span className="yp-live-dot" />
+        <span className="yp-live-dot" />
+        <span className="yp-live-dot" />
+      </span>
+      <span>{phaseText}</span>
+      {elapsedSec > 0 ? (
+        <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+          {elapsedSec}s
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function UserMessageFooter({ text, createTime }: { text: string; createTime?: string | null }) {
+  const { message } = AntdApp.useApp();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const timeHM = formatTimeHM(createTime);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      message.warning("复制失败，请手动选中复制");
+      return;
+    }
+    setCopied(true);
+    message.success("已复制消息内容");
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className={`yp-msg-user-meta${copied ? " is-visible" : ""}`}>
+      {timeHM ? (
+        <Tooltip title={createTime || timeHM}>
+          <span className="yp-msg-user-time yp-mono">{timeHM}</span>
+        </Tooltip>
+      ) : null}
+      <Tooltip title={copied ? "已复制" : "复制消息"}>
+        <button
+          type="button"
+          className={`yp-msg-action-btn${copied ? " active-copied" : ""}`}
+          style={{ height: 22, minWidth: 22, padding: "0 4px" }}
+          aria-label="复制消息"
+          disabled={!text}
+          onClick={handleCopy}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+        </button>
+      </Tooltip>
+    </div>
+  );
+}
+
+function formatToolDisplay(toolName: string, toolSource?: string): { badge: string | null; badgeColor?: string; label: string } {
+  const mcpMatch = /^mcp_([^_]+)__(.+)$/.exec(toolName);
+  if (mcpMatch) {
+    return { badge: `MCP · ${mcpMatch[1]}`, badgeColor: "blue", label: mcpMatch[2] };
+  }
+  if (toolSource === "mcp_server" || toolName.startsWith("mcp_")) {
+    return { badge: "MCP", badgeColor: "blue", label: toolName };
+  }
+  if (toolSource === "custom_tool") {
+    return { badge: "HTTP", badgeColor: "cyan", label: toolName };
+  }
+  if (toolSource === "skill" || toolName === "load_skill") {
+    return { badge: "Skill", badgeColor: "purple", label: toolName };
+  }
+  if (toolSource === "knowledge_base" || toolName === "search_knowledge_base") {
+    return { badge: "知识库", badgeColor: "green", label: toolName };
+  }
+  return { badge: null, label: toolName };
+}
+
+function extractMessageCitations(parts?: MessagePartItem[] | null): KbCitationItem[] {
+  if (!parts || parts.length === 0) {
+    return [];
+  }
+  const result: KbCitationItem[] = [];
+  for (const part of parts) {
+    if (part.type === "kb_citations" && Array.isArray(part.items)) {
+      for (const item of part.items) {
+        if (item && typeof item.citation_index === "number" && item.doc_uid) {
+          result.push(item);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/** 仅在非代码块区域将匹配已有编号的 [N] 转为可拦截锚点 [[N]](#yp-cite-N)。 */
+function injectCitationLinks(markdown: string, citations: KbCitationItem[]): string {
+  if (!markdown || citations.length === 0) {
+    return markdown;
+  }
+  const validIndices = new Set(citations.map((c) => c.citation_index));
+  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) {
+        return seg;
+      }
+      return seg.replace(/\[(\d+)\](?!\()/g, (full, numStr: string) => {
+        const n = Number(numStr);
+        return validIndices.has(n) ? `[[${n}]](#yp-cite-${n})` : full;
+      });
+    })
+    .join("");
+}
+
+function MarkdownCodeBlock({ language, codeText }: { language: string; codeText: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(codeText);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  return (
+    <div className="yp-code-block">
+      <div className="yp-code-header">
+        <span className="yp-mono">{language || "code"}</span>
+        <button
+          type="button"
+          className={`yp-code-copy-btn${copied ? " copied" : ""}`}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre>
+        <code>{codeText}</code>
+      </pre>
+    </div>
+  );
+}
+
+const WELCOME_STARTERS = [
+  {
+    title: "多 Agent 协同分析",
+    desc: "拆解复杂目标并调度专家子 Agent 协同输出方案",
+    prompt: "请帮我把「高并发服务架构升级」拆解为架构设计、风险排查与落地里程碑，按需调度专家协同给出完整方案。",
+    icon: GitBranch,
+  },
+  {
+    title: "知识库检索与溯源",
+    desc: "混合召回已入库文档并附带原文段落引用",
+    prompt: "请检索知识库中的核心技术文档，提炼关键架构设计要点并标注对应章节出处。",
+    icon: BookOpen,
+  },
+  {
+    title: "代码与接口评审",
+    desc: "从并发安全、性能瓶颈与可维护性给出建议",
+    prompt: "请帮我梳理一份高并发后端 API 的代码评审清单，重点覆盖幂等性、数据库索引与流式超时治理。",
+    icon: Sparkles,
+  },
+];
+
+function MarkdownWithCitations({
+  content,
+  citations,
+  onOpenCitation,
+  onInternalApiLinkClick,
+}: {
+  content: string;
+  citations: KbCitationItem[];
+  onOpenCitation: (cite: KbCitationItem) => void;
+  onInternalApiLinkClick?: (href: string) => void;
+}) {
+  const citeMap = useMemo(() => {
+    const map = new Map<number, KbCitationItem>();
+    for (const c of citations) {
+      map.set(c.citation_index, c);
+    }
+    return map;
+  }, [citations]);
+
+  const processed = useMemo(() => injectCitationLinks(content, citations), [content, citations]);
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      urlTransform={(url) => (url.startsWith("#yp-cite-") ? url : url)}
+      components={{
+        pre: ({ children }) => {
+          if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+            const cls = children.props.className || "";
+            const match = /language-([^\s]+)/.exec(cls);
+            const rawText = String(children.props.children ?? "").replace(/\n$/, "");
+            return <MarkdownCodeBlock language={match?.[1] || ""} codeText={rawText} />;
+          }
+          return <pre>{children}</pre>;
+        },
+        a: ({ href, children, ...rest }) => {
+          if (href && href.startsWith("#yp-cite-")) {
+            const idx = Number(href.slice("#yp-cite-".length));
+            const cite = citeMap.get(idx);
+            if (cite) {
+              const tipTitle = cite.section_title
+                ? `《${cite.doc_title}》 · ${cite.section_title}`
+                : `《${cite.doc_title}》 (${cite.filename})`;
+              return (
+                <Tooltip title={tipTitle}>
+                  <button
+                    type="button"
+                    className="yp-cite-badge"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenCitation(cite);
+                    }}
+                  >
+                    {idx}
+                  </button>
+                </Tooltip>
+              );
+            }
+          }
+          if (href && onInternalApiLinkClick) {
+            let internalPath: string | null = null;
+            if (href.startsWith("/api/v1/")) {
+              internalPath = href;
+            } else if (typeof window !== "undefined" && href.startsWith(`${window.location.origin}/api/v1/`)) {
+              internalPath = href.slice(window.location.origin.length);
+            }
+            if (
+              internalPath &&
+              /^\/api\/v1\/(artifacts|attachments|skills)\//i.test(internalPath)
+            ) {
+              const targetPath = internalPath;
+              return (
+                <a
+                  href={targetPath}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onInternalApiLinkClick(targetPath);
+                  }}
+                  {...rest}
+                >
+                  {children}
+                </a>
+              );
+            }
+          }
+          return (
+            <a href={href} target="_blank" rel="noreferrer" {...rest}>
+              {children}
+            </a>
+          );
+        },
+      }}
+    >
+      {processed}
+    </ReactMarkdown>
+  );
+}
+
+function CitationsFooter({
+  citations,
+  onOpenCitation,
+}: {
+  citations: KbCitationItem[];
+  onOpenCitation: (cite: KbCitationItem) => void;
+}) {
+  if (!citations.length) {
+    return null;
+  }
+  return (
+    <div className="yp-citations-box">
+      <div className="yp-citations-title">
+        <BookOpen size={13} />
+        <span>参考文档 ({citations.length})</span>
+      </div>
+      {citations.map((cite) => (
+        <button
+          key={`${cite.doc_uid}_${cite.chunk_index}_${cite.citation_index}`}
+          type="button"
+          className="yp-citation-row"
+          onClick={() => onOpenCitation(cite)}
+        >
+          <span className="yp-cite-badge" style={{ margin: "2px 0 0 0", flexShrink: 0 }}>
+            {cite.citation_index}
+          </span>
+          <div className="yp-citation-row-main">
+            <div className="yp-citation-row-title">
+              《{cite.doc_title}》
+              {cite.section_title ? ` · ${cite.section_title}` : ""}
+            </div>
+            <div className="yp-citation-row-meta yp-mono">
+              kb: {cite.kb_code} / {cite.filename} · #{cite.chunk_index}
+            </div>
+          </div>
+          <ChevronRight size={14} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0, marginTop: 3 }} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ToolCallChips({ calls }: { calls: LiveToolCall[] }) {
+  if (!calls.length) {
+    return null;
+  }
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {calls.map((tc) => {
+        const info = formatToolDisplay(tc.toolCallName);
+        return (
+          <div key={tc.toolCallId} className="yp-tool-chip">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <Space size={6} wrap>
+                <Wrench size={13} />
+                {info.badge ? (
+                  <Tag color={info.badgeColor} style={{ marginInlineEnd: 0 }}>
+                    {info.badge}
+                  </Tag>
+                ) : null}
+                <span className="yp-mono">{info.label}</span>
+              </Space>
+              <StatusBadge value={tc.state} />
+            </div>
+            {tc.argsText ? (
+              <div className="yp-mono" style={{ marginTop: 4, color: "var(--yp-color-text-muted)", wordBreak: "break-all" }}>
+                入参：{tc.argsText.slice(0, 180)}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function PersistedToolInvocationsPanel({ items }: { items: RunToolInvocationItem[] }) {
+  const mcpCount = items.filter((i) => i.tool_source === "mcp_server" || i.tool_name.startsWith("mcp_")).length;
+  const customCount = items.filter((i) => i.tool_source === "custom_tool").length;
+  const [open, setOpen] = useState(false);
+
+  if (!items.length) {
+    return null;
+  }
+
+  return (
+    <div className="yp-process-box">
+      <div className="yp-process-header" onClick={() => setOpen((v) => !v)}>
+        <Space size={6} wrap>
+          <Wrench size={14} />
+          <span>工具调用 ({items.length})</span>
+          {mcpCount > 0 ? (
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              MCP × {mcpCount}
+            </Tag>
+          ) : null}
+          {customCount > 0 ? (
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+              HTTP × {customCount}
+            </Tag>
+          ) : null}
+        </Space>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </div>
+      {open ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+          {items.map((inv) => {
+            const info = formatToolDisplay(inv.tool_name, inv.tool_source);
+            const argsPreview =
+              inv.arguments_json && Object.keys(inv.arguments_json).length > 0
+                ? JSON.stringify(inv.arguments_json).slice(0, 220)
+                : "";
+            return (
+              <div key={inv.invocation_uid} className="yp-tool-chip">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <Space size={6} wrap>
+                    {info.badge ? (
+                      <Tag color={info.badgeColor} style={{ marginInlineEnd: 0 }}>
+                        {info.badge}
+                      </Tag>
+                    ) : null}
+                    <span className="yp-mono" style={{ fontWeight: 500 }}>
+                      {info.label}
+                    </span>
+                  </Space>
+                  <Space size={6}>
+                    {typeof inv.duration_ms === "number" ? (
+                      <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                        {formatDurationMs(inv.duration_ms)}
+                      </span>
+                    ) : null}
+                    <StatusBadge value={inv.state} />
+                  </Space>
+                </div>
+                {argsPreview ? (
+                  <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)", wordBreak: "break-all" }}>
+                    入参：{argsPreview}
+                  </div>
+                ) : null}
+                {inv.error_message ? (
+                  <div style={{ marginTop: 4, fontSize: 11, color: "#dc2626" }}>错误：{inv.error_message}</div>
+                ) : inv.result_preview ? (
+                  <div className="yp-inspector-tool-preview" style={{ marginTop: 4 }}>
+                    结果：{inv.result_preview.slice(0, 240)}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SubagentSection({
+  sub,
+  plans,
+}: {
+  sub: LiveSubagentView;
+  plans: LiveRunState["plans"];
+}) {
+  const [expanded, setExpanded] = useState(true);
+  const subPlan = plans[sub.subagentRunId];
+  return (
+    <div className="yp-subagent-card">
+      <div className="yp-process-header" onClick={() => setExpanded((v) => !v)}>
+        <Space size={6}>
+          <GitBranch size={15} />
+          <span>子 Agent · {sub.agentName}</span>
+          <Tag>深度 {sub.depth}</Tag>
+        </Space>
+        <Space size={6}>
+          <StatusBadge value={sub.state} />
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </Space>
+      </div>
+      {expanded ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {sub.task ? (
+            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>委派目标：{sub.task}</div>
+          ) : null}
+          {subPlan ? <PlanChecklist title={`${sub.agentName} 任务拆解`} tasks={subPlan.tasks} /> : null}
+          <ReasoningPanel text={sub.reasoningText} />
+          <ToolCallChips calls={sub.toolCalls} />
+          {sub.contentText ? (
+            <div className="yp-markdown" style={{ fontSize: 13 }}>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{sub.contentText}</ReactMarkdown>
+            </div>
+          ) : null}
+          {sub.error ? <Alert type="error" showIcon message={sub.error} /> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TurnMetricsPanel({
+  usage,
+  createTime,
+}: {
+  usage?: TurnUsageMetrics | null;
+  createTime?: string | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const timeHM = formatTimeHM(createTime);
+  const hasUsage = Boolean(usage && (usage.total_tokens || usage.duration_ms || usage.context_breakdown));
+  if (!hasUsage && !timeHM) {
+    return null;
+  }
+  const bd = usage?.context_breakdown;
+  const totalBytes = Math.max(1, bd?.total_request_bytes || 0);
+  const rows = bd
+    ? [
+        { label: "系统提示", part: bd.system_prompt },
+        {
+          label: bd.tool_schemas.count ? `工具 Schema (${bd.tool_schemas.count})` : "工具 Schema",
+          part: bd.tool_schemas,
+        },
+        { label: "历史及工具结果", part: bd.history_and_tools },
+        { label: "当前输入", part: bd.current_input },
+        { label: "参考附件", part: bd.attachments },
+        { label: "图片预留", part: bd.images },
+      ]
+    : [];
+
+  const summaryItems: Array<{ key: string; node: ReactNode }> = [];
+  if (timeHM) {
+    summaryItems.push({
+      key: "time",
+      node: (
+        <Tooltip title={createTime || timeHM}>
+          <span>{timeHM}</span>
+        </Tooltip>
+      ),
+    });
+  }
+  if (usage?.model_display_name || usage?.model_code) {
+    summaryItems.push({
+      key: "model",
+      node: <span>{usage.model_display_name || usage.model_code}</span>,
+    });
+  }
+  if (typeof usage?.duration_ms === "number") {
+    summaryItems.push({
+      key: "duration",
+      node: (
+        <Tooltip title={`总耗时 ${usage.duration_ms.toLocaleString()} ms`}>
+          <span>耗时 {formatDurationMs(usage.duration_ms)}</span>
+        </Tooltip>
+      ),
+    });
+  }
+  if (typeof usage?.ttft_ms === "number") {
+    summaryItems.push({
+      key: "ttft",
+      node: <span>首字 {formatDurationMs(usage.ttft_ms)}</span>,
+    });
+  }
+  if (typeof usage?.total_tokens === "number") {
+    summaryItems.push({
+      key: "tokens",
+      node: (
+        <span>
+          {usage.is_estimated ? "约 " : ""}
+          {usage.total_tokens.toLocaleString()} Token
+        </span>
+      ),
+    });
+  }
+
+  return (
+    <div className="yp-msg-metrics-wrap">
+      <div className="yp-msg-metrics-bar yp-mono">
+        {summaryItems.map((item, idx) => (
+          <Fragment key={item.key}>
+            {idx > 0 ? <span>·</span> : null}
+            {item.node}
+          </Fragment>
+        ))}
+        {bd ? (
+          <button type="button" className="yp-msg-metrics-toggle" onClick={() => setOpen((v) => !v)}>
+            <span>请求构成</span>
+            {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+        ) : null}
+      </div>
+
+      {open && bd && usage ? (
+        <div className="yp-breakdown-card">
+          <div className="yp-breakdown-head yp-mono">
+            完整请求 {bd.total_request_bytes.toLocaleString()} 字节 · 输入上限{" "}
+            {bd.input_limit_tokens ? `${bd.input_limit_tokens.toLocaleString()} Token` : "由模型决定"} · 输出预留{" "}
+            {bd.output_reserved_tokens ? `${bd.output_reserved_tokens.toLocaleString()} Token` : "模型默认"}
+          </div>
+          {rows.map((item) => {
+            const pct = bd.total_request_bytes > 0 ? Math.min(100, Math.round((item.part.bytes / totalBytes) * 100)) : 0;
+            return (
+              <div key={item.label} className="yp-breakdown-row">
+                <span className="yp-breakdown-label">{item.label}</span>
+                <div className="yp-breakdown-bar-track">
+                  <div className="yp-breakdown-bar-fill" style={{ width: `${item.part.bytes > 0 ? Math.max(2, pct) : 0}%` }} />
+                </div>
+                <span className="yp-breakdown-val yp-mono">
+                  约 {item.part.tokens.toLocaleString()} Token · {item.part.bytes.toLocaleString()} 字节
+                </span>
+              </div>
+            );
+          })}
+          <div className="yp-breakdown-foot yp-mono">
+            <span>
+              {usage.is_estimated ? "估算用量" : "模型实报"}：输入 {(usage.input_tokens || 0).toLocaleString()} · 输出{" "}
+              {(usage.output_tokens || 0).toLocaleString()} · 合计 {(usage.total_tokens || 0).toLocaleString()} Token
+            </span>
+            <span>
+              LLM 调用 {usage.llm_requests || 1} 次 · 工具 {usage.tool_calls || 0} 次
+              {usage.subagent_count ? ` · 子 Agent ${usage.subagent_count} 个` : ""}
+            </span>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const DISLIKE_QUICK_TAGS = ["事实不准确", "未按指令执行", "逻辑不清晰", "内容不完整", "响应过慢"] as const;
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 回退到 execCommand
+  }
+  try {
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    document.body.appendChild(el);
+    el.focus();
+    el.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function stripMarkdownForSpeech(markdown: string): string {
+  return markdown
+    .replace(/```[\s\S]*?```/g, " 代码片段已略过 ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*\d+\.\s+/gm, "")
+    .replace(/[*_~>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function downloadMarkdownFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function findPromptForAssistantMessage(
+  messages: SessionMessageItem[],
+  index: number,
+  msg: SessionMessageItem,
+): string | null {
+  if (msg.run_uid) {
+    const matched = messages.find((m) => m.role === "user" && m.run_uid === msg.run_uid && m.content_text?.trim());
+    if (matched?.content_text) {
+      return matched.content_text;
+    }
+  }
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prev = messages[i];
+    if (prev.role === "user" && prev.content_text?.trim()) {
+      return prev.content_text;
+    }
+  }
+  return null;
+}
+
+function MessageActionBar({
+  msg,
+  sessionUid,
+  sessionTitle,
+  canRegenerate,
+  isStreaming,
+  speakingMessageUid,
+  onRegenerate,
+  onFeedbackSaved,
+  onToggleSpeak,
+  onQuote,
+  onInspectRun,
+}: {
+  msg: SessionMessageItem;
+  sessionUid: string | null;
+  sessionTitle: string | null;
+  canRegenerate: boolean;
+  isStreaming: boolean;
+  speakingMessageUid: string | null;
+  onRegenerate: () => void;
+  onFeedbackSaved: (messageUid: string, feedback: MessageFeedback | null) => void;
+  onToggleSpeak: (msg: SessionMessageItem) => void;
+  onQuote: (msg: SessionMessageItem) => void;
+  onInspectRun: (runUid: string) => void;
+}) {
+  const { message } = AntdApp.useApp();
+  const [copied, setCopied] = useState(false);
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const [dislikeOpen, setDislikeOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>(msg.feedback?.tags || []);
+  const [reasonText, setReasonText] = useState<string>(msg.feedback?.reason || "");
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setSelectedTags(msg.feedback?.tags || []);
+    setReasonText(msg.feedback?.reason || "");
+  }, [msg.feedback]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const currentRating = msg.feedback?.rating || null;
+  const isSpeaking = speakingMessageUid === msg.message_uid;
+
+  const submitFeedback = async (rating: "like" | "dislike" | "none", tags: string[] = [], reason?: string) => {
+    if (!sessionUid || submittingFeedback) return;
+    setSubmittingFeedback(true);
+    try {
+      const res = await request<{ message_uid: string; feedback: MessageFeedback | null }>(
+        `/api/v1/sessions/${sessionUid}/messages/${msg.message_uid}/feedback`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            rating,
+            tags,
+            reason: reason?.trim() || null,
+          }),
+        },
+      );
+      onFeedbackSaved(msg.message_uid, res.feedback);
+      if (rating === "like") {
+        message.success("已记录点赞反馈");
+      } else if (rating === "none") {
+        message.info("已取消反馈");
+      } else if (tags.length > 0 || reason?.trim()) {
+        message.success("感谢反馈，详情已保存");
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "保存反馈失败");
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(msg.content_text || "");
+    if (!ok) {
+      message.warning("复制失败，请手动选中复制");
+      return;
+    }
+    setCopied(true);
+    message.success("已复制回复内容");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleCopyWithReasoning = async () => {
+    setMoreOpen(false);
+    const full = `## 思考过程\n\n${msg.reasoning_text || ""}\n\n## 回复内容\n\n${msg.content_text || ""}`;
+    const ok = await copyToClipboard(full);
+    if (ok) {
+      message.success("已复制思考过程与回复");
+    } else {
+      message.warning("复制失败，请手动选中复制");
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    setMoreOpen(false);
+    const safeTitle = (sessionTitle || "y-point-reply").replace(/[\\/:*?"<>|]/g, "_").slice(0, 40);
+    const parts: string[] = [`# ${sessionTitle || "Y-Point 回复"}`, ""];
+    if (msg.create_time) {
+      parts.push(`> 生成时间：${msg.create_time}`, "");
+    }
+    if (msg.reasoning_text) {
+      parts.push("## 思考过程", "", msg.reasoning_text, "");
+    }
+    parts.push("## 回复内容", "", msg.content_text || "");
+    downloadMarkdownFile(`${safeTitle}_turn${msg.seq}.md`, parts.join("\n"));
+    message.success("已导出 Markdown 文件");
+  };
+
+  const toggleDislikeTag = (tag: string) => {
+    setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+  };
+
+  const handleLikeClick = () => {
+    setDislikeOpen(false);
+    submitFeedback(currentRating === "like" ? "none" : "like");
+  };
+
+  const handleDislikeClick = () => {
+    if (currentRating === "dislike") {
+      setDislikeOpen(false);
+      submitFeedback("none");
+      return;
+    }
+    setDislikeOpen(true);
+    submitFeedback("dislike", selectedTags, reasonText);
+  };
+
+  const dislikePopoverContent = (
+    <div className="yp-feedback-popover">
+      <div className="yp-feedback-popover-title">告诉我们哪里可以做得更好</div>
+      <div className="yp-feedback-tags">
+        {DISLIKE_QUICK_TAGS.map((tag) => (
+          <button
+            key={tag}
+            type="button"
+            className={`yp-feedback-tag${selectedTags.includes(tag) ? " selected" : ""}`}
+            onClick={() => toggleDislikeTag(tag)}
+          >
+            {tag}
+          </button>
+        ))}
+      </div>
+      <Input.TextArea
+        value={reasonText}
+        onChange={(e) => setReasonText(e.target.value)}
+        placeholder="补充说明（可选）"
+        autoSize={{ minRows: 2, maxRows: 4 }}
+        maxLength={500}
+      />
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+        <Button size="small" onClick={() => setDislikeOpen(false)}>
+          关闭
+        </Button>
+        <Button
+          size="small"
+          type="primary"
+          loading={submittingFeedback}
+          onClick={async () => {
+            await submitFeedback("dislike", selectedTags, reasonText);
+            setDislikeOpen(false);
+          }}
+        >
+          提交详情
+        </Button>
+      </div>
+    </div>
+  );
+
+  const moreMenuContent = (
+    <div className="yp-more-menu">
+      {msg.reasoning_text ? (
+        <button type="button" className="yp-more-menu-item" onClick={handleCopyWithReasoning}>
+          <Brain size={14} />
+          <span>复制思考 + 回复</span>
+        </button>
+      ) : null}
+      <button type="button" className="yp-more-menu-item" onClick={handleExportMarkdown}>
+        <Download size={14} />
+        <span>导出为 Markdown</span>
+      </button>
+      {msg.run_uid ? (
+        <button
+          type="button"
+          className="yp-more-menu-item"
+          onClick={() => {
+            setMoreOpen(false);
+            onInspectRun(msg.run_uid!);
+          }}
+        >
+          <GitBranch size={14} />
+          <span>查看运行轨迹</span>
+        </button>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div className="yp-msg-actions" role="toolbar" aria-label="回复操作栏">
+      <Tooltip title={copied ? "已复制" : "复制回复"}>
+        <button
+          type="button"
+          className={`yp-msg-action-btn${copied ? " active-copied" : ""}`}
+          aria-label="复制回复"
+          disabled={!msg.content_text}
+          onClick={handleCopy}
+        >
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+        </button>
+      </Tooltip>
+
+      <Tooltip title="使用当前模型重新生成">
+        <button
+          type="button"
+          className="yp-msg-action-btn"
+          aria-label="重新生成"
+          disabled={!canRegenerate || isStreaming}
+          onClick={onRegenerate}
+        >
+          <RotateCcw size={14} />
+        </button>
+      </Tooltip>
+
+      <Tooltip title={currentRating === "like" ? "取消点赞" : "有帮助"}>
+        <button
+          type="button"
+          className={`yp-msg-action-btn${currentRating === "like" ? " active-like" : ""}`}
+          aria-label="点赞"
+          disabled={submittingFeedback || !sessionUid}
+          onClick={handleLikeClick}
+        >
+          <ThumbsUp size={14} />
+        </button>
+      </Tooltip>
+
+      <Popover
+        trigger="click"
+        placement="bottomLeft"
+        open={dislikeOpen}
+        onOpenChange={(v) => setDislikeOpen(v)}
+        content={dislikePopoverContent}
+      >
+        <Tooltip title={currentRating === "dislike" ? "取消点踩" : "需要改进"}>
+          <button
+            type="button"
+            className={`yp-msg-action-btn${currentRating === "dislike" ? " active-dislike" : ""}`}
+            aria-label="点踩"
+            disabled={submittingFeedback || !sessionUid}
+            onClick={handleDislikeClick}
+          >
+            <ThumbsDown size={14} />
+          </button>
+        </Tooltip>
+      </Popover>
+
+      <span className="yp-msg-action-divider" />
+
+      <Tooltip title={isSpeaking ? "停止朗读" : "朗读回复"}>
+        <button
+          type="button"
+          className={`yp-msg-action-btn${isSpeaking ? " active-speaking" : ""}`}
+          aria-label={isSpeaking ? "停止朗读" : "朗读回复"}
+          disabled={!msg.content_text}
+          onClick={() => onToggleSpeak(msg)}
+        >
+          {isSpeaking ? <VolumeX size={14} /> : <Volume2 size={14} />}
+        </button>
+      </Tooltip>
+
+      <Tooltip title="引用本条内容追问">
+        <button
+          type="button"
+          className="yp-msg-action-btn"
+          aria-label="引用追问"
+          disabled={!msg.content_text}
+          onClick={() => onQuote(msg)}
+        >
+          <CornerDownRight size={14} />
+        </button>
+      </Tooltip>
+
+      <Popover
+        trigger="click"
+        placement="bottomLeft"
+        open={moreOpen}
+        onOpenChange={(v) => setMoreOpen(v)}
+        content={moreMenuContent}
+      >
+        <Tooltip title="更多操作">
+          <button type="button" className="yp-msg-action-btn" aria-label="更多操作">
+            <MoreHorizontal size={14} />
+          </button>
+        </Tooltip>
+      </Popover>
+    </div>
+  );
+}
+
+export default function ChatPage() {
+  const { message } = AntdApp.useApp();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [agents, setAgents] = useState<AgentItem[]>([]);
+  const [models, setModels] = useState<ModelConfigItem[]>([]);
+  const [skills, setSkills] = useState<SkillSummaryItem[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpSummaryItem[]>([]);
+  const [kbs, setKbs] = useState<KbSummaryItem[]>([]);
+  const [customTools, setCustomTools] = useState<ToolSummaryItem[]>([]);
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [sessionsPage, setSessionsPage] = useState(1);
+  const [sessionsHasMore, setSessionsHasMore] = useState(false);
+  const [sessionsTotal, setSessionsTotal] = useState(0);
+  const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
+  const loadingMoreSessionsRef = useRef<boolean>(false);
+  const [sessionSearch, setSessionSearch] = useState("");
+  const [sessionAgentFilter, setSessionAgentFilter] = useState<string | undefined>(undefined);
+  const sessionAgentFilterRef = useRef<string | undefined>(undefined);
+  const appliedSessionSearchRef = useRef<string>("");
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const loadingOlderMessagesRef = useRef<boolean>(false);
+  const isPrependingMessagesRef = useRef<boolean>(false);
+  const sessionReadyForTopLoadRef = useRef<boolean>(false);
+  const [loadingSessionDetail, setLoadingSessionDetail] = useState(false);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
+  const debouncedSessionSearch = useDebouncedValue(sessionSearch, 300);
+  const [editingSessionUid, setEditingSessionUid] = useState<string | null>(null);
+  const [editingSessionTitle, setEditingSessionTitle] = useState<string>("");
+  const [renamingSession, setRenamingSession] = useState(false);
+  const [sessionRailCollapsed, setSessionRailCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("yp.chat.rail_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleSessionRail = () => {
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      setMobileRailOpen((prev) => !prev);
+      return;
+    }
+    setSessionRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("yp.chat.rail_collapsed", next ? "1" : "0");
+      } catch {
+        // 忽略受限存储环境异常
+      }
+      return next;
+    });
+  };
+  const [currentSessionUid, setCurrentSessionUid] = useState<string | null>(searchParams.get("session"));
+  const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
+  const [selectedAgentUid, setSelectedAgentUid] = useState<string>("");
+  const [selectedModelUid, setSelectedModelUid] = useState<string>("");
+  const [thinkingMode, setThinkingMode] = useState<"auto" | "enabled" | "disabled">("enabled");
+  const [draft, setDraft] = useState("");
+  const [pendingUserMsg, setPendingUserMsg] = useState<{
+    sessionUid: string;
+    runUid: string | null;
+    content: string;
+    attachments?: UploadedAttachment[];
+  } | null>(null);
+  const [live, setLive] = useState<LiveRunState>(createInitialLiveRunState);
+  const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
+  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [outlineLoading, setOutlineLoading] = useState(false);
+  const [outlineData, setOutlineData] = useState<AttachmentOutlineResult | null>(null);
+  const [ocrStartPage, setOcrStartPage] = useState<number>(1);
+  const [ocrEndPage, setOcrEndPage] = useState<number>(5);
+  const [ocrRunning, setOcrRunning] = useState(false);
+  const [previewCitation, setPreviewCitation] = useState<KbCitationItem | null>(null);
+  const [previewDocChunks, setPreviewDocChunks] = useState<KbChunkItem[]>([]);
+  const [loadingPreviewChunks, setLoadingPreviewChunks] = useState(false);
+  const activeCiteChunkRef = useRef<HTMLDivElement | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorRunUid, setInspectorRunUid] = useState<string | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
+  const [inspectorTree, setInspectorTree] = useState<RunTreeDetail | null>(null);
+  const [speakingMessageUid, setSpeakingMessageUid] = useState<string | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactionExpanded, setCompactionExpanded] = useState(false);
+
+  // 智能滚动回到底部状态
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const isNearBottomRef = useRef<boolean>(true);
+
+  // Composer "+" 扩展与真实附件上传状态
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [plusSubTab, setPlusSubTab] = useState<"skills" | "mcp" | "kb" | "tools" | null>(null);
+  const [plusSideSearch, setPlusSideSearch] = useState("");
+  const debouncedPlusSearch = useDebouncedValue(plusSideSearch, 250);
+  const [plusSideSearching, setPlusSideSearching] = useState(false);
+  const resourceHasMoreRef = useRef<{ skills: boolean; mcp: boolean; kb: boolean; tools: boolean }>({
+    skills: false,
+    mcp: false,
+    kb: false,
+    tools: false,
+  });
+  const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
+  const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
+  const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
+  const [selectedToolUids, setSelectedToolUids] = useState<string[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<ComponentRef<typeof Input.TextArea> | null>(null);
+  const activeSessionItemRef = useRef<HTMLDivElement | null>(null);
+  const initializedRef = useRef<boolean>(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastUserPromptRef = useRef<string>("");
+  const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
+
+  const enabledModels = useMemo(() => models.filter((m) => m.is_enabled && !isEmbeddingModel(m)), [models]);
+
+  const openCitationPreview = useCallback(async (cite: KbCitationItem) => {
+    setPreviewCitation(cite);
+    setPreviewDocChunks([]);
+    setLoadingPreviewChunks(true);
+    try {
+      const res = await request<PaginatedResult<KbChunkItem>>(
+        `/api/v1/knowledge-bases/${cite.kb_uid}/documents/${cite.doc_uid}/chunks?page=1&page_size=200`,
+      );
+      setPreviewDocChunks(res.items);
+    } catch {
+      // 保留引用快照正文兜底展示
+      setPreviewDocChunks([]);
+    } finally {
+      setLoadingPreviewChunks(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (previewCitation && !loadingPreviewChunks && activeCiteChunkRef.current) {
+      activeCiteChunkRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [previewCitation, loadingPreviewChunks, previewDocChunks]);
+
+  const loadSessions = useCallback(
+    async (opts?: { page?: number; append?: boolean; agentUid?: string; q?: string }) => {
+      const targetPage = opts?.page ?? 1;
+      const append = Boolean(opts?.append);
+      const agentUid = opts && "agentUid" in opts ? opts.agentUid : sessionAgentFilterRef.current;
+      const query = opts && "q" in opts ? opts.q : appliedSessionSearchRef.current;
+      const params = new URLSearchParams();
+      params.set("page", String(targetPage));
+      params.set("page_size", "30");
+      if (agentUid) {
+        params.set("agent_uid", agentUid);
+      }
+      if (query && query.trim()) {
+        params.set("q", query.trim());
+      }
+      const res = await request<PaginatedResult<SessionItem>>(`/api/v1/sessions?${params.toString()}`);
+      setSessionsPage(res.page);
+      setSessionsHasMore(res.has_more);
+      setSessionsTotal(res.total);
+      if (append) {
+        setSessions((prev) => {
+          const seen = new Set(prev.map((s) => s.session_uid));
+          const merged = [...prev];
+          for (const item of res.items) {
+            if (!seen.has(item.session_uid)) {
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      } else {
+        setSessions(res.items);
+      }
+      return res.items;
+    },
+    [],
+  );
+
+  const handleLoadMoreSessions = useCallback(async () => {
+    if (loadingMoreSessionsRef.current || !sessionsHasMore) return;
+    loadingMoreSessionsRef.current = true;
+    setLoadingMoreSessions(true);
+    try {
+      await loadSessions({ page: sessionsPage + 1, append: true });
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载更多会话失败");
+    } finally {
+      loadingMoreSessionsRef.current = false;
+      setLoadingMoreSessions(false);
+    }
+  }, [loadSessions, message, sessionsHasMore, sessionsPage]);
+
+  const handleSessionListScroll = useCallback(
+    (e: UIEvent<HTMLDivElement>) => {
+      const el = e.currentTarget;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distanceFromBottom <= 60 && sessionsHasMore && !loadingMoreSessionsRef.current) {
+        void handleLoadMoreSessions();
+      }
+    },
+    [handleLoadMoreSessions, sessionsHasMore],
+  );
+
+  const ensureSessionInList = useCallback((detail: SessionDetail) => {
+    const summary: SessionItem = {
+      session_uid: detail.session_uid,
+      default_agent_uid: detail.default_agent_uid,
+      default_agent_name: detail.default_agent_name,
+      default_agent_code: detail.default_agent_code,
+      default_agent_is_default: detail.default_agent_is_default,
+      title: detail.title,
+      state: detail.state,
+      active_run_uid: detail.active_run_uid,
+      last_run_uid: detail.last_run_uid,
+      last_message_seq: detail.last_message_seq,
+      update_time: detail.update_time,
+    };
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.session_uid === summary.session_uid);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...summary };
+        return next;
+      }
+      return [summary, ...prev];
+    });
+  }, []);
+
+  const loadSessionDetail = useCallback(
+    async (uid: string) => {
+      sessionReadyForTopLoadRef.current = false;
+      setLoadingSessionDetail(true);
+      try {
+        const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
+        setSessionDetail(detail);
+        setSelectedAgentUid(detail.default_agent_uid);
+        if (!sessionAgentFilterRef.current && !appliedSessionSearchRef.current) {
+          ensureSessionInList(detail);
+        }
+        return detail;
+      } finally {
+        setLoadingSessionDetail(false);
+      }
+    },
+    [ensureSessionInList],
+  );
+
+  useEffect(() => {
+    const trimmed = debouncedSessionSearch.trim();
+    if (trimmed !== appliedSessionSearchRef.current) {
+      appliedSessionSearchRef.current = trimmed;
+      void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: trimmed });
+    }
+  }, [debouncedSessionSearch, loadSessions]);
+
+  const handleLoadOlderMessages = useCallback(async () => {
+    if (
+      !currentSessionUid ||
+      !sessionDetail?.has_more_messages ||
+      !sessionDetail.earliest_message_seq ||
+      loadingOlderMessagesRef.current
+    ) {
+      return;
+    }
+    const el = scrollRef.current;
+    const prevScrollHeight = el ? el.scrollHeight : 0;
+    const prevScrollTop = el ? el.scrollTop : 0;
+    loadingOlderMessagesRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const res = await request<MessagePageResult>(
+        `/api/v1/sessions/${currentSessionUid}/messages?before_seq=${sessionDetail.earliest_message_seq}&limit=50`,
+      );
+      isPrependingMessagesRef.current = true;
+      setSessionDetail((prev) => {
+        if (!prev || prev.session_uid !== currentSessionUid) return prev;
+        const existingIds = new Set(prev.messages.map((m) => m.message_uid));
+        const older = res.items.filter((m) => !existingIds.has(m.message_uid));
+        const merged = [...older, ...prev.messages];
+        return {
+          ...prev,
+          messages: merged,
+          has_more_messages: res.has_more,
+          earliest_message_seq: res.next_before_seq ?? (merged[0]?.seq ?? prev.earliest_message_seq),
+        };
+      });
+      if (el) {
+        window.requestAnimationFrame(() => {
+          const delta = el.scrollHeight - prevScrollHeight;
+          el.scrollTop = prevScrollTop + delta;
+        });
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载更早历史消息失败");
+    } finally {
+      loadingOlderMessagesRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, [currentSessionUid, message, sessionDetail?.earliest_message_seq, sessionDetail?.has_more_messages]);
+
+  // 切换主 Agent 时，默认同步该 Agent 绑定的模型
+  useEffect(() => {
+    if (!selectedAgentUid || !agents.length) {
+      return;
+    }
+    const ag = agents.find((a) => a.agent_uid === selectedAgentUid);
+    if (ag?.model_uid) {
+      setSelectedModelUid(ag.model_uid);
+    }
+  }, [agents, selectedAgentUid]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=100").then((r) => r.items),
+      loadSessions(),
+      request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100")
+        .then((r) => r.items)
+        .catch(() => [] as ModelConfigItem[]),
+      request<PaginatedResult<SkillSummaryItem>>("/api/v1/skills?page=1&page_size=100")
+        .then((r) => {
+          resourceHasMoreRef.current.skills = Boolean(r.has_more);
+          return r.items;
+        })
+        .catch(() => [] as SkillSummaryItem[]),
+      request<PaginatedResult<McpSummaryItem>>("/api/v1/mcp-servers?page=1&page_size=100")
+        .then((r) => {
+          resourceHasMoreRef.current.mcp = Boolean(r.has_more);
+          return r.items;
+        })
+        .catch(() => [] as McpSummaryItem[]),
+      request<PaginatedResult<KbSummaryItem>>("/api/v1/knowledge-bases?page=1&page_size=100")
+        .then((r) => {
+          resourceHasMoreRef.current.kb = Boolean(r.has_more);
+          return r.items;
+        })
+        .catch(() => [] as KbSummaryItem[]),
+      request<PaginatedResult<ToolSummaryItem>>("/api/v1/tools?page=1&page_size=100")
+        .then((r) => {
+          resourceHasMoreRef.current.tools = Boolean(r.has_more);
+          return r.items;
+        })
+        .catch(() => [] as ToolSummaryItem[]),
+    ])
+      .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList, toolList]) => {
+        if (!active) {
+          return;
+        }
+        setAgents(agentList);
+        setModels(modelList);
+        setSkills(skillList.filter((s) => s.is_enabled));
+        setMcpServers(mcpList.filter((m) => m.is_enabled));
+        setKbs(kbList.filter((k) => k.is_enabled));
+        setCustomTools(toolList.filter((t) => t.is_enabled && !t.is_builtin));
+
+        const defAgent = agentList.find((a) => a.is_default) || agentList[0];
+        if (defAgent) {
+          setSelectedAgentUid(defAgent.agent_uid);
+          setSelectedModelUid(defAgent.model_uid);
+        }
+        const fromQuery = initialSessionParamRef.current;
+        let targetUid = fromQuery || sessList[0]?.session_uid || null;
+        if (targetUid) {
+          setCurrentSessionUid(targetUid);
+          let detail: SessionDetail | null = null;
+          try {
+            detail = await loadSessionDetail(targetUid);
+          } catch (err) {
+            if (fromQuery && err instanceof ApiError && err.status === 404) {
+              message.warning("该运行所属会话已被删除，已切换到最近会话");
+              const fallbackUid = sessList[0]?.session_uid || null;
+              targetUid = fallbackUid;
+              setCurrentSessionUid(fallbackUid);
+              if (fallbackUid) {
+                setSearchParams({ session: fallbackUid }, { replace: true });
+                detail = await loadSessionDetail(fallbackUid);
+              } else {
+                setSearchParams({}, { replace: true });
+                setSessionDetail(null);
+              }
+            } else {
+              throw err;
+            }
+          }
+          if (detail?.active_run_uid && targetUid && active) {
+            const activeTargetUid = targetUid;
+            setLive((prev) => ({ ...prev, runUid: detail.active_run_uid, status: "streaming" }));
+            abortRef.current?.abort();
+            const ctrl = new AbortController();
+            abortRef.current = ctrl;
+            reconnectRunEvents({
+              runUid: detail.active_run_uid,
+              afterSeq: 0,
+              signal: ctrl.signal,
+              onEvent: (ev, evId) => {
+                setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+              },
+            })
+              .then(() => loadSessionDetail(activeTargetUid))
+              .catch(() => {
+                // 忽略主动中止
+              });
+          }
+        }
+        initializedRef.current = true;
+      })
+      .catch((err) => {
+        initializedRef.current = true;
+        if (active) {
+          message.error(err instanceof ApiError ? err.message : "初始化对话工作台失败");
+        }
+      });
+    return () => {
+      active = false;
+      abortRef.current?.abort();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, [loadSessionDetail, loadSessions, message, setSearchParams]);
+
+  // 响应 URL ?session= 参数变化（例如浏览器前进/后退或站内跳转回到指定会话）
+  const urlSessionUid = searchParams.get("session");
+  useEffect(() => {
+    if (!initializedRef.current || !urlSessionUid || urlSessionUid === currentSessionUid) {
+      return;
+    }
+    if (sessionAgentFilterRef.current) {
+      setSessionAgentFilter(undefined);
+      sessionAgentFilterRef.current = undefined;
+    }
+    if (appliedSessionSearchRef.current) {
+      setSessionSearch("");
+      appliedSessionSearchRef.current = "";
+    }
+    setCurrentSessionUid(urlSessionUid);
+    void loadSessionDetail(urlSessionUid).catch((err) => {
+      message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
+    });
+  }, [currentSessionUid, loadSessionDetail, message, urlSessionUid]);
+
+  // 切换或定位会话时，自动将左侧高亮项滚入可视区
+  useEffect(() => {
+    if (!currentSessionUid) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      activeSessionItemRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentSessionUid, sessions.length]);
+
+  // "+" 菜单二级列表数据超过 100 条时，输入搜索词自动触发后端检索补全
+  useEffect(() => {
+    const q = debouncedPlusSearch.trim();
+    if (!plusMenuOpen || !plusSubTab || !q || !resourceHasMoreRef.current[plusSubTab]) {
+      return;
+    }
+    let cancelled = false;
+    setPlusSideSearching(true);
+    const encoded = encodeURIComponent(q);
+    const task =
+      plusSubTab === "skills"
+        ? request<PaginatedResult<SkillSummaryItem>>(`/api/v1/skills?page=1&page_size=100&q=${encoded}`).then((r) => {
+            if (cancelled) return;
+            setSkills((prev) => {
+              const seen = new Set(prev.map((x) => x.skill_uid));
+              const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.skill_uid));
+              return extra.length ? [...prev, ...extra] : prev;
+            });
+          })
+        : plusSubTab === "mcp"
+          ? request<PaginatedResult<McpSummaryItem>>(`/api/v1/mcp-servers?page=1&page_size=100&q=${encoded}`).then((r) => {
+              if (cancelled) return;
+              setMcpServers((prev) => {
+                const seen = new Set(prev.map((x) => x.mcp_uid));
+                const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.mcp_uid));
+                return extra.length ? [...prev, ...extra] : prev;
+              });
+            })
+          : plusSubTab === "kb"
+            ? request<PaginatedResult<KbSummaryItem>>(`/api/v1/knowledge-bases?page=1&page_size=100&q=${encoded}`).then((r) => {
+                if (cancelled) return;
+                setKbs((prev) => {
+                  const seen = new Set(prev.map((x) => x.kb_uid));
+                  const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.kb_uid));
+                  return extra.length ? [...prev, ...extra] : prev;
+                });
+              })
+            : request<PaginatedResult<ToolSummaryItem>>(`/api/v1/tools?page=1&page_size=100&q=${encoded}`).then((r) => {
+                if (cancelled) return;
+                setCustomTools((prev) => {
+                  const seen = new Set(prev.map((x) => x.tool_uid));
+                  const extra = r.items.filter((x) => x.is_enabled && !x.is_builtin && !seen.has(x.tool_uid));
+                  return extra.length ? [...prev, ...extra] : prev;
+                });
+              });
+    void task
+      .catch(() => {
+        // 忽略远端补全异常，保留本地筛选结果
+      })
+      .finally(() => {
+        if (!cancelled) setPlusSideSearching(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedPlusSearch, plusMenuOpen, plusSubTab]);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? "smooth" : "auto",
+    });
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 120) {
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
+    } else if (distanceFromBottom <= 48) {
+      isNearBottomRef.current = true;
+      setShowScrollToBottom(false);
+    }
+    if (
+      sessionReadyForTopLoadRef.current &&
+      el.scrollTop <= 60 &&
+      sessionDetail?.has_more_messages &&
+      !loadingOlderMessagesRef.current
+    ) {
+      void handleLoadOlderMessages();
+    }
+  }, [handleLoadOlderMessages, sessionDetail?.has_more_messages]);
+
+  // 发送新消息或位于底部时自动跟滚；用户向上翻看历史或向上加载更早消息时不抢滚动条
+  useEffect(() => {
+    if (isPrependingMessagesRef.current) {
+      isPrependingMessagesRef.current = false;
+      return;
+    }
+    if (pendingUserMsg || isNearBottomRef.current) {
+      scrollToBottom(false);
+    }
+    if (sessionDetail?.session_uid) {
+      window.requestAnimationFrame(() => {
+        sessionReadyForTopLoadRef.current = true;
+      });
+    }
+  }, [pendingUserMsg, sessionDetail?.messages.length, sessionDetail?.session_uid, scrollToBottom]);
+
+  useEffect(() => {
+    if (live.status === "streaming" && isNearBottomRef.current) {
+      scrollToBottom(false);
+    }
+  }, [live.contentText, live.reasoningText, live.subagents.length, live.status, scrollToBottom]);
+
+  const handleCreateSession = async () => {
+    try {
+      const created = await request<SessionItem>("/api/v1/sessions", {
+        method: "POST",
+        body: JSON.stringify({
+          default_agent_uid: selectedAgentUid || undefined,
+          title: "新对话",
+        }),
+      });
+      await loadSessions();
+      setMobileRailOpen(false);
+      setCurrentSessionUid(created.session_uid);
+      setSearchParams({ session: created.session_uid });
+      setPendingUserMsg(null);
+      setLive(createInitialLiveRunState());
+      setShowScrollToBottom(false);
+      isNearBottomRef.current = true;
+      await loadSessionDetail(created.session_uid);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "创建会话失败");
+    }
+  };
+
+  const handleDeleteSession = async (uid: string) => {
+    try {
+      await request(`/api/v1/sessions/${uid}`, { method: "DELETE" });
+      const list = await loadSessions();
+      if (currentSessionUid === uid) {
+        const nextUid = list[0]?.session_uid || null;
+        setCurrentSessionUid(nextUid);
+        setPendingUserMsg(null);
+        setLive(createInitialLiveRunState());
+        if (nextUid) {
+          setSearchParams({ session: nextUid });
+          await loadSessionDetail(nextUid);
+        } else {
+          setSearchParams({});
+          setSessionDetail(null);
+        }
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "删除会话失败");
+    }
+  };
+
+  const startRenameSession = (s: SessionItem) => {
+    setEditingSessionUid(s.session_uid);
+    setEditingSessionTitle(s.title || "");
+  };
+
+  const cancelRenameSession = () => {
+    setEditingSessionUid(null);
+    setEditingSessionTitle("");
+  };
+
+  const commitRenameSession = async (sessionUid: string) => {
+    const clean = editingSessionTitle.trim();
+    if (!clean) {
+      message.warning("对话名称不能为空");
+      return;
+    }
+    if (renamingSession) return;
+    setRenamingSession(true);
+    try {
+      const updated = await request<SessionItem>(`/api/v1/sessions/${sessionUid}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: clean }),
+      });
+      setSessions((prev) => prev.map((item) => (item.session_uid === sessionUid ? { ...item, title: updated.title } : item)));
+      setSessionDetail((prev) => (prev && prev.session_uid === sessionUid ? { ...prev, title: updated.title } : prev));
+      setEditingSessionUid(null);
+      setEditingSessionTitle("");
+      message.success("已更新对话名称");
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "修改对话名称失败");
+    } finally {
+      setRenamingSession(false);
+    }
+  };
+
+  const handleSelectSession = async (uid: string) => {
+    abortRef.current?.abort();
+    setMobileRailOpen(false);
+    setCurrentSessionUid(uid);
+    setSearchParams({ session: uid });
+    setPendingUserMsg(null);
+    setLive(createInitialLiveRunState());
+    setShowScrollToBottom(false);
+    isNearBottomRef.current = true;
+    const detail = await loadSessionDetail(uid);
+    if (detail.active_run_uid) {
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      reconnectRunEvents({
+        runUid: detail.active_run_uid,
+        afterSeq: 0,
+        signal: ctrl.signal,
+        onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
+      })
+        .then(() => loadSessionDetail(uid))
+        .catch(() => undefined);
+    }
+  };
+
+  const runAgUiSubmit = async (
+    text: string,
+    opts?: { triggerType?: string; resumedFromRunUid?: string | null },
+  ) => {
+    const cleanText = text.trim();
+    const attachedForTurn = opts?.triggerType === "retry_continue" ? [] : [...uploadedAttachments];
+    if (!cleanText && attachedForTurn.length === 0) {
+      return;
+    }
+    const clean = cleanText || "请分析我上传的图片或附件内容。";
+    let sessionUid = currentSessionUid;
+    if (!sessionUid) {
+      const created = await request<SessionItem>("/api/v1/sessions", {
+        method: "POST",
+        body: JSON.stringify({
+          default_agent_uid: selectedAgentUid || undefined,
+          title: clean.slice(0, 32),
+        }),
+      });
+      sessionUid = created.session_uid;
+      setCurrentSessionUid(sessionUid);
+      setSearchParams({ session: sessionUid });
+      await loadSessions();
+    }
+
+    lastUserPromptRef.current = clean;
+    setDraft("");
+    if (attachedForTurn.length > 0) {
+      setUploadedAttachments([]);
+    }
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setPendingUserMsg({ sessionUid, runUid: null, content: clean, attachments: attachedForTurn });
+    setLive({
+      ...createInitialLiveRunState(),
+      status: "streaming",
+    });
+
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    let trackedRunUid: string | null = null;
+    let lastEventId = 0;
+
+    try {
+      await streamAgUiRun({
+        payload: {
+          threadId: sessionUid,
+          messages: [{ id: createClientId("msg"), role: "user", content: clean }],
+          forwardedProps: {
+            agent_uid: selectedAgentUid || undefined,
+            model_uid: selectedModelUid || undefined,
+            thinking_mode: thinkingMode,
+            idempotency_key: createClientId("req"),
+            trigger_type: opts?.triggerType || "user_message",
+            resumed_from_run_uid: opts?.resumedFromRunUid || null,
+            extra_skill_uids: selectedSkillUids,
+            extra_mcp_uids: selectedMcpUids,
+            extra_kb_uids: selectedKbUids,
+            extra_tool_uids: selectedToolUids,
+            attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
+          },
+        },
+        signal: ctrl.signal,
+        onRunUid: (uid) => {
+          trackedRunUid = uid;
+          setPendingUserMsg((prev) => (prev ? { ...prev, runUid: uid } : prev));
+          setLive((prev) => ({ ...prev, runUid: uid }));
+        },
+        onEvent: (ev, evId) => {
+          if (evId) {
+            lastEventId = Math.max(lastEventId, evId);
+          }
+          setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+        },
+      });
+      await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+      setPendingUserMsg(null);
+    } catch (err) {
+      if (ctrl.signal.aborted) {
+        return;
+      }
+      if (trackedRunUid) {
+        try {
+          await reconnectRunEvents({
+            runUid: trackedRunUid,
+            afterSeq: lastEventId,
+            onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
+          });
+          await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+          setPendingUserMsg(null);
+          return;
+        } catch {
+          // 回退到错误提示
+        }
+      }
+      setLive((prev) => ({
+        ...prev,
+        status: "error",
+        errorMessage: err instanceof Error ? err.message : "流式连接中断，请点击恢复或继续对话",
+      }));
+    }
+  };
+
+  const handleApproveInterrupt = async (interruptUid: string, toolCallId: string | null, approved: boolean) => {
+    if (!currentSessionUid) {
+      return;
+    }
+    const targetRunUid = live.runUid || sessionDetail?.active_run_uid || sessionDetail?.last_run_uid;
+    setLive((prev) => ({ ...prev, status: "streaming", errorMessage: null }));
+    try {
+      await streamAgUiRun({
+        payload: {
+          threadId: currentSessionUid,
+          runId: targetRunUid,
+          messages: [],
+          resume: [
+            {
+              interruptId: interruptUid,
+              toolCallId,
+              status: "resolved",
+              payload: { approved },
+            },
+          ],
+          forwardedProps: {
+            idempotency_key: createClientId("resume"),
+          },
+        },
+        onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
+      });
+      await Promise.all([loadSessionDetail(currentSessionUid), loadSessions()]);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "提交审批恢复失败");
+    }
+  };
+
+  const handleCompactSession = async () => {
+    if (!currentSessionUid) {
+      return;
+    }
+    setCompacting(true);
+    try {
+      const res = await request<{
+        compacted: boolean;
+        reason?: string;
+        compaction?: { compacted_turn_count: number; saved_tokens: number } | null;
+      }>(`/api/v1/sessions/${currentSessionUid}/compact`, {
+        method: "POST",
+        body: JSON.stringify({ keep_recent_turns: 2 }),
+      });
+      if (res.compacted && res.compaction) {
+        message.success(
+          `已压缩前 ${res.compaction.compacted_turn_count} 轮，预计节省约 ${res.compaction.saved_tokens.toLocaleString()} Token`,
+        );
+        setCompactionExpanded(true);
+      } else {
+        message.info(res.reason || "当前对话较短，暂无需压缩");
+      }
+      await loadSessionDetail(currentSessionUid);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "上下文压缩失败");
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleClearCompaction = async () => {
+    if (!currentSessionUid) {
+      return;
+    }
+    try {
+      await request(`/api/v1/sessions/${currentSessionUid}/compact`, { method: "DELETE" });
+      setCompactionExpanded(false);
+      message.success("已清除压缩摘要，恢复发送完整历史上下文");
+      await loadSessionDetail(currentSessionUid);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "清除压缩失败");
+    }
+  };
+
+  const handleCancelRun = async () => {
+    const uid = live.runUid || sessionDetail?.active_run_uid;
+    abortRef.current?.abort();
+    if (!uid) {
+      return;
+    }
+    try {
+      await request(`/api/v1/runs/${uid}/cancel`, { method: "POST" });
+      message.info("已取消当前运行");
+      if (currentSessionUid) {
+        await loadSessionDetail(currentSessionUid);
+      }
+      setLive((prev) => ({ ...prev, status: "idle" }));
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "取消失败");
+    }
+  };
+
+  const handleOpenArtifact = (meta: ArtifactMeta) => {
+    setPreviewArt(meta);
+  };
+
+  const handleInternalApiLinkClick = useCallback(
+    (rawPath: string) => {
+      const previewMatch = /^\/api\/v1\/artifacts\/([^/?#]+)\/preview/i.exec(rawPath);
+      if (previewMatch) {
+        const uid = decodeURIComponent(previewMatch[1]);
+        const found =
+          (sessionDetail?.artifacts || []).find((a) => a.artifact_uid === uid) ||
+          live.artifacts.find((a) => a.artifact_uid === uid);
+        setPreviewArt(
+          found || {
+            artifact_uid: uid,
+            run_uid: live.runUid || sessionDetail?.last_run_uid || "",
+            name: uid,
+            kind: "file",
+            mime_type: "application/octet-stream",
+            size_bytes: 0,
+            state: "ready",
+          },
+        );
+        return;
+      }
+
+      const artDlMatch = /^\/api\/v1\/artifacts\/([^/?#]+)\/download/i.exec(rawPath);
+      let fallbackName = "download";
+      if (artDlMatch) {
+        const uid = decodeURIComponent(artDlMatch[1]);
+        const found =
+          (sessionDetail?.artifacts || []).find((a) => a.artifact_uid === uid) ||
+          live.artifacts.find((a) => a.artifact_uid === uid);
+        fallbackName = found?.name || `${uid}.bin`;
+      }
+      void downloadAuthenticatedUrl(rawPath, fallbackName).catch((err) => {
+        message.error(err instanceof ApiError ? err.message : "下载文件失败");
+      });
+    },
+    [live.artifacts, live.runUid, message, sessionDetail?.artifacts, sessionDetail?.last_run_uid],
+  );
+
+  const handleOpenAttachmentOutline = async (attachmentUid: string) => {
+    setOutlineOpen(true);
+    setOutlineLoading(true);
+    try {
+      const data = await fetchAttachmentOutline(attachmentUid);
+      setOutlineData(data);
+      const firstScanned = data.scanned_pages?.[0] || 1;
+      const lastCandidate = Math.min(data.page_count || firstScanned, firstScanned + 4);
+      setOcrStartPage(firstScanned);
+      setOcrEndPage(Math.max(firstScanned, lastCandidate));
+    } catch (err) {
+      setOutlineData(null);
+      message.error(err instanceof ApiError ? err.message : "加载文档目录失败");
+    } finally {
+      setOutlineLoading(false);
+    }
+  };
+
+  const handleTriggerAttachmentOcr = async () => {
+    if (!outlineData) return;
+    setOcrRunning(true);
+    try {
+      const res = await triggerAttachmentOcr(outlineData.attachment_uid, ocrStartPage, ocrEndPage);
+      setOutlineData(res.outline);
+      setUploadedAttachments((prev) =>
+        prev.map((a) => (a.attachment_uid === res.attachment_uid ? res.attachment : a)),
+      );
+      message.success(`已完成第 ${res.processed_pages.join(", ")} 页视觉 OCR 识别`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "OCR 识别失败");
+    } finally {
+      setOcrRunning(false);
+    }
+  };
+
+  const handleFeedbackSaved = useCallback((messageUid: string, feedback: MessageFeedback | null) => {
+    setSessionDetail((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        messages: prev.messages.map((m) => (m.message_uid === messageUid ? { ...m, feedback } : m)),
+      };
+    });
+  }, []);
+
+  const handleToggleSpeak = useCallback(
+    (msg: SessionMessageItem) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        message.warning("当前浏览器暂不支持语音朗读");
+        return;
+      }
+      const synth = window.speechSynthesis;
+      if (speakingMessageUid === msg.message_uid) {
+        synth.cancel();
+        setSpeakingMessageUid(null);
+        return;
+      }
+      const clean = stripMarkdownForSpeech(msg.content_text || "");
+      if (!clean) {
+        message.info("当前回复没有可朗读的文本内容");
+        return;
+      }
+      synth.cancel();
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.lang = "zh-CN";
+      utterance.onend = () => setSpeakingMessageUid((cur) => (cur === msg.message_uid ? null : cur));
+      utterance.onerror = () => setSpeakingMessageUid((cur) => (cur === msg.message_uid ? null : cur));
+      setSpeakingMessageUid(msg.message_uid);
+      synth.speak(utterance);
+    },
+    [message, speakingMessageUid],
+  );
+
+  const handleQuoteReply = useCallback((msg: SessionMessageItem) => {
+    const compact = (msg.content_text || "").replace(/\s+/g, " ").trim();
+    if (!compact) return;
+    const excerpt = compact.length > 160 ? `${compact.slice(0, 160)}...` : compact;
+    const quoteBlock = `> ${excerpt}\n\n`;
+    setDraft((prev) => (prev.trim() ? `${quoteBlock}${prev}` : quoteBlock));
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  }, []);
+
+  const openRunInspector = useCallback(
+    async (explicitRunUid?: string | null) => {
+      const targetUid = explicitRunUid || live.runUid || sessionDetail?.active_run_uid || sessionDetail?.last_run_uid || null;
+      setInspectorOpen(true);
+      setInspectorRunUid(targetUid);
+      if (!targetUid) {
+        setInspectorTree(null);
+        return;
+      }
+      setInspectorLoading(true);
+      try {
+        const tree = await request<RunTreeDetail>(`/api/v1/runs/${targetUid}/tree`);
+        setInspectorTree(tree);
+      } catch (err) {
+        setInspectorTree(null);
+        message.error(err instanceof ApiError ? err.message : "加载运行轨迹失败");
+      } finally {
+        setInspectorLoading(false);
+      }
+    },
+    [live.runUid, message, sessionDetail?.active_run_uid, sessionDetail?.last_run_uid],
+  );
+
+  const handleUploadFiles = async (files: File[] | FileList | null) => {
+    const list = files ? Array.from(files) : [];
+    if (!list.length) return;
+    setPlusMenuOpen(false);
+    setUploadingFiles(true);
+    let okCount = 0;
+    try {
+      for (const f of list) {
+        try {
+          const uploaded = await uploadAttachment(f, currentSessionUid);
+          setUploadedAttachments((prev) => [...prev, uploaded]);
+          okCount += 1;
+        } catch (err) {
+          message.error(err instanceof ApiError ? `${f.name}: ${err.message}` : `上传 ${f.name} 失败`);
+        }
+      }
+      if (okCount > 0) {
+        message.success(okCount === 1 ? `已上传「${list[0].name}」` : `已成功上传 ${okCount} 个文件`);
+      }
+    } finally {
+      setUploadingFiles(false);
+    }
+  };
+
+  const handleRemoveAttachment = async (attUid: string) => {
+    setUploadedAttachments((prev) => prev.filter((x) => x.attachment_uid !== attUid));
+    try {
+      await request(`/api/v1/attachments/${attUid}`, { method: "DELETE" });
+    } catch {
+      // 忽略清理异常
+    }
+  };
+
+  const toggleSelection = (list: string[], uid: string, setter: (next: string[]) => void) => {
+    if (list.includes(uid)) {
+      setter(list.filter((id) => id !== uid));
+    } else {
+      setter([...list, uid]);
+    }
+  };
+
+  const rootPlan = live.runUid ? live.plans[live.runUid] : undefined;
+  const hasPersistedLiveAssistant = Boolean(
+    live.runUid &&
+      (sessionDetail?.messages || []).some(
+        (m) => m.role === "assistant" && (m.run_uid === live.runUid || m.root_run_uid === live.runUid),
+      ),
+  );
+  const hasPersistedLiveUser = Boolean(
+    pendingUserMsg &&
+      pendingUserMsg.sessionUid === currentSessionUid &&
+      (sessionDetail?.messages || []).some(
+        (m) =>
+          m.role === "user" &&
+          ((pendingUserMsg.runUid && m.run_uid === pendingUserMsg.runUid) ||
+            (m.content_text === pendingUserMsg.content && live.status === "completed")),
+      ),
+  );
+  const showPendingUserMsg = Boolean(
+    pendingUserMsg && pendingUserMsg.sessionUid === currentSessionUid && !hasPersistedLiveUser,
+  );
+  const activeInterrupts = live.interrupts.length
+    ? live.interrupts
+    : sessionDetail?.pending_interrupts || [];
+  const visibleArtifacts = live.artifacts.length ? live.artifacts : sessionDetail?.artifacts || [];
+
+  const filteredSessions = sessionAgentFilter
+    ? sessions.filter((s) => s.default_agent_uid === sessionAgentFilter)
+    : sessions;
+
+  const sessionMetrics = sessionDetail?.metrics || {
+    turn_count: 0,
+    total_duration_ms: 0,
+    total_input_tokens: 0,
+    total_output_tokens: 0,
+    total_tokens: 0,
+  };
+
+  const handleSwitchSessionAgent = async (newAgentUid: string) => {
+    setSelectedAgentUid(newAgentUid);
+    if (currentSessionUid) {
+      try {
+        await request(`/api/v1/sessions/${currentSessionUid}`, {
+          method: "PUT",
+          body: JSON.stringify({ default_agent_uid: newAgentUid }),
+        });
+        await loadSessions();
+      } catch (err) {
+        message.error(err instanceof ApiError ? err.message : "切换会话归属 Agent 失败");
+      }
+    }
+  };
+
+  const hasComposerChips =
+    uploadedAttachments.length > 0 ||
+    uploadingFiles ||
+    selectedSkillUids.length > 0 ||
+    selectedMcpUids.length > 0 ||
+    selectedKbUids.length > 0 ||
+    selectedToolUids.length > 0;
+
+  const switchPlusSubTab = (tab: "skills" | "mcp" | "kb" | "tools" | null) => {
+    setPlusSubTab((cur) => {
+      if (cur !== tab) {
+        setPlusSideSearch("");
+      }
+      return tab;
+    });
+  };
+
+  const normalizedPlusSearch = plusSideSearch.trim().toLowerCase();
+  const filteredPlusSkills = useMemo(() => {
+    if (!normalizedPlusSearch) return skills;
+    return skills.filter((s) =>
+      `${s.name} ${s.code} ${s.description || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [normalizedPlusSearch, skills]);
+
+  const filteredPlusMcps = useMemo(() => {
+    if (!normalizedPlusSearch) return mcpServers;
+    return mcpServers.filter((m) =>
+      `${m.name} ${m.code} ${m.transport_type || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [mcpServers, normalizedPlusSearch]);
+
+  const filteredPlusKbs = useMemo(() => {
+    if (!normalizedPlusSearch) return kbs;
+    return kbs.filter((k) =>
+      `${k.name} ${k.code} ${k.description || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [kbs, normalizedPlusSearch]);
+
+  const filteredPlusTools = useMemo(() => {
+    if (!normalizedPlusSearch) return customTools;
+    return customTools.filter((t) =>
+      `${t.name} ${t.code} ${t.description || ""} ${t.execution_type || ""} ${(t.tags_json || []).join(" ")}`
+        .toLowerCase()
+        .includes(normalizedPlusSearch),
+    );
+  }, [customTools, normalizedPlusSearch]);
+
+  const plusPopoverContent = (
+    <div className="yp-plus-menu">
+      <div className="yp-plus-menu-main">
+        <button
+          type="button"
+          className="yp-plus-menu-item"
+          onMouseEnter={() => switchPlusSubTab(null)}
+          onClick={() => {
+            fileInputRef.current?.click();
+          }}
+        >
+          <Space size={10}>
+            <Paperclip size={15} />
+            <div>
+              <div className="yp-plus-menu-title">上传附件</div>
+              <div className="yp-plus-menu-desc">PDF / DOCX / Markdown / 代码</div>
+            </div>
+          </Space>
+        </button>
+
+        <button
+          type="button"
+          className="yp-plus-menu-item"
+          onMouseEnter={() => switchPlusSubTab(null)}
+          onClick={() => {
+            imageInputRef.current?.click();
+          }}
+        >
+          <Space size={10}>
+            <ImageIcon size={15} />
+            <div>
+              <div className="yp-plus-menu-title">上传图片</div>
+              <div className="yp-plus-menu-desc">截图 / 架构图多模态理解</div>
+            </div>
+          </Space>
+        </button>
+
+        <button
+          type="button"
+          className={`yp-plus-menu-item${plusSubTab === "skills" ? " active" : ""}`}
+          onMouseEnter={() => switchPlusSubTab("skills")}
+          onClick={() => switchPlusSubTab(plusSubTab === "skills" ? null : "skills")}
+        >
+          <Space size={10}>
+            <Sparkles size={15} />
+            <div>
+              <div className="yp-plus-menu-title">技能 Skills</div>
+              <div className="yp-plus-menu-desc">
+                {selectedSkillUids.length ? `已选 ${selectedSkillUids.length} 项` : `可选 ${skills.length} 个已注册技能`}
+              </div>
+            </div>
+          </Space>
+          <ChevronRight size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`yp-plus-menu-item${plusSubTab === "mcp" ? " active" : ""}`}
+          onMouseEnter={() => switchPlusSubTab("mcp")}
+          onClick={() => switchPlusSubTab(plusSubTab === "mcp" ? null : "mcp")}
+        >
+          <Space size={10}>
+            <Plug size={15} />
+            <div>
+              <div className="yp-plus-menu-title">连接器 MCP</div>
+              <div className="yp-plus-menu-desc">
+                {selectedMcpUids.length ? `已选 ${selectedMcpUids.length} 项` : `可选 ${mcpServers.length} 个 MCP 服务`}
+              </div>
+            </div>
+          </Space>
+          <ChevronRight size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`yp-plus-menu-item${plusSubTab === "kb" ? " active" : ""}`}
+          onMouseEnter={() => switchPlusSubTab("kb")}
+          onClick={() => switchPlusSubTab(plusSubTab === "kb" ? null : "kb")}
+        >
+          <Space size={10}>
+            <Database size={15} />
+            <div>
+              <div className="yp-plus-menu-title">知识库 RAG</div>
+              <div className="yp-plus-menu-desc">
+                {selectedKbUids.length ? `已选 ${selectedKbUids.length} 项` : `可选 ${kbs.length} 个知识库`}
+              </div>
+            </div>
+          </Space>
+          <ChevronRight size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`yp-plus-menu-item${plusSubTab === "tools" ? " active" : ""}`}
+          onMouseEnter={() => switchPlusSubTab("tools")}
+          onClick={() => switchPlusSubTab(plusSubTab === "tools" ? null : "tools")}
+        >
+          <Space size={10}>
+            <Wrench size={15} />
+            <div>
+              <div className="yp-plus-menu-title">自定义工具 Tools</div>
+              <div className="yp-plus-menu-desc">
+                {selectedToolUids.length ? `已选 ${selectedToolUids.length} 项` : `可选 ${customTools.length} 个脚本 / HTTP 工具`}
+              </div>
+            </div>
+          </Space>
+          <ChevronRight size={14} />
+        </button>
+      </div>
+
+      {plusSubTab ? (
+        <div className="yp-plus-menu-side">
+          <div className="yp-plus-side-title">
+            <span>
+              {plusSubTab === "skills"
+                ? "技能 Skills"
+                : plusSubTab === "mcp"
+                  ? "连接器 MCP"
+                  : plusSubTab === "kb"
+                    ? "知识库 RAG"
+                    : "自定义工具 Tools"}
+            </span>
+            <span className="yp-mono">
+              {plusSubTab === "skills"
+                ? `${selectedSkillUids.length}/${normalizedPlusSearch ? filteredPlusSkills.length : skills.length}`
+                : plusSubTab === "mcp"
+                  ? `${selectedMcpUids.length}/${normalizedPlusSearch ? filteredPlusMcps.length : mcpServers.length}`
+                  : plusSubTab === "kb"
+                    ? `${selectedKbUids.length}/${normalizedPlusSearch ? filteredPlusKbs.length : kbs.length}`
+                    : `${selectedToolUids.length}/${normalizedPlusSearch ? filteredPlusTools.length : customTools.length}`}
+            </span>
+          </div>
+          <div className="yp-plus-side-search">
+            <Input
+              size="small"
+              allowClear
+              prefix={<Search size={12} style={{ color: "var(--yp-color-text-muted)" }} />}
+              suffix={plusSideSearching ? <Spin size="small" /> : null}
+              placeholder={
+                plusSubTab === "skills"
+                  ? "搜索技能名称 / 编码"
+                  : plusSubTab === "mcp"
+                    ? "搜索 MCP 名称 / 编码"
+                    : plusSubTab === "kb"
+                      ? "搜索知识库名称 / 编码"
+                      : "搜索工具名称 / 编码 / 标签"
+              }
+              value={plusSideSearch}
+              onChange={(e) => setPlusSideSearch(e.target.value)}
+            />
+          </div>
+          <div className="yp-plus-side-list">
+            {plusSubTab === "skills" ? (
+              filteredPlusSkills.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配技能" : "暂无已启用技能"}
+                </span>
+              ) : (
+                filteredPlusSkills.map((s) => (
+                  <Checkbox
+                    key={s.skill_uid}
+                    checked={selectedSkillUids.includes(s.skill_uid)}
+                    onChange={() => toggleSelection(selectedSkillUids, s.skill_uid, setSelectedSkillUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{s.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : plusSubTab === "mcp" ? (
+              filteredPlusMcps.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配 MCP 连接器" : "暂无已启用 MCP 连接器"}
+                </span>
+              ) : (
+                filteredPlusMcps.map((m) => (
+                  <Checkbox
+                    key={m.mcp_uid}
+                    checked={selectedMcpUids.includes(m.mcp_uid)}
+                    onChange={() => toggleSelection(selectedMcpUids, m.mcp_uid, setSelectedMcpUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{m.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : plusSubTab === "kb" ? (
+              filteredPlusKbs.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配知识库" : "暂无已启用知识库"}
+                </span>
+              ) : (
+                filteredPlusKbs.map((k) => (
+                  <Checkbox
+                    key={k.kb_uid}
+                    checked={selectedKbUids.includes(k.kb_uid)}
+                    onChange={() => toggleSelection(selectedKbUids, k.kb_uid, setSelectedKbUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{k.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : filteredPlusTools.length === 0 ? (
+              <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                {normalizedPlusSearch ? "无匹配自定义工具" : "暂无已启用自定义工具"}
+              </span>
+            ) : (
+              filteredPlusTools.map((t) => (
+                <Checkbox
+                  key={t.tool_uid}
+                  checked={selectedToolUids.includes(t.tool_uid)}
+                  onChange={() => toggleSelection(selectedToolUids, t.tool_uid, setSelectedToolUids)}
+                >
+                  <span style={{ fontSize: 12 }}>
+                    {t.name}{" "}
+                    <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                      [{t.execution_type === "python_script" ? "py" : t.execution_type === "shell_script" ? "sh" : "http"}]
+                    </span>
+                  </span>
+                </Checkbox>
+              ))
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const sessionRailInner = (
+    <>
+      <div className="yp-session-rail-top">
+        <Button type="primary" block icon={<Plus size={15} />} onClick={handleCreateSession}>
+          新建对话
+        </Button>
+        <Select
+          allowClear
+          showSearch
+          size="small"
+          placeholder="按归属 Agent 筛选"
+          optionFilterProp="label"
+          filterOption={(input, option) =>
+            (option?.searchText || "").includes(input.trim().toLowerCase())
+          }
+          value={sessionAgentFilter}
+          onChange={(val) => {
+            setSessionAgentFilter(val);
+            sessionAgentFilterRef.current = val;
+            void loadSessions({ page: 1, agentUid: val, q: appliedSessionSearchRef.current });
+          }}
+          options={agents.map((a) => ({
+            value: a.agent_uid,
+            label: a.is_default ? `${a.name}（默认）` : a.name,
+            searchText: `${a.name} ${a.code} ${a.is_default ? "默认" : ""}`.toLowerCase(),
+          }))}
+        />
+        <Input.Search
+          allowClear
+          size="small"
+          placeholder="搜索对话标题"
+          value={sessionSearch}
+          onChange={(e) => {
+            const v = e.target.value;
+            setSessionSearch(v);
+            if (!v.trim() && appliedSessionSearchRef.current) {
+              appliedSessionSearchRef.current = "";
+              void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: "" });
+            }
+          }}
+          onSearch={(v) => {
+            const clean = v.trim();
+            appliedSessionSearchRef.current = clean;
+            void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: clean });
+          }}
+        />
+      </div>
+      <div className="yp-session-list" onScroll={handleSessionListScroll}>
+        {filteredSessions.length === 0 ? (
+          <Empty description="暂无会话" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 48 }} />
+        ) : (
+          filteredSessions.map((s) => {
+            const isEditing = editingSessionUid === s.session_uid;
+            return (
+              <div
+                key={s.session_uid}
+                ref={s.session_uid === currentSessionUid ? activeSessionItemRef : undefined}
+                className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
+                onClick={() => {
+                  if (!isEditing) {
+                    handleSelectSession(s.session_uid);
+                  }
+                }}
+              >
+                <div className="yp-session-item-head">
+                  <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
+                    <Bot size={11} />
+                    <span>{s.default_agent_name}</span>
+                  </span>
+                  <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
+                    <Tooltip title="编辑对话名称">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="编辑对话名称"
+                        icon={<Pencil size={12} />}
+                        onClick={() => startRenameSession(s)}
+                      />
+                    </Tooltip>
+                    <Tooltip title="删除会话">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="删除会话"
+                        icon={<Trash2 size={12} />}
+                        onClick={() => handleDeleteSession(s.session_uid)}
+                      />
+                    </Tooltip>
+                  </div>
+                </div>
+
+                {isEditing ? (
+                  <div className="yp-session-edit-row" onClick={(ev) => ev.stopPropagation()}>
+                    <Input
+                      size="small"
+                      autoFocus
+                      maxLength={120}
+                      value={editingSessionTitle}
+                      disabled={renamingSession}
+                      onChange={(e) => setEditingSessionTitle(e.target.value)}
+                      onPressEnter={() => commitRenameSession(s.session_uid)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          cancelRenameSession();
+                        }
+                      }}
+                    />
+                    <Tooltip title="保存">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="保存对话名称"
+                        loading={renamingSession}
+                        icon={<Check size={13} />}
+                        onClick={() => commitRenameSession(s.session_uid)}
+                      />
+                    </Tooltip>
+                    <Tooltip title="取消">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="取消编辑"
+                        disabled={renamingSession}
+                        icon={<X size={13} />}
+                        onClick={cancelRenameSession}
+                      />
+                    </Tooltip>
+                  </div>
+                ) : (
+                  <div
+                    className="yp-session-title"
+                    title={s.title || "未命名对话"}
+                    onDoubleClick={(ev) => {
+                      ev.stopPropagation();
+                      startRenameSession(s);
+                    }}
+                  >
+                    {s.title || "未命名对话"}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+        {loadingMoreSessions ? (
+          <div style={{ padding: "10px 4px 12px", textAlign: "center", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+            <Space size={6}>
+              <Spin size="small" />
+              <span>正在加载更多会话…</span>
+            </Space>
+          </div>
+        ) : sessionsHasMore ? (
+          <div style={{ padding: "8px 4px 12px", textAlign: "center" }}>
+            <Button
+              size="small"
+              type="text"
+              style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}
+              onClick={handleLoadMoreSessions}
+            >
+              向下滚动加载更多（{sessions.length}/{sessionsTotal}）
+            </Button>
+          </div>
+        ) : sessions.length >= 20 ? (
+          <div style={{ padding: "8px 4px 12px", textAlign: "center", fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+            已加载全部 {sessionsTotal} 条会话
+          </div>
+        ) : null}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="yp-chat-layout">
+      <aside className={`yp-session-rail${sessionRailCollapsed ? " collapsed" : ""}`} aria-label="会话列表">
+        {sessionRailInner}
+      </aside>
+
+      <Drawer
+        placement="left"
+        width={280}
+        title="对话列表"
+        open={mobileRailOpen}
+        onClose={() => setMobileRailOpen(false)}
+        styles={{ body: { padding: 0, display: "flex", flexDirection: "column" } }}
+      >
+        {sessionRailInner}
+      </Drawer>
+
+      <section className="yp-chat-stage">
+        <header className="yp-chat-toolbar">
+          <Space size={8} wrap>
+            <Tooltip title={sessionRailCollapsed ? "展开会话列表" : "收起会话列表"}>
+              <Button
+                type="text"
+                size="small"
+                aria-label={sessionRailCollapsed ? "展开会话列表" : "收起会话列表"}
+                icon={sessionRailCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+                onClick={toggleSessionRail}
+              />
+            </Tooltip>
+            <Select
+              style={{ width: 196 }}
+              value={selectedAgentUid || undefined}
+              placeholder="选择主 Agent"
+              onChange={handleSwitchSessionAgent}
+              options={agents.map((a) => ({
+                value: a.agent_uid,
+                label: a.is_default ? `${a.name}（默认）` : a.name,
+              }))}
+            />
+            {sessionMetrics.turn_count > 0 ? (
+              <Tooltip
+                title={`累计 ${sessionMetrics.turn_count} 轮 · 输入 ${sessionMetrics.total_input_tokens.toLocaleString()} Token · 输出 ${sessionMetrics.total_output_tokens.toLocaleString()} Token · 总耗时 ${sessionMetrics.total_duration_ms.toLocaleString()} ms`}
+              >
+                <div className="yp-session-metrics yp-mono yp-hide-narrow">
+                  <span>{sessionMetrics.turn_count} 轮</span>
+                  <span className="yp-session-metrics-sep">·</span>
+                  <span>{sessionMetrics.total_tokens.toLocaleString()} tok</span>
+                </div>
+              </Tooltip>
+            ) : null}
+          </Space>
+          <Space size={4}>
+            <Tooltip title="压缩早期历史上下文，节省 Token">
+              <Button
+                type="text"
+                size="small"
+                icon={<Minimize2 size={14} />}
+                loading={compacting}
+                disabled={!currentSessionUid || live.status === "streaming" || sessionMetrics.turn_count < 2}
+                onClick={handleCompactSession}
+              >
+                <span className="yp-hide-narrow">压缩上下文</span>
+              </Button>
+            </Tooltip>
+            <Tooltip title={live.runUid ? `查看运行树与路由 (${live.runUid})` : "查看运行树与路由"}>
+              <Button
+                type="text"
+                size="small"
+                icon={<Activity size={14} />}
+                onClick={() => openRunInspector()}
+              >
+                <span className="yp-hide-narrow">运行检查</span>
+              </Button>
+            </Tooltip>
+          </Space>
+        </header>
+
+        <div className="yp-chat-body-wrap">
+          <div className="yp-chat-messages" ref={scrollRef} onScroll={handleMessagesScroll}>
+            <div className="yp-chat-column">
+              {loadingOlderMessages ? (
+                <div style={{ textAlign: "center", padding: "6px 0 12px", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  <Space size={6}>
+                    <Spin size="small" />
+                    <span>正在加载更早历史消息…</span>
+                  </Space>
+                </div>
+              ) : sessionDetail?.has_more_messages ? (
+                <div style={{ textAlign: "center", padding: "4px 0 12px" }}>
+                  <Button
+                    size="small"
+                    type="text"
+                    style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}
+                    onClick={handleLoadOlderMessages}
+                  >
+                    向上滚动或点击加载更早历史消息
+                  </Button>
+                </div>
+              ) : null}
+              {(() => {
+                const allMessages = sessionDetail?.messages || [];
+                const activeCompaction = sessionDetail?.compaction || null;
+                const activeSummary = sessionDetail?.context_summary || null;
+                let lastDateKey: string | null = null;
+                return allMessages.map((msg, msgIndex) => {
+                  if (msg.role !== "user" && msg.role !== "assistant") {
+                    return null;
+                  }
+                  const dateKey = extractDateKey(msg.create_time);
+                  const showDateDivider = Boolean(dateKey && dateKey !== lastDateKey);
+                  if (dateKey) {
+                    lastDateKey = dateKey;
+                  }
+                  const dateDivider =
+                    showDateDivider && dateKey ? (
+                      <div className="yp-chat-date-divider">
+                        <span>{formatDateDividerLabel(dateKey)}</span>
+                      </div>
+                    ) : null;
+
+                  const compactionAnchor =
+                    activeCompaction && msg.seq === activeCompaction.compacted_up_to_seq ? (
+                      <div className="yp-compaction-wrap">
+                        <div className="yp-compaction-divider">
+                          <button
+                            type="button"
+                            className="yp-compaction-pill"
+                            onClick={() => setCompactionExpanded((v) => !v)}
+                          >
+                            <Minimize2 size={12} />
+                            <span>
+                              以上 {activeCompaction.compacted_turn_count} 轮（{activeCompaction.compacted_message_count} 条消息）已压缩为摘要 ·
+                              节省约 {activeCompaction.saved_tokens.toLocaleString()} Token
+                            </span>
+                            {compactionExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          </button>
+                        </div>
+                        {compactionExpanded && activeSummary ? (
+                          <div className="yp-compaction-card">
+                            <div className="yp-compaction-card-head">
+                              <Space size={6} wrap>
+                                <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                                  {activeCompaction.mode === "llm" ? "模型摘要" : "提取式摘要"}
+                                </Tag>
+                                <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                                  原文约 {activeCompaction.original_tokens.toLocaleString()} Token → 摘要约{" "}
+                                  {activeCompaction.summary_tokens.toLocaleString()} Token · {activeCompaction.compacted_at}
+                                </span>
+                              </Space>
+                              <Space size={6}>
+                                <Button size="small" loading={compacting} onClick={handleCompactSession}>
+                                  更新压缩
+                                </Button>
+                                <Button size="small" danger onClick={handleClearCompaction}>
+                                  恢复全文
+                                </Button>
+                              </Space>
+                            </div>
+                            <div className="yp-markdown" style={{ fontSize: 13 }}>
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeSummary}</ReactMarkdown>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null;
+
+                  if (msg.role === "user") {
+                    const attParts = (msg.parts_json || []).filter(
+                      (p): p is MessagePartItem & { attachment_uid: string; content_url: string; filename: string } =>
+                        p.type === "attachment" && Boolean(p.attachment_uid && p.content_url),
+                    );
+                    return (
+                      <Fragment key={msg.message_uid}>
+                        {dateDivider}
+                        <div className="yp-msg-user-wrap">
+                          {attParts.length > 0 ? (
+                            <div className="yp-msg-attachments">
+                              {attParts.map((part) =>
+                                part.kind === "image" ? (
+                                  <img
+                                    key={part.attachment_uid}
+                                    src={part.content_url}
+                                    alt={part.filename}
+                                    className="yp-msg-image-thumb"
+                                    onClick={() => setPreviewImage({ url: part.content_url, name: part.filename })}
+                                  />
+                                ) : (
+                                  <a
+                                    key={part.attachment_uid}
+                                    href={part.content_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="yp-msg-file-pill"
+                                  >
+                                    <Paperclip size={12} />
+                                    <span>{part.filename}</span>
+                                  </a>
+                                ),
+                              )}
+                            </div>
+                          ) : null}
+                          <div className="yp-msg-user">{msg.content_text}</div>
+                          <UserMessageFooter text={msg.content_text || ""} createTime={msg.create_time} />
+                        </div>
+                        {compactionAnchor}
+                      </Fragment>
+                    );
+                  }
+
+                  const isLiveRunMsg = Boolean(
+                    live.runUid && (msg.run_uid === live.runUid || msg.root_run_uid === live.runUid),
+                  );
+                  const msgPlan =
+                    (msg.run_uid && (live.plans[msg.run_uid] || sessionDetail?.plans?.[msg.run_uid])) || undefined;
+                  const turnPrompt = findPromptForAssistantMessage(allMessages, msgIndex, msg);
+                  const persistedCitations = extractMessageCitations(msg.parts_json);
+                  const msgCitations =
+                    persistedCitations.length > 0 ? persistedCitations : isLiveRunMsg ? live.citations : [];
+                  return (
+                    <Fragment key={msg.message_uid}>
+                      {dateDivider}
+                      <div className="yp-msg-assistant">
+                        {msgPlan && msgPlan.tasks.length > 0 ? (
+                          <PlanChecklist title={`${msgPlan.agent_name} · 任务拆解与进度`} tasks={msgPlan.tasks} />
+                        ) : null}
+                        {msg.reasoning_text ? <ReasoningPanel text={msg.reasoning_text} /> : null}
+                        {isLiveRunMsg && live.toolCalls.length > 0 ? (
+                          <ToolCallChips calls={live.toolCalls} />
+                        ) : msg.run_uid && sessionDetail?.tool_invocations?.[msg.run_uid]?.length ? (
+                          <PersistedToolInvocationsPanel items={sessionDetail.tool_invocations[msg.run_uid]} />
+                        ) : null}
+                        {isLiveRunMsg
+                          ? live.subagents.map((sub) => (
+                              <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
+                            ))
+                          : null}
+                        {msg.state === "incomplete" || msg.state === "repaired" ? (
+                          <StatusBadge value={msg.state} />
+                        ) : null}
+                        <div className="yp-markdown">
+                          <MarkdownWithCitations
+                            content={msg.content_text || ""}
+                            citations={msgCitations}
+                            onOpenCitation={openCitationPreview}
+                            onInternalApiLinkClick={handleInternalApiLinkClick}
+                          />
+                        </div>
+                        <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
+                        <MessageActionBar
+                          msg={msg}
+                          sessionUid={currentSessionUid}
+                          sessionTitle={sessionDetail?.title || null}
+                          canRegenerate={Boolean(turnPrompt)}
+                          isStreaming={live.status === "streaming"}
+                          speakingMessageUid={speakingMessageUid}
+                          onRegenerate={() => {
+                            if (turnPrompt) {
+                              runAgUiSubmit(turnPrompt, {
+                                triggerType: "retry_continue",
+                                resumedFromRunUid: msg.run_uid,
+                              });
+                            }
+                          }}
+                          onFeedbackSaved={handleFeedbackSaved}
+                          onToggleSpeak={handleToggleSpeak}
+                          onQuote={handleQuoteReply}
+                          onInspectRun={(uid) => openRunInspector(uid)}
+                        />
+                        <TurnMetricsPanel usage={msg.token_usage} createTime={msg.create_time} />
+                      </div>
+                      {compactionAnchor}
+                    </Fragment>
+                  );
+                });
+              })()}
+
+              {showPendingUserMsg && pendingUserMsg ? (
+                <div className="yp-msg-user-wrap">
+                  {pendingUserMsg.attachments?.length ? (
+                    <div className="yp-msg-attachments">
+                      {pendingUserMsg.attachments.map((att) =>
+                        att.kind === "image" ? (
+                          <img
+                            key={att.attachment_uid}
+                            src={att.content_url}
+                            alt={att.filename}
+                            className="yp-msg-image-thumb"
+                            onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                          />
+                        ) : (
+                          <span key={att.attachment_uid} className="yp-msg-file-pill">
+                            <Paperclip size={12} />
+                            <span>{att.filename}</span>
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="yp-msg-user">{pendingUserMsg.content}</div>
+                </div>
+              ) : null}
+
+              {live.status !== "idle" && !hasPersistedLiveAssistant ? (
+                <div className="yp-msg-assistant">
+                  {rootPlan ? <PlanChecklist title={`${rootPlan.agent_name} · 任务拆解与进度`} tasks={rootPlan.tasks} /> : null}
+                  <ReasoningPanel
+                    text={live.reasoningText}
+                    defaultOpen={live.status === "streaming"}
+                    streaming={live.status === "streaming" && !live.contentText}
+                  />
+                  <ToolCallChips calls={live.toolCalls} />
+                  {live.subagents.map((sub) => (
+                    <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
+                  ))}
+                  {live.contentText ? (
+                    <div className="yp-markdown">
+                      <MarkdownWithCitations
+                        content={live.contentText}
+                        citations={live.citations}
+                        onOpenCitation={openCitationPreview}
+                        onInternalApiLinkClick={handleInternalApiLinkClick}
+                      />
+                    </div>
+                  ) : null}
+                  <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
+                  {live.status === "streaming" ? (
+                    <LiveRunningIndicator live={live} hasRootPlan={Boolean(rootPlan)} />
+                  ) : null}
+                </div>
+              ) : null}
+
+              {activeInterrupts.map((intr) => {
+                const reqToolName = intr.request_payload?.tool_name;
+                const reqToolSource = intr.request_payload?.tool_source;
+                const reqArgs = intr.request_payload?.arguments;
+                const hasArgs = reqArgs && Object.keys(reqArgs).length > 0;
+                const toolDisplay = reqToolName ? formatToolDisplay(reqToolName, reqToolSource) : null;
+                return (
+                  <Alert
+                    key={intr.interrupt_uid}
+                    type="warning"
+                    showIcon
+                    icon={<ShieldAlert size={16} />}
+                    message={
+                      <Space size={6} wrap>
+                        <span>{intr.title}</span>
+                        {toolDisplay?.badge ? (
+                          <Tag color={toolDisplay.badgeColor} style={{ marginInlineEnd: 0 }}>
+                            {toolDisplay.badge}
+                          </Tag>
+                        ) : null}
+                      </Space>
+                    }
+                    description={
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
+                        <span>{intr.prompt_text}</span>
+                        {hasArgs ? (
+                          <pre
+                            className="yp-mono"
+                            style={{
+                              margin: 0,
+                              padding: "8px 10px",
+                              borderRadius: "var(--yp-radius-sm)",
+                              backgroundColor: "var(--yp-color-surface)",
+                              border: "var(--yp-border-width) solid var(--yp-color-border)",
+                              fontSize: 12,
+                              maxHeight: 180,
+                              overflow: "auto",
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                            }}
+                          >
+                            {JSON.stringify(reqArgs, null, 2)}
+                          </pre>
+                        ) : null}
+                        <Space>
+                          <Button
+                            type="primary"
+                            size="small"
+                            loading={live.status === "streaming"}
+                            onClick={() => handleApproveInterrupt(intr.interrupt_uid, intr.tool_call_id, true)}
+                          >
+                            批准执行
+                          </Button>
+                          <Button
+                            size="small"
+                            danger
+                            disabled={live.status === "streaming"}
+                            onClick={() => handleApproveInterrupt(intr.interrupt_uid, intr.tool_call_id, false)}
+                          >
+                            拒绝并跳过
+                          </Button>
+                        </Space>
+                      </div>
+                    }
+                  />
+                );
+              })}
+
+              {live.status === "error" && live.errorMessage ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  message="运行中断或失败"
+                  description={
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <span>{live.errorMessage}</span>
+                      <Space>
+                        <Button
+                          size="small"
+                          type="primary"
+                          icon={<RefreshCw size={13} />}
+                          onClick={() =>
+                            runAgUiSubmit(lastUserPromptRef.current || "请基于当前上下文继续完成任务", {
+                              triggerType: "retry_continue",
+                              resumedFromRunUid: live.runUid,
+                            })
+                          }
+                        >
+                          修复上下文并继续对话
+                        </Button>
+                      </Space>
+                    </div>
+                  }
+                />
+              ) : null}
+
+              {visibleArtifacts.length > 0 ? (
+                <div className="yp-process-box">
+                  <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>产物（Artifacts）</div>
+                  <Space wrap>
+                    {visibleArtifacts.map((art) => (
+                      <Button
+                        key={art.artifact_uid}
+                        size="small"
+                        icon={<FileText size={13} />}
+                        onClick={() => handleOpenArtifact(art)}
+                      >
+                        {art.name}
+                      </Button>
+                    ))}
+                  </Space>
+                </div>
+              ) : null}
+
+              {loadingSessionDetail && sessionDetail?.session_uid !== currentSessionUid ? (
+                <div className="yp-session-loading">
+                  <Skeleton active paragraph={{ rows: 4 }} />
+                </div>
+              ) : null}
+
+              {!loadingSessionDetail && !sessionDetail?.messages.length && live.status === "idle" && !showPendingUserMsg ? (
+                <div className="yp-welcome-canvas">
+                  <div className="yp-welcome-logo">
+                    <BrandLogo size={42} showWordmark={false} />
+                  </div>
+                  <h2 className="yp-welcome-title">
+                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.name || "开始一次多 Agent 协同对话"}
+                  </h2>
+                  <p className="yp-welcome-subtitle">
+                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.description ||
+                      "主 Agent 将按目标拆解任务并透明呈现思考与进度，按需动态调度专家子 Agent、知识库与工具协同完成。"}
+                  </p>
+                  <div className="yp-welcome-starters">
+                    {WELCOME_STARTERS.map((starter) => {
+                      const Icon = starter.icon;
+                      return (
+                        <button
+                          key={starter.title}
+                          type="button"
+                          className="yp-welcome-starter"
+                          onClick={() => {
+                            setDraft(starter.prompt);
+                            window.requestAnimationFrame(() => composerRef.current?.focus());
+                          }}
+                        >
+                          <span className="yp-welcome-starter-icon">
+                            <Icon size={15} />
+                          </span>
+                          <span className="yp-welcome-starter-title">{starter.title}</span>
+                          <span className="yp-welcome-starter-desc">{starter.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {showScrollToBottom ? (
+            <button
+              type="button"
+              className="yp-scroll-bottom-btn"
+              onClick={() => scrollToBottom(true)}
+            >
+              <ArrowDown size={14} />
+              <span>{live.status === "streaming" ? "有新输出 · 回到最新消息" : "回到最新消息"}</span>
+            </button>
+          ) : null}
+        </div>
+
+        <div className="yp-chat-composer-wrap">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: "none" }}
+            onChange={(ev) => {
+              void handleUploadFiles(ev.target.files);
+              ev.target.value = "";
+            }}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            style={{ display: "none" }}
+            onChange={(ev) => {
+              void handleUploadFiles(ev.target.files);
+              ev.target.value = "";
+            }}
+          />
+
+          <div
+            className={`yp-chat-composer${composerDragOver ? " is-dragover" : ""}`}
+            onDragOver={(ev) => {
+              ev.preventDefault();
+              setComposerDragOver(true);
+            }}
+            onDragLeave={() => setComposerDragOver(false)}
+            onDrop={(ev) => {
+              ev.preventDefault();
+              setComposerDragOver(false);
+              if (ev.dataTransfer.files?.length) {
+                void handleUploadFiles(ev.dataTransfer.files);
+              }
+            }}
+          >
+            {hasComposerChips ? (
+              <div className="yp-composer-chips">
+                {uploadedAttachments.map((att) => {
+                  const chars = att.extracted_chars || 0;
+                  const charLabel = chars >= 10_000 ? `${(chars / 10_000).toFixed(1)}万字` : chars > 0 ? `${chars}字` : "";
+                  const isScanned = att.parse_status === "needs_ocr" || att.parse_status === "partial_ocr";
+                  const metaHint =
+                    att.kind === "file"
+                      ? isScanned
+                        ? `扫描件 ${att.scanned_page_count || att.page_count || 0}页`
+                        : att.is_long_document
+                          ? `${charLabel}${att.section_count ? ` · ${att.section_count}章` : ""}`
+                          : charLabel
+                      : "";
+                  return (
+                    <span key={att.attachment_uid} className="yp-composer-chip">
+                      {att.kind === "image" ? (
+                        <img
+                          src={att.content_url}
+                          alt={att.filename}
+                          className="yp-composer-thumb"
+                          onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                        />
+                      ) : (
+                        <Paperclip size={12} />
+                      )}
+                      {att.kind === "file" ? (
+                        <Tooltip title="查看文档目录索引与解析状态">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenAttachmentOutline(att.attachment_uid)}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              padding: 0,
+                              cursor: "pointer",
+                              color: "inherit",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              font: "inherit",
+                            }}
+                          >
+                            <span>{att.filename}</span>
+                            {metaHint ? (
+                              <span
+                                className="yp-mono"
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 5px",
+                                  borderRadius: 999,
+                                  background: isScanned ? "var(--yp-color-warning-bg, #fef3c7)" : "var(--yp-color-surface-muted)",
+                                  color: isScanned ? "var(--yp-color-warning-text, #b45309)" : "var(--yp-color-text-muted)",
+                                }}
+                              >
+                                {metaHint}
+                              </span>
+                            ) : null}
+                          </button>
+                        </Tooltip>
+                      ) : (
+                        <span>{att.filename}</span>
+                      )}
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => void handleRemoveAttachment(att.attachment_uid)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
+                {uploadingFiles ? (
+                  <span className="yp-composer-chip">
+                    <Spin size="small" />
+                    <span>正在上传解析…</span>
+                  </span>
+                ) : null}
+                {selectedSkillUids.map((uid) => {
+                  const sk = skills.find((s) => s.skill_uid === uid);
+                  return (
+                    <span key={uid} className="yp-composer-chip">
+                      <Sparkles size={12} />
+                      <span>技能 · {sk?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => toggleSelection(selectedSkillUids, uid, setSelectedSkillUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
+                {selectedMcpUids.map((uid) => {
+                  const m = mcpServers.find((x) => x.mcp_uid === uid);
+                  return (
+                    <span key={uid} className="yp-composer-chip">
+                      <Plug size={12} />
+                      <span>MCP · {m?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => toggleSelection(selectedMcpUids, uid, setSelectedMcpUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
+                {selectedKbUids.map((uid) => {
+                  const kb = kbs.find((x) => x.kb_uid === uid);
+                  return (
+                    <span key={uid} className="yp-composer-chip">
+                      <Database size={12} />
+                      <span>知识库 · {kb?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => toggleSelection(selectedKbUids, uid, setSelectedKbUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
+                {selectedToolUids.map((uid) => {
+                  const tool = customTools.find((x) => x.tool_uid === uid);
+                  return (
+                    <span key={uid} className="yp-composer-chip">
+                      <Wrench size={12} />
+                      <span>工具 · {tool?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => toggleSelection(selectedToolUids, uid, setSelectedToolUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <Input.TextArea
+              ref={composerRef}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
+              autoSize={{ minRows: 2, maxRows: 6 }}
+              variant="borderless"
+              onPaste={(ev) => {
+                const items = ev.clipboardData?.items;
+                if (!items) return;
+                const pastedFiles: File[] = [];
+                for (const item of Array.from(items)) {
+                  if (item.kind === "file") {
+                    const f = item.getAsFile();
+                    if (f) pastedFiles.push(f);
+                  }
+                }
+                if (pastedFiles.length > 0) {
+                  void handleUploadFiles(pastedFiles);
+                }
+              }}
+              onPressEnter={(ev) => {
+                if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
+                  ev.preventDefault();
+                  runAgUiSubmit(draft);
+                }
+              }}
+            />
+            <div className="yp-composer-actions">
+              <Space size={8} wrap>
+                <Popover
+                  trigger="click"
+                  placement="topLeft"
+                  open={plusMenuOpen}
+                  onOpenChange={(v) => {
+                    setPlusMenuOpen(v);
+                    if (!v) {
+                      setPlusSubTab(null);
+                      setPlusSideSearch("");
+                    }
+                  }}
+                  content={plusPopoverContent}
+                >
+                  <Tooltip title="附件、图片、Skills 与 MCP 连接器">
+                    <Button
+                      size="small"
+                      shape="circle"
+                      aria-label="添加扩展"
+                      icon={<Plus size={15} />}
+                    />
+                  </Tooltip>
+                </Popover>
+
+                <div className="yp-composer-controls">
+                  <Select
+                    size="small"
+                    style={{ minWidth: 180, maxWidth: 240 }}
+                    value={selectedModelUid || undefined}
+                    placeholder="选择模型"
+                    suffixIcon={<Cpu size={13} />}
+                    onChange={(val) => setSelectedModelUid(val)}
+                    options={enabledModels.map((m) => ({
+                      value: m.model_uid,
+                      label: m.display_name || m.model_code,
+                    }))}
+                  />
+                  <Select
+                    size="small"
+                    style={{ width: 112 }}
+                    value={thinkingMode}
+                    onChange={(val) => setThinkingMode(val)}
+                    options={[
+                      { value: "enabled", label: "思考：开启" },
+                      { value: "auto", label: "思考：自动" },
+                      { value: "disabled", label: "思考：关闭" },
+                    ]}
+                  />
+                </div>
+              </Space>
+
+              <div>
+                {live.status === "streaming" ? (
+                  <Tooltip title="停止生成">
+                    <button
+                      type="button"
+                      className="yp-send-circle-btn is-stop"
+                      aria-label="停止生成"
+                      onClick={handleCancelRun}
+                    >
+                      <Square size={12} fill="currentColor" />
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <Tooltip title="发送 (Enter)">
+                    <button
+                      type="button"
+                      className={`yp-send-circle-btn${draft.trim() || uploadedAttachments.length > 0 ? " is-ready" : ""}`}
+                      aria-label="发送消息"
+                      disabled={uploadingFiles || (!draft.trim() && uploadedAttachments.length === 0)}
+                      onClick={() => void runAgUiSubmit(draft)}
+                    >
+                      <ArrowUp size={16} strokeWidth={2.25} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <Modal
+        title={previewImage?.name || "图片预览"}
+        open={Boolean(previewImage)}
+        footer={null}
+        onCancel={() => setPreviewImage(null)}
+        width={760}
+      >
+        {previewImage ? (
+          <img
+            src={previewImage.url}
+            alt={previewImage.name}
+            style={{ width: "100%", maxHeight: "72vh", objectFit: "contain", borderRadius: 6 }}
+          />
+        ) : null}
+      </Modal>
+
+      <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
+
+      <Drawer
+        title={outlineData ? `文档目录 · ${outlineData.filename}` : "文档目录与解析状态"}
+        open={outlineOpen}
+        onClose={() => setOutlineOpen(false)}
+        width={520}
+      >
+        <Spin spinning={outlineLoading}>
+          {outlineData ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <Space size={6} wrap>
+                <Tag>{outlineData.total_chars.toLocaleString()} 字</Tag>
+                {outlineData.page_count > 0 ? <Tag>{outlineData.page_count} 页</Tag> : null}
+                <Tag>{outlineData.section_count} 个章节/分段</Tag>
+                {outlineData.is_long_document ? <Tag color="blue">长文档分段索引</Tag> : null}
+                {outlineData.parse_status === "needs_ocr" ? <Tag color="orange">扫描 PDF · 待 OCR</Tag> : null}
+                {outlineData.parse_status === "partial_ocr" ? <Tag color="gold">部分扫描页待 OCR</Tag> : null}
+                {outlineData.parse_status === "ocr_parsed" ? <Tag color="green">已完成视觉 OCR</Tag> : null}
+              </Space>
+
+              {outlineData.is_scanned_pdf ? (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--yp-radius-md)",
+                    border: "1px solid var(--yp-color-border)",
+                    background: "var(--yp-color-surface-muted)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                    {outlineData.scanned_pages.length > 0
+                      ? `待识别扫描页：第 ${outlineData.scanned_pages.slice(0, 15).join(", ")} 页${outlineData.scanned_pages.length > 15 ? ` 等共 ${outlineData.scanned_pages.length} 页` : ""}`
+                      : "全部扫描页均已完成 OCR 识别"}
+                    {outlineData.ocr_pages.length > 0 ? `（已识别 ${outlineData.ocr_pages.length} 页）` : ""}
+                  </div>
+                  <Space size={8} wrap>
+                    <span style={{ fontSize: 12 }}>页码范围：</span>
+                    <InputNumber
+                      size="small"
+                      min={1}
+                      max={Math.max(1, outlineData.page_count)}
+                      value={ocrStartPage}
+                      onChange={(v) => setOcrStartPage(Number(v || 1))}
+                      style={{ width: 68 }}
+                    />
+                    <span>-</span>
+                    <InputNumber
+                      size="small"
+                      min={ocrStartPage}
+                      max={Math.max(ocrStartPage, outlineData.page_count)}
+                      value={ocrEndPage}
+                      onChange={(v) => setOcrEndPage(Number(v || ocrStartPage))}
+                      style={{ width: 68 }}
+                    />
+                    <Button
+                      type="primary"
+                      size="small"
+                      loading={ocrRunning}
+                      onClick={() => void handleTriggerAttachmentOcr()}
+                    >
+                      视觉 OCR 识别（单次最多10页）
+                    </Button>
+                  </Space>
+                </div>
+              ) : null}
+
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>章节 / 分段索引</div>
+                {outlineData.sections.length === 0 ? (
+                  <Empty description="暂无目录索引" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {outlineData.sections.map((sec) => (
+                      <div
+                        key={sec.section_id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "6px 10px",
+                          paddingLeft: 10 + Math.max(0, sec.level - 1) * 14,
+                          borderRadius: "var(--yp-radius-sm)",
+                          border: "1px solid var(--yp-color-border-subtle)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span className="yp-mono" style={{ color: "var(--yp-color-text-muted)", marginRight: 6 }}>
+                            {sec.section_id}
+                          </span>
+                          {sec.title}
+                        </span>
+                        <span className="yp-mono" style={{ flexShrink: 0, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                          {sec.page_start
+                            ? sec.page_end && sec.page_end !== sec.page_start
+                              ? `P${sec.page_start}-${sec.page_end} · `
+                              : `P${sec.page_start} · `
+                            : ""}
+                          {sec.char_count}字
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </Spin>
+      </Drawer>
+
+      <Drawer
+        title="运行检查（Run Inspector）"
+        open={inspectorOpen}
+        onClose={() => setInspectorOpen(false)}
+        width={520}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="yp-mono" style={{ fontSize: 12, lineHeight: 1.7 }}>
+            会话：{currentSessionUid || "-"}
+            <br />
+            目标 Run：{inspectorTree?.root_run_uid || inspectorRunUid || live.runUid || sessionDetail?.last_run_uid || "-"}
+            <br />
+            最近事件游标：#{live.lastEventId}
+            <br />
+            会话累计：{sessionMetrics.turn_count} 轮 · {sessionMetrics.total_duration_ms.toLocaleString()} ms ·{" "}
+            {sessionMetrics.total_tokens.toLocaleString()} Token
+          </div>
+
+          {inspectorLoading ? (
+            <div style={{ padding: "24px 0", textAlign: "center" }}>
+              <Spin size="small" />
+            </div>
+          ) : inspectorTree ? (
+            <>
+              <div className="yp-inspector-section">
+                <div className="yp-inspector-section-title">
+                  主 / 子 Agent 执行树（{inspectorTree.runs.length}）
+                </div>
+                {inspectorTree.runs.map((r) => (
+                  <div
+                    key={r.run_uid}
+                    className="yp-inspector-run-row"
+                    style={{ marginLeft: Math.min(r.depth, 3) * 14 }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 500 }}>
+                        {r.run_kind === "subagent" ? "↳ " : ""}
+                        {r.agent_name}
+                      </div>
+                      <div className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                        {r.run_uid} · 步数 {r.step_count} · 思考 {r.thinking_mode}
+                      </div>
+                      {r.error_message ? (
+                        <div style={{ fontSize: 11, color: "#dc2626", marginTop: 2 }}>{r.error_message}</div>
+                      ) : null}
+                    </div>
+                    <StatusBadge value={r.state} />
+                  </div>
+                ))}
+              </div>
+
+              {inspectorTree.mcp_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    MCP 路由决策（必选 {inspectorTree.mcp_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.mcp_routing.auto_matched_count} · 跳过 {inspectorTree.mcp_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.mcp_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的外部 MCP（零额外握手开销）
+                    </div>
+                  ) : (
+                    inspectorTree.mcp_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.mcp_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.kb_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    知识库路由决策（必选 {inspectorTree.kb_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.kb_routing.auto_matched_count} · 跳过 {inspectorTree.kb_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.kb_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的知识库（不注入检索工具）
+                    </div>
+                  ) : (
+                    inspectorTree.kb_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.kb_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.skill_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    技能路由决策（必选 {inspectorTree.skill_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.skill_routing.auto_matched_count} · 跳过 {inspectorTree.skill_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.skill_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的技能（零额外指令开销）
+                    </div>
+                  ) : (
+                    inspectorTree.skill_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.skill_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                              <Tag style={{ marginInlineEnd: 0 }}>
+                                {item.load_mode === "always_inject" ? "常驻" : "按需"}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.tool_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    自定义工具路由（必选 {inspectorTree.tool_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.tool_routing.auto_matched_count} · 跳过 {inspectorTree.tool_routing.skipped?.length || 0}）
+                  </div>
+                  {inspectorTree.tool_routing.selected.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的自定义工具（零额外工具开销）
+                    </div>
+                  ) : (
+                    inspectorTree.tool_routing.selected.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      const typeLabel =
+                        item.execution_type === "python_script"
+                          ? "Python"
+                          : item.execution_type === "shell_script"
+                            ? "Shell"
+                            : "HTTP";
+                      return (
+                        <div key={item.tool_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag style={{ marginInlineEnd: 0 }}>{typeLabel}</Tag>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                              {item.requires_approval ? (
+                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                  需审批
+                                </Tag>
+                              ) : null}
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.plan_tasks.length > 0 ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    任务拆解（{inspectorTree.plan_tasks.length}）
+                  </div>
+                  {(() => {
+                    const nameMap = new Map(inspectorTree.runs.map((r) => [r.run_uid, r.agent_name]));
+                    const grouped = new Map<string, PlanTaskItem[]>();
+                    for (const t of inspectorTree.plan_tasks) {
+                      const list = grouped.get(t.run_uid) || [];
+                      list.push(t);
+                      grouped.set(t.run_uid, list);
+                    }
+                    return Array.from(grouped.entries()).map(([rUid, tasks]) => (
+                      <PlanChecklist
+                        key={rUid}
+                        title={`${nameMap.get(rUid) || "Agent"} (${rUid})`}
+                        tasks={tasks}
+                      />
+                    ));
+                  })()}
+                </div>
+              ) : null}
+
+              {inspectorTree.tool_invocations.length > 0 ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    工具调用审计（{inspectorTree.tool_invocations.length}）
+                  </div>
+                  {inspectorTree.tool_invocations.map((inv) => (
+                    <div key={inv.invocation_uid} className="yp-inspector-tool-row">
+                      <div className="yp-inspector-tool-head">
+                        <Space size={6}>
+                          <Wrench size={12} />
+                          <span className="yp-mono" style={{ fontWeight: 500 }}>
+                            {inv.tool_name}
+                          </span>
+                          <Tag style={{ marginInlineEnd: 0 }}>{inv.tool_source}</Tag>
+                        </Space>
+                        <Space size={6}>
+                          {typeof inv.duration_ms === "number" ? (
+                            <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                              {formatDurationMs(inv.duration_ms)}
+                            </span>
+                          ) : null}
+                          <StatusBadge value={inv.state} />
+                        </Space>
+                      </div>
+                      {inv.error_message ? (
+                        <div className="yp-inspector-tool-preview" style={{ color: "#dc2626" }}>
+                          {inv.error_message}
+                        </div>
+                      ) : inv.result_preview ? (
+                        <div className="yp-inspector-tool-preview">{inv.result_preview}</div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {inspectorTree.artifacts.length > 0 ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">关联产物（{inspectorTree.artifacts.length}）</div>
+                  <Space wrap>
+                    {inspectorTree.artifacts.map((art) => (
+                      <Button
+                        key={art.artifact_uid}
+                        size="small"
+                        icon={<FileText size={13} />}
+                        onClick={() => handleOpenArtifact(art)}
+                      >
+                        {art.name}
+                      </Button>
+                    ))}
+                  </Space>
+                </div>
+              ) : null}
+            </>
+          ) : (
+            Object.values(live.plans).map((plan) => (
+              <PlanChecklist key={plan.run_uid} title={`${plan.agent_name} (${plan.run_uid})`} tasks={plan.tasks} />
+            ))
+          )}
+        </div>
+      </Drawer>
+
+      <Drawer
+        title={
+          previewCitation ? (
+            <Space size={8}>
+              <span className="yp-cite-badge" style={{ margin: 0 }}>
+                {previewCitation.citation_index}
+              </span>
+              <span>《{previewCitation.doc_title}》</span>
+            </Space>
+          ) : (
+            "知识库原文预览"
+          )
+        }
+        open={Boolean(previewCitation)}
+        onClose={() => setPreviewCitation(null)}
+        width={660}
+      >
+        {previewCitation ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="yp-inspector-section" style={{ gap: 6 }}>
+              {previewCitation.section_title ? (
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{previewCitation.section_title}</div>
+              ) : null}
+              <Space size={6} wrap>
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  {previewCitation.kb_name}
+                </Tag>
+                <Tag className="yp-mono" style={{ marginInlineEnd: 0 }}>
+                  {previewCitation.filename} · #{previewCitation.chunk_index}
+                </Tag>
+                <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                  综合 {previewCitation.score.toFixed(3)}
+                  {typeof previewCitation.semantic_score === "number"
+                    ? ` · 语义 ${previewCitation.semantic_score.toFixed(3)}`
+                    : ""}
+                  {typeof previewCitation.keyword_score === "number"
+                    ? ` · 关键词 ${previewCitation.keyword_score.toFixed(3)}`
+                    : ""}
+                </span>
+              </Space>
+            </div>
+
+            {loadingPreviewChunks ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="yp-cite-chunk-card yp-cite-chunk-card--active">
+                  <Space size={6}>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      引用命中段落 · #{previewCitation.chunk_index}
+                    </Tag>
+                  </Space>
+                  <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>
+                    {previewCitation.content_text}
+                  </div>
+                </div>
+                <div style={{ textAlign: "center", padding: "8px 0", color: "var(--yp-color-text-muted)", fontSize: 12 }}>
+                  <Spin size="small" /> 正在加载完整文档上下文...
+                </div>
+              </div>
+            ) : previewDocChunks.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  文档全文共 {previewDocChunks.length} 个段落，已自动定位并高亮本次引用来源：
+                </div>
+                {previewDocChunks.map((ch) => {
+                  const isHit =
+                    ch.chunk_uid === previewCitation.chunk_uid || ch.chunk_index === previewCitation.chunk_index;
+                  return (
+                    <div
+                      key={ch.chunk_uid}
+                      ref={isHit ? activeCiteChunkRef : undefined}
+                      className={`yp-cite-chunk-card${isHit ? " yp-cite-chunk-card--active" : ""}`}
+                    >
+                      <Space size={6}>
+                        <Tag color={isHit ? "blue" : "default"} className="yp-mono" style={{ marginInlineEnd: 0 }}>
+                          #{ch.chunk_index}
+                        </Tag>
+                        {isHit ? (
+                          <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                            本次引用段落
+                          </Tag>
+                        ) : null}
+                      </Space>
+                      <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{ch.content_text}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="yp-cite-chunk-card yp-cite-chunk-card--active">
+                <Tag color="blue" className="yp-mono" style={{ alignSelf: "flex-start", marginInlineEnd: 0 }}>
+                  #{previewCitation.chunk_index} · 引用原文
+                </Tag>
+                <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>
+                  {previewCitation.content_text}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Drawer>
+    </div>
+  );
+}

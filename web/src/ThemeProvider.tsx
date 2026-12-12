@@ -1,160 +1,132 @@
-import { App as AntApp, ConfigProvider, theme } from "antd";
-import type { ThemeConfig } from "antd";
+import { App as AntdApp, ConfigProvider, theme as antdTheme } from "antd";
 import zhCN from "antd/locale/zh_CN";
-import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { useMediaMatch } from "./hooks/useMediaMatch";
-
-const storageKey = "yp.theme";
 export type ThemePreference = "system" | "light" | "dark";
 
-function readPreference(): ThemePreference {
-  try {
-    const value = window.localStorage.getItem(storageKey);
-    return value === "light" || value === "dark" ? value : "system";
-  } catch {
-    return "system";
-  }
+interface ThemeContextValue {
+  preference: ThemePreference;
+  resolvedTheme: "light" | "dark";
+  setPreference: (pref: ThemePreference) => void;
 }
 
-const darkAlgorithm: typeof theme.darkAlgorithm = (seed) => ({
-  ...theme.darkAlgorithm(seed),
-  // Keep the semantic colors explicit while Ant Design derives the rest of the dark palette.
-  colorPrimary: seed.colorPrimary,
-  colorLink: seed.colorLink,
-  colorSuccess: seed.colorSuccess,
-  colorWarning: seed.colorWarning,
-  colorError: seed.colorError,
-  colorInfo: seed.colorInfo,
+const ThemeContext = createContext<ThemeContextValue>({
+  preference: "system",
+  resolvedTheme: "light",
+  setPreference: () => undefined,
 });
 
-function readTheme(styles: CSSStyleDeclaration, dark: boolean, mobile: boolean, reducedMotion: boolean): ThemeConfig {
-  const value = (name: string) => styles.getPropertyValue(`--yp-${name}`).trim();
-  const size = (name: string) => Number.parseInt(value(name), 10);
-  const color = (name: string) => value(`color-${name}`);
-  const surface = color("surface");
-  const muted = color("surface-muted");
-  const text = color("text");
-  const primary = color("brand");
-  const selected = color("brand-soft");
-  const controlBorder = color("control-border");
-  const panelRadius = size("radius-lg");
+const STORAGE_KEY = "yp.theme";
 
-  return {
-    algorithm: dark ? darkAlgorithm : theme.defaultAlgorithm,
-    token: {
-      motion: !reducedMotion,
-      motionDurationFast: reducedMotion ? "0s" : value("motion-fast"),
-      motionDurationMid: reducedMotion ? "0s" : value("motion-normal"),
-      colorPrimary: primary,
-      colorPrimaryBg: selected,
-      colorPrimaryHover: color("brand-hover"),
-      colorPrimaryActive: color("brand-hover"),
-      colorPrimaryText: primary,
-      colorLink: primary,
-      colorLinkHover: color("brand-hover"),
-      colorLinkActive: color("brand-hover"),
-      colorSuccess: color("success"),
-      colorSuccessBg: color("success-bg"),
-      colorSuccessBorder: color("success-border"),
-      colorSuccessText: color("success-text"),
-      colorWarning: color("warning"),
-      colorWarningBg: color("warning-bg"),
-      colorWarningBorder: color("warning-border"),
-      colorWarningText: color("warning-text"),
-      colorError: color("error"),
-      colorErrorBg: color("error-bg"),
-      colorErrorBorder: color("error-border"),
-      colorErrorText: color("error-text"),
-      colorInfo: color("info"),
-      colorInfoBg: color("info-bg"),
-      colorInfoBorder: color("info-border"),
-      colorInfoText: color("info-text"),
-      colorBgLayout: color("page"),
-      colorBgContainer: surface,
-      colorBgElevated: surface,
-      colorBgSpotlight: color("overlay"),
-      colorTextLightSolid: color("on-overlay"),
-      colorText: text,
-      colorTextSecondary: color("text-secondary"),
-      colorTextTertiary: color("text-muted"),
-      colorTextPlaceholder: color("text-muted"),
-      colorBorder: color("border"),
-      colorBorderSecondary: color("border-subtle"),
-      colorSplit: color("border-subtle"),
-      fontFamily: value("font-family"),
-      fontFamilyCode: value("font-mono"),
-      fontSize: size(mobile ? "font-size-lg" : "font-size-md"),
-      lineWidth: size("border-width"),
-      borderRadius: size("radius-md"),
-      borderRadiusLG: panelRadius,
-      controlHeight: size(mobile ? "touch-target" : "control-height"),
-      boxShadowSecondary: value("shadow-popover"),
-      zIndexPopupBase: size("z-popup"),
-    },
-    components: {
-      Button: {
-        primaryColor: color("on-brand"),
-        dangerColor: color("on-danger"),
-        defaultBorderColor: controlBorder,
-        primaryShadow: "none",
-        defaultShadow: "none",
-        dangerShadow: "none",
-      },
-      Input: { colorBorder: controlBorder, activeBorderColor: primary, hoverBorderColor: primary },
-      InputNumber: { colorBorder: controlBorder, activeBorderColor: primary, hoverBorderColor: primary },
-      Select: { colorBorder: controlBorder, optionSelectedBg: selected, optionActiveBg: muted },
-      Table: { headerBg: muted, headerColor: text, rowHoverBg: muted, rowSelectedBg: selected, cellPaddingBlock: size("row-padding-block") },
-      Modal: { contentBg: surface, headerBg: surface, titleColor: text },
-      Drawer: { footerPaddingBlock: size("space-3"), footerPaddingInline: size("space-4") },
-      Dropdown: { paddingBlock: size("space-1") },
-      Tooltip: { colorBgSpotlight: color("overlay") },
-      Tabs: { inkBarColor: primary, itemSelectedColor: primary, itemHoverColor: primary },
-      Menu: { itemBg: surface, itemSelectedBg: selected, itemHoverBg: muted, itemSelectedColor: primary, itemBorderRadius: size("radius-md") },
-      Tag: { defaultBg: color("tag-bg"), defaultColor: color("tag-text") },
-      Form: { labelColor: text, itemMarginBottom: size("space-5") },
-    },
-  };
+function readStoredPreference(): ThemePreference {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") {
+      return raw;
+    }
+  } catch {
+    // 忽略受限存储环境异常
+  }
+  return "system";
 }
 
-const ThemePreferenceContext = createContext<{
-  preference: ThemePreference;
-  setPreference: (preference: ThemePreference) => void;
-}>({ preference: "system", setPreference: () => undefined });
-
-export function useThemePreference() {
-  return useContext(ThemePreferenceContext);
-}
-
-export default function ThemeProvider({ children }: { children: ReactNode }) {
-  const [preference, setPreference] = useState(readPreference);
-  const [config, setConfig] = useState<ThemeConfig>();
-  const systemDark = useMediaMatch("(prefers-color-scheme: dark)");
-  const mobile = useMediaMatch("(max-width: 767px)");
-  const reducedMotion = useMediaMatch("(prefers-reduced-motion: reduce)");
-  const dark = preference === "dark" || (preference === "system" && systemDark);
-
-  useLayoutEffect(() => {
-    const root = document.documentElement;
-    root.dataset.theme = dark ? "dark" : "light";
-    const styles = getComputedStyle(root);
-    setConfig(readTheme(styles, dark, mobile, reducedMotion));
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", styles.getPropertyValue("--yp-color-page").trim());
-  }, [dark, mobile, reducedMotion]);
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [preference, setPreferenceState] = useState<ThemePreference>(() => readStoredPreference());
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false,
+  );
 
   useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (ev: MediaQueryListEvent) => setSystemDark(ev.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const resolvedTheme: "light" | "dark" = preference === "system" ? (systemDark ? "dark" : "light") : preference;
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+  }, [resolvedTheme]);
+
+  const setPreference = (pref: ThemePreference) => {
+    setPreferenceState(pref);
     try {
-      window.localStorage.setItem(storageKey, preference);
+      localStorage.setItem(STORAGE_KEY, pref);
     } catch {
-      // Theme selection still applies when storage is unavailable.
+      // 忽略受限存储环境异常
     }
-  }, [preference]);
+  };
+
+  const antdConfig = useMemo(() => {
+    const isDark = resolvedTheme === "dark";
+    return {
+      algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+      token: {
+        colorPrimary: isDark ? "#5c85ff" : "#2b59ff",
+        borderRadius: 8,
+        borderRadiusLG: 12,
+        controlHeight: 34,
+        fontFamily:
+          '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+        colorBgContainer: isDark ? "#11141b" : "#ffffff",
+        colorBgElevated: isDark ? "#161a24" : "#ffffff",
+        colorBgLayout: isDark ? "#090b0f" : "#f6f7f9",
+        colorBorder: isDark ? "rgba(255, 255, 255, 0.09)" : "#e4e7ec",
+        colorBorderSecondary: isDark ? "rgba(255, 255, 255, 0.055)" : "#eef0f4",
+        colorText: isDark ? "#f3f5f8" : "#101318",
+        colorTextSecondary: isDark ? "#c4cbd7" : "#475467",
+        colorTextTertiary: isDark ? "#8993a4" : "#667085",
+      },
+      components: {
+        Button: {
+          primaryShadow: "none",
+          defaultShadow: "none",
+          dangerShadow: "none",
+          fontWeight: 500,
+        },
+        Table: {
+          headerBg: isDark ? "#141821" : "#f8f9fb",
+          headerColor: isDark ? "#9aa3b4" : "#475467",
+          headerSplitColor: "transparent",
+          rowHoverBg: isDark ? "rgba(255, 255, 255, 0.03)" : "#f9fafc",
+          borderColor: isDark ? "rgba(255, 255, 255, 0.06)" : "#eef0f4",
+          cellPaddingBlock: 12,
+        },
+        Modal: {
+          borderRadiusLG: 14,
+          contentBg: isDark ? "#131722" : "#ffffff",
+          headerBg: isDark ? "#131722" : "#ffffff",
+        },
+        Drawer: {
+          colorBgElevated: isDark ? "#11141b" : "#ffffff",
+        },
+        Segmented: {
+          trackBg: isDark ? "#161a24" : "#eef0f4",
+          itemSelectedBg: isDark ? "#232938" : "#ffffff",
+        },
+        Input: {
+          activeShadow: isDark ? "0 0 0 3px rgba(92, 133, 255, 0.22)" : "0 0 0 3px rgba(43, 89, 255, 0.14)",
+        },
+        Select: {
+          optionSelectedBg: isDark ? "rgba(92, 133, 255, 0.16)" : "rgba(43, 89, 255, 0.08)",
+        },
+        Tag: {
+          borderRadiusSM: 6,
+        },
+      },
+    };
+  }, [resolvedTheme]);
 
   return (
-    <ThemePreferenceContext.Provider value={{ preference, setPreference }}>
-      <ConfigProvider theme={config} locale={zhCN}>
-        <AntApp component={false}>{children}</AntApp>
+    <ThemeContext.Provider value={{ preference, resolvedTheme, setPreference }}>
+      <ConfigProvider locale={zhCN} theme={antdConfig}>
+        <AntdApp>{children}</AntdApp>
       </ConfigProvider>
-    </ThemePreferenceContext.Provider>
+    </ThemeContext.Provider>
   );
+}
+
+export function useTheme() {
+  return useContext(ThemeContext);
 }

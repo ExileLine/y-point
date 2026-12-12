@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : session.py
 
 from collections.abc import AsyncGenerator
 
 from loguru import logger
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401 - 注册所有业务模型以核对运行时表结构。
@@ -16,6 +16,16 @@ from app.models.base import Base
 project_config = get_config()
 
 engine = create_async_engine(project_config.database_url, pool_pre_ping=True, pool_recycle=3600, echo=project_config.DEBUG, hide_parameters=True)
+
+if project_config.database_url.startswith("sqlite"):
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
+        """为 SQLite 启用 WAL 模式与忙等待，避免 SSE 与后台写入并发锁库。"""
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.close()
 
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
@@ -27,7 +37,7 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db():
-    """创建 SQLite 所需目录并验证数据库连接与映射结构。"""
+    """验证数据库连接与映射结构。"""
     async with engine.begin() as conn:
         result = await conn.execute(text("SELECT 1"))
         await conn.run_sync(check_mapped_schema)

@@ -1,81 +1,66 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
-import { App as AntApp, Button, Spin } from "antd";
-import { clearSession, getMe, logout, type User } from "./api";
+import { Spin } from "antd";
+import { lazy, Suspense, type ReactNode } from "react";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
-const Login = lazy(() => import("./Login"));
-const AppShell = lazy(() => import("./layout/AppShell"));
+import { getAuthToken } from "./api";
+import { AppShell } from "./layout/AppShell";
 
-function AppLoading({ label }: { label: string }) {
-  return <div className="app-restoring" role="status" aria-label={label}><Spin /></div>;
+const LoginPage = lazy(() => import("./pages/LoginPage"));
+const ChatPage = lazy(() => import("./pages/ChatPage"));
+const AgentsPage = lazy(() => import("./pages/AgentsPage"));
+const AgentEditorPage = lazy(() => import("./pages/AgentEditorPage"));
+const ModelsPage = lazy(() => import("./pages/ModelsPage"));
+const ToolsResourcesPage = lazy(() => import("./pages/ToolsResourcesPage"));
+const SkillsPage = lazy(() => import("./pages/SkillsPage"));
+const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
+const RunsPage = lazy(() => import("./pages/RunsPage"));
+const SandboxPage = lazy(() => import("./pages/SandboxPage"));
+const ApiKeysPage = lazy(() => import("./pages/ApiKeysPage"));
+
+function RequireAuth({ children }: { children: ReactNode }) {
+  if (!getAuthToken()) {
+    return <Navigate to="/login" replace />;
+  }
+  return <>{children}</>;
 }
 
-class AppViewBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-
-  render() {
-    if (!this.state.failed) return this.props.children;
-    return <main className="app-restoring">
-      <div className="app-load-error">
-        <h1 role="alert">页面加载失败</h1>
-        <Button type="primary" onClick={() => window.location.reload()}>重新加载</Button>
-      </div>
-    </main>;
-  }
+function PageLoading() {
+  return (
+    <div style={{ display: "flex", justifyContent: "center", alignItems: "center", height: "100%" }}>
+      <Spin />
+    </div>
+  );
 }
 
-function App() {
-  const { message } = AntApp.useApp();
-  const [user, setUser] = useState<User | null>(null);
-  const [restoring, setRestoring] = useState(true);
-
-  useEffect(() => {
-    let attempt = 0;
-    const restore = () => {
-      const currentAttempt = ++attempt;
-      getMe()
-        .then((current) => { if (currentAttempt === attempt) setUser(current); })
-        .catch(() => {
-          if (currentAttempt === attempt) {
-            clearSession();
-            setUser(null);
-          }
-        })
-        .finally(() => { if (currentAttempt === attempt) setRestoring(false); });
-    };
-    const onExpired = () => {
-      attempt += 1;
-      setUser(null);
-      setRestoring(false);
-    };
-    window.addEventListener("yp:session-changed", restore);
-    window.addEventListener("yp:session-expired", onExpired);
-    restore();
-    return () => {
-      attempt += 1;
-      window.removeEventListener("yp:session-changed", restore);
-      window.removeEventListener("yp:session-expired", onExpired);
-    };
-  }, []);
-
-  async function signOut() {
-    try {
-      await logout();
-      setUser(null);
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "退出失败，请重试");
-    }
-  }
-
-  if (restoring) return <AppLoading label="正在恢复登录" />;
-  return <AppViewBoundary key={user?.id ?? "login"}>
-    <Suspense fallback={<AppLoading label={user ? "正在加载工作区" : "正在加载登录页"} />}>
-      {user ? <AppShell user={user} onSignOut={signOut} /> : <Login onSuccess={setUser} />}
-    </Suspense>
-  </AppViewBoundary>;
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Suspense fallback={<PageLoading />}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route
+            path="/"
+            element={
+              <RequireAuth>
+                <AppShell />
+              </RequireAuth>
+            }
+          >
+            <Route index element={<Navigate to="/chat" replace />} />
+            <Route path="chat" element={<ChatPage />} />
+            <Route path="agents" element={<AgentsPage />} />
+            <Route path="agents/:agentUid" element={<AgentEditorPage />} />
+            <Route path="models" element={<ModelsPage />} />
+            <Route path="tools" element={<ToolsResourcesPage />} />
+            <Route path="skills" element={<SkillsPage />} />
+            <Route path="knowledge-bases" element={<KnowledgeBasesPage />} />
+            <Route path="runs" element={<RunsPage />} />
+            <Route path="sandbox" element={<SandboxPage />} />
+            <Route path="api-keys" element={<ApiKeysPage />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/chat" replace />} />
+        </Routes>
+      </Suspense>
+    </BrowserRouter>
+  );
 }
-
-export default App;

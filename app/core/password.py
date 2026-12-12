@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : password.py
+
+import asyncio
 
 import bcrypt
 
@@ -16,6 +18,16 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, hashed: str) -> bool:
     """验证明文密码是否与已存储的 bcrypt 哈希匹配。"""
     return bcrypt.checkpw(password.encode(), hashed.encode())
+
+
+async def async_hash_password(password: str) -> str:
+    """在工作线程中计算 bcrypt 密码哈希，避免阻塞事件循环。"""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def async_verify_password(password: str, hashed: str) -> bool:
+    """在工作线程中校验明文密码与 bcrypt 哈希，避免阻塞事件循环。"""
+    return await asyncio.to_thread(verify_password, password, hashed)
 
 
 if __name__ == "__main__":

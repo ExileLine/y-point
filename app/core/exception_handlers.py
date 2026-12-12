@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : exception_handlers.py
 
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
+from starlette.exceptions import HTTPException
 
 from app.core.custom_exception import CustomException
 
@@ -38,13 +39,7 @@ def register_exception_handlers(app: FastAPI, debug: bool):
         """将业务异常转换为统一响应并保留其 HTTP 状态。"""
         request_id = _get_request_id(request)
         logger.bind(request_id=request_id).warning(f"CustomException: {exc.detail}")
-        return _build_response(
-            code=exc.custom_code,
-            message=str(exc.detail),
-            http_status=exc.status_code,
-            data=exc.data,
-            request_id=request_id,
-        )
+        return _build_response(code=exc.custom_code, message=str(exc.detail), http_status=exc.status_code, data=exc.data, request_id=request_id)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
@@ -59,7 +54,7 @@ def register_exception_handlers(app: FastAPI, debug: bool):
         request_id = _get_request_id(request)
         logger.bind(request_id=request_id).exception("Unhandled exception")
         data = [str(exc)] if debug else None
-        return _build_response(code=500, message="Internal server error", http_status=500, data=data, request_id=request_id)
+        return _build_response(code=500, message="服务器内部错误", http_status=500, data=data, request_id=request_id)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -73,13 +68,7 @@ def register_exception_handlers(app: FastAPI, debug: bool):
                         "type": "validation_error",
                         "msg": error.get("msg"),
                         "loc": list(error.get("loc")),
-                        "input": error.get("type"),
+                        "error_type": error.get("type"),
                     },
                 )
-        return _build_response(
-            code=400,
-            message="缺少必要的参数，参数类型错误",
-            http_status=400,
-            data=error_messages if debug else None,
-            request_id=request_id,
-        )
+        return _build_response(code=400, message="缺少必要的参数，参数类型错误", http_status=400, data=error_messages if debug else None, request_id=request_id)

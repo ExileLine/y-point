@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-07 14:55:29
+# @Time    : 2026-12-11 17:26:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
-
-"""知识库、文档解析、索引与检索。"""

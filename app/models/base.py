@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : base.py
 
@@ -79,11 +79,10 @@ class CustomBaseModel(Base):
     @declared_attr.directive
     def __tablename__(cls) -> str:
         """根据显式表名或类名生成带项目统一前缀的表名。"""
-        suffix = cls.__dict__.get("__table_name__") or camel_to_snake(cls.__name__)
-        prefix = getattr(cls, "__table_prefix__", TABLE_PREFIX)
-        if suffix.startswith(prefix):
-            return suffix
-        return f"{prefix}{suffix}"
+        suffix = cls.__dict__.get("__table_name__")
+        if not suffix:
+            raise TypeError(f"{cls.__name__} 必须显式声明 __table_name__")
+        return f"{cls.__table_prefix__}{suffix}"
 
     @declared_attr
     def id(cls) -> Mapped[int]:
@@ -97,13 +96,7 @@ class CustomBaseModel(Base):
         """在启用审计字段时声明上海本地创建时间。"""
         if not getattr(cls, "__enable_audit_columns__", True):
             return None
-        return mapped_column(
-            ShanghaiDateTime(),
-            nullable=False,
-            default=lambda: shanghai_now(naive=True),
-            comment="创建时间",
-            sort_order=1000,
-        )
+        return mapped_column(ShanghaiDateTime(), nullable=False, default=lambda: shanghai_now(naive=True), comment="创建时间", sort_order=1000)
 
     @declared_attr
     def update_time(cls) -> Mapped[datetime]:

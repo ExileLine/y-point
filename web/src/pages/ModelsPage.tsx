@@ -1,0 +1,742 @@
+import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tabs, Tag } from "antd";
+import { Pencil, Plus, RefreshCw, Search, Trash2, Wifi } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import {
+  ApiError,
+  isEmbeddingModel,
+  request,
+  type DiscoveredModelItem,
+  type ModelConfigItem,
+  type ModelProviderItem,
+  type PaginatedResult,
+  type ProviderModelDiscoveryResult,
+} from "../api";
+import { StatusBadge } from "../components/StatusBadge";
+
+export default function ModelsPage() {
+  const { message } = AntdApp.useApp();
+  const [providers, setProviders] = useState<ModelProviderItem[]>([]);
+  const [providersTotal, setProvidersTotal] = useState(0);
+  const [providersPage, setProvidersPage] = useState(1);
+  const [providersPageSize, setProvidersPageSize] = useState(20);
+  const [allProviders, setAllProviders] = useState<ModelProviderItem[]>([]);
+  const [models, setModels] = useState<ModelConfigItem[]>([]);
+  const [modelsTotal, setModelsTotal] = useState(0);
+  const [modelsPage, setModelsPage] = useState(1);
+  const [modelsPageSize, setModelsPageSize] = useState(20);
+  const [loading, setLoading] = useState(true);
+  const [providerModal, setProviderModal] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<ModelProviderItem | null>(null);
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [modelModal, setModelModal] = useState(false);
+  const [editingModel, setEditingModel] = useState<ModelConfigItem | null>(null);
+  const [savingModel, setSavingModel] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModelItem[]>([]);
+  const [discoveryNote, setDiscoveryNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [selectedDiscoveredCode, setSelectedDiscoveredCode] = useState<string | undefined>(undefined);
+  const [providerForm] = Form.useForm();
+  const [modelForm] = Form.useForm();
+  const watchedModelPurpose = Form.useWatch("model_purpose", modelForm) as "chat" | "embedding" | undefined;
+
+  const providerMap = useMemo(() => {
+    const map = new Map<string, ModelProviderItem>();
+    for (const p of allProviders.length ? allProviders : providers) {
+      map.set(p.provider_uid, p);
+    }
+    return map;
+  }, [allProviders, providers]);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [pPage, mPage, allPPage] = await Promise.all([
+        request<PaginatedResult<ModelProviderItem>>(
+          `/api/v1/llm/providers?page=${providersPage}&page_size=${providersPageSize}`,
+        ),
+        request<PaginatedResult<ModelConfigItem>>(
+          `/api/v1/llm/models?page=${modelsPage}&page_size=${modelsPageSize}`,
+        ),
+        request<PaginatedResult<ModelProviderItem>>("/api/v1/llm/providers?page=1&page_size=100"),
+      ]);
+      setProviders(pPage.items);
+      setProvidersTotal(pPage.total);
+      setAllProviders(allPPage.items);
+      setModels(mPage.items);
+      setModelsTotal(mPage.total);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载模型配置失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [message, modelsPage, modelsPageSize, providersPage, providersPageSize]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleDiscoverModels = useCallback(
+    async (providerUid: string) => {
+      if (!providerUid) {
+        setDiscoveredModels([]);
+        setDiscoveryNote(null);
+        return;
+      }
+      setDiscovering(true);
+      setDiscoveryNote(null);
+      try {
+        const res = await request<ProviderModelDiscoveryResult>(
+          `/api/v1/llm/providers/${providerUid}/discover-models`,
+        );
+        setDiscoveredModels(res.models || []);
+        setDiscoveryNote({ ok: res.ok, text: res.message });
+      } catch (err) {
+        setDiscoveredModels([]);
+        setDiscoveryNote({
+          ok: false,
+          text: err instanceof ApiError ? err.message : "发现模型失败，可手动输入模型编码",
+        });
+      } finally {
+        setDiscovering(false);
+      }
+    },
+    [],
+  );
+
+  const openAddModelModal = (presetProviderUid?: string) => {
+    const targetProviderUid = presetProviderUid || providers[0]?.provider_uid;
+    setEditingModel(null);
+    modelForm.resetFields();
+    modelForm.setFieldsValue({
+      provider_uid: targetProviderUid,
+      model_purpose: "chat",
+      supports_reasoning: true,
+      supports_tools: true,
+      supports_vision: false,
+      max_output_tokens: 8192,
+      sort_order: 0,
+      is_enabled: true,
+      is_default: false,
+    });
+    setSelectedDiscoveredCode(undefined);
+    setDiscoveredModels([]);
+    setDiscoveryNote(null);
+    setModelModal(true);
+    if (targetProviderUid) {
+      void handleDiscoverModels(targetProviderUid);
+    }
+  };
+
+  const openEditModelModal = (model: ModelConfigItem) => {
+    setEditingModel(model);
+    modelForm.resetFields();
+    modelForm.setFieldsValue({
+      provider_uid: model.provider_uid,
+      model_code: model.model_code,
+      display_name: model.display_name,
+      model_purpose: isEmbeddingModel(model) ? "embedding" : "chat",
+      supports_reasoning: model.supports_reasoning,
+      supports_tools: model.supports_tools,
+      supports_vision: model.supports_vision,
+      max_output_tokens: model.max_output_tokens ?? 8192,
+      sort_order: model.sort_order ?? 0,
+      is_enabled: model.is_enabled,
+      is_default: model.is_default,
+    });
+    setSelectedDiscoveredCode(undefined);
+    setDiscoveredModels([]);
+    setDiscoveryNote(null);
+    setModelModal(true);
+  };
+
+  const handleSelectDiscoveredModel = (modelCode: string | undefined) => {
+    setSelectedDiscoveredCode(modelCode);
+    if (!modelCode) return;
+    const found = discoveredModels.find((m) => m.model_code === modelCode);
+    if (!found) return;
+    const isEmb = Boolean(found.is_embedding);
+    modelForm.setFieldsValue({
+      model_code: found.model_code,
+      display_name: found.display_name || found.model_code,
+      model_purpose: isEmb ? "embedding" : "chat",
+      supports_reasoning: isEmb ? false : found.supports_reasoning,
+      supports_tools: isEmb ? false : found.supports_tools,
+      supports_vision: isEmb ? false : found.supports_vision,
+    });
+  };
+
+  const openCreateProviderModal = () => {
+    setEditingProvider(null);
+    providerForm.resetFields();
+    providerForm.setFieldsValue({
+      provider_type: "openai_compatible",
+      timeout_seconds: 120,
+      max_retries: 2,
+      is_enabled: true,
+      is_default: false,
+    });
+    setProviderModal(true);
+  };
+
+  const openEditProviderModal = (provider: ModelProviderItem) => {
+    setEditingProvider(provider);
+    providerForm.resetFields();
+    providerForm.setFieldsValue({
+      name: provider.name,
+      code: provider.code,
+      provider_type: provider.provider_type,
+      base_url: provider.base_url || "",
+      api_key: "",
+      timeout_seconds: provider.timeout_seconds ?? 120,
+      max_retries: provider.max_retries ?? 2,
+      is_enabled: provider.is_enabled,
+      is_default: provider.is_default,
+      remark: provider.remark || "",
+    });
+    setProviderModal(true);
+  };
+
+  const handleSaveProvider = async () => {
+    const values = await providerForm.validateFields();
+    setSavingProvider(true);
+    try {
+      const basePayload: Record<string, unknown> = {
+        name: String(values.name || "").trim(),
+        provider_type: values.provider_type,
+        base_url: String(values.base_url || "").trim() || null,
+        timeout_seconds: values.timeout_seconds ?? 120,
+        max_retries: values.max_retries ?? 2,
+        is_enabled: Boolean(values.is_enabled),
+        is_default: Boolean(values.is_default),
+        remark: String(values.remark || "").trim() || null,
+      };
+      const rawKey = String(values.api_key || "").trim();
+      if (rawKey) {
+        basePayload.api_key = rawKey;
+      }
+
+      if (editingProvider) {
+        await request(`/api/v1/llm/providers/${editingProvider.provider_uid}`, {
+          method: "PUT",
+          body: JSON.stringify(basePayload),
+        });
+        message.success("已更新模型供应商");
+      } else {
+        await request("/api/v1/llm/providers", {
+          method: "POST",
+          body: JSON.stringify({
+            ...basePayload,
+            code: String(values.code || "").trim(),
+          }),
+        });
+        message.success("已添加模型供应商");
+      }
+      setProviderModal(false);
+      setEditingProvider(null);
+      providerForm.resetFields();
+      await loadData();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : editingProvider ? "更新供应商失败" : "添加供应商失败");
+    } finally {
+      setSavingProvider(false);
+    }
+  };
+
+  const handleTestProvider = async (uid: string) => {
+    try {
+      const res = await request<{ ok: boolean; message: string }>(`/api/v1/llm/providers/${uid}/test`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        message.success(res.message);
+      } else {
+        message.warning(res.message);
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "测试连通性失败");
+    }
+  };
+
+  const handleSaveModel = async () => {
+    const values = await modelForm.validateFields();
+    setSavingModel(true);
+    try {
+      const isEmb = values.model_purpose === "embedding";
+      const capabilities: string[] = isEmb
+        ? ["embedding"]
+        : [
+            "chat",
+            ...(values.supports_tools ? ["tool_calling"] : []),
+            ...(values.supports_reasoning ? ["reasoning"] : []),
+            ...(values.supports_vision ? ["vision"] : []),
+          ];
+      const commonPayload = {
+        display_name: String(values.display_name || "").trim(),
+        capabilities_json: capabilities,
+        supports_reasoning: isEmb ? false : Boolean(values.supports_reasoning),
+        supports_tools: isEmb ? false : Boolean(values.supports_tools),
+        supports_vision: isEmb ? false : Boolean(values.supports_vision),
+        max_output_tokens: values.max_output_tokens ?? 8192,
+        sort_order: values.sort_order ?? 0,
+        is_enabled: Boolean(values.is_enabled),
+        is_default: isEmb ? false : Boolean(values.is_default),
+      };
+      if (editingModel) {
+        await request(`/api/v1/llm/models/${editingModel.model_uid}`, {
+          method: "PUT",
+          body: JSON.stringify(commonPayload),
+        });
+        message.success("已更新模型配置");
+      } else {
+        await request("/api/v1/llm/models", {
+          method: "POST",
+          body: JSON.stringify({
+            ...commonPayload,
+            provider_uid: values.provider_uid,
+            model_code: String(values.model_code || "").trim(),
+          }),
+        });
+        message.success("已添加模型配置");
+      }
+      setModelModal(false);
+      setEditingModel(null);
+      modelForm.resetFields();
+      setSelectedDiscoveredCode(undefined);
+      await loadData();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : editingModel ? "更新模型失败" : "添加模型失败");
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  const handleDeleteModel = async (modelUid: string) => {
+    try {
+      await request(`/api/v1/llm/models/${modelUid}`, { method: "DELETE" });
+      message.success("已删除模型配置");
+      await loadData();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "删除模型失败");
+    }
+  };
+
+  return (
+    <div className="yp-page-scroll">
+      <div className="yp-page-container">
+        <div className="yp-page-header">
+          <div>
+            <h1 className="yp-page-title">模型管理</h1>
+            <p className="yp-page-subtitle">先配置大模型供应商密钥（服务端加密保存），再自动发现并添加可用模型。</p>
+          </div>
+          <Space>
+            <Button icon={<Plus size={14} />} onClick={openCreateProviderModal}>
+              新增供应商
+            </Button>
+            <Button type="primary" icon={<Plus size={14} />} onClick={() => openAddModelModal()}>
+              新增模型
+            </Button>
+          </Space>
+        </div>
+
+        <div className="yp-panel">
+          <Tabs
+            defaultActiveKey="providers"
+            items={[
+              {
+                key: "providers",
+                label: `模型供应商 (${providersTotal})`,
+                children: (
+                  <Table<ModelProviderItem>
+                    rowKey="provider_uid"
+                    loading={loading}
+                    dataSource={providers}
+                    pagination={
+                      providersTotal > providersPageSize
+                        ? {
+                            current: providersPage,
+                            pageSize: providersPageSize,
+                            total: providersTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setProvidersPage(ps !== providersPageSize ? 1 : p);
+                              setProvidersPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
+                    columns={[
+                      {
+                        title: "供应商",
+                        dataIndex: "name",
+                        render: (_v, r) => (
+                          <div>
+                            <Space size={6}>
+                              <span style={{ fontWeight: 500 }}>{r.name}</span>
+                              {r.is_default ? <Tag color="blue">默认</Tag> : null}
+                            </Space>
+                            <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                              {r.code} · {r.provider_type}
+                            </div>
+                          </div>
+                        ),
+                      },
+                      {
+                        title: "Base URL",
+                        dataIndex: "base_url",
+                        render: (v: string | null) => <span className="yp-mono">{v || "默认官方端点"}</span>,
+                      },
+                      {
+                        title: "API Key",
+                        key: "key",
+                        render: (_v, r) => (
+                          <span className="yp-mono">{r.has_api_key ? r.api_key_masked || "已配置" : "未配置"}</span>
+                        ),
+                      },
+                      {
+                        title: "状态",
+                        dataIndex: "is_enabled",
+                        width: 90,
+                        render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
+                      },
+                      {
+                        title: "操作",
+                        key: "actions",
+                        render: (_v, r) => (
+                          <Space size={8} wrap>
+                            <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditProviderModal(r)}>
+                              编辑
+                            </Button>
+                            <Button size="small" icon={<Wifi size={13} />} onClick={() => handleTestProvider(r.provider_uid)}>
+                              测试连通性
+                            </Button>
+                            <Button
+                              size="small"
+                              icon={<Search size={13} />}
+                              onClick={() => openAddModelModal(r.provider_uid)}
+                            >
+                              发现模型
+                            </Button>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                ),
+              },
+              {
+                key: "models",
+                label: `模型目录 (${modelsTotal})`,
+                children: (
+                  <Table<ModelConfigItem>
+                    rowKey="model_uid"
+                    loading={loading}
+                    dataSource={models}
+                    pagination={
+                      modelsTotal > modelsPageSize
+                        ? {
+                            current: modelsPage,
+                            pageSize: modelsPageSize,
+                            total: modelsTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setModelsPage(ps !== modelsPageSize ? 1 : p);
+                              setModelsPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
+                    columns={[
+                      {
+                        title: "模型名称",
+                        dataIndex: "display_name",
+                        render: (_v, r) => (
+                          <div>
+                            <Space size={6}>
+                              <span style={{ fontWeight: 500 }}>{r.display_name}</span>
+                              {r.is_default ? <Tag color="blue">默认</Tag> : null}
+                            </Space>
+                            <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                              {r.model_code}
+                            </div>
+                          </div>
+                        ),
+                      },
+                      {
+                        title: "所属供应商",
+                        dataIndex: "provider_uid",
+                        render: (uid: string) => {
+                          const p = providerMap.get(uid);
+                          return <span>{p ? p.name : uid}</span>;
+                        },
+                      },
+                      {
+                        title: "能力",
+                        key: "caps",
+                        render: (_v, r) => (
+                          <Space size={4} wrap>
+                            {isEmbeddingModel(r) ? <Tag color="purple">Embedding</Tag> : null}
+                            {r.supports_reasoning ? <Tag color="blue">思考流</Tag> : null}
+                            {r.supports_tools ? <Tag>Tool Calling</Tag> : null}
+                            {r.supports_vision ? <Tag>Vision</Tag> : null}
+                          </Space>
+                        ),
+                      },
+                      {
+                        title: "状态",
+                        dataIndex: "is_enabled",
+                        width: 90,
+                        render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
+                      },
+                      {
+                        title: "操作",
+                        key: "actions",
+                        width: 170,
+                        render: (_v, r) => (
+                          <Space size={8}>
+                            <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditModelModal(r)}>
+                              编辑
+                            </Button>
+                            <Popconfirm
+                              title={`确定删除模型「${r.display_name}」吗？`}
+                              onConfirm={() => handleDeleteModel(r.model_uid)}
+                            >
+                              <Button size="small" danger icon={<Trash2 size={13} />}>
+                                删除
+                              </Button>
+                            </Popconfirm>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                ),
+              },
+            ]}
+          />
+        </div>
+
+        <Modal
+          title={editingProvider ? "编辑模型供应商" : "新增模型供应商"}
+          open={providerModal}
+          confirmLoading={savingProvider}
+          onOk={handleSaveProvider}
+          onCancel={() => {
+            setProviderModal(false);
+            setEditingProvider(null);
+          }}
+        >
+          <Form
+            form={providerForm}
+            layout="vertical"
+            initialValues={{
+              provider_type: "openai_compatible",
+              timeout_seconds: 120,
+              max_retries: 2,
+              is_enabled: true,
+              is_default: false,
+            }}
+          >
+            <Form.Item label="名称" name="name" rules={[{ required: true, message: "请输入供应商名称" }]}>
+              <Input placeholder="例如：OpenAI / DeepSeek" />
+            </Form.Item>
+            <Form.Item label="唯一编码" name="code" rules={[{ required: !editingProvider, message: "请输入唯一编码" }]}>
+              <Input placeholder="例如：deepseek_main" disabled={Boolean(editingProvider)} />
+            </Form.Item>
+            <Form.Item label="协议类型" name="provider_type" rules={[{ required: true, message: "请选择协议类型" }]}>
+              <Select
+                options={[
+                  { value: "openai", label: "OpenAI" },
+                  { value: "anthropic", label: "Anthropic" },
+                  { value: "google_gemini", label: "Google Gemini" },
+                  { value: "deepseek", label: "DeepSeek" },
+                  { value: "openai_compatible", label: "OpenAI 兼容接口" },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item label="Base URL（可选）" name="base_url">
+              <Input placeholder="https://api.deepseek.com/v1" />
+            </Form.Item>
+            <Form.Item
+              label="API Key（服务端加密落库，不回显）"
+              name="api_key"
+              extra={
+                editingProvider?.has_api_key
+                  ? `当前已配置：${editingProvider.api_key_masked || "已加密保存"}；留空将保留原密钥，输入新值则覆盖。`
+                  : undefined
+              }
+            >
+              <Input.Password
+                placeholder={editingProvider?.has_api_key ? "留空保持原 API Key 不变" : "sk-..."}
+              />
+            </Form.Item>
+            <Space size={16} style={{ width: "100%" }} wrap>
+              <Form.Item label="请求超时（秒）" name="timeout_seconds">
+                <InputNumber min={5} max={600} style={{ width: 140 }} />
+              </Form.Item>
+              <Form.Item label="重试次数" name="max_retries">
+                <InputNumber min={0} max={5} style={{ width: 120 }} />
+              </Form.Item>
+              <Form.Item label="启用" name="is_enabled" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+              <Form.Item label="默认供应商" name="is_default" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Space>
+            <Form.Item label="备注（可选）" name="remark">
+              <Input placeholder="例如：公司内网 vLLM / 主力生产渠道" maxLength={512} />
+            </Form.Item>
+          </Form>
+        </Modal>
+
+        <Modal
+          title={editingModel ? "编辑模型" : "新增模型"}
+          open={modelModal}
+          confirmLoading={savingModel}
+          onOk={handleSaveModel}
+          onCancel={() => {
+            setModelModal(false);
+            setEditingModel(null);
+          }}
+        >
+          <Form
+            form={modelForm}
+            layout="vertical"
+            initialValues={{
+              provider_uid: providers[0]?.provider_uid,
+              supports_reasoning: true,
+              supports_tools: true,
+              supports_vision: false,
+              max_output_tokens: 8192,
+              sort_order: 0,
+              is_enabled: true,
+              is_default: false,
+            }}
+          >
+            <Form.Item label="所属供应商" required>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Form.Item name="provider_uid" noStyle rules={[{ required: true, message: "请选择所属供应商" }]}>
+                  <Select
+                    style={{ flex: 1 }}
+                    disabled={Boolean(editingModel)}
+                    options={providers.map((p) => ({ value: p.provider_uid, label: p.name }))}
+                    onChange={(val: string) => {
+                      setSelectedDiscoveredCode(undefined);
+                      void handleDiscoverModels(val);
+                    }}
+                  />
+                </Form.Item>
+                {!editingModel ? (
+                  <Button
+                    icon={<RefreshCw size={13} />}
+                    loading={discovering}
+                    onClick={() => {
+                      const currentUid = modelForm.getFieldValue("provider_uid") as string | undefined;
+                      if (currentUid) {
+                        void handleDiscoverModels(currentUid);
+                      }
+                    }}
+                  >
+                    发现模型
+                  </Button>
+                ) : null}
+              </div>
+            </Form.Item>
+
+            {!editingModel ? (
+              <Form.Item
+                label="从供应商发现的模型（可选，选中后自动填充）"
+                extra={
+                  discoveryNote ? (
+                    <span style={{ color: discoveryNote.ok ? "var(--yp-color-text-muted)" : "var(--yp-color-warning, #d97706)" }}>
+                      {discoveryNote.text}
+                    </span>
+                  ) : (
+                    <span>点击「发现模型」可拉取上游可用模型，也可直接在下方手动输入。</span>
+                  )
+                }
+              >
+                <Select
+                  showSearch
+                  allowClear
+                  loading={discovering}
+                  value={selectedDiscoveredCode}
+                  placeholder={discovering ? "正在从供应商拉取可用模型..." : "搜索并选择已发现的模型"}
+                  notFoundContent={discovering ? "加载中..." : "暂无发现的模型，可在下方手动填写"}
+                  optionFilterProp="searchText"
+                  onChange={handleSelectDiscoveredModel}
+                  options={discoveredModels.map((m) => ({
+                    value: m.model_code,
+                    disabled: m.already_added,
+                    searchText: `${m.model_code} ${m.display_name}`.toLowerCase(),
+                    label: (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span className="yp-mono" style={{ fontSize: 12 }}>
+                          {m.model_code}
+                          {m.display_name && m.display_name !== m.model_code ? ` · ${m.display_name}` : ""}
+                        </span>
+                        <Space size={4}>
+                          {m.is_embedding ? (
+                            <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                              Embedding
+                            </Tag>
+                          ) : null}
+                          {m.already_added ? <Tag style={{ marginInlineEnd: 0 }}>已添加</Tag> : null}
+                        </Space>
+                      </div>
+                    ),
+                  }))}
+                />
+              </Form.Item>
+            ) : null}
+
+            <Form.Item label="模型编码（Model Code）" name="model_code" rules={[{ required: !editingModel, message: "请输入或选择模型编码" }]}>
+              <Input placeholder="例如：deepseek-reasoner / gpt-4o / claude-sonnet-4" disabled={Boolean(editingModel)} />
+            </Form.Item>
+            <Form.Item label="展示名称" name="display_name" rules={[{ required: true, message: "请输入展示名称" }]}>
+              <Input placeholder="例如：DeepSeek R1 / EmbeddingGemma" />
+            </Form.Item>
+            <Form.Item label="模型用途" name="model_purpose">
+              <Segmented
+                options={[
+                  { value: "chat", label: "对话 / 推理模型" },
+                  { value: "embedding", label: "向量模型（Embedding）" },
+                ]}
+              />
+            </Form.Item>
+            {watchedModelPurpose !== "embedding" ? (
+              <Space size={24} wrap>
+                <Form.Item label="支持思考流" name="supports_reasoning" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="支持工具调用" name="supports_tools" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="支持视觉理解" name="supports_vision" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+              </Space>
+            ) : null}
+            <Space size={16} style={{ width: "100%" }} wrap>
+              <Form.Item label="最大输出 Token" name="max_output_tokens">
+                <InputNumber min={256} max={200000} step={1024} style={{ width: 150 }} />
+              </Form.Item>
+              <Form.Item label="排序权重" name="sort_order">
+                <InputNumber min={0} max={9999} style={{ width: 110 }} />
+              </Form.Item>
+              <Form.Item label="启用" name="is_enabled" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+              <Form.Item label="默认模型" name="is_default" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Space>
+          </Form>
+        </Modal>
+      </div>
+    </div>
+  );
+}

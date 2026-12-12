@@ -1,6 +1,8 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-07 15:12:11
+# @Time    : 2026-12-10 15:56:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
 
-"""Skill 与版本包相关的ORM 模型。"""
+from app.models.skills.agent_skill_binding import AgentSkillBinding
+from app.models.skills.skill_definition import SkillDefinition
+
+__all__ = ["AgentSkillBinding", "SkillDefinition"]

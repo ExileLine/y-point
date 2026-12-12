@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-07 14:55:29
+# @Time    : 2026-12-10 16:15:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
-
-"""产物、消息附件、文本提取与存储。"""

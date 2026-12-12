@@ -1,0 +1,227 @@
+<div align="center">
+
+<img src="web/public/brand-icon.svg" alt="Y-Point 标识" width="76" height="76" />
+
+# Y-Point
+
+**轻量、可自托管的生产级多 Agent 协作与脚本沙箱运行平台 —— 基于 PydanticAI、AG-UI、OpenSandbox 与 pgvector 构建。**
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/ExileLine/y-point/actions/workflows/ci.yml/badge.svg)](https://github.com/ExileLine/y-point/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React 18](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![PydanticAI](https://img.shields.io/badge/Runtime-PydanticAI-E92063)](https://ai.pydantic.dev/)
+[![AG-UI](https://img.shields.io/badge/Protocol-AG--UI%20SSE-111827)](https://github.com/ag-ui-protocol/ag-ui)
+[![OpenSandbox](https://img.shields.io/badge/Sandbox-OpenSandbox-2563EB)](https://github.com/opensandbox-group/OpenSandbox)
+[![pgvector](https://img.shields.io/badge/Vector-pgvector-336791?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
+
+[快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [部署指南](docs/DEPLOYMENT.md) · [提交 Issue](https://github.com/ExileLine/y-point/issues)
+
+</div>
+
+---
+
+## 为什么做 Y-Point？
+
+市面上大多数自托管 AI Agent 平台常常陷入两个极端：要么是只能聊天的薄壳应用，缺乏工具沙箱与可观测能力；要么动辄需要拉起十几个重量级容器（ClickHouse + MinIO + Kafka + 独立链路追踪集群），中小团队部署和维护成本极高。
+
+**Y-Point** 追求**「轻量部署 footprint + 生产级 Agent 工程闭环」**的平衡：
+
+- **真·轻量自托管**：本地开发基于 SQLite 60 秒零依赖启动；生产环境一套 `docker-compose.yml` 即可拉起 PostgreSQL (`pgvector`) + Redis + 可选 **OpenSandbox**。
+- **全链路透明可控**：每轮对话遵循 **Layer 1 候选路由 → Layer 2 模型自主决策 → Run Inspector 透明观测**，高危工具支持人工审批挂起与恢复。
+- **真实文档与产物交付闭环**：支持 50 MB / 50 万字符多格式文档（`.pdf` / `.docx` / `.pptx` / `.xlsx` / `.csv` / `.html`）、扫描件 PDF 视觉大模型 OCR、**Anthropic 标准 Skill 包导入**，以及 `.docx` / `.pdf` / `.pptx` / `.html` / `.xlsx` 等生成产物在线预览。
+- **可治理的脚本容器沙箱**：自定义 Python / Bash 工具与 Skill 脚本支持在 **OpenSandbox** 临时隔离容器中按需拉起、用完即毁，内置并发背压、镜像白名单、单用户限流配额与持久化审计日志。
+- **零额外容器观测看板 + 标准 OTLP 扩展**：开箱自带「分析与评测」看板（KPI、P95/TTFT、Token 成本、模型/Agent/工具健康度与差评一键回溯）；需要外接 **Langfuse / Arize Phoenix / OTLP** 时只需配置 `OTEL_ENABLED=True`，无需改动业务代码。
+
+---
+
+## 核心能力
+
+### 1. 多 Agent 协作与 Run Inspector 透明观测
+- **协调者 + 专家 Agent 委派**：按业务角色配置专属 Prompt、模型、工具、Skill 与知识库，支持动态委派协同或直接指定成员执行。
+- **AG-UI SSE 流式与断线恢复**：实时展示思考过程、委派调用树、工具入参/出参与阶段进度，基于 Redis Streams / PubSub 支持刷新与断线续传。
+- **高危工具人工审批（HITL）**：敏感操作可配置人工审批，执行到安全节点自动暂停，确认放行或驳回后从断点继续。
+
+### 2. 长文档分段索引、多格式知识库与视觉 OCR
+- **统一多格式文档解析**：基于 PyMuPDF 与原生解析器将 `.pdf`、`.docx`、`.pptx`、`.xlsx`、`.csv`、`.tsv`、`.html`、`.md` 统一转为结构化 Markdown，单文件最高支持 **50 MB / 50 万字符**。
+- **长文档目录与跨轮按需阅读**：对话上传长附件后自动持久化全文 sidecar 与章节目录索引，为 Agent 挂载 `get_attachment_outline`、`read_attachment_section`、`search_attachment`、`ocr_attachment_pages` 四个内置工具，避免上下文撑爆。
+- **扫描件 PDF 视觉 OCR**：自动识别纯图片/扫描页，调用平台已配置的视觉大模型逐页 OCR 并合并回索引（对话附件与知识库入库均支持）。
+- **混合检索与 pgvector 加速**：关键词召回 + PostgreSQL `pgvector` 原生余弦距离（`<=>`）向量检索（本地 SQLite 自动平滑降级为内存余弦计算）。
+
+### 3. Anthropic 标准 Skill 包与通用产物预览
+- **行业标准 Skill ZIP 导入**：兼容包含 `SKILL.md`、`references/`、`assets/`（Word 模板、Schema、样例数据）与可执行 `scripts/` 的标准技能包导入与版本管理。
+- **多格式产物在线预览**：对话生成的 `.docx`、`.pdf`、`.pptx`、`.html`、`.xlsx`、`.csv`、图片、Markdown 与代码均支持在 Studio Ink 抽屉中直接预览与鉴权下载。
+
+### 4. 自定义脚本工具、MCP 与 OpenSandbox 沙箱治理
+- **自定义 `.py` / `.sh` 工具与 MCP 接入**：支持在线编写/试运行脚本工具，并统一接入 **Streamable HTTP** 与 **stdio MCP** 服务。
+- **OpenSandbox 容器级隔离**：每次执行按需创建隔离容器并在结束后立即销毁（本地开发也支持零依赖 `subprocess` 模式）。
+- **独立「沙箱治理」控制台（`/sandbox`）**：支持并发槽位背压排队、容器镜像白名单强校验、单用户分钟频控与每日配额、一键镜像预热，以及 `yp_sandbox_audit` 全链路审计日志查询。
+
+### 5. 内置运行分析看板与可选 OTLP / Langfuse 导出
+- **零额外容器观测看板**：在「运行记录 → 分析与评测」查看 1/7/30 天核心 KPI（成功率、入/出/总 Token、平均与 P95 耗时、TTFT、好评率）、模型/Agent/工具健康度分布，以及近期差评一键「回到会话」复盘。
+- **按需无缝对接外部观测生态**：默认 `OTEL_ENABLED=False` 零额外开销；配置 `OTEL_ENABLED=True` 后通过 PydanticAI 原生 OpenTelemetry 导出完整链路至 Langfuse、Arize Phoenix 或任意 OTLP Collector，并支持用户点赞/点踩评分异步同步至 Langfuse Score。
+
+### 6. 多协议模型中心与生产安全
+- **7 大模型协议统一纳管**：支持 OpenAI、Anthropic、Google Gemini、DeepSeek、Azure OpenAI、AWS Bedrock 及 OpenAI 兼容网关（Ollama、vLLM、通义千问、Moonshot 等），支持模型探测与健康检查。
+- **开箱安全边界**：Fernet 静态加密供应商与 MCP 凭据、HttpOnly Cookie / JWT 鉴权、个人 `yp_sk_` API Key 管理，以及生产环境默认关闭调试与 Swagger 文档。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Browser["React 18 Studio Ink 工作台"] <-->|"HTTP / AG-UI SSE"| Proxy["Nginx / Vite 代理"]
+    Proxy <--> API["FastAPI + PydanticAI 运行时"]
+    API <--> DB[("PostgreSQL (pgvector) / SQLite")]
+    API <--> Redis[("Redis (SSE Streams / 限流 / 缓存)")]
+    API --> LLM["模型与视觉供应商 (OpenAI / Anthropic / Gemini / Ollama ...)"]
+    API --> MCP["MCP 服务 (HTTP / stdio)"]
+    API --> Sandbox["OpenSandbox 控制面 / 本地 Subprocess"]
+    API --> Storage[("文件与产物存储 (上传附件 / Sidecar / Skills)")]
+    API -.->|"可选 OTEL_ENABLED=True"| OTel["Langfuse / Arize Phoenix / OTLP 后端"]
+```
+
+---
+
+## 快速开始
+
+### 方式一：Docker Compose 生产一键部署（推荐）
+
+需提前安装 **Docker Engine / Desktop** 与 **Docker Compose v2**。
+
+```bash
+git clone https://github.com/ExileLine/y-point.git
+cd y-point
+
+# 1. 复制生产环境变量模板
+cp .env.docker.example .env.docker
+
+# 2. 生成强随机密钥并填入 .env.docker
+python3 -c 'import secrets; print("SECRET_KEY=" + secrets.token_urlsafe(48))'
+python3 -c 'from cryptography.fernet import Fernet; print("CREDENTIAL_ENCRYPTION_KEY=" + Fernet.generate_key().decode())'
+```
+
+编辑 `.env.docker`，填好 `SECRET_KEY`、`CREDENTIAL_ENCRYPTION_KEY` 与 `POSTGRESQL_PASSWORD` 后启动：
+
+```bash
+# 标准生产栈（PostgreSQL + pgvector + Redis + FastAPI + Nginx/React）
+docker compose --env-file .env.docker up -d --build
+
+# 如需同时启动 OpenSandbox 容器级脚本沙箱（需在 .env.docker 设置 SCRIPT_SANDBOX_MODE=opensandbox 与 OPENSANDBOX_API_KEY）
+docker compose --profile opensandbox --env-file .env.docker up -d --build
+```
+
+验证服务健康并打开页面：
+
+```bash
+curl -fsS http://localhost:8080/api/v1/health
+```
+
+- **Web 入口**：`http://localhost:8080`（可通过 `.env.docker` 中 `FRONTEND_PORT` 调整）
+- **首次默认管理员**（当 `DEV_SEED_ENABLED=True` 时自动创建）：`admin` / `admin123` —— 首次登录后请及时修改密码并将 `DEV_SEED_ENABLED` 改为 `False`。
+
+> 更多 HTTPS 反代配置、容器连接宿主机 Ollama（`host.docker.internal`）与安全加固详见 [部署与运维指南](docs/DEPLOYMENT.md)。
+
+---
+
+### 方式二：本地开发启动（零容器 SQLite 模式）
+
+需本地安装 **Python 3.12+**、[`uv`](https://docs.astral.sh/uv/) 与 **Node.js 20+**。
+
+```bash
+git clone https://github.com/ExileLine/y-point.git
+cd y-point
+
+# 1. 安装后端依赖并初始化本地 SQLite 数据库
+uv sync
+cp .env.example .env.development
+.venv/bin/alembic upgrade head
+.venv/bin/python local_run.py
+```
+
+另开终端启动前端开发服务：
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+- **前端页面**：`http://localhost:5173`
+- **接口文档**（开发模式）：`http://127.0.0.1:8000/docs`
+
+---
+
+## 可选开启 OTLP / Langfuse 全链路导出
+
+内置「分析与评测」看板默认开箱即用，不依赖任何外部组件。若后续需要对接专业链路追踪平台，只需安装 2 个可选依赖：
+
+```bash
+uv add opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
+```
+
+并在 `.env.development` 或 `.env.docker` 中开启：
+
+```env
+OTEL_ENABLED=True
+OTEL_SERVICE_NAME=y-point
+
+# 方式 A：对接 Langfuse（自动推导 OTLP 端点与 Basic Auth，并异步同步点赞/点踩评分）
+LANGFUSE_HOST=https://cloud.langfuse.com
+LANGFUSE_PUBLIC_KEY=pk-lf-xxxx
+LANGFUSE_SECRET_KEY=sk-lf-xxxx
+
+# 方式 B：对接 Arize Phoenix / Jaeger / Tempo 或任意 OTLP Collector
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:6006/v1/traces
+```
+
+---
+
+## 目录结构与技术文档
+
+```text
+.
+├── app/
+│   ├── api/v1/          # FastAPI 路由（AG-UI、会话、Agent、工具、Skill、知识库、运行、沙箱治理）
+│   ├── core/            # 配置、鉴权、凭据加密、OTel 遥测、中间件与生命周期
+│   ├── models/          # SQLAlchemy 2.0 异步数据模型
+│   ├── runtime/         # 多 Agent 执行引擎、Layer 1/2 路由、OpenSandbox 与沙箱治理
+│   └── services/        # 多格式文档与 OCR 解析、pgvector 检索、观测聚合与产物管理
+├── migrations/          # Alembic 数据库迁移脚本
+├── web/                 # React 18 + TypeScript + Ant Design（Studio Ink 极简工作台）
+├── tests/               # Pytest 端到端运行时与 API 自动化测试套件
+├── docs/                # 架构设计、部署运维与开发规范文档
+└── docker-compose.yml   # 生产编排文件（支持可选 opensandbox profile）
+```
+
+| 文档 | 说明 |
+| --- | --- |
+| [部署与运维指南](docs/DEPLOYMENT.md) | 本地开发、Docker Compose 生产部署、HTTPS 与 Ollama 互通 |
+| [多 Agent 运行时设计](docs/MULTI_AGENT_RUNTIME_DESIGN.md) | 执行模型、委派机制、AG-UI 流式协议与 Run Inspector |
+| [Agent 配置体系设计](docs/AGENT_CONFIG_DESIGN.md) | Agent、Tool、Skill、MCP 与知识库配置契约 |
+| [后端开发规范](docs/BACKEND_GUIDELINES.md) | FastAPI、SQLAlchemy 2.0 Async、Alembic 与 Ruff 规范 |
+| [前端设计规范](docs/FRONTEND_GUIDELINES.md) | Studio Ink 视觉令牌、TypeScript 严格校验与组件约定 |
+
+---
+
+## 参与贡献与开源协议
+
+欢迎通过 [GitHub Issues](https://github.com/ExileLine/y-point/issues) 反馈问题、提出建议或提交 Pull Request。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)，并建议在本地完成校验：
+
+```bash
+.venv/bin/ruff check .
+REDIS_ENABLED=False .venv/bin/pytest -q
+npm --prefix web run typecheck && npm --prefix web run build
+```
+
+本项目采用 [MIT License](LICENSE) 开源协议。
+
+<div align="center">
+
+如果 Y-Point 对你有帮助，欢迎在 GitHub 点一个 **Star** 支持一下！
+
+</div>

@@ -1,175 +1,336 @@
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Spin, Tooltip, type MenuProps } from "antd";
-import { ChevronDown, ChevronRight, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, UserRound, X } from "lucide-react";
-import { BrowserRouter, Link, useLocation, useNavigate, useNavigationType, useRoutes, type NavigateOptions } from "react-router-dom";
-import type { User } from "../api";
-import { useThemePreference } from "../ThemeProvider";
-import { useMediaMatch } from "../hooks/useMediaMatch";
-import { accountDestinations, appRoutes, currentRoute, navigationGroups, routeBreadcrumbs } from "./app-routes";
-import { PageLocationContext, playgroundEntryHref, type LocatedPage } from "./page-location";
-import { SessionViewProvider } from "./session-view-state";
+import { App as AntdApp, Button, Drawer, Tooltip } from "antd";
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  KeyRound,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Moon,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
-const { Header, Sider, Content } = Layout;
+import { request, setAuthToken, type UserProfile } from "../api";
+import { BrandLogo } from "../components/BrandLogo";
+import { CommandPalette } from "../components/CommandPalette";
+import { useTheme } from "../ThemeProvider";
 
-function followLink(event: MouseEvent<HTMLAnchorElement>, follow: () => void) {
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  follow();
+interface NavGroup {
+  label: string;
+  items: Array<{ to: string; label: string; icon: LucideIcon }>;
 }
 
-function Brand({ collapsed = false, go }: { collapsed?: boolean; go: () => void }) {
-  return <Link to="/agents" aria-label="Y-Point 首页" className={`brand${collapsed ? " brand-collapsed" : ""}`}
-    onClick={event => followLink(event, go)}>
-    <img className="brand-icon" src="/brand-icon.png" alt="" />
-    {!collapsed && <img className="brand-wordmark" src="/brand-wordmark.png" alt="" />}
-  </Link>;
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: "工作区",
+    items: [
+      { to: "/chat", label: "对话", icon: MessageSquare },
+      { to: "/runs", label: "运行记录", icon: Activity },
+    ],
+  },
+  {
+    label: "能力资产",
+    items: [
+      { to: "/agents", label: "Agent 管理", icon: Bot },
+      { to: "/models", label: "模型管理", icon: Cpu },
+      { to: "/tools", label: "工具与 MCP", icon: Wrench },
+      { to: "/skills", label: "技能 Skills", icon: Sparkles },
+      { to: "/knowledge-bases", label: "知识库", icon: BookOpen },
+    ],
+  },
+  {
+    label: "开发者",
+    items: [
+      { to: "/sandbox", label: "沙箱治理", icon: ShieldCheck },
+      { to: "/api-keys", label: "API Keys", icon: KeyRound },
+    ],
+  },
+];
+
+const SIDEBAR_STORAGE_KEY = "yp.sidebar.collapsed";
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
-function Navigation({ collapsed = false, user, selected, go }: {
-  collapsed?: boolean;
-  user: User;
-  selected?: string;
-  go: (to: string) => void;
-}) {
-  const items: MenuProps["items"] = navigationGroups(user).map(({ label, destinations }) => ({
-    type: "group",
-    key: label,
-    label,
-    children: destinations.map(({ label: title, icon: Icon, page: { path } }) => ({
-      key: path,
-      title,
-      icon: <Icon size={18} aria-hidden />,
-      label: <Link tabIndex={-1} to={path} aria-current={selected === path ? "location" : undefined}
-        onClick={event => followLink(event, () => go(path))}>{title}</Link>,
-    })),
-  }));
-
-  return <nav className="navigation" aria-label="主导航">
-    <Menu className="navigation-menu" mode="inline" inlineCollapsed={collapsed}
-      selectedKeys={selected ? [selected] : []} items={items} onClick={({ key, domEvent }) => {
-        // Links handle mouse activation. The menu item itself handles keyboard activation.
-        if (domEvent.type === "keydown" || !(domEvent.target instanceof Element && domEvent.target.closest("a"))) go(key);
-      }} />
-  </nav>;
-}
-
-function AccountMenu({ user, selected, go, onSignOut }: {
-  user: User;
-  selected?: string;
-  go: (to: string) => void;
-  onSignOut: () => void;
-}) {
-  const { preference, setPreference } = useThemePreference();
-  const displayName = user.nickname || user.username || `用户 #${user.id}`;
-  const items: MenuProps["items"] = [
-    ...accountDestinations(user).map(({ label, icon: Icon, page }) => ({
-      key: page.path,
-      label,
-      icon: <Icon size={16} aria-hidden />,
-      onClick: () => go(page.path),
-    })),
-    { type: "divider" },
-    { type: "group", label: "外观", children: [
-      { key: "system", label: "跟随系统", onClick: () => setPreference("system") },
-      { key: "light", label: "浅色", onClick: () => setPreference("light") },
-      { key: "dark", label: "深色", onClick: () => setPreference("dark") },
-    ] },
-    { type: "divider" },
-    { key: "logout", label: "退出登录", onClick: onSignOut },
-  ];
-  return <Dropdown trigger={["click"]} placement="bottomRight"
-    menu={{ items, selectable: true, selectedKeys: selected ? [selected, preference] : [preference] }}>
-    <Button className="account-button" type="text"
-      icon={<span className="account-avatar"><UserRound size={16} aria-hidden /></span>} aria-label={`账户：${displayName}`}>
-      <span className="account-name">{displayName}</span><ChevronDown className="account-chevron" size={14} aria-hidden />
-    </Button>
-  </Dropdown>;
-}
-
-type AppShellProps = { user: User; onSignOut: () => void };
-
-export default function AppShell(props: AppShellProps) {
-  return <BrowserRouter><SessionViewProvider key={props.user.id}><WorkspaceLayout {...props} /></SessionViewProvider></BrowserRouter>;
-}
-
-function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
-  const location = useLocation();
+export function AppShell() {
   const navigate = useNavigate();
-  const navigationType = useNavigationType();
-  const isMobile = useMediaMatch("(width < 768px)");
-  const compact = useMediaMatch("(width < 1280px)");
-  const [collapsePreference, setCollapsePreference] = useState<boolean>();
-  const [drawerLocation, setDrawerLocation] = useState<string>();
-  const [page, setPage] = useState<LocatedPage>();
-  const content = useRef<HTMLElement>(null);
-  const collapsed = collapsePreference ?? compact;
-  const drawerOpen = isMobile && drawerLocation === location.key;
-  const closeDrawer = () => setDrawerLocation(undefined);
-  const match = currentRoute(location.pathname, user);
-  const currentPage = page?.pathname === location.pathname ? page : undefined;
-  const selected = match?.route.path.startsWith("/agents/:agentId/sessions") && playgroundEntryHref(location.state)
-    ? "/playground" : match?.route.destination.page.path;
-  const breadcrumbs = match ? routeBreadcrumbs(match.route, match.params, location.state, location.search, currentPage) : [];
-  const routes = useRoutes(appRoutes(user));
+  const { resolvedTheme, setPreference } = useTheme();
+  const { message } = AntdApp.useApp();
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [collapsed, setCollapsed] = useState<boolean>(() => readSidebarCollapsed());
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // 忽略受限存储环境异常
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
-    if (!isMobile) setDrawerLocation(undefined);
-  }, [isMobile]);
+    let active = true;
+    request<UserProfile>("/api/v1/auth/me")
+      .then((profile) => {
+        if (active) {
+          setUser(profile);
+        }
+      })
+      .catch(() => {
+        // 401 已由 request() 统一跳转登录页
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  useLayoutEffect(() => {
-    if (navigationType !== "POP") window.scrollTo(0, 0);
-  }, [location.pathname]); // Preserve the document position on filter-only updates.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-  function go(to: string, options?: NavigateOptions) {
-    function proceed() {
-      closeDrawer();
-      navigate(to, options);
+  const handleLogout = async () => {
+    try {
+      await request("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // 忽略退出异常，强制清理本地令牌
     }
-    if (to !== location.pathname && currentPage?.confirmLeave) currentPage.confirmLeave(proceed);
-    else proceed();
-  }
+    setAuthToken(null);
+    message.success("已退出登录");
+    navigate("/login", { replace: true });
+  };
 
-  const toggleLabel = isMobile ? "打开导航" : collapsed ? "展开导航" : "收起导航";
+  const toggleTheme = () => {
+    setPreference(resolvedTheme === "dark" ? "light" : "dark");
+  };
+
+  const displayName = user?.nickname || user?.username || "管理员";
+  const avatarInitial = displayName.trim().slice(0, 1).toUpperCase() || "A";
 
   return (
-    <Layout className="app-layout">
-      <a className="skip-link" href="#main-content" onClick={event => followLink(event, () => content.current?.focus({ preventScroll: true }))}>跳转到主内容</a>
-      {!isMobile && <Sider className="app-sider" width="var(--yp-nav-width)" collapsedWidth="var(--yp-nav-collapsed-width)" collapsed={collapsed} trigger={null}>
-        <Brand collapsed={collapsed} go={() => go("/agents")} />
-        <Navigation collapsed={collapsed} user={user} selected={selected} go={go} />
-      </Sider>}
-      <Layout className="app-main">
-        <Header className="app-header">
-          <Tooltip title={toggleLabel}>
-            <Button className="nav-toggle" type="text" aria-label={toggleLabel} aria-expanded={isMobile ? drawerOpen : !collapsed}
-              aria-haspopup={isMobile ? "dialog" : undefined}
-              icon={isMobile ? <MenuIcon size={19} /> : collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
-              onClick={() => isMobile ? setDrawerLocation(location.key) : setCollapsePreference(!collapsed)} />
-          </Tooltip>
-          {breadcrumbs.length > 0 && <Breadcrumb className="header-title" aria-label="当前位置" separator={<ChevronRight size={13} aria-hidden />}
-            items={breadcrumbs.map(({ title, to, state }, index) => ({
-              className: index === 0 ? "header-section" : undefined,
-              title: to
-                ? <Link to={to} state={state} title={title} onClick={event => followLink(event, () => go(to, { state }))}>{title}</Link>
-                : <span aria-current={index === breadcrumbs.length - 1 ? "page" : undefined} title={title}>{title}</span>,
-            }))} />}
-          <AccountMenu user={user} selected={match?.route.group.account ? selected : undefined} go={go}
-            onSignOut={() => currentPage?.confirmLeave ? currentPage.confirmLeave(onSignOut) : onSignOut()} />
-        </Header>
-        <Content ref={content} className={`app-content${match?.route.conversation ? " app-content-sessions" : ""}`} id="main-content" tabIndex={-1}>
-          <PageLocationContext.Provider value={setPage}>
-            <Suspense fallback={<div className="page-loading" role="status" aria-label="正在加载页面"><Spin /></div>}>
-              {routes}
-            </Suspense>
-          </PageLocationContext.Provider>
-        </Content>
-      </Layout>
-      {isMobile && <Drawer className="mobile-navigation" placement="left" width="min(var(--yp-mobile-nav-width), 100vw)"
-        open={drawerOpen} onClose={closeDrawer} closable={false} aria-label="导航"
-        title={<Brand go={() => go("/agents")} />}
-        extra={<Button className="nav-toggle" type="text" aria-label="关闭导航" icon={<X size={19} />} onClick={closeDrawer} />}>
-        <Navigation user={user} selected={selected} go={go} />
-      </Drawer>}
-    </Layout>
+    <div className="yp-app-shell">
+      <aside className={`yp-sidebar${collapsed ? " collapsed" : ""}`} aria-label="主导航">
+        <Tooltip placement="right" title={collapsed ? "展开导航栏" : "收起导航栏"}>
+          <button
+            type="button"
+            className="yp-sidebar-edge-toggle"
+            aria-label={collapsed ? "展开导航栏" : "收起导航栏"}
+            onClick={toggleCollapsed}
+          >
+            {collapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
+          </button>
+        </Tooltip>
+
+        <div className="yp-sidebar-header">
+          <BrandLogo size={collapsed ? 25 : 27} showWordmark={!collapsed} />
+        </div>
+
+        <div className="yp-sidebar-cmd-wrap">
+          {collapsed ? (
+            <Tooltip placement="right" title="快捷命令 (⌘K)">
+              <button
+                type="button"
+                className="yp-sidebar-cmd-btn collapsed"
+                aria-label="打开快捷命令"
+                onClick={() => setCmdOpen(true)}
+              >
+                <Search size={15} />
+              </button>
+            </Tooltip>
+          ) : (
+            <button
+              type="button"
+              className="yp-sidebar-cmd-btn"
+              onClick={() => setCmdOpen(true)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <Search size={14} />
+                <span>快速跳转</span>
+              </span>
+              <kbd className="yp-cmd-kbd">⌘K</kbd>
+            </button>
+          )}
+        </div>
+
+        <nav className="yp-sidebar-nav">
+          {NAV_GROUPS.map((group, groupIdx) => (
+            <div key={group.label} className="yp-nav-group">
+              {!collapsed ? (
+                <div className="yp-nav-group-label">{group.label}</div>
+              ) : groupIdx > 0 ? (
+                <div className="yp-nav-divider" />
+              ) : null}
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const link = (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    className={({ isActive }) => `yp-nav-item${isActive ? " active" : ""}`}
+                  >
+                    <Icon size={16} />
+                    {!collapsed ? <span>{item.label}</span> : null}
+                  </NavLink>
+                );
+                return collapsed ? (
+                  <Tooltip key={item.to} placement="right" title={item.label}>
+                    {link}
+                  </Tooltip>
+                ) : (
+                  link
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        <div className="yp-sidebar-footer">
+          {!collapsed ? (
+            <div className="yp-sidebar-user">
+              <span className="yp-user-avatar" aria-hidden="true">
+                {avatarInitial}
+              </span>
+              <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <div style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.3 }}>{displayName}</div>
+                <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", lineHeight: 1.3 }}>
+                  {user?.username || "admin"}
+                </div>
+              </div>
+            </div>
+          ) : null}
+          <div style={{ display: "flex", flexDirection: collapsed ? "column" : "row", alignItems: "center", gap: 4 }}>
+            <Tooltip placement={collapsed ? "right" : "top"} title={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+              <Button
+                type="text"
+                size="small"
+                aria-label="切换主题"
+                icon={resolvedTheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+                onClick={toggleTheme}
+              />
+            </Tooltip>
+            <Tooltip placement={collapsed ? "right" : "top"} title="退出登录">
+              <Button
+                type="text"
+                size="small"
+                aria-label="退出登录"
+                icon={<LogOut size={15} />}
+                onClick={handleLogout}
+              />
+            </Tooltip>
+          </div>
+        </div>
+      </aside>
+      <main className="yp-main-area">
+        <header className="yp-mobile-topbar">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <Button
+              type="text"
+              size="small"
+              aria-label="打开主导航"
+              icon={<Menu size={18} />}
+              onClick={() => setMobileNavOpen(true)}
+            />
+            <BrandLogo size={22} />
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <Button
+              type="text"
+              size="small"
+              aria-label="打开快捷命令"
+              icon={<Search size={16} />}
+              onClick={() => setCmdOpen(true)}
+            />
+            <Button
+              type="text"
+              size="small"
+              aria-label="切换主题"
+              icon={resolvedTheme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+              onClick={toggleTheme}
+            />
+          </div>
+        </header>
+        <Outlet />
+      </main>
+
+      <Drawer
+        placement="left"
+        width={248}
+        open={mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
+        title={<BrandLogo size={24} />}
+        styles={{ body: { padding: 0, display: "flex", flexDirection: "column" } }}
+      >
+        <nav className="yp-sidebar-nav" style={{ padding: 12 }}>
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label} className="yp-nav-group">
+              <div className="yp-nav-group-label">{group.label}</div>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    className={({ isActive }) => `yp-nav-item${isActive ? " active" : ""}`}
+                    onClick={() => setMobileNavOpen(false)}
+                  >
+                    <Icon size={16} />
+                    <span>{item.label}</span>
+                  </NavLink>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+        <div className="yp-sidebar-footer">
+          <div className="yp-sidebar-user">
+            <span className="yp-user-avatar" aria-hidden="true">
+              {avatarInitial}
+            </span>
+            <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <div style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.3 }}>{displayName}</div>
+              <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", lineHeight: 1.3 }}>
+                {user?.username || "admin"}
+              </div>
+            </div>
+          </div>
+          <Button
+            type="text"
+            size="small"
+            aria-label="退出登录"
+            icon={<LogOut size={15} />}
+            onClick={handleLogout}
+          />
+        </div>
+      </Drawer>
+
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+    </div>
   );
 }

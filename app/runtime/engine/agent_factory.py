@@ -1,0 +1,351 @@
+# @Time    : 2026-12-10 16:08:00
+# @Author  : yangyuexiong
+# @File    : agent_factory.py
+
+import json
+from typing import Any
+
+from loguru import logger
+from sqlalchemy import select
+
+from app.core.enums import ModelProviderType, PromptMergeStrategy, SkillLoadMode
+from app.core.security import decrypt_secret
+from app.db.session import AsyncSessionLocal
+from app.models.llm.model_provider import ModelProvider
+from app.services.resources.skill_package_service import load_skill_ypoint_config
+
+
+HARNESS_SYSTEM_RULES = (
+    "【多 Agent 协同与任务拆解规范】\n"
+    "1. 面对复杂任务时，先调用规划工具拆解清晰步骤并持续更新进度。\n"
+    "2. 根据用户消息语义判断是否需要委派候选子 Agent：简单问答可直接回答；"
+    "需要专业分工时调用 delegate_subagent 按需委派 1 个或多个子 Agent，也可调用 discover_subagents 搜索更多可用子 Agent。\n"
+    "3. 产出长报告、对比表或代码草稿时，沉淀为命名产物（Artifact），在回复中给出清晰结论。"
+)
+
+SUBAGENT_HARNESS_SYSTEM_RULES = (
+    "【子 Agent 专项执行规范】\n"
+    "1. 你当前作为被委派的专业子 Agent 执行独立子任务，请先调用规划工具拆解本专业步骤并持续更新进度。\n"
+    "2. 请专注直接完成被分配的专业任务，不要随意再次委派其他子 Agent，避免递归套娃与超时。\n"
+    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物，并返回精炼明确的结论供主 Agent 汇总。"
+)
+
+
+def compose_system_instructions(
+    snapshot: dict[str, Any],
+    *,
+    is_subagent: bool = False,
+    context_summary: str | None = None,
+) -> str:
+    """按合并策略拼装用户系统指令、常驻技能指令、历史压缩摘要、子 Agent 目录与内置 Harness 规范。"""
+    instructions_cfg = snapshot.get("instructions") or {}
+    user_prompt = (instructions_cfg.get("system_prompt") or "").strip()
+    strategy = instructions_cfg.get("prompt_merge_strategy") or PromptMergeStrategy.APPEND_HARNESS
+    harness_rules = SUBAGENT_HARNESS_SYSTEM_RULES if is_subagent else HARNESS_SYSTEM_RULES
+
+    sections: list[str] = []
+    if strategy == PromptMergeStrategy.PREPEND_HARNESS:
+        sections.append(harness_rules)
+        if user_prompt:
+            sections.append(user_prompt)
+    else:
+        if user_prompt:
+            sections.append(user_prompt)
+        sections.append(harness_rules)
+
+    skills = snapshot.get("skills") or []
+    skill_source_labels = {
+        "pinned_user": "用户手动勾选",
+        "agent_bound": "Agent 绑定",
+        "auto_matched": "系统按消息自动匹配",
+    }
+    always_skills = [s for s in skills if s.get("load_mode") == SkillLoadMode.ALWAYS_INJECT and s.get("instructions_markdown")]
+    if always_skills:
+        skill_lines = ["【常驻技能指令】"]
+        for s in always_skills:
+            src_label = skill_source_labels.get(str(s.get("match_source") or ""), "常驻")
+            sk_uid = s.get("skill_uid") or ""
+            uid_part = f", skill_uid={sk_uid}" if sk_uid else ""
+            skill_lines.append(f"- [{src_label}] {s['name']} (code={s['code']}{uid_part}): {s['instructions_markdown']}")
+            pkg_files = [
+                str(m.get("path"))
+                for m in (s.get("package_manifest") or [])
+                if m.get("path") and str(m.get("path")).lower() != "skill.md"
+            ]
+            if pkg_files:
+                has_docx = any(p.lower().endswith(".docx") for p in pkg_files)
+                tools_hint = (
+                    "read_skill_file / run_skill_script / render_skill_document"
+                    if has_docx
+                    else "read_skill_file / run_skill_script"
+                )
+                skill_lines.append(f"  包内文件清单（可按需调用 {tools_hint} 访问）: {', '.join(pkg_files[:30])}")
+                render_part = (
+                    f'；渲染 Word 模板请调用 render_skill_document(skill_id="{sk_uid or s["code"]}", '
+                    'template_path="<assets/templates/...>", fields={...}, filename="<名称.docx>")'
+                    if has_docx
+                    else ""
+                )
+                skill_lines.append(
+                    f"  运行时工具映射：读取包内文件请调用 read_skill_file(skill_code=\"{s['code']}\", relative_path=\"<包内相对路径>\")；"
+                    f"执行脚本请调用 run_skill_script(skill_code=\"{s['code']}\", script_path=\"<scripts/...>\", arguments={{...}}){render_part}。"
+                )
+            if s.get("package_uri"):
+                yp_cfg = load_skill_ypoint_config(s.get("package_uri"))
+                if yp_cfg.get("scripts") or yp_cfg.get("templates"):
+                    compact_cfg = json.dumps(yp_cfg, ensure_ascii=False, separators=(",", ":"))
+                    if len(compact_cfg) > 12_000:
+                        compact_cfg = (
+                            compact_cfg[:12_000]
+                            + "...（已截断，完整定义请调用 read_skill_file 读取 y-point.yaml）"
+                        )
+                    skill_lines.append(
+                        "  脚本与模板契约（y-point.yaml，调用 run_skill_script 时请严格按 scripts.*.input_schema 传 arguments；"
+                        f"调用 render_skill_document 时使用 templates 对应路径）: {compact_cfg}"
+                    )
+        sections.append("\n".join(skill_lines))
+
+    on_demand_skills = [s for s in skills if s.get("load_mode") != SkillLoadMode.ALWAYS_INJECT]
+    if on_demand_skills:
+        has_pkg_files = any(bool(s.get("package_manifest")) for s in skills)
+        has_docx_tpl = any(
+            str(m.get("path") or "").lower().endswith(".docx")
+            for s in skills
+            for m in (s.get("package_manifest") or [])
+        )
+        docx_hint = "；含 .docx 模板时可调用 render_skill_document 渲染生成可下载 Word 报告" if has_docx_tpl else ""
+        pkg_hint = (
+            "若技能附带包内资源，可在 load_skill 后按需调用 read_skill_file 读取 references/assets，"
+            f"或调用 run_skill_script 在沙箱执行 scripts/ 下脚本{docx_hint}。"
+            if has_pkg_files
+            else ""
+        )
+        catalog_lines = [
+            "【本轮候选按需技能目录】",
+            "说明：以下技能仅为本轮可用候选集合，请结合用户真实任务自主决定是否需要调用 load_skill 工具读取完整操作指南；"
+            f"若是简单问答或无需该领域专项规范，请直接回答而无需强制调用。{pkg_hint}",
+        ]
+        for s in on_demand_skills:
+            src_label = skill_source_labels.get(str(s.get("match_source") or ""), "候选")
+            reasons = s.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            manifest = s.get("package_manifest") or []
+            pkg_str = f" | 含 {len(manifest)} 个包文件" if manifest else ""
+            sk_uid = s.get("skill_uid") or ""
+            uid_part = f", skill_uid={sk_uid}" if sk_uid else ""
+            catalog_lines.append(
+                f"- [{src_label}] {s.get('name', s['code'])} (code={s['code']}{uid_part}): {s.get('description') or s['name']}{pkg_str}{reason_str}"
+            )
+        sections.append("\n".join(catalog_lines))
+
+    mcp_servers = snapshot.get("mcp_servers") or []
+    if mcp_servers:
+        source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        mcp_lines = [
+            "【本轮候选外部 MCP 连接器】",
+            "说明：以下连接器仅为本轮可用候选工具集，请结合用户真实需求自主决定是否需要调用；若问题无需外部实时数据或操作，可直接回答而无需强制调用。",
+        ]
+        for m in mcp_servers:
+            src_label = source_labels.get(str(m.get("match_source") or ""), "候选")
+            reasons = m.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            mcp_lines.append(
+                f"- [{src_label}] {m.get('name', m.get('code'))} (前缀 mcp_{m.get('code')}__){reason_str}"
+            )
+        sections.append("\n".join(mcp_lines))
+
+    custom_tools = [
+        t
+        for t in (snapshot.get("tools") or [])
+        if str(t.get("execution_type") or "") in {"http_webhook", "python_script", "shell_script"}
+    ]
+    if custom_tools:
+        tool_source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        exec_type_labels = {
+            "http_webhook": "HTTP",
+            "python_script": "Python 脚本",
+            "shell_script": "Shell 脚本",
+        }
+        tool_lines = [
+            "【本轮候选自定义工具（HTTP / Python 脚本 / Shell 脚本）】",
+            "说明：以下工具仅为本轮挂载的候选集合，请根据用户真实目标自主判断是否需要调用；"
+            "若与当前问题无关，请直接作答而不要强行调用。高危或脚本工具调用时系统可能暂停等待人工审批。",
+        ]
+        for t in custom_tools:
+            src_label = tool_source_labels.get(str(t.get("match_source") or ""), "候选")
+            et_label = exec_type_labels.get(str(t.get("execution_type") or ""), "自定义")
+            desc = t.get("description") or t.get("name") or t.get("code")
+            reasons = t.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            tool_lines.append(f"- [{src_label} · {et_label}] {t.get('name', t.get('code'))} (code={t.get('code')}): {desc}{reason_str}")
+        sections.append("\n".join(tool_lines))
+
+    knowledge_bases = snapshot.get("knowledge_bases") or []
+    if knowledge_bases:
+        kb_source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        kb_lines = [
+            "【本轮候选知识库】",
+            "说明：以下知识库仅为本轮可用候选集合，请结合用户真实问题自主决定是否需要调用 search_knowledge_base 工具检索；"
+            "若是闲聊、通用常识或与知识库领域无关的问题，请直接回答而无需强制调用；"
+            "若检索并引用了库中内容，请在正文对应句末使用检索结果提供的编号角标（如 [1]、[2]）标注出处，"
+            "无需在回复末尾重复手写「参考文档」清单（界面会自动渲染可点击的参考文档与原文预览）。",
+        ]
+        for kb in knowledge_bases:
+            src_label = kb_source_labels.get(str(kb.get("match_source") or ""), "候选")
+            desc = kb.get("description") or kb.get("name") or kb.get("code")
+            reasons = kb.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            kb_lines.append(f"- [{src_label}] {kb.get('name', kb.get('code'))} (code={kb.get('code')}): {desc}{reason_str}")
+        sections.append("\n".join(kb_lines))
+
+    if not is_subagent and context_summary and context_summary.strip():
+        sections.append(
+            "【历史会话压缩摘要（请结合以下已压缩的前序背景与下方近期完整对话继续回答）】\n"
+            + context_summary.strip()
+        )
+
+    subagents = [] if is_subagent else (snapshot.get("subagents") or [])
+    if subagents:
+        sub_lines = ["【本轮按用户消息动态匹配的候选子 Agent 目录】"]
+        for sub in subagents:
+            tags_str = f" | 标签: {', '.join(sub['tags'])}" if sub.get("tags") else ""
+            reasons_str = f" | 匹配依据: {'; '.join(sub['match_reasons'])}" if sub.get("match_reasons") else ""
+            rec_mark = "[推荐] " if sub.get("recommended") else ""
+            sub_lines.append(
+                f"- {rec_mark}{sub.get('name', sub['alias_name'])} (code={sub['alias_name']}): "
+                f"{sub.get('delegation_description') or sub.get('name')}{tags_str}{reasons_str}"
+            )
+        sections.append("\n".join(sub_lines))
+
+    return "\n\n".join(sections)
+
+
+async def resolve_provider_runtime_config(provider_uid: str) -> dict[str, Any]:
+    """运行时按需读取供应商连接配置并解密 API Key，不将明文写入配置快照。"""
+    default_cfg: dict[str, Any] = {
+        "provider_code": "openai_compatible",
+        "provider_type": ModelProviderType.OPENAI_COMPATIBLE,
+        "base_url": None,
+        "api_key": "",
+        "timeout_seconds": 120,
+        "max_retries": 2,
+        "extra_headers": {},
+    }
+    if not provider_uid:
+        return default_cfg
+    async with AsyncSessionLocal() as db:
+        row = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not row:
+        return default_cfg
+    return {
+        "provider_code": row.code,
+        "provider_type": row.provider_type,
+        "base_url": row.base_url,
+        "api_key": decrypt_secret(row.api_key_encrypted),
+        "timeout_seconds": int(row.timeout_seconds or 120),
+        "max_retries": int(row.max_retries if row.max_retries is not None else 2),
+        "extra_headers": dict(row.extra_headers_json or {}),
+    }
+
+
+async def resolve_provider_credentials(provider_uid: str) -> tuple[str, str | None, str]:
+    """运行时按需解密供应商 API Key，不将明文写入配置快照。"""
+    cfg = await resolve_provider_runtime_config(provider_uid)
+    return cfg["api_key"], cfg["base_url"], cfg["provider_type"]
+
+
+def build_pydantic_ai_model(
+    *,
+    provider_type: str,
+    model_code: str,
+    api_key: str,
+    base_url: str | None,
+    provider_code: str | None = None,
+    timeout_seconds: int = 120,
+    max_retries: int = 2,
+    extra_headers: dict[str, Any] | None = None,
+) -> Any:
+    """根据供应商协议类型动态构建 PydanticAI Model 实例，并禁用易失效的 HTTP/1.1 keep-alive 复用。"""
+    if provider_type == ModelProviderType.ANTHROPIC:
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        provider = AnthropicProvider(api_key=api_key)
+        return AnthropicModel(model_code, provider=provider)
+
+    if provider_type == ModelProviderType.GOOGLE_GEMINI:
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+
+        provider = GoogleProvider(api_key=api_key)
+        return GoogleModel(model_code, provider=provider)
+
+    if provider_type not in {
+        ModelProviderType.OPENAI,
+        ModelProviderType.OPENAI_COMPATIBLE,
+        ModelProviderType.DEEPSEEK,
+        ModelProviderType.AZURE_OPENAI,
+    }:
+        logger.warning(f"未专门适配的供应商类型 {provider_type}，回退使用 OpenAI 兼容协议")
+
+    import httpx2
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    effective_timeout = float(max(int(timeout_seconds or 120), 180))
+    http_client = httpx2.AsyncClient(
+        timeout=httpx2.Timeout(
+            timeout=effective_timeout,
+            connect=min(15.0, effective_timeout),
+            read=effective_timeout,
+            write=min(60.0, effective_timeout),
+            pool=min(30.0, effective_timeout),
+        ),
+        limits=httpx2.Limits(max_connections=100, max_keepalive_connections=0),
+    )
+    default_headers = {str(k): str(v) for k, v in (extra_headers or {}).items()} or None
+    effective_base_url = base_url.strip() if base_url and base_url.strip() else None
+    if not effective_base_url and provider_type == ModelProviderType.DEEPSEEK:
+        effective_base_url = "https://api.deepseek.com/v1"
+    effective_api_key = api_key or "api-key-not-set"
+
+    sdk_retries = min(max(int(max_retries), 0), 1)
+    oai_client = AsyncOpenAI(
+        api_key=effective_api_key,
+        base_url=effective_base_url,
+        max_retries=sdk_retries,
+        timeout=effective_timeout,
+        default_headers=default_headers,
+        http_client=http_client,
+    )
+    if provider_type == ModelProviderType.OPENAI and not effective_base_url:
+        provider = OpenAIProvider(openai_client=oai_client)
+    else:
+        provider = OpenAICompatibleProvider(provider_code or str(provider_type), openai_client=oai_client)
+    return OpenAIChatModel(model_code, provider=provider)
+
+
+async def close_pydantic_ai_model(model: Any) -> None:
+    """安全关闭模型底层自建 HTTP 客户端连接池，避免文件描述符泄漏。"""
+    try:
+        provider = getattr(model, "_provider", None)
+        client = getattr(provider, "client", None) or getattr(provider, "_client", None)
+        http_client = getattr(client, "_client", None)
+        if http_client is not None and hasattr(http_client, "aclose"):
+            await http_client.aclose()
+    except Exception:
+        pass

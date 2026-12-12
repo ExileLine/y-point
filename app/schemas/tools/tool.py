@@ -1,168 +1,147 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-02 14:52:58
+# @Time    : 2026-12-10 16:00:00
 # @Author  : yangyuexiong
 # @File    : tool.py
 
-"""用户 Tool 创建、更新及试运行的接口结构。"""
-
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.enums import RecoveryPolicy, ScriptLanguage, ToolApprovalMode, ToolEffect, ToolKind, Visibility
+from app.core.enums import (
+    McpAuthType,
+    McpTransportType,
+    ToolCallability,
+    ToolExecutionType,
+    ToolRiskLevel,
+    ToolSourceType,
+)
 
 
-class _ToolDisplayNameIn(BaseModel):
-    """创建与更新工具共用的可读显示名称。"""
+class ToolCreateIn(BaseModel):
+    """新增工具定义请求契约。"""
 
-    display_name: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=128,
-        description="创建者范围内唯一的工具显示名称，支持中文、空格及大小写",
-        examples=["天气查询 Weather"],
+    code: str = Field(min_length=1, max_length=128, description="工具唯一编码", examples=["custom_search"])
+    name: str = Field(min_length=1, max_length=128, description="工具名称", examples=["企业搜索"])
+    description: str = Field(default="", description="工具用途说明", examples=["检索企业内部接口"])
+    source_type: ToolSourceType = Field(default=ToolSourceType.CUSTOM_TOOL, description="工具来源", examples=[ToolSourceType.CUSTOM_TOOL])
+    execution_type: ToolExecutionType = Field(default=ToolExecutionType.HTTP_WEBHOOK, description="执行机制", examples=[ToolExecutionType.HTTP_WEBHOOK])
+    risk_level: ToolRiskLevel = Field(default=ToolRiskLevel.READ_ONLY, description="风险等级", examples=[ToolRiskLevel.READ_ONLY])
+    callability: ToolCallability = Field(default=ToolCallability.CALLABLE, description="可调用性", examples=[ToolCallability.CALLABLE])
+    input_schema_json: dict[str, Any] = Field(default_factory=dict, description="参数 JSON Schema", examples=[{}])
+    execution_config_json: dict[str, Any] = Field(default_factory=dict, description="执行配置", examples=[{}])
+    default_requires_approval: bool = Field(default=False, description="默认是否需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    tags_json: list[str] = Field(default_factory=list, description="工具领域标签列表", examples=[["运维", "端口检测"]])
+    timeout_seconds: int = Field(default=30, ge=1, le=300, description="超时秒数", examples=[30])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+
+
+class ToolUpdateIn(BaseModel):
+    """更新工具定义请求契约。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="工具名称", examples=["企业搜索"])
+    description: str | None = Field(default=None, description="工具用途说明", examples=["检索企业内部接口"])
+    execution_type: ToolExecutionType | None = Field(default=None, description="执行机制", examples=[ToolExecutionType.PYTHON_SCRIPT])
+    risk_level: ToolRiskLevel | None = Field(default=None, description="风险等级", examples=[ToolRiskLevel.READ_ONLY])
+    callability: ToolCallability | None = Field(default=None, description="可调用性", examples=[ToolCallability.CALLABLE])
+    input_schema_json: dict[str, Any] | None = Field(default=None, description="参数 JSON Schema", examples=[{}])
+    execution_config_json: dict[str, Any] | None = Field(default=None, description="执行配置", examples=[{}])
+    default_requires_approval: bool | None = Field(default=None, description="默认是否需审批", examples=[False])
+    allow_auto_match: bool | None = Field(default=None, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    tags_json: list[str] | None = Field(default=None, description="工具领域标签列表", examples=[["运维", "端口检测"]])
+    timeout_seconds: int | None = Field(default=None, ge=1, le=300, description="超时秒数", examples=[30])
+    is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+
+
+class ToolTestRunIn(BaseModel):
+    """自定义工具在线试运行请求契约。"""
+
+    arguments: dict[str, Any] = Field(default_factory=dict, description="测试入参 JSON 对象", examples=[{"host": "127.0.0.1"}])
+    sandbox_mode: str | None = Field(default=None, max_length=32, description="可选覆盖沙箱模式（subprocess / opensandbox）", examples=["subprocess"])
+
+
+class SandboxWarmupIn(BaseModel):
+    """OpenSandbox 镜像预热请求契约。"""
+
+    image: str | None = Field(default=None, max_length=255, description="待预热的白名单镜像（留空使用默认镜像）", examples=["python:3.12-slim"])
+
+
+class ToolOut(BaseModel):
+    """工具定义响应契约。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    tool_uid: str = Field(description="工具 UID", examples=["tol_web_search"])
+    code: str = Field(description="工具编码", examples=["web_search"])
+    name: str = Field(description="工具名称", examples=["联网检索"])
+    description: str = Field(description="用途说明", examples=[""])
+    source_type: str = Field(description="来源分类", examples=["builtin_harness"])
+    execution_type: str = Field(description="执行类型", examples=["python_builtin"])
+    risk_level: str = Field(description="风险等级", examples=["read_only"])
+    callability: str = Field(description="可调用性", examples=["callable"])
+    input_schema_json: dict[str, Any] = Field(default_factory=dict, description="参数 Schema", examples=[{}])
+    execution_config_json: dict[str, Any] = Field(default_factory=dict, description="执行配置", examples=[{}])
+    default_requires_approval: bool = Field(description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
+    tags_json: list[str] = Field(default_factory=list, description="领域标签列表", examples=[[]])
+    timeout_seconds: int = Field(description="超时秒数", examples=[30])
+    is_enabled: bool = Field(description="是否启用", examples=[True])
+    is_builtin: bool = Field(description="是否内置工具", examples=[True])
+
+
+class McpServerCreateIn(BaseModel):
+    """注册 MCP Server 请求契约。"""
+
+    code: str = Field(min_length=1, max_length=64, description="唯一编码", examples=["github_mcp"])
+    name: str = Field(min_length=1, max_length=128, description="展示名称", examples=["GitHub MCP"])
+    description: str | None = Field(default=None, max_length=512, description="服务说明", examples=["读取仓库与 Issue"])
+    transport_type: McpTransportType = Field(
+        default=McpTransportType.STREAMABLE_HTTP,
+        description="传输类型",
+        examples=[McpTransportType.STREAMABLE_HTTP],
     )
-
-    @field_validator("display_name", mode="before")
-    @classmethod
-    def normalize_display_name(cls, value):
-        """去除名称两端空白，拒绝空名称和不可见控制字符。"""
-        if isinstance(value, str):
-            value = value.strip()
-            if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-                raise ValueError("Tool 显示名称不能为空或包含控制字符")
-        return value
+    endpoint_url: str | None = Field(default=None, max_length=512, description="HTTP/SSE 端点", examples=["https://mcp.example.com"])
+    command_json: dict[str, Any] | None = Field(default=None, description="stdio 启动配置", examples=[None])
+    auth_type: McpAuthType = Field(default=McpAuthType.NONE, description="鉴权方式", examples=[McpAuthType.NONE])
+    auth_config_raw: str | None = Field(default=None, max_length=2048, description="明文鉴权凭据（服务端加密保存）", examples=[None])
+    timeout_seconds: int = Field(default=30, ge=1, le=300, description="超时秒数", examples=[30])
+    default_requires_approval: bool = Field(default=False, description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
 
 
-class ToolCreateIn(_ToolDisplayNameIn):
-    model_config = ConfigDict(extra="forbid")
+class McpServerUpdateIn(BaseModel):
+    """更新 MCP Server 请求契约。"""
 
-    name: str | None = Field(default=None, min_length=1, max_length=64, description="不可变内部调用标识，未提供时自动生成", examples=["disk_report"])
-
-    @model_validator(mode="after")
-    def require_tool_name(self):
-        """新客户端填写显示名称，已有客户端可继续提交内部名称。"""
-        if self.display_name is None and self.name is None:
-            raise ValueError("请填写 Tool 显示名称")
-        return self
-
-    description: str = Field(min_length=1, max_length=1024, description="模型可见的工具用途", examples=["读取磁盘使用摘要"])
-    kind: ToolKind = Field(description="脚本或 MCP 工具", examples=["script"])
-    visibility: Visibility = Field(default=Visibility.PRIVATE, description="私有或公开", examples=["private"])
-    input_schema: dict[str, Any] | None = Field(
-        default=None,
-        description="脚本参数的 JSON Schema 对象；MCP 由远端发现",
-        examples=[
-            {
-                "type": "object",
-            },
-        ],
-    )
-    script_language: ScriptLanguage | None = Field(default=None, description="脚本语言 python 或 bash", examples=["python"])
-    requirements: list[str] = Field(
-        default_factory=list,
-        max_length=32,
-        description="Python 依赖清单，支持包名与版本约束，不接受 URL 或 pip 选项",
-        examples=[["httpx>=0.27,<1"]],
-    )
-    source_code: str | None = Field(default=None, description="UTF-8 脚本源码", examples=["import json\nprint(json.dumps({'ok': True}))"])
-    mcp_connection_id: int | None = Field(default=None, ge=1, description="复用的 MCP 连接 ID，发布时固定当前连接版本", examples=[1])
-    mcp_tool_name: str | None = Field(default=None, max_length=128, description="远端 MCP 工具名", examples=["search"])
-    requires_approval: bool = Field(default=False, strict=True, description="兼容审批开关；MCP 写操作仍受有效审批策略约束", examples=[False])
-    approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.INHERIT, description="MCP 工具审批覆盖；inherit 沿用连接默认", examples=["inherit"])
-    cache_ttl_seconds: int | None = Field(
-        default=None, ge=1, le=300, strict=True, description="私有脚本或所有者确认只读的无状态 HTTP MCP 工具结果缓存秒数，null 关闭", examples=[60]
-    )
-    read_only_reason: str | None = Field(
-        default=None, min_length=1, max_length=512, description="私有未知 MCP 的只读确认理由，执行定义变化需重确认", examples=["仅查询天气，不修改数据"]
-    )
-    effect: ToolEffect | None = Field(default=None, description="MCP 读写属性；私有未知工具可由所有者附理由确认只读", examples=["read"])
-    recovery_policy: RecoveryPolicy | None = Field(
-        default=None, description="恢复策略；普通写可选 manual，声明 idempotent 则需验收幂等契约", examples=["idempotent"]
-    )
-    idempotency_key_field: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=128,
-        description="服务端注入幂等键的顶层字符串参数名",
-        examples=["request_id"],
-    )
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="展示名称", examples=["GitHub MCP"])
+    description: str | None = Field(default=None, max_length=512, description="服务说明", examples=["读取仓库与 Issue"])
+    transport_type: McpTransportType | None = Field(default=None, description="传输类型", examples=[McpTransportType.STREAMABLE_HTTP])
+    endpoint_url: str | None = Field(default=None, max_length=512, description="HTTP/SSE 端点", examples=["https://mcp.example.com"])
+    command_json: dict[str, Any] | None = Field(default=None, description="stdio 启动配置", examples=[None])
+    auth_type: McpAuthType | None = Field(default=None, description="鉴权方式", examples=[McpAuthType.NONE])
+    auth_config_raw: str | None = Field(default=None, max_length=2048, description="新鉴权凭据（留空保持不变）", examples=[None])
+    timeout_seconds: int | None = Field(default=None, ge=1, le=300, description="超时秒数", examples=[30])
+    default_requires_approval: bool | None = Field(default=None, description="默认需审批", examples=[False])
+    allow_auto_match: bool | None = Field(default=None, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
 
 
-class ToolUpdateIn(_ToolDisplayNameIn):
-    model_config = ConfigDict(extra="forbid")
+class McpServerOut(BaseModel):
+    """MCP Server 响应契约（不含明文凭据）。"""
 
-    expected_version: int = Field(ge=1, description="预期的当前 Tool 版本号", examples=[1])
-    description: str | None = Field(default=None, min_length=1, max_length=1024, description="新版工具用途", examples=["读取磁盘摘要"])
-    visibility: Visibility | None = Field(default=None, description="私有或公开", examples=["public"])
-    enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
-    input_schema: dict[str, Any] | None = Field(
-        default=None,
-        description="新版参数 JSON Schema",
-        examples=[
-            {
-                "type": "object",
-            },
-        ],
-    )
-    requirements: list[str] | None = Field(
-        default=None,
-        max_length=32,
-        description="新版 Python 依赖清单，空列表表示不需要额外依赖",
-        examples=[["httpx==0.28.1"]],
-    )
-    source_code: str | None = Field(default=None, description="新版脚本源码", examples=["print('{}')"])
-    mcp_connection_id: int | None = Field(default=None, ge=1, description="新版工具采用的 MCP 连接 ID，重新固定该连接当前版本", examples=[1])
-    mcp_tool_name: str | None = Field(default=None, max_length=128, description="新版远端工具名", examples=["search"])
-    requires_approval: bool | None = Field(default=None, strict=True, description="兼容审批开关；省略保留，关闭不绕过写操作及部署约束", examples=[False])
-    approval_mode: ToolApprovalMode | None = Field(default=None, description="新版 MCP 审批覆盖；inherit 恢复继承连接", examples=["writes"])
-    cache_ttl_seconds: int | None = Field(
-        default=None, ge=1, le=300, strict=True, description="新版本缓存秒数，null 关闭；省略时脚本继承，MCP 关闭", examples=[60]
-    )
-    read_only_reason: str | None = Field(
-        default=None, min_length=1, max_length=512, description="重新确认未知私有 MCP 为只读的理由", examples=["已核对服务代码，仅查询天气"]
-    )
-    effect: ToolEffect | None = Field(default=None, description="新版 MCP 读写属性", examples=["read"])
-    recovery_policy: RecoveryPolicy | None = Field(default=None, description="新版调用恢复策略", examples=["idempotent"])
-    idempotency_key_field: str | None = Field(default=None, min_length=1, max_length=128, description="远端幂等键字符串参数名", examples=["request_id"])
+    model_config = ConfigDict(from_attributes=True)
 
-
-class ToolTestIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    arguments: dict[str, Any] = Field(
-        description="试运行参数",
-        examples=[
-            {
-                "path": "/",
-            },
-        ],
-    )
-
-
-class ToolEnvironmentRetryIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_version: int = Field(ge=1, description="待重新准备环境的当前 Tool 版本号", examples=[1])
-
-
-class ToolCredentialRevokeIn(BaseModel):
-    """在远端不可用时仍能撤销本地所有历史凭据。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    expected_version: int = Field(ge=1, description="预期的当前 Tool 版本号", examples=[1])
-
-
-class ToolWriteContractVerifyIn(BaseModel):
-    """管理员对指定外部写工具版本的恢复证据作出验收确认。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    expected_version: int = Field(ge=1, description="已验证幂等及故障行为的 Tool 版本号", examples=[1])
-    evidence_reference: str = Field(
-        min_length=8,
-        max_length=256,
-        description="重复提交与返回丢失验收记录的引用，不填写密钥或正文",
-        examples=["docs/m5-write-evidence.md#case-1"],
-    )
+    mcp_uid: str = Field(description="MCP UID", examples=["mcp_xxx"])
+    code: str = Field(description="唯一编码", examples=["github_mcp"])
+    name: str = Field(description="展示名称", examples=["GitHub MCP"])
+    description: str | None = Field(default=None, description="用途说明", examples=[None])
+    transport_type: str = Field(description="传输协议", examples=["streamable_http"])
+    endpoint_url: str | None = Field(default=None, description="端点 URL", examples=["https://mcp.example.com"])
+    auth_type: str = Field(description="鉴权方式", examples=["none"])
+    auth_config_masked: str | None = Field(default=None, description="脱敏鉴权提示", examples=[None])
+    has_auth_config: bool = Field(default=False, description="是否已配置凭据", examples=[False])
+    timeout_seconds: int = Field(description="超时秒数", examples=[30])
+    health_state: str = Field(description="健康状态", examples=["unknown"])
+    cached_tools_json: list[dict[str, Any]] = Field(default_factory=list, description="同步缓存工具目录", examples=[[]])
+    default_requires_approval: bool = Field(description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许自动匹配", examples=[True])
+    is_enabled: bool = Field(description="是否启用", examples=[True])

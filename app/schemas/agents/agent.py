@@ -1,232 +1,165 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-26 11:00:31
+# @Time    : 2026-12-10 16:00:00
 # @Author  : yangyuexiong
 # @File    : agent.py
 
-"""私有 Agent 配置接口结构。"""
+from typing import Any, Literal
 
-from datetime import datetime
-from decimal import Decimal
-from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-
-
-from app.core.agent_runtime_settings import current_agent_runtime_settings
-from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
-from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
-
-
-AgentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
-WorkspaceAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
-WorkspaceLedger = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+from app.core.enums import (
+    AgentVisibility,
+    ApprovalPolicy,
+    KnowledgeRetrievalMode,
+    PromptMergeStrategy,
+    SkillLoadMode,
+    ThinkingMode,
+)
 
 
-class AgentMcpToolIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class AgentRuntimeSettings(BaseModel):
+    """Agent 运行时行为与资源护栏配置。"""
 
-    tool_id: int = Field(gt=0, description="选择的已发布工具 ID", examples=[1])
-    tool_version: int = Field(ge=1, description="明确选择的工具版本，已有绑定升级须通过差异确认", examples=[1])
+    thinking_mode: ThinkingMode = Field(
+        default=ThinkingMode.AUTO,
+        description="思考模式策略：disabled 关闭、auto 按模型能力自动开启、enabled 强制开启",
+        examples=[ThinkingMode.AUTO],
+    )
+    reasoning_effort: Literal["low", "medium", "high"] = Field(
+        default="medium",
+        description="思考深度档位",
+        examples=["medium"],
+    )
+    max_steps: int = Field(default=30, ge=1, le=200, description="单次 Run 最大模型推理步数", examples=[30])
+    max_subagent_depth: int = Field(default=3, ge=0, le=6, description="递归委派子 Agent 最大深度", examples=[3])
+    max_concurrent_subagents: int = Field(default=5, ge=1, le=20, description="单次 Run 最大并发子 Agent 数", examples=[5])
+    run_timeout_seconds: int = Field(default=600, ge=10, le=3600, description="单次 Run 总超时秒数", examples=[600])
+    tool_timeout_seconds: int = Field(default=30, ge=1, le=600, description="默认单次工具调用超时秒数", examples=[30])
+    approval_policy: ApprovalPolicy = Field(
+        default=ApprovalPolicy.ON_RISKY_TOOLS,
+        description="工具审批策略",
+        examples=[ApprovalPolicy.ON_RISKY_TOOLS],
+    )
+    artifact_offload_threshold_bytes: int = Field(
+        default=8192,
+        ge=1024,
+        le=262144,
+        description="工具输出超过该字节数时自动落盘为 Artifact",
+        examples=[8192],
+    )
+    context_compaction_trigger_ratio: float = Field(
+        default=0.75,
+        ge=0.3,
+        le=0.95,
+        description="历史上下文占比超过阈值时触发摘要压缩",
+        examples=[0.75],
+    )
+    keep_recent_turns: int = Field(default=6, ge=1, le=50, description="触发压缩时保留的最近完整对话轮数", examples=[6])
+    enable_planning: bool = Field(default=True, description="是否挂载任务拆解与进度追踪工具", examples=[True])
+    enable_subagent_delegation: bool = Field(default=True, description="是否允许挂载子 Agent 委派工具", examples=[True])
 
 
-class AgentMcpConnectionIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class ToolBindingItemIn(BaseModel):
+    """Agent 与工具绑定项输入契约。"""
 
-    connection_id: int = Field(gt=0, description="拥有或明确共享的 MCP 连接 ID", examples=[1])
-    tools: list[AgentMcpToolIn] = Field(min_length=1, description="明确选择的工具子集，不自动包含新增工具")
+    tool_uid: str = Field(min_length=1, max_length=64, description="工具 UID", examples=["tol_web_search"])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    requires_approval_override: bool | None = Field(default=None, description="审批显式覆盖", examples=[None])
+    parameter_overrides_json: dict[str, Any] = Field(default_factory=dict, description="默认覆盖参数", examples=[{}])
+    sort_order: int = Field(default=0, ge=0, le=9999, description="排序权重", examples=[0])
 
 
-ArtifactTool = Literal["create_text_artifact", "create_document_artifact", "create_spreadsheet_artifact", "create_presentation_artifact"]
+class McpBindingItemIn(BaseModel):
+    """Agent 与 MCP Server 绑定项输入契约。"""
+
+    mcp_uid: str = Field(min_length=1, max_length=64, description="MCP Server UID", examples=["mcp_github"])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    allowed_tool_names_json: list[str] | None = Field(default=None, description="允许工具白名单", examples=[None])
+    blocked_tool_names_json: list[str] = Field(default_factory=list, description="禁用工具黑名单", examples=[[]])
+    approval_tool_names_json: list[str] = Field(default_factory=list, description="强制审批工具列表", examples=[[]])
+    sort_order: int = Field(default=0, ge=0, le=9999, description="排序权重", examples=[0])
+
+
+class SkillBindingItemIn(BaseModel):
+    """Agent 与技能绑定项输入契约。"""
+
+    skill_uid: str = Field(min_length=1, max_length=64, description="技能 UID", examples=["skl_structured_report"])
+    load_mode: SkillLoadMode = Field(default=SkillLoadMode.ON_DEMAND, description="加载模式", examples=[SkillLoadMode.ON_DEMAND])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    sort_order: int = Field(default=0, ge=0, le=9999, description="排序权重", examples=[0])
+
+
+class KbBindingItemIn(BaseModel):
+    """Agent 与知识库绑定项输入契约。"""
+
+    kb_uid: str = Field(min_length=1, max_length=64, description="知识库 UID", examples=["kb_platform_docs"])
+    retrieval_mode_override: KnowledgeRetrievalMode | None = Field(default=None, description="检索模式覆盖", examples=[None])
+    top_k: int = Field(default=5, ge=1, le=50, description="召回切片数", examples=[5])
+    score_threshold: int = Field(default=0, ge=0, le=100, description="最低相似度阈值", examples=[50])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    sort_order: int = Field(default=0, ge=0, le=9999, description="排序权重", examples=[0])
 
 
 class AgentCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    """创建业务 Agent 配置请求契约（默认主 Agent 全局唯一由系统初始化，不通过此接口创建）。"""
 
-    name: AgentName = Field(description="智能体名称", examples=["需求分析助手"])
-    description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(
-        default=None,
-        max_length=4,
-        description="内置文件生成工具，空值启用全部，空列表禁用全部",
-        examples=[["create_text_artifact"]],
+    code: str = Field(min_length=1, max_length=64, description="Agent 唯一编码", examples=["code_reviewer"])
+    name: str = Field(min_length=1, max_length=128, description="Agent 显示名称", examples=["代码审查助手"])
+    avatar_url: str | None = Field(default=None, max_length=512, description="头像地址", examples=[None])
+    description: str | None = Field(default=None, max_length=512, description="职责简介（用于默认主 Agent 动态匹配）", examples=["负责代码审查与架构建议"])
+    tags_json: list[str] = Field(default_factory=list, description="能力标签列表（用于默认主 Agent 动态匹配）", examples=[["代码审查", "架构"]])
+    visibility: AgentVisibility = Field(default=AgentVisibility.WORKSPACE, description="可见范围", examples=[AgentVisibility.WORKSPACE])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    model_uid: str = Field(min_length=1, max_length=64, description="主模型 UID", examples=["mdl_demo_multi_agent"])
+    fallback_model_uid: str | None = Field(default=None, max_length=64, description="备用模型 UID", examples=[None])
+    model_params_override_json: dict[str, Any] = Field(default_factory=dict, description="模型参数覆盖", examples=[{}])
+    system_prompt: str = Field(default="", description="系统指令正文", examples=["你是一名严谨的研发助手。"])
+    prompt_variables_schema_json: dict[str, Any] = Field(default_factory=dict, description="模板变量 Schema", examples=[{}])
+    prompt_merge_strategy: PromptMergeStrategy = Field(
+        default=PromptMergeStrategy.APPEND_HARNESS,
+        description="指令合并策略",
+        examples=[PromptMergeStrategy.APPEND_HARNESS],
     )
-    workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
-    workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
-    icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
-    system_prompt: str = Field(default="", max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
-    welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int = Field(gt=0, description="默认模型 ID", examples=[1])
-    temperature: Decimal = Field(default=Decimal("1"), ge=0, le=2, decimal_places=2, description="生成温度", examples=["0.70"])
-    max_output_tokens: OutputTokens | None = Field(
-        default_factory=lambda: current_agent_runtime_settings().output_tokens,
-        description="单次最大输出 Token 数；null 表示不向供应商指定额度，创建时省略使用平台默认值",
-        examples=[4096, None],
-    )
-    knowledge_mode: KnowledgeAnswerMode = Field(
-        default=KnowledgeAnswerMode.AUTO,
-        description="知识回答模式；auto 按相关性检索并自然回答一般问题，knowledge_only 仅依据知识库证据回答",
-        examples=["auto", "knowledge_only"],
-    )
-    thinking_mode: ModelThinkingMode = Field(
-        default=ModelThinkingMode.AUTO,
-        description="思考模式；auto 跟随上游，enabled/disabled 要求兼容服务支持 enable_thinking",
-        examples=["auto"],
-    )
-    model_timeout_seconds: ModelTimeout | None = Field(
-        default_factory=lambda: current_agent_runtime_settings().model_timeout_seconds,
-        description="单次模型生成超时秒数；null 不设置平台倒计时，创建时省略使用平台默认值",
-        examples=[60, None],
-    )
-    tool_timeout_seconds: ToolTimeout = Field(
-        default_factory=lambda: current_agent_runtime_settings().tool_timeout_seconds,
-        description="单次工具执行超时秒数",
-        examples=[30],
-    )
-    max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限", examples=[3])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限", examples=[5])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(
-        default=None,
-        ge=Decimal("0.000001"),
-        max_digits=18,
-        decimal_places=6,
-        description="每轮按模型价格估算的成本上限",
-        examples=["0.010000"],
-    )
-    enabled: bool = Field(default=True, description="是否启用", examples=[True])
-    skill_ids: list[int] = Field(default_factory=list, description="关联的可见 Skill ID", examples=[[1, 2]])
-    tool_ids: list[int] = Field(default_factory=list, description="直接关联的可见用户 Tool ID", examples=[[1, 2]])
-
-    mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接选择的已发布工具及固定版本")
-
-    knowledge_base_ids: list[int] = Field(default_factory=list, max_length=8, description="关联的授权知识库 ID，不随 Agent 共享权限", examples=[[1, 2]])
+    runtime_settings: AgentRuntimeSettings = Field(default_factory=AgentRuntimeSettings, description="运行设置")
 
 
 class AgentUpdateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    """更新 Agent 配置请求契约（带乐观锁版本校验，不允许篡改默认主 Agent 标识）。"""
 
-    expected_version: int = Field(ge=1, description="提交修改时读取到的配置版本号", examples=[1])
-    name: AgentName | None = Field(default=None, description="智能体名称", examples=["需求分析助手"])
-    description: str | None = Field(default=None, max_length=1024, description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(
-        default=None,
-        max_length=4,
-        description="内置文件生成工具，空值启用全部，空列表禁用全部",
-        examples=[["create_text_artifact"]],
-    )
-    workspace_aliases: list[WorkspaceAlias] | None = Field(default=None, max_length=8, description="工作区别名，空列表清除", examples=[["产品负责人"]])
-    workspace_ledger: WorkspaceLedger | None = Field(default=None, description="财务对账台账名称，空值清除，省略保留", examples=["销售台账", None])
-    icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
-    system_prompt: str | None = Field(default=None, max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
-    welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int | None = Field(default=None, gt=0, description="默认模型 ID", examples=[1])
-    temperature: Decimal | None = Field(default=None, ge=0, le=2, decimal_places=2, description="生成温度", examples=["0.70"])
-    max_output_tokens: OutputTokens | None = Field(
-        default=None,
-        description="单次最大输出 Token 数；null 表示不向供应商指定额度，省略则保留原值",
-        examples=[4096, None],
-    )
-    knowledge_mode: KnowledgeAnswerMode | None = Field(
-        default=None,
-        description="知识回答模式；省略保留原值，不允许显式为空",
-        examples=["auto", "knowledge_only"],
-    )
-    thinking_mode: ModelThinkingMode | None = Field(
-        default=None,
-        description="思考模式；显式启闭仅支持实现 enable_thinking 的 OpenAI 兼容服务",
-        examples=["disabled"],
-    )
-    model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 不设置平台倒计时", examples=[60, None])
-    tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
-    max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限；null 清除上限", examples=[3])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限；null 清除上限", examples=[5])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限；null 清除上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(
-        default=None,
-        ge=Decimal("0.000001"),
-        max_digits=18,
-        decimal_places=6,
-        description="每轮估算成本上限；null 清除上限",
-        examples=["0.010000"],
-    )
-    enabled: bool | None = Field(default=None, description="是否启用", examples=[False])
-    skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
-    attach_skill_id: int | None = Field(default=None, gt=0, description="添加一个 Skill，保留已有绑定的固定版本", examples=[2])
-    tool_ids: list[int] | None = Field(default=None, description="替换直接关联的 Tool ID 列表", examples=[[1, 2]])
-
-    mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换连接工具选择，空列表清除，省略保留")
-
-    knowledge_base_ids: list[int] | None = Field(default=None, max_length=8, description="替换关联的知识库 ID 列表", examples=[[1, 2]])
+    config_version: int = Field(ge=1, description="当前编辑基于的配置版本号（乐观锁）", examples=[1])
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="Agent 显示名称", examples=["代码审查助手"])
+    avatar_url: str | None = Field(default=None, max_length=512, description="头像地址", examples=[None])
+    description: str | None = Field(default=None, max_length=512, description="职责简介", examples=["负责代码审查"])
+    tags_json: list[str] | None = Field(default=None, description="能力标签列表", examples=[["研发"]])
+    visibility: AgentVisibility | None = Field(default=None, description="可见范围", examples=[AgentVisibility.WORKSPACE])
+    is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    model_uid: str | None = Field(default=None, min_length=1, max_length=64, description="主模型 UID", examples=["mdl_demo_multi_agent"])
+    fallback_model_uid: str | None = Field(default=None, max_length=64, description="备用模型 UID", examples=[None])
+    model_params_override_json: dict[str, Any] | None = Field(default=None, description="模型参数覆盖", examples=[{}])
+    system_prompt: str | None = Field(default=None, description="系统指令正文", examples=["你是一名严谨的研发助手。"])
+    prompt_variables_schema_json: dict[str, Any] | None = Field(default=None, description="模板变量 Schema", examples=[{}])
+    prompt_merge_strategy: PromptMergeStrategy | None = Field(default=None, description="指令合并策略", examples=[PromptMergeStrategy.APPEND_HARNESS])
+    runtime_settings: AgentRuntimeSettings | None = Field(default=None, description="运行设置")
 
 
 class AgentOut(BaseModel):
+    """Agent 配置响应契约。"""
+
     model_config = ConfigDict(from_attributes=True)
 
-    id: int = Field(description="智能体 ID", examples=[1])
-    name: str = Field(description="智能体名称", examples=["需求分析助手"])
-    description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
-    artifact_tools: list[ArtifactTool] | None = Field(
-        default=None,
-        max_length=4,
-        description="内置文件生成工具，空值启用全部，空列表禁用全部",
-        examples=[["create_text_artifact"]],
-    )
-    workspace_aliases: list[str] | None = Field(default=None, description="用于工作区语义匹配的别名", examples=[["产品负责人"]])
-    workspace_ledger: str | None = Field(default=None, description="财务对账时负责的台账名称", examples=["销售台账"])
-    icon: str | None = Field(description="图标标识", examples=["bot"])
-    system_prompt: str = Field(description="系统指令", examples=["请使用简洁语言回答"])
-    prompt_version: int = Field(default=1, description="当前系统指令版本", examples=[1])
-    welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int = Field(description="默认模型 ID", examples=[1])
-    temperature: Decimal = Field(description="生成温度", examples=["0.70"])
-    max_output_tokens: int | None = Field(description="单次最大输出 Token 数；null 表示由供应商决定", examples=[4096, None])
-    knowledge_mode: KnowledgeAnswerMode = Field(description="知识回答模式", examples=["auto", "knowledge_only"])
-    thinking_mode: ModelThinkingMode = Field(description="模型思考模式", examples=["auto"])
-    model_timeout_seconds: int | None = Field(description="单次模型生成超时秒数；null 不设置平台倒计时", examples=[60, None])
-    tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[30])
-    max_model_calls: int | None = Field(description="每轮模型调用次数上限", examples=[3])
-    max_tool_calls: int | None = Field(description="每轮工具调用次数上限", examples=[5])
-    max_total_tokens: int | None = Field(description="每轮上游报告的总 Token 上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(description="每轮估算成本上限", examples=["0.010000"])
-    enabled: bool = Field(description="是否启用", examples=[True])
-    version: int = Field(description="配置版本号", examples=[1])
-    skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
-    tool_ids: list[int] = Field(default_factory=list, description="直接关联的用户 Tool ID", examples=[[1, 2]])
-    knowledge_base_ids: list[int] = Field(default_factory=list, description="关联知识库 ID", examples=[[1, 2]])
-    mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接明确固定的工具版本")
-    create_time: datetime = Field(description="创建时间", examples=["2026-10-26T11:00:00"])
-    update_time: datetime = Field(description="更新时间", examples=["2026-10-26T11:00:00"])
-
-
-class AgentPageOut(BaseModel):
-    items: list[AgentOut] = Field(description="当前页的智能体配置", examples=[[]])
-    total: int = Field(description="符合条件的总数", examples=[1])
-    page: int = Field(description="页码", examples=[1])
-    page_size: int = Field(description="每页数量", examples=[20])
-
-
-class AgentShareIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    user_id: int = Field(gt=0, description="指定共享的用户 ID", examples=[2])
-
-
-class AgentShareOut(BaseModel):
-    user_id: int = Field(description="获授权用户 ID", examples=[2])
-    username: str = Field(description="获授权用户名", examples=["alice"])
-
-
-class SharedAgentOut(BaseModel):
-    id: int = Field(description="智能体 ID", examples=[1])
-    owner_id: int = Field(description="智能体所有者 ID", examples=[1])
-    name: str = Field(description="智能体名称", examples=["需求分析助手"])
-    description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
-    icon: str | None = Field(description="图标标识", examples=["bot"])
-    welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
-    enabled: bool = Field(description="是否启用", examples=[True])
-
-
-class AgentRestoreIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_version: int = Field(ge=1, description="发起回滚时读取到的当前配置版本号", examples=[3])
+    agent_uid: str = Field(description="Agent UID", examples=["agt_default_coordinator"])
+    code: str = Field(description="唯一编码", examples=["default_coordinator"])
+    name: str = Field(description="显示名称", examples=["Y-Point 协调助手"])
+    avatar_url: str | None = Field(default=None, description="头像地址", examples=[None])
+    description: str | None = Field(default=None, description="职责简介", examples=["默认主 Agent"])
+    tags_json: list[str] = Field(default_factory=list, description="能力标签列表", examples=[["默认"]])
+    is_default: bool = Field(description="是否默认主 Agent", examples=[True])
+    visibility: str = Field(description="可见范围", examples=["workspace"])
+    is_enabled: bool = Field(description="是否启用", examples=[True])
+    config_version: int = Field(description="配置版本号", examples=[1])
+    model_uid: str = Field(description="主模型 UID", examples=["mdl_demo_multi_agent"])
+    fallback_model_uid: str | None = Field(default=None, description="备用模型 UID", examples=[None])
+    model_params_override_json: dict[str, Any] = Field(default_factory=dict, description="模型参数覆盖", examples=[{}])
+    system_prompt: str = Field(description="系统指令", examples=[""])
+    prompt_variables_schema_json: dict[str, Any] = Field(default_factory=dict, description="模板变量 Schema", examples=[{}])
+    prompt_merge_strategy: str = Field(description="指令合并策略", examples=["append_harness"])
+    runtime_settings_json: dict[str, Any] = Field(default_factory=dict, description="运行设置", examples=[{}])

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : response.py
 
@@ -36,18 +36,14 @@ def custom_http_dict(custom_code):
 
 
 def api_response(
-    http_code: int = 200,
-    code: int = 200,
-    message: str = None,
-    data: Any = None,
-    datetime_format: bool = True,
-    is_pop: bool = True,
+    http_code: int = 200, code: int = 200, message: str = None, data: Any = None, datetime_format: bool = True, is_pop: bool = True
 ) -> JSONResponse:
     """构建统一 JSON 响应，并按选项格式化时间或省略空数据。"""
     if not message:
         message = custom_http_dict(code)
 
-    if data and isinstance(data, dict) and datetime_format:
+    if isinstance(data, dict) and datetime_format:
+        data = data.copy()
         if data.get("create_time"):
             data["create_time"] = TimeTools.convert_to_standard_format(data["create_time"])
 
@@ -60,7 +56,7 @@ def api_response(
         "data": data,
     }
 
-    if not content.get("data") and is_pop:
+    if data is None and is_pop:
         content.pop("data")
 
     return JSONResponse(status_code=http_code, content=content)

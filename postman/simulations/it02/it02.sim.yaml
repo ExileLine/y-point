@@ -1,7 +1,0 @@
-simulation: it02
-routing: path
-context: it02.context.yaml
-mocks:
-  - name: it02-model
-    routeKey: model
-    path: postman/mocks/it02-model

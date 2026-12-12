@@ -1,170 +1,86 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-05 21:23:08
+# @Time    : 2026-12-10 15:50:00
 # @Author  : yangyuexiong
 # @File    : tool.py
-
-"""工具配置、风险、资源和执行结果。"""
 
 from enum import StrEnum
 
 
-class ToolKind(StrEnum):
-    """工具执行来源。"""
+class ToolSourceType(StrEnum):
+    """工具来源分类枚举。"""
 
-    SCRIPT = "script"
-    MCP = "mcp"
-
-
-class ScriptLanguage(StrEnum):
-    """沙箱支持的脚本语言。"""
-
-    PYTHON = "python"
-    BASH = "bash"
-
-
-class SandboxJobKind(StrEnum):
-    """需要 Worker 沙箱的操作类型。"""
-
-    SCRIPT = "script"
-    MCP_STDIO = "mcp_stdio"
-
-
-class SandboxJobState(StrEnum):
-    """沙箱任务的排队与执行状态。"""
-
-    QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-
-
-class ToolEffect(StrEnum):
-    """工具的副作用类别。"""
-
-    READ = "read"
-    WRITE = "write"
-
-
-class ToolApprovalMode(StrEnum):
-    """MCP 所有者的审批默认或工具覆盖方式。"""
-
-    INHERIT = "inherit"
-    WRITES = "writes"
-    ALWAYS = "always"
-    NEVER = "never"
-
-
-class ToolEffectSource(StrEnum):
-    """MCP 读写判断的证据来源，未知不等于已证实写入。"""
-
-    REMOTE_READ = "remote_read"
-    REMOTE_WRITE = "remote_write"
-    OWNER_READ = "owner_read"
-    OWNER_WRITE = "owner_write"
-    UNKNOWN = "unknown"
-    LEGACY = "legacy"
-
-
-class ToolCallability(StrEnum):
-    """当前使用者基于配置和权限的可调用状态。"""
-
-    DIRECT = "direct"
-    APPROVAL_REQUIRED = "approval_required"
-    BLOCKED = "blocked"
-
-
-class ToolBlockReason(StrEnum):
-    """工具元数据预检的稳定阻断原因。"""
-
-    ACCESS_DENIED = "access_denied"
-    DISABLED = "disabled"
-    VERSION_UNAVAILABLE = "version_unavailable"
-    UNVERIFIED = "unverified"
-    CREDENTIALS_REVOKED = "credentials_revoked"
-    OAUTH_REQUIRED = "oauth_required"
-    CREDENTIALS_NOT_SHARED = "credentials_not_shared"
-    CONNECTION_UNAVAILABLE = "connection_unavailable"
-    CONNECTION_DISABLED = "connection_disabled"
-    ENVIRONMENT_NOT_READY = "environment_not_ready"
-    IDEMPOTENCY_UNVERIFIED = "idempotency_unverified"
-
-
-class RecoveryPolicy(StrEnum):
-    """工具执行后的恢复策略。"""
-
-    SAFE = "safe"
-    IDEMPOTENT = "idempotent"
-    COMPENSATED = "compensated"
-    MANUAL = "manual"
-
-
-class ScriptResultCacheOutcome(StrEnum):
-    """正式脚本结果缓存的诊断结果。"""
-
-    HIT = "hit"
-    MISS = "miss"
-    INVALIDATED = "invalidated"
-    UNAVAILABLE = "unavailable"
+    BUILTIN_HARNESS = "builtin_harness"
+    CUSTOM_TOOL = "custom_tool"
+    MCP_SERVER = "mcp_server"
+    KNOWLEDGE_BASE = "knowledge_base"
+    SKILL = "skill"
+    SUBAGENT = "subagent"
 
 
 class ToolInvocationState(StrEnum):
-    """用户工具调用的审计状态。"""
+    """工具调用执行状态枚举。"""
 
+    PENDING = "pending"
+    WAITING_APPROVAL = "waiting_approval"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    REJECTED = "rejected"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+
+
+class ToolExecutionType(StrEnum):
+    """工具底层执行机制枚举。"""
+
+    PYTHON_BUILTIN = "python_builtin"
+    HTTP_WEBHOOK = "http_webhook"
+    PYTHON_SCRIPT = "python_script"
+    SHELL_SCRIPT = "shell_script"
+    MCP_DISCOVERED = "mcp_discovered"
+    SUBAGENT_DELEGATE = "subagent_delegate"
+    KB_RETRIEVAL = "kb_retrieval"
+    SKILL_LOADER = "skill_loader"
+
+
+class ToolRiskLevel(StrEnum):
+    """工具操作风险等级枚举。"""
+
+    READ_ONLY = "read_only"
+    WRITE_SAFE = "write_safe"
+    WRITE_DESTRUCTIVE = "write_destructive"
+    EXTERNAL_SIDE_EFFECT = "external_side_effect"
+
+
+class ToolCallability(StrEnum):
+    """工具可调用性状态枚举。"""
+
+    CALLABLE = "callable"
+    REQUIRES_APPROVAL = "requires_approval"
+    DISABLED = "disabled"
+    MISCONFIGURED = "misconfigured"
+
+
+class McpTransportType(StrEnum):
+    """MCP Server 传输协议类型枚举。"""
+
+    STREAMABLE_HTTP = "streamable_http"
+    SSE = "sse"
+    STDIO = "stdio"
+
+
+class McpAuthType(StrEnum):
+    """MCP Server 鉴权方式枚举。"""
+
+    NONE = "none"
+    BEARER_TOKEN = "bearer_token"
+    API_KEY_HEADER = "api_key_header"
+    CUSTOM_HEADERS = "custom_headers"
+
+
+class McpHealthState(StrEnum):
+    """MCP Server 连通性健康状态枚举。"""
+
     UNKNOWN = "unknown"
-
-
-class ToolFeedbackFailure(StrEnum):
-    """工具可反馈给模型修正的输入问题，执行与审计状态分别判断。"""
-
-    INVALID_ARGUMENTS = "invalid_tool_arguments"
-    SCRIPT_INPUT_REJECTED = "script_input_rejected"
-    GENERATED_ARTIFACT_UNAVAILABLE = "generated_artifact_unavailable"
-    REMOTE_ERROR = "remote_error"
-
-
-class ToolEnvironmentState(StrEnum):
-    """用户脚本依赖环境的准备状态。"""
-
-    NOT_REQUIRED = "not_required"
-    PENDING = "pending"
-    BUILDING = "building"
-    READY = "ready"
-    FAILED = "failed"
-
-
-class ToolEnvironmentFailure(StrEnum):
-    """向所有者公开的脱敏环境准备失败类别。"""
-
-    IMAGE_UNAVAILABLE = "image_unavailable"
-    DEPENDENCIES_UNAVAILABLE = "dependencies_unavailable"
-    DEPENDENCY_NETWORK_ERROR = "dependency_network_error"
-    INSTALL_FAILED = "install_failed"
-    BUILD_TIMEOUT = "build_timeout"
-    SIZE_LIMIT = "size_limit"
-    INVALID_ARTIFACT = "invalid_artifact"
-    WORKER_INTERRUPTED = "worker_interrupted"
-    CONFIGURATION_ERROR = "configuration_error"
-
-
-class ToolLeaseKind(StrEnum):
-    """工具执行及依赖准备的并发资源类别。"""
-
-    CALL = "call"
-    PREPARATION = "preparation"
-
-
-class ToolResultDelivery(StrEnum):
-    """已确认成功的工具结果交付状态。"""
-
-    STORED = "stored"
-    UNAVAILABLE = "unavailable"
-
-
-class ToolResultScope(StrEnum):
-    """已保存结果覆盖的输出范围。"""
-
-    MCP_RESPONSE_REDACTED = "single_response_redacted"
-    SCRIPT_OUTPUT = "single_script_output"
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    UNREACHABLE = "unreachable"

@@ -1,0 +1,552 @@
+# @Time    : 2026-12-10 16:05:00
+# @Author  : yangyuexiong
+# @File    : llm_service.py
+
+from typing import Any
+
+import httpx
+import shortuuid
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.custom_exception import CustomException
+from app.core.enums import ModelProviderType
+from app.core.security import decrypt_secret, encrypt_secret, mask_secret
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.llm.model_config import ModelConfig
+from app.models.llm.model_provider import ModelProvider
+from app.schemas.llm.llm import (
+    ModelConfigCreateIn,
+    ModelConfigUpdateIn,
+    ModelProviderCreateIn,
+    ModelProviderUpdateIn,
+)
+
+
+def _serialize_provider(item: ModelProvider) -> dict:
+    """序列化供应商模型并屏蔽密文字段。"""
+    return {
+        "provider_uid": item.provider_uid,
+        "code": item.code,
+        "name": item.name,
+        "provider_type": item.provider_type,
+        "base_url": item.base_url,
+        "api_key_masked": item.api_key_masked,
+        "has_api_key": bool(item.api_key_encrypted),
+        "extra_headers_json": item.extra_headers_json or {},
+        "timeout_seconds": item.timeout_seconds,
+        "max_retries": item.max_retries,
+        "is_enabled": item.is_enabled,
+        "is_default": item.is_default,
+        "remark": item.remark,
+    }
+
+
+def _serialize_model(item: ModelConfig) -> dict:
+    """序列化模型配置记录。"""
+    return {
+        "model_uid": item.model_uid,
+        "provider_uid": item.provider_uid,
+        "model_code": item.model_code,
+        "display_name": item.display_name,
+        "state": item.state,
+        "is_enabled": item.is_enabled,
+        "is_default": item.is_default,
+        "capabilities_json": item.capabilities_json or [],
+        "supports_reasoning": item.supports_reasoning,
+        "supports_tools": item.supports_tools,
+        "supports_vision": item.supports_vision,
+        "max_output_tokens": item.max_output_tokens,
+        "default_params_json": item.default_params_json or {},
+        "pricing_json": item.pricing_json or {},
+        "sort_order": item.sort_order,
+    }
+
+
+async def list_providers(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除的模型供应商列表。"""
+    stmt = select(ModelProvider).where(ModelProvider.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                ModelProvider.name.ilike(pat),
+                ModelProvider.code.ilike(pat),
+                ModelProvider.base_url.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(ModelProvider.is_default.desc(), ModelProvider.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_provider(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+
+
+async def create_provider(db: AsyncSession, payload: ModelProviderCreateIn, owner_id: int) -> dict:
+    """新增模型供应商配置并加密保存 API Key。"""
+    dup = (await db.execute(select(ModelProvider).where(ModelProvider.code == payload.code, ModelProvider.is_deleted == 0))).scalars().first()
+    if dup:
+        raise CustomException(status_code=400, detail=f"供应商编码 {payload.code} 已存在", custom_code=10003)
+
+    if payload.is_default:
+        others = (await db.execute(select(ModelProvider).where(ModelProvider.is_default.is_(True)))).scalars().all()
+        for other in others:
+            other.is_default = False
+
+    item = ModelProvider(
+        provider_uid=f"prv_{shortuuid.uuid()[:16]}",
+        code=payload.code.strip(),
+        name=payload.name.strip(),
+        provider_type=payload.provider_type.value,
+        base_url=payload.base_url.strip() if payload.base_url else None,
+        api_key_encrypted=encrypt_secret(payload.api_key) if payload.api_key else None,
+        api_key_masked=mask_secret(payload.api_key) if payload.api_key else None,
+        extra_headers_json=payload.extra_headers_json,
+        timeout_seconds=payload.timeout_seconds,
+        max_retries=payload.max_retries,
+        is_enabled=payload.is_enabled,
+        is_default=payload.is_default,
+        owner_id=owner_id,
+        remark=payload.remark,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return _serialize_provider(item)
+
+
+async def update_provider(db: AsyncSession, provider_uid: str, payload: ModelProviderUpdateIn) -> dict:
+    """更新模型供应商配置；api_key 留空时保留原密文。"""
+    item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("is_default"):
+        others = (await db.execute(select(ModelProvider).where(ModelProvider.is_default.is_(True), ModelProvider.provider_uid != provider_uid))).scalars().all()
+        for other in others:
+            other.is_default = False
+
+    api_key = data.pop("api_key", None)
+    if api_key is not None and api_key.strip():
+        item.api_key_encrypted = encrypt_secret(api_key.strip())
+        item.api_key_masked = mask_secret(api_key.strip())
+
+    for key, value in data.items():
+        if key == "provider_type" and value is not None:
+            setattr(item, key, value.value if hasattr(value, "value") else value)
+        else:
+            setattr(item, key, value)
+
+    await db.commit()
+    await db.refresh(item)
+    return _serialize_provider(item)
+
+
+async def delete_provider(db: AsyncSession, provider_uid: str) -> None:
+    """逻辑删除模型供应商。"""
+    item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+    item.is_deleted = 1
+    item.is_enabled = False
+    await db.commit()
+
+
+_REASONING_HINTS = (
+    "reasoner",
+    "deepseek-r1",
+    "-r1",
+    "o1",
+    "o3",
+    "o4",
+    "thinking",
+    "qwq",
+    "claude-3-7",
+    "claude-3.7",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "claude-4",
+    "gemini-2.5",
+    "gemini-3",
+)
+_VISION_HINTS = (
+    "vision",
+    "-vl",
+    "4o",
+    "4.1",
+    "4.5",
+    "gpt-5",
+    "claude-3",
+    "claude-4",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "gemini-1.5",
+    "gemini-2",
+    "gemini-3",
+)
+_NON_TOOL_HINTS = (
+    "embedding",
+    "embed",
+    "rerank",
+    "tts",
+    "whisper",
+    "dall-e",
+    "imagen",
+    "moderation",
+    "audio",
+)
+
+
+def _build_provider_models_request(item: ModelProvider, api_key: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    """按供应商协议类型构造模型列表探测请求（URL、Headers、Query Params）。"""
+    headers: dict[str, str] = {str(k): str(v) for k, v in (item.extra_headers_json or {}).items()}
+    params: dict[str, str] = {}
+
+    if item.provider_type == ModelProviderType.ANTHROPIC:
+        base = (item.base_url or "https://api.anthropic.com").rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        if api_key:
+            headers.setdefault("x-api-key", api_key)
+        headers.setdefault("anthropic-version", "2023-06-01")
+        return url, headers, params
+
+    if item.provider_type == ModelProviderType.GOOGLE_GEMINI:
+        base = (item.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1beta") or base.endswith("/v1") else f"{base}/v1beta/models"
+        if api_key:
+            params["key"] = api_key
+        return url, headers, params
+
+    if item.provider_type == ModelProviderType.DEEPSEEK:
+        base = (item.base_url or "https://api.deepseek.com/v1").rstrip("/")
+        url = f"{base}/models"
+        if api_key:
+            headers.setdefault("Authorization", f"Bearer {api_key}")
+        return url, headers, params
+
+    base = (item.base_url or "https://api.openai.com/v1").rstrip("/")
+    url = f"{base}/models"
+    if api_key:
+        headers.setdefault("Authorization", f"Bearer {api_key}")
+    return url, headers, params
+
+
+_EMBEDDING_HINTS = (
+    "embedding",
+    "embed",
+    "bge-",
+    "bge_",
+    "gte-",
+    "e5-",
+    "m3e",
+)
+
+
+def _infer_model_capabilities(model_code: str) -> tuple[bool, bool, bool, bool]:
+    """根据模型标识启发式推断思考流、工具调用、视觉理解与向量 Embedding 能力。"""
+    mid = model_code.lower()
+    is_embedding = any(token in mid for token in _EMBEDDING_HINTS)
+    if is_embedding:
+        return False, False, False, True
+    supports_reasoning = any(token in mid for token in _REASONING_HINTS)
+    supports_vision = any(token in mid for token in _VISION_HINTS)
+    supports_tools = not any(token in mid for token in _NON_TOOL_HINTS)
+    return supports_reasoning, supports_tools, supports_vision, False
+
+
+def _parse_discovered_models(provider_type: str, payload: Any) -> list[dict[str, Any]]:
+    """兼容解析 OpenAI / DeepSeek / Anthropic / Google Gemini 等多协议模型目录响应。"""
+    raw_items: list[Any] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            raw_items = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            raw_items = payload["models"]
+    elif isinstance(payload, list):
+        raw_items = payload
+
+    seen: set[str] = set()
+    parsed: list[dict[str, Any]] = []
+    for entry in raw_items:
+        model_code = ""
+        display_name = ""
+        owned_by: str | None = None
+
+        if isinstance(entry, str):
+            model_code = entry.strip()
+            display_name = model_code
+        elif isinstance(entry, dict):
+            raw_id = entry.get("id") or entry.get("name") or ""
+            model_code = str(raw_id).strip()
+            if provider_type == ModelProviderType.GOOGLE_GEMINI and model_code.startswith("models/"):
+                model_code = model_code.removeprefix("models/")
+            elif model_code.startswith("models/"):
+                model_code = model_code.removeprefix("models/")
+            raw_display = entry.get("display_name") or entry.get("displayName") or model_code
+            display_name = str(raw_display).strip() or model_code
+            raw_owner = entry.get("owned_by")
+            owned_by = str(raw_owner).strip() if raw_owner else None
+
+        if not model_code or model_code in seen:
+            continue
+        seen.add(model_code)
+        supports_reasoning, supports_tools, supports_vision, is_embedding = _infer_model_capabilities(model_code)
+        parsed.append(
+            {
+                "model_code": model_code,
+                "display_name": display_name,
+                "owned_by": owned_by,
+                "supports_reasoning": supports_reasoning,
+                "supports_tools": supports_tools,
+                "supports_vision": supports_vision,
+                "is_embedding": is_embedding,
+            }
+        )
+
+    parsed.sort(key=lambda x: x["model_code"].lower())
+    return parsed
+
+
+async def test_provider_connection(db: AsyncSession, provider_uid: str) -> dict:
+    """探测模型供应商端点连通性。"""
+    item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+
+    if item.code == "local_demo":
+        return {
+            "ok": True,
+            "message": "本地多 Agent 演示引擎已就绪（无需外部 API Key）",
+        }
+
+    api_key = decrypt_secret(item.api_key_encrypted)
+    allow_keyless = item.provider_type == ModelProviderType.OPENAI_COMPATIBLE and bool(item.base_url)
+    if not api_key and not allow_keyless:
+        return {
+            "ok": False,
+            "message": "尚未配置 API Key，请先填写并保存后再测试",
+        }
+
+    url, headers, params = _build_provider_models_request(item, api_key)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers, params=params)
+        if resp.status_code < 400:
+            return {
+                "ok": True,
+                "message": f"连通性测试成功（HTTP {resp.status_code}）",
+            }
+        return {
+            "ok": False,
+            "message": f"上游返回异常状态码 HTTP {resp.status_code}，请检查 Key 或 Base URL",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": f"连接上游失败：{type(exc).__name__}",
+        }
+
+
+async def discover_provider_models(db: AsyncSession, provider_uid: str) -> dict:
+    """调用模型供应商上游目录接口，自动发现可添加的模型列表。"""
+    item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+
+    existing_rows = (
+        (
+            await db.execute(
+                select(ModelConfig.model_code).where(
+                    ModelConfig.provider_uid == provider_uid,
+                    ModelConfig.is_deleted == 0,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_codes = set(existing_rows)
+
+    if item.code == "local_demo":
+        demo_code = "yp-demo-multi-agent"
+        return {
+            "ok": True,
+            "provider_uid": item.provider_uid,
+            "message": "已发现 1 个本地演示模型",
+            "models": [
+                {
+                    "model_code": demo_code,
+                    "display_name": "Y-Point Demo（多 Agent 本地演示模型）",
+                    "owned_by": "local_demo",
+                    "supports_reasoning": True,
+                    "supports_tools": True,
+                    "supports_vision": False,
+                    "already_added": demo_code in existing_codes,
+                }
+            ],
+        }
+
+    api_key = decrypt_secret(item.api_key_encrypted)
+    allow_keyless = item.provider_type == ModelProviderType.OPENAI_COMPATIBLE and bool(item.base_url)
+    if not api_key and not allow_keyless:
+        return {
+            "ok": False,
+            "provider_uid": item.provider_uid,
+            "message": "尚未配置 API Key，请先填写并保存后再发现模型",
+            "models": [],
+        }
+
+    url, headers, params = _build_provider_models_request(item, api_key)
+    timeout_sec = min(max(float(item.timeout_seconds or 15), 5.0), 30.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.get(url, headers=headers, params=params)
+        if resp.status_code >= 400:
+            return {
+                "ok": False,
+                "provider_uid": item.provider_uid,
+                "message": f"上游返回异常状态码 HTTP {resp.status_code}，请检查 API Key 或 Base URL（也可手动输入模型编码）",
+                "models": [],
+            }
+        payload = resp.json()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider_uid": item.provider_uid,
+            "message": f"发现模型失败（{type(exc).__name__}），请检查网络与 Base URL（也可手动输入模型编码）",
+            "models": [],
+        }
+
+    discovered = _parse_discovered_models(item.provider_type, payload)
+    for row in discovered:
+        row["already_added"] = row["model_code"] in existing_codes
+
+    if not discovered:
+        return {
+            "ok": True,
+            "provider_uid": item.provider_uid,
+            "message": "上游未返回模型列表，可手动输入模型编码添加",
+            "models": [],
+        }
+
+    return {
+        "ok": True,
+        "provider_uid": item.provider_uid,
+        "message": f"成功发现 {len(discovered)} 个可用模型",
+        "models": discovered,
+    }
+
+
+async def list_models(
+    db: AsyncSession,
+    provider_uid: str | None = None,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询模型目录列表。"""
+    stmt = select(ModelConfig).where(ModelConfig.is_deleted == 0)
+    if provider_uid:
+        stmt = stmt.where(ModelConfig.provider_uid == provider_uid)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                ModelConfig.display_name.ilike(pat),
+                ModelConfig.model_code.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(ModelConfig.is_default.desc(), ModelConfig.sort_order.asc(), ModelConfig.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_model(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+
+
+async def create_model(db: AsyncSession, payload: ModelConfigCreateIn) -> dict:
+    """新增模型目录配置。"""
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == payload.provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    if not provider:
+        raise CustomException(status_code=404, detail="所属模型供应商不存在", custom_code=10002)
+
+    dup = (
+        await db.execute(
+            select(ModelConfig).where(
+                ModelConfig.provider_uid == payload.provider_uid,
+                ModelConfig.model_code == payload.model_code,
+                ModelConfig.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if dup:
+        raise CustomException(status_code=400, detail=f"该供应商下模型 {payload.model_code} 已存在", custom_code=10003)
+
+    if payload.is_default:
+        others = (await db.execute(select(ModelConfig).where(ModelConfig.is_default.is_(True)))).scalars().all()
+        for other in others:
+            other.is_default = False
+
+    item = ModelConfig(
+        model_uid=f"mdl_{shortuuid.uuid()[:16]}",
+        provider_uid=payload.provider_uid,
+        model_code=payload.model_code.strip(),
+        display_name=payload.display_name.strip(),
+        state=payload.state.value,
+        is_enabled=payload.is_enabled,
+        is_default=payload.is_default,
+        capabilities_json=[c.value for c in payload.capabilities_json],
+        supports_reasoning=payload.supports_reasoning,
+        supports_tools=payload.supports_tools,
+        supports_vision=payload.supports_vision,
+        max_output_tokens=payload.max_output_tokens,
+        default_params_json=payload.default_params_json,
+        pricing_json=payload.pricing_json,
+        sort_order=payload.sort_order,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return _serialize_model(item)
+
+
+async def update_model(db: AsyncSession, model_uid: str, payload: ModelConfigUpdateIn) -> dict:
+    """更新模型目录配置。"""
+    item = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型配置不存在", custom_code=10002)
+
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("is_default"):
+        others = (await db.execute(select(ModelConfig).where(ModelConfig.is_default.is_(True), ModelConfig.model_uid != model_uid))).scalars().all()
+        for other in others:
+            other.is_default = False
+
+    for key, value in data.items():
+        if key == "capabilities_json" and value is not None:
+            setattr(item, key, [c.value if hasattr(c, "value") else c for c in value])
+        elif key == "state" and value is not None:
+            setattr(item, key, value.value if hasattr(value, "value") else value)
+        else:
+            setattr(item, key, value)
+
+    await db.commit()
+    await db.refresh(item)
+    return _serialize_model(item)
+
+
+async def delete_model(db: AsyncSession, model_uid: str) -> None:
+    """逻辑删除模型目录配置。"""
+    item = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="模型配置不存在", custom_code=10002)
+    item.is_deleted = 1
+    item.is_enabled = False
+    await db.commit()

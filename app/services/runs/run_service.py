@@ -1,0 +1,461 @@
+# @Time    : 2026-12-10 16:15:00
+# @Author  : yangyuexiong
+# @File    : run_service.py
+
+from typing import Any
+
+import shortuuid
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.custom_exception import CustomException
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.core.enums import (
+    InterruptState,
+    MessageRole,
+    MessageState,
+    MessageVisibility,
+    RunKind,
+    RunState,
+    RunTriggerType,
+    ThinkingMode,
+)
+from app.models.base import shanghai_now
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.run_artifact import RunArtifact
+from app.models.runs.run_event import RunEvent
+from app.models.runs.run_interrupt import RunInterrupt
+from app.models.runs.run_plan_task import RunPlanTask
+from app.models.runs.run_tool_invocation import RunToolInvocation
+from app.models.sessions.agent_session import AgentSession
+from app.models.sessions.session_message import SessionMessage
+from app.runtime.engine.pydantic_runner import execute_root_run
+from app.runtime.events import ag_ui_mapper
+from app.runtime.events.event_bus import run_event_bus
+from app.runtime.executor.run_executor import run_executor
+from app.services.agents.agent_service import build_agent_config_snapshot
+from app.services.attachments.attachment_service import load_attachments_for_user, serialize_attachment
+
+
+def _serialize_run(row: AgentRun) -> dict[str, Any]:
+    """序列化单个 Run 实例。"""
+    return {
+        "run_uid": row.run_uid,
+        "session_uid": row.session_uid,
+        "root_run_uid": row.root_run_uid,
+        "parent_run_uid": row.parent_run_uid,
+        "parent_tool_call_id": row.parent_tool_call_id,
+        "agent_uid": row.agent_uid,
+        "agent_name": row.agent_name,
+        "run_kind": row.run_kind,
+        "depth": row.depth,
+        "trigger_type": row.trigger_type,
+        "state": row.state,
+        "thinking_mode": row.thinking_mode,
+        "output_summary": row.output_summary,
+        "failure_code": row.failure_code,
+        "error_message": row.error_message,
+        "step_count": row.step_count,
+        "resumed_from_run_uid": row.resumed_from_run_uid,
+        "started_at": row.started_at.strftime("%Y-%m-%d %H:%M:%S") if row.started_at else None,
+        "finished_at": row.finished_at.strftime("%Y-%m-%d %H:%M:%S") if row.finished_at else None,
+        "create_time": row.create_time.strftime("%Y-%m-%d %H:%M:%S") if row.create_time else None,
+    }
+
+
+async def submit_or_resume_run(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    session_uid: str,
+    user_message: str | None,
+    agent_uid: str | None = None,
+    model_uid: str | None = None,
+    thinking_mode: str = ThinkingMode.AUTO,
+    idempotency_key: str | None = None,
+    trigger_type: str = RunTriggerType.USER_MESSAGE,
+    resumed_from_run_uid: str | None = None,
+    requested_run_uid: str | None = None,
+    resume_entries: list[dict[str, Any]] | None = None,
+    extra_skill_uids: list[str] | None = None,
+    extra_mcp_uids: list[str] | None = None,
+    extra_kb_uids: list[str] | None = None,
+    extra_tool_uids: list[str] | None = None,
+    attachment_uids: list[str] | None = None,
+) -> tuple[AgentRun, int]:
+    """提交新 Run 或按 AG-UI resume 契约唤醒等待审批的 Run，返回 (root_run, start_after_seq)。"""
+    session_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not session_row:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    # 1. 处理 AG-UI resume 恢复分支
+    if resume_entries:
+        target_run_uid = requested_run_uid or session_row.active_run_uid or session_row.last_run_uid
+        if not target_run_uid:
+            raise CustomException(status_code=400, detail="当前会话没有待恢复的运行实例", custom_code=10005)
+        run_row = (
+            await db.execute(select(AgentRun).where(AgentRun.run_uid == target_run_uid, AgentRun.session_uid == session_uid))
+        ).scalars().first()
+        if not run_row or run_row.state != RunState.WAITING_RESUME:
+            raise CustomException(status_code=409, detail="目标运行实例当前未处于等待恢复状态", custom_code=409)
+
+        for entry in resume_entries:
+            int_uid = str(entry.get("interruptId") or "")
+            int_row = (
+                await db.execute(
+                    select(RunInterrupt).where(
+                        RunInterrupt.interrupt_uid == int_uid,
+                        RunInterrupt.root_run_uid == run_row.root_run_uid,
+                        RunInterrupt.state == InterruptState.PENDING,
+                    )
+                )
+            ).scalars().first()
+            if not int_row:
+                raise CustomException(status_code=400, detail=f"无效或已处理的中断 ID: {int_uid}", custom_code=10005)
+            payload_obj = entry.get("payload") or {}
+            status_val = str(entry.get("status") or "resolved")
+            if status_val == "cancelled":
+                int_row.state = InterruptState.CANCELLED
+            elif payload_obj.get("approved") is True:
+                int_row.state = InterruptState.APPROVED
+            elif payload_obj.get("approved") is False:
+                int_row.state = InterruptState.REJECTED
+            else:
+                int_row.state = InterruptState.RESOLVED
+            int_row.resolution_payload_json = payload_obj
+            int_row.resolved_by_user_id = user_id
+            int_row.resolved_at = shanghai_now(naive=True)
+
+        await db.flush()
+        remaining_pending = (
+            await db.execute(
+                select(RunInterrupt)
+                .where(
+                    RunInterrupt.root_run_uid == run_row.root_run_uid,
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .order_by(RunInterrupt.id.asc())
+            )
+        ).scalars().all()
+
+        last_event = (
+            await db.execute(
+                select(RunEvent.seq).where(RunEvent.root_run_uid == run_row.root_run_uid).order_by(RunEvent.seq.desc()).limit(1)
+            )
+        ).scalar()
+        start_after_seq = int(last_event or 0)
+
+        if remaining_pending:
+            run_row.state = RunState.WAITING_RESUME
+            await db.commit()
+            remaining_payload = [
+                {
+                    "interrupt_uid": i.interrupt_uid,
+                    "run_uid": i.run_uid,
+                    "tool_call_id": i.tool_call_id,
+                    "kind": i.kind,
+                    "state": i.state,
+                    "title": i.title,
+                    "prompt_text": i.prompt_text,
+                    "request_payload": i.request_payload_json or {},
+                }
+                for i in remaining_pending
+            ]
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=run_row.root_run_uid,
+                run_uid=run_row.run_uid,
+                payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": remaining_payload}]),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=run_row.root_run_uid,
+                run_uid=run_row.run_uid,
+                payload=ag_ui_mapper.run_finished(session_uid, run_row.root_run_uid, result={"outcome": "waiting_resume"}),
+            )
+            return run_row, start_after_seq
+
+        run_row.state = RunState.RUNNING
+        await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=run_row.root_run_uid,
+            run_uid=run_row.run_uid,
+            payload=ag_ui_mapper.state_delta(
+                [
+                    {
+                        "op": "replace",
+                        "path": "/interrupts",
+                        "value": [],
+                    },
+                ]
+            ),
+        )
+        run_executor.submit(
+            run_row.root_run_uid,
+            lambda: execute_root_run(root_run_uid=run_row.root_run_uid, resume_entries=resume_entries),
+        )
+        return run_row, start_after_seq
+
+    # 2. 幂等校验
+    if idempotency_key:
+        existing = (
+            await db.execute(
+                select(AgentRun).where(
+                    AgentRun.session_uid == session_uid,
+                    AgentRun.idempotency_key == idempotency_key,
+                )
+            )
+        ).scalars().first()
+        if existing:
+            return existing, 0
+
+    # 3. 检查会话活跃 Run 互斥锁
+    if session_row.active_run_uid:
+        active_run = (await db.execute(select(AgentRun).where(AgentRun.run_uid == session_row.active_run_uid))).scalars().first()
+        if active_run and active_run.state in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}:
+            raise CustomException(
+                status_code=409,
+                detail="当前会话已有正在执行或等待审批的运行实例，请先等待完成、处理审批或取消当前运行",
+                custom_code=409,
+            )
+        session_row.active_run_uid = None
+
+    bound_attachments = await load_attachments_for_user(db, user_id, attachment_uids or [])
+    clean_message = (user_message or "").strip()
+    if not clean_message and bound_attachments:
+        clean_message = "请分析我上传的图片或附件内容。"
+    if not clean_message:
+        raise CustomException(status_code=400, detail="用户输入消息不能为空", custom_code=10001)
+
+    target_agent_uid = agent_uid or session_row.default_agent_uid
+    snapshot = await build_agent_config_snapshot(
+        db,
+        target_agent_uid,
+        user_message=clean_message,
+        model_uid_override=model_uid,
+        extra_skill_uids=extra_skill_uids,
+        extra_mcp_uids=extra_mcp_uids,
+        extra_kb_uids=extra_kb_uids,
+        extra_tool_uids=extra_tool_uids,
+    )
+    run_uid = f"run_{shortuuid.uuid()[:16]}"
+
+    session_row.last_message_seq += 1
+    if session_row.title in {None, "", "新对话"}:
+        session_row.title = clean_message[:32]
+    user_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
+    msg_parts: list[dict[str, Any]] = [{"type": "text", "content": clean_message}]
+    for att in bound_attachments:
+        att.session_uid = session_uid
+        att.message_uid = user_msg_uid
+        msg_parts.append({"type": "attachment", **serialize_attachment(att)})
+    user_msg = SessionMessage(
+        message_uid=user_msg_uid,
+        session_uid=session_uid,
+        root_run_uid=run_uid,
+        run_uid=run_uid,
+        seq=session_row.last_message_seq,
+        role=MessageRole.USER,
+        state=MessageState.COMPLETED,
+        visibility=MessageVisibility.PUBLIC,
+        content_text=clean_message,
+        parts_json=msg_parts,
+    )
+    db.add(user_msg)
+
+    run_row = AgentRun(
+        run_uid=run_uid,
+        session_uid=session_uid,
+        root_run_uid=run_uid,
+        parent_run_uid=None,
+        agent_uid=target_agent_uid,
+        agent_name=snapshot["agent"]["name"],
+        run_kind=RunKind.ROOT,
+        depth=0,
+        trigger_type=trigger_type,
+        state=RunState.QUEUED,
+        idempotency_key=idempotency_key,
+        thinking_mode=thinking_mode,
+        input_payload_json={
+            "message": clean_message,
+            "attachment_uids": [a.attachment_uid for a in bound_attachments],
+        },
+        agent_config_snapshot_json=snapshot,
+        resumed_from_run_uid=resumed_from_run_uid,
+    )
+    db.add(run_row)
+    session_row.active_run_uid = run_uid
+    session_row.last_run_uid = run_uid
+    await db.commit()
+    await db.refresh(run_row)
+
+    run_executor.submit(run_uid, lambda: execute_root_run(root_run_uid=run_uid))
+    return run_row, 0
+
+
+async def list_runs(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    state: str | None = None,
+    session_uid: str | None = None,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询当前用户的顶层运行实例列表，支持状态、会话与关键词筛选。"""
+    stmt = (
+        select(AgentRun)
+        .join(AgentSession, AgentRun.session_uid == AgentSession.session_uid)
+        .where(
+            AgentSession.user_id == user_id,
+            AgentSession.is_deleted == 0,
+            AgentRun.run_kind == RunKind.ROOT,
+            AgentRun.is_deleted == 0,
+        )
+    )
+    if state:
+        stmt = stmt.where(AgentRun.state == state)
+    if session_uid:
+        stmt = stmt.where(AgentRun.session_uid == session_uid)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                AgentRun.run_uid.ilike(pat),
+                AgentRun.agent_name.ilike(pat),
+                AgentRun.output_summary.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(AgentRun.id.desc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_run(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+
+
+async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str, Any]:
+    """查询指定 Run 所属的完整主/子 Run 树、任务拆解、工具调用与产物。"""
+    target = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid, AgentRun.is_deleted == 0))).scalars().first()
+    if not target:
+        raise CustomException(status_code=404, detail="运行实例不存在", custom_code=10002)
+
+    sess = (
+        await db.execute(select(AgentSession).where(AgentSession.session_uid == target.session_uid, AgentSession.user_id == user_id))
+    ).scalars().first()
+    if not sess:
+        raise CustomException(status_code=403, detail="无权查看该运行实例", custom_code=403)
+
+    root_uid = target.root_run_uid
+    runs = (
+        await db.execute(
+            select(AgentRun).where(AgentRun.root_run_uid == root_uid, AgentRun.is_deleted == 0).order_by(AgentRun.depth.asc(), AgentRun.id.asc())
+        )
+    ).scalars().all()
+    plans = (
+        await db.execute(
+            select(RunPlanTask)
+            .where(RunPlanTask.root_run_uid == root_uid, RunPlanTask.is_deleted == 0)
+            .order_by(RunPlanTask.sort_order.asc(), RunPlanTask.id.asc())
+        )
+    ).scalars().all()
+    tools = (
+        await db.execute(
+            select(RunToolInvocation).where(RunToolInvocation.root_run_uid == root_uid, RunToolInvocation.is_deleted == 0).order_by(RunToolInvocation.id.asc())
+        )
+    ).scalars().all()
+    artifacts = (
+        await db.execute(
+            select(RunArtifact).where(RunArtifact.root_run_uid == root_uid, RunArtifact.is_deleted == 0).order_by(RunArtifact.id.asc())
+        )
+    ).scalars().all()
+
+    root_run_obj = next((r for r in runs if r.run_uid == root_uid), runs[0] if runs else target)
+    root_snapshot = root_run_obj.agent_config_snapshot_json or {}
+
+    return {
+        "root_run_uid": root_uid,
+        "session_uid": target.session_uid,
+        "mcp_routing": root_snapshot.get("mcp_routing"),
+        "kb_routing": root_snapshot.get("kb_routing"),
+        "skill_routing": root_snapshot.get("skill_routing"),
+        "tool_routing": root_snapshot.get("tool_routing"),
+        "runs": [_serialize_run(r) for r in runs],
+        "plan_tasks": [
+            {
+                "task_uid": p.task_uid,
+                "run_uid": p.run_uid,
+                "title": p.title,
+                "state": p.state,
+                "progress_percent": p.progress_percent,
+                "result_summary": p.result_summary,
+            }
+            for p in plans
+        ],
+        "tool_invocations": [
+            {
+                "invocation_uid": t.invocation_uid,
+                "tool_call_id": t.tool_call_id,
+                "run_uid": t.run_uid,
+                "tool_name": t.tool_name,
+                "tool_source": t.tool_source,
+                "state": t.state,
+                "arguments_json": t.arguments_json or {},
+                "result_preview": t.result_preview,
+                "duration_ms": t.duration_ms,
+                "error_message": t.error_message,
+            }
+            for t in tools
+        ],
+        "artifacts": [
+            {
+                "artifact_uid": a.artifact_uid,
+                "run_uid": a.run_uid,
+                "name": a.name,
+                "kind": a.kind,
+                "mime_type": a.mime_type,
+                "size_bytes": a.size_bytes,
+                "state": a.state,
+            }
+            for a in artifacts
+        ],
+    }
+
+
+async def cancel_run(db: AsyncSession, user_id: int, run_uid: str) -> dict[str, Any]:
+    """取消指定根 Run 及全部活跃子 Run。"""
+    target = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid, AgentRun.is_deleted == 0))).scalars().first()
+    if not target:
+        raise CustomException(status_code=404, detail="运行实例不存在", custom_code=10002)
+
+    sess = (
+        await db.execute(select(AgentSession).where(AgentSession.session_uid == target.session_uid, AgentSession.user_id == user_id))
+    ).scalars().first()
+    if not sess:
+        raise CustomException(status_code=403, detail="无权操作该运行实例", custom_code=403)
+
+    root_uid = target.root_run_uid
+    await run_executor.request_cancel_async(root_uid)
+    rows = (await db.execute(select(AgentRun).where(AgentRun.root_run_uid == root_uid))).scalars().all()
+    for row in rows:
+        if row.state in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}:
+            row.state = RunState.CANCELLED
+            row.error_message = "运行已被用户取消"
+            row.finished_at = shanghai_now(naive=True)
+    if sess.active_run_uid == root_uid:
+        sess.active_run_uid = None
+    await db.commit()
+    return {
+        "run_uid": root_uid,
+        "state": RunState.CANCELLED,
+    }

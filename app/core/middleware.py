@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : middleware.py
 
 import json
-import re
 import time
-from ipaddress import ip_address
 from typing import Iterable, Optional, Union
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
@@ -14,16 +12,13 @@ import shortuuid
 from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.core.config import get_config
-from app.core.logging import current_client_ip, current_request_id
-from app.core.response import api_response
-
-REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
-
 
 SENSITIVE_FIELDS = {
-    "env",
     "bearertoken",
+    "currentpassword",
+    "newpassword",
+    "oldpassword",
+    "passwordconfirmation",
     "password",
     "passwd",
     "pwd",
@@ -33,95 +28,12 @@ SENSITIVE_FIELDS = {
     "token",
     "accesstoken",
     "refreshtoken",
-    "oauthcode",
-    "oauthstate",
-    "elicitationvalues",
-    "codeverifier",
     "apikey",
     "authorization",
     "cookie",
     "sessionid",
     "credential",
-    "customheaders",
-    "sensitiveheaders",
-    "headers",
-    "mcpbearertoken",
-    "sourcecode",
-    "currentpassword",
-    "newpassword",
-    "oldpassword",
-    "passwordconfirmation",
-    "files",
-    "query",
-    "extractedtext",
-    "evidencereference",
-    "memorytext",
-    "samples",
 }
-
-
-class UploadTooLargeError(Exception):
-    """上传请求在接收过程中超过总字节上限。"""
-
-
-class ArtifactUploadLimitMiddleware:
-    """在 multipart 解析前限制文件上传请求的实际接收字节数。"""
-
-    def __init__(self, app: ASGIApp, max_bytes: int | None = None):
-        """保存下游应用和上传请求总上限。"""
-        self.app = app
-        self.max_bytes = max_bytes
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
-        path, method = scope.get("path", ""), scope.get("method")
-        knowledge_upload = path.startswith("/api/v1/knowledge-bases/") and "/documents" in path and method in ("POST", "PUT")
-        artifact_upload = path == "/api/v1/artifacts/uploads" and method == "POST"
-        skill_upload = path.startswith("/api/v1/skills/") and method in ("POST", "PUT")
-        if scope["type"] != "http" or not (artifact_upload or knowledge_upload or skill_upload):
-            await self.app(scope, receive, send)
-            return
-        headers = _decode_headers(scope.get("headers", []))
-        content_length = headers.get("content-length")
-        request_limit = 5 * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
-        if knowledge_upload:
-            request_limit = 11 * 1024 * 1024
-        if skill_upload:
-            request_limit = 33 * 1024 * 1024
-        if self.max_bytes is not None:
-            request_limit = min(self.max_bytes, request_limit)
-        if content_length and content_length.isdecimal() and int(content_length) > request_limit:
-            await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
-            return
-        received = 0
-
-        async def limited_receive() -> dict:
-            """逐块累计实际请求字节数。"""
-            nonlocal received
-            message = await receive()
-            if message.get("type") == "http.request":
-                received += len(message.get("body", b""))
-                if received > request_limit:
-                    raise UploadTooLargeError()
-            return message
-
-        limit_sent = False
-
-        async def limited_send(message: dict) -> None:
-            """multipart 解析器可能转译异常，仍按实际接收量统一返回 413。"""
-            nonlocal limit_sent
-            if received > request_limit:
-                if not limit_sent:
-                    limit_sent = True
-                    await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
-                return
-            await send(message)
-
-        try:
-            await self.app(scope, limited_receive, limited_send)
-        except UploadTooLargeError:
-            if not limit_sent:
-                await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
 
 
 def _is_sensitive_field(key: str, sensitive_headers: set) -> bool:
@@ -145,10 +57,9 @@ def _decode_headers(raw_headers) -> dict:
 
 
 def _mask_headers(headers: dict, sensitive_headers: set, mask: bool) -> dict:
+    # 兼容旧参数，敏感头在所有环境中均需脱敏。
     """按敏感请求头名单隐藏日志中的凭据。"""
-    if not mask:
-        return headers
-    return {k: ("***" if k in sensitive_headers else v) for k, v in headers.items()}
+    return {k: ("***" if _is_sensitive_field(k, sensitive_headers) else v) for k, v in headers.items()}
 
 
 def _parse_header_list(value: Union[str, Iterable[str], None]) -> set:
@@ -217,46 +128,6 @@ class RequestLoggingMiddleware:
             return False
         return True
 
-    async def _receive_body(self, receive: Receive) -> tuple[bytes, bool]:
-        """收集 ASGI 请求体消息并返回可供后续回放的数据。"""
-        body = b""
-        disconnected = False
-
-        while True:
-            message = await receive()
-            msg_type = message.get("type")
-            if msg_type == "http.request":
-                body += message.get("body", b"")
-                if not message.get("more_body", False):
-                    break
-                continue
-            if msg_type == "http.disconnect":
-                disconnected = True
-                break
-        return body, disconnected
-
-    def _build_receive(self, body: bytes, original_receive: Receive, disconnected: bool) -> Receive:
-        """构建先回放已读请求体、再读取原通道的接收函数。"""
-        sent = False
-
-        async def receive() -> dict:
-            """回放缓存的请求体消息，耗尽后继续读取原接收通道。"""
-            nonlocal sent
-            if not sent:
-                sent = True
-                return {
-                    "type": "http.request",
-                    "body": body,
-                    "more_body": False,
-                }
-            if disconnected:
-                return {
-                    "type": "http.disconnect",
-                }
-            return await original_receive()
-
-        return receive
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         """记录请求与响应信息，并按配置截断和脱敏日志内容。"""
         if scope["type"] != "http":
@@ -273,23 +144,26 @@ class RequestLoggingMiddleware:
         method = scope.get("method", "")
         query_string = scope.get("query_string", b"").decode(errors="replace")
         client = scope.get("client")
-        for header in ("x-request-id", "x-log-uuid"):
-            if header in headers and not REQUEST_ID_PATTERN.fullmatch(headers[header]):
-                del headers[header]
         request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or shortuuid.uuid()
         scope.setdefault("state", {})["request_id"] = request_id
 
-        body = b""
-        route = path.rstrip("/")
-        private_body = (
-            route == "/api/v1/memories"
-            or route.startswith(("/api/v1/memories/", "/api/v1/workspace/threads/"))
-            or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
-            or route.startswith("/api/v1/runs/") and route.endswith("/pause/resume")
-        )
-        if not private_body and self._should_read_body(method, headers):
-            body, disconnected = await self._receive_body(receive)
-            receive = self._build_receive(body, receive, disconnected)
+        body = bytearray()
+        capture_body = self._should_read_body(method, headers)
+        complete = False
+
+        async def receive_wrapper():
+            """在下游消费时记录有界副本，逐块原样转发请求。"""
+            nonlocal complete, capture_body
+            message = await receive()
+            if capture_body and message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) <= self.max_body_size:
+                    body.extend(chunk)
+                    complete = not message.get("more_body", False)
+                else:
+                    body.clear()
+                    capture_body = False
+            return message
 
         status_code = None
         response_headers = []
@@ -308,35 +182,20 @@ class RequestLoggingMiddleware:
             await send(message)
 
         try:
-            address = str(ip_address(client[0].split("%", 1)[0])) if client else None
-        except ValueError:
-            address = None
-        ip_token = current_client_ip.set(address)
-        token = current_request_id.set(request_id)
-        try:
-            with logger.contextualize(request_id=request_id):
-                await self.app(scope, receive, send_wrapper)
+            await self.app(scope, receive_wrapper, send_wrapper)
         except Exception:
-            logger.bind(request_id=request_id).exception("请求处理异常")
+            logger.exception("请求处理异常")
             raise
         finally:
-            current_request_id.reset(token)
-            current_client_ip.reset(ip_token)
             elapsed_ms = (time.perf_counter() - start) * 1000
             query_params = parse_qsl(query_string, keep_blank_values=True)
             masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
             full_path = f"{path}?{masked_query}" if query_string else path
             ip = _get_client_ip(headers, client)
-            logger.bind(
-                request_id=request_id,
-                http_method=method,
-                http_path=path,
-                http_status=status_code,
-                duration_ms=round(elapsed_ms, 2),
-            ).info("{} {} {} {:.2f}ms ip={} rid={}", method, full_path, status_code, elapsed_ms, ip, request_id)
-            if self.log_headers and not private_body:
+            logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
+            if self.log_headers:
                 logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
-            if self.log_body and body:
+            if complete and body:
                 content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type == "application/json" or content_type.endswith("+json"):
                     try:

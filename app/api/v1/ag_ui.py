@@ -1,61 +1,88 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-17 10:08:18
+# @Time    : 2026-12-10 16:18:00
 # @Author  : yangyuexiong
 # @File    : ag_ui.py
 
-"""标准 AG-UI HTTP/SSE 入口，复用平台会话授权、幂等提交与 Worker。"""
-
-from ag_ui.core import RunAgentInput
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import run_defaults
-from app.api.v1.runs import build_run_stream
-from app.core.response import api_response
-from app.core.security import get_execution_admin
+from app.core.custom_exception import CustomException
+from app.core.security import check_admin_existence
 from app.db.session import get_db_session
-from app.services.ag_ui import ag_ui_submission
-from app.models.identity.admin import Admin
-from app.services.runs.run_manager import RunDefaults
+from app.models.admin import Admin
+from app.runtime.events.event_bus import run_event_bus
+from app.schemas.ag_ui.protocol import RunAgentInput
+from app.schemas.sessions.session import SessionCreateIn
+from app.services.runs import run_service
+from app.services.sessions import session_service
 
-router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
-
-
-@router.get("/capabilities", summary="读取 AG-UI 支持范围")
-async def capabilities(agent_id: int, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
-    """准确声明当前标准子集与版本化恢复扩展，不授予客户端工具执行权限。"""
-    return JSONResponse(await ag_ui_submission.capabilities(agent_id, actor, db))
+router = APIRouter(prefix="/ag-ui", tags=["AG-UI 公开流"])
 
 
-@router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
-async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_execution_admin), db: AsyncSession = Depends(get_db_session)):
-    """让通用协议客户端使用准确的服务器公开历史与会话版本。"""
-    data = await ag_ui_submission.thread_history(agent_id, session_id, actor, db)
-    response = api_response(data=data)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+def _extract_last_user_message(payload: RunAgentInput) -> str | None:
+    """从 AG-UI messages 列表末尾提取本轮新增用户输入文本。"""
+    for msg in reversed(payload.messages):
+        if msg.role == "user":
+            if isinstance(msg.content, str):
+                return msg.content
+            if isinstance(msg.content, list):
+                parts = [str(p.get("text") or "") for p in msg.content if isinstance(p, dict)]
+                return "\n".join(p for p in parts if p)
+            return str(msg.content)
+    return None
 
 
-@router.post("", summary="以 AG-UI RunAgentInput 提交或恢复运行并订阅 SSE")
-async def run_agent(
-    agent_id: int,
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin = Depends(get_execution_admin),
+@router.post("/runs", summary="AG-UI 标准提交与恢复 SSE 流")
+async def ag_ui_run(
+    payload: RunAgentInput,
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
-    defaults: RunDefaults = Depends(run_defaults),
 ):
-    """按可选会话版本或旧完整历史校验提交，继续由服务器管理执行上下文。"""
-    run_id, cursor = await ag_ui_submission.submit_agent_run(
-        agent_id,
-        body,
-        uses_personal_key=bool(getattr(request.state, "personal_api_key_id", None)),
-        actor=actor,
-        db=db,
-        defaults=defaults,
+    """接收标准 AG-UI RunAgentInput（新轮次、审批 resume 或失败续聊），在后台启动并流式返回 AG-UI SSE 事件。"""
+    forwarded = payload.forwardedProps
+    resume_list = [entry.model_dump() for entry in payload.resume] if payload.resume else None
+    user_message = None if resume_list else _extract_last_user_message(payload)
+
+    session_uid = (payload.threadId or "").strip()
+    if not session_uid:
+        if resume_list:
+            raise CustomException(status_code=400, detail="审批恢复请求必须提供 threadId", custom_code=10005)
+        auto_title = (user_message or "").strip()[:30] or "API 会话"
+        created_session = await session_service.create_session(
+            db,
+            admin.id,
+            SessionCreateIn(default_agent_uid=forwarded.agent_uid, title=auto_title),
+        )
+        session_uid = created_session["session_uid"]
+
+    run_row, start_after_seq = await run_service.submit_or_resume_run(
+        db,
+        user_id=admin.id,
+        session_uid=session_uid,
+        user_message=user_message,
+        agent_uid=forwarded.agent_uid,
+        model_uid=forwarded.model_uid,
+        thinking_mode=forwarded.thinking_mode.value,
+        idempotency_key=forwarded.idempotency_key,
+        trigger_type=forwarded.trigger_type.value,
+        resumed_from_run_uid=forwarded.resumed_from_run_uid,
+        requested_run_uid=payload.runId,
+        resume_entries=resume_list,
+        extra_skill_uids=forwarded.extra_skill_uids,
+        extra_mcp_uids=forwarded.extra_mcp_uids,
+        extra_kb_uids=forwarded.extra_kb_uids,
+        extra_tool_uids=forwarded.extra_tool_uids,
+        attachment_uids=forwarded.attachment_uids,
     )
-    response = await build_run_stream(run_id, request, actor, db, after=cursor, stop_at_interrupt=True)
-    response.headers["X-Y-Point-Run-ID"] = run_id
-    response.headers["X-Y-Point-After"] = str(cursor)
-    return response
+
+    return StreamingResponse(
+        run_event_bus.stream_events(root_run_uid=run_row.root_run_uid, after_seq=start_after_seq),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Session-Uid": run_row.session_uid,
+            "X-Run-Uid": run_row.root_run_uid,
+        },
+    )

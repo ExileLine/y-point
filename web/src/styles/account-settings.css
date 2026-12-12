@@ -1,6 +1,0 @@
-.account-settings { max-width: 920px; }
-.account-section + .account-section { margin-block-start: var(--yp-space-4); }
-.account-section h2 { margin: 0 0 var(--yp-space-4); font-size: var(--yp-font-size-lg); }
-.account-password-form { max-width: 480px; }
-.account-password-form > .ant-alert { margin-bottom: var(--yp-space-4); }
-.account-section .ant-radio-group { display: flex; flex-wrap: wrap; gap: var(--yp-space-3); }

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
+# @Time    : 2026-12-10 11:51:49
 # @Author  : yangyuexiong
 # @File    : redis_client.py
 
@@ -44,7 +44,7 @@ async def close_redis_connection_pool():
 async def get_redis_pool() -> Redis:
     """返回已初始化的共享 Redis 客户端，否则拒绝访问。"""
     if not redis_pool:
-        raise RuntimeError("Redis 连接池未初始化，请先调用 create_redis_connection_pool()")
+        raise RuntimeError("Redis 连接池未初始化，请配置 REDIS_ENABLED=true 并启动服务")
     return redis_pool
 
 

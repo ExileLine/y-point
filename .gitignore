@@ -61,11 +61,6 @@ cover/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
-/y_point.db
-/y_point.db-journal
-/y_point.db-wal
-/y_point.db-shm
-/.run-private/
 
 # Flask stuff:
 instance/
@@ -156,6 +151,9 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
+!.env.docker.example
 .envrc
 .venv
 env/
@@ -163,6 +161,9 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Conda environments
+conda-meta/
 
 # Spyder project settings
 .spyderproject
@@ -193,7 +194,7 @@ cython_debug/
 #   be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
 #   and can be added to the global gitignore or merged into this file.  For a more nuclear
 #   option (not recommended) you can uncomment the following to ignore the entire idea folder.
-# .idea/
+.idea/
 
 # Abstra
 #   Abstra is an AI-powered process automation framework.
@@ -224,35 +225,25 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# mypy
-.vscode
-.idea
+# OS
 .DS_Store
-/logs/*.log
-/.logs/
-/.env.development.local
 
-# Frontend dependencies, build output and caches
-/web/node_modules/
-/web/dist/
-/web/**/*.tsbuildinfo
-/web/.vite/
-/web/.vite-temp/
+# Local SQLite database & WAL/SHM files
+*.db
+/y_point.db
+/y_point_x.db
+*.db-shm
+*.db-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
-# Frontend environment overrides; keep shareable examples
-/web/.env.*
-!/web/.env.example
-!/web/.env.*.example
+# Frontend (defense-in-depth alongside web/.gitignore)
+.pnpm-store/
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
 
-# Frontend test output and browser authentication state
-/web/coverage/
-/web/test-results/
-/web/playwright-report/
-/web/blob-report/
-/web/playwright/.auth/
-/web/.playwright/.auth/
-/docs/screenshots/
-
-# Docker 部署的私有配置、证书与隔离数据
-/.deployment/
-/.opencode/
+# Local uploaded attachments
+/storage/

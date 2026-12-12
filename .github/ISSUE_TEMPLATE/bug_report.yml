@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a reproducible bug in Y-Point
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any API keys, tokens, passwords, or private files before submitting.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Go to '...'
+        2. Click on '...'
+        3. See error
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Mode
+      options:
+        - Docker Compose (PostgreSQL + Redis)
+        - Docker Compose (--profile opensandbox)
+        - Local Dev (SQLite + Vite)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Screenshots
+      description: Paste sanitized backend/frontend logs or screenshots if applicable.
+      render: text

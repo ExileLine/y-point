@@ -1,6 +1,7 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-12-07 15:12:11
+# @Time    : 2026-12-10 17:30:00
 # @Author  : yangyuexiong
 # @File    : __init__.py
 
-"""智能体配置、版本和共享相关的ORM 模型。"""
+from app.models.agents.agent_profile import AgentProfile
+
+__all__ = ["AgentProfile"]
