@@ -3236,7 +3236,7 @@ wheels = [
 ]
 
 [[package]]
-name = "y-point-x"
+name = "y-point"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -18,7 +18,11 @@
 [![OpenSandbox](https://img.shields.io/badge/Sandbox-OpenSandbox-2563EB)](https://github.com/opensandbox-group/OpenSandbox)
 [![pgvector](https://img.shields.io/badge/Vector-pgvector-336791?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
 
-[Quick Start](#quick-start) · [Key Features](#key-features) · [Architecture](#architecture) · [Deployment Guide](docs/DEPLOYMENT.md) · [Issues](https://github.com/ExileLine/y-point/issues)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Key Features](#key-features) · [Architecture](#architecture) · [Deployment Guide](docs/DEPLOYMENT.md) · [Issues](https://github.com/ExileLine/y-point/issues)
+
+<br />
+
+<img src="docs/images/chat-workspace.png" alt="Y-Point Multi-Agent Collaborative Workspace" width="100%" />
 
 </div>
 
@@ -35,6 +39,25 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 - **Real document & artifact workflow**: Ingest 50 MB / 500K-char multi-format files (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.html`), run Vision LLM OCR on scanned PDFs, import **Anthropic-standard Skill bundles**, and preview generated `.docx`/`.pdf`/`.pptx`/`.html`/`.xlsx` deliverables directly in the browser.
 - **Governed code execution**: Run custom Python/Bash tools and Skill scripts in ephemeral **OpenSandbox** containers with concurrency backpressure, image allowlists, per-user quotas, and persistent audit trails.
 - **Built-in observability, optional OTLP**: Inspect KPIs, P95 latency, TTFT, token spend, tool health, and user dislikes out of the box — or flip `OTEL_ENABLED=True` to export full traces to **Langfuse**, **Arize Phoenix**, or any OTLP backend.
+
+---
+
+## Screenshots
+
+### Built-in Analytics & Eval Dashboard
+*Zero-extra-container KPIs, token usage, P95/TTFT latency, model & agent breakdown, tool health, and one-click dislike replay.*
+
+![Built-in Analytics & Eval Dashboard](docs/images/runs-analytics.png)
+
+### OpenSandbox Governance & Audit Console (`/sandbox`)
+*Real-time concurrency slots, container image allowlists, one-click image warm-up, and persistent execution/rejection audit trails.*
+
+![OpenSandbox Governance & Audit Console](docs/images/sandbox-governance.png)
+
+### Anthropic-Standard Skills Center
+*Import standard Skill ZIP bundles (`SKILL.md`, `references/`, `assets/`, `scripts/`) with per-skill approval policies and auto-matching.*
+
+![Anthropic-Standard Skills Center](docs/images/skills-center.png)
 
 ---
 

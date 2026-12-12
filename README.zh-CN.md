@@ -18,7 +18,11 @@
 [![OpenSandbox](https://img.shields.io/badge/Sandbox-OpenSandbox-2563EB)](https://github.com/opensandbox-group/OpenSandbox)
 [![pgvector](https://img.shields.io/badge/Vector-pgvector-336791?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
 
-[快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [部署指南](docs/DEPLOYMENT.md) · [提交 Issue](https://github.com/ExileLine/y-point/issues)
+[界面预览](#界面预览) · [快速开始](#快速开始) · [核心能力](#核心能力) · [系统架构](#系统架构) · [部署指南](docs/DEPLOYMENT.md) · [提交 Issue](https://github.com/ExileLine/y-point/issues)
+
+<br />
+
+<img src="docs/images/chat-workspace.png" alt="Y-Point 多 Agent 协作工作台" width="100%" />
 
 </div>
 
@@ -35,6 +39,25 @@
 - **真实文档与产物交付闭环**：支持 50 MB / 50 万字符多格式文档（`.pdf` / `.docx` / `.pptx` / `.xlsx` / `.csv` / `.html`）、扫描件 PDF 视觉大模型 OCR、**Anthropic 标准 Skill 包导入**，以及 `.docx` / `.pdf` / `.pptx` / `.html` / `.xlsx` 等生成产物在线预览。
 - **可治理的脚本容器沙箱**：自定义 Python / Bash 工具与 Skill 脚本支持在 **OpenSandbox** 临时隔离容器中按需拉起、用完即毁，内置并发背压、镜像白名单、单用户限流配额与持久化审计日志。
 - **零额外容器观测看板 + 标准 OTLP 扩展**：开箱自带「分析与评测」看板（KPI、P95/TTFT、Token 成本、模型/Agent/工具健康度与差评一键回溯）；需要外接 **Langfuse / Arize Phoenix / OTLP** 时只需配置 `OTEL_ENABLED=True`，无需改动业务代码。
+
+---
+
+## 界面预览
+
+### 内置「分析与评测」观测看板
+*零额外容器开箱即用：总览 KPI、Token 成本、P95/TTFT 延迟、模型与 Agent 分布、工具健康度及差评一键回溯。*
+
+![内置分析与评测看板](docs/images/runs-analytics.png)
+
+### 沙箱治理与审计控制台（`/sandbox`）
+*实时并发槽位监控、容器镜像白名单强校验、一键镜像预热，以及全链路执行与违规拦截审计日志。*
+
+![沙箱治理与审计控制台](docs/images/sandbox-governance.png)
+
+### Anthropic 标准 Skill 技能包中心
+*支持标准 Skill ZIP 包（`SKILL.md`、`references/`、`assets/`、`scripts/`）导入导出、自动匹配与脚本人工审批策略。*
+
+![Anthropic 标准 Skill 技能包中心](docs/images/skills-center.png)
 
 ---
 
