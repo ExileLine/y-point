@@ -40,6 +40,19 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 - **Governed code execution**: Run custom Python/Bash tools and Skill scripts in ephemeral **OpenSandbox** containers with concurrency backpressure, image allowlists, per-user quotas, and persistent audit trails.
 - **Built-in observability, optional OTLP**: Inspect KPIs, P95 latency, TTFT, token spend, tool health, and user dislikes out of the box — or flip `OTEL_ENABLED=True` to export full traces to **Langfuse**, **Arize Phoenix**, or any OTLP backend.
 
+### Positioning at a Glance
+
+| Dimension | Y-Point | Thin Chat Wrappers *(e.g. OpenWebUI-style)* | Heavy Workflow Suites *(e.g. Dify-style)* |
+| :--- | :--- | :--- | :--- |
+| **Deployment footprint** | SQLite (60s local) or single Compose (`PostgreSQL + pgvector` + `Redis` + optional `OpenSandbox`) | Lightweight single or few containers | Multi-container stack (often 8–12+ services incl. separate vector/object/worker/tracing infra) |
+| **Orchestration & streaming** | Native **PydanticAI** Coordinator/Specialist delegation + **AG-UI SSE** + Redis reconnect + HITL approvals | Chat-first UI with plugins/functions | Visual drag-and-drop DAG / low-code workflow builder |
+| **Code & script sandbox** | Governed **OpenSandbox** ephemeral containers (image allowlist, concurrency backpressure, per-user quotas, `/sandbox` audit) | Basic code interpreter or host-bound execution | Separate sandbox / code-runner service |
+| **Long docs & Vision OCR** | 50 MB / 500K-char multi-format parsing, section-indexed reading tools, Vision LLM OCR & `pgvector` hybrid retrieval | Basic file upload & chunked RAG | Built-in KB pipeline (often separate vector DB) |
+| **Skills & deliverable preview** | **Anthropic-standard Skill ZIP** import + non-blocking split-pane Canvas preview (`.docx`/`.pdf`/`.pptx`/`.xlsx`/`.html`/`.md`) | Markdown chat & lightweight web artifacts | Plugin marketplace & workflow text/JSON outputs |
+| **Observability & eval** | Built-in zero-extra-container KPI / P95 / TTFT / token / dislike-replay dashboard + one-flag `OTEL_ENABLED=True` (Langfuse/Phoenix/OTLP) | Minimal built-in analytics | Basic logs out of the box; deeper tracing via external Langfuse/OTLP or paid tiers |
+
+> *Choose a chat wrapper for personal multi-model chatting, a visual workflow suite for non-coder DAG assembly, or **Y-Point** when you want code-first multi-agent orchestration, governed script execution, and built-in analytics in a lean self-hosted footprint.*
+
 ---
 
 ## Screenshots

@@ -40,6 +40,19 @@
 - **可治理的脚本容器沙箱**：自定义 Python / Bash 工具与 Skill 脚本支持在 **OpenSandbox** 临时隔离容器中按需拉起、用完即毁，内置并发背压、镜像白名单、单用户限流配额与持久化审计日志。
 - **零额外容器观测看板 + 标准 OTLP 扩展**：开箱自带「分析与评测」看板（KPI、P95/TTFT、Token 成本、模型/Agent/工具健康度与差评一键回溯）；需要外接 **Langfuse / Arize Phoenix / OTLP** 时只需配置 `OTEL_ENABLED=True`，无需改动业务代码。
 
+### 架构定位对比
+
+| 维度 | Y-Point | 轻量聊天壳 *(如 OpenWebUI 风格)* | 重型编排套件 *(如 Dify 风格)* |
+| :--- | :--- | :--- | :--- |
+| **部署体量** | 本地 SQLite 60 秒启动；生产单份 Compose（`PostgreSQL + pgvector` + `Redis` + 可选 `OpenSandbox`） | 轻量单容器或少量容器 | 多容器集群（通常 8–12+ 服务，含独立向量库 / 对象存储 / Worker / 观测组件） |
+| **编排与流式协议** | 原生 **PydanticAI** 协调者/专家委派 + **AG-UI SSE** + Redis 断线续传 + HITL 人工审批 | 对话优先 UI + 插件/函数扩展 | 可视化拖拽 DAG / 低代码工作流编排 |
+| **代码与脚本沙箱** | 可治理的 **OpenSandbox** 临时隔离容器（镜像白名单、并发背压、单用户配额、`/sandbox` 审计） | 基础代码解释器或宿主机执行 | 独立沙箱 / 代码执行服务 |
+| **长文档与视觉 OCR** | 50 MB / 50 万字符多格式解析、按章节索引读取、视觉大模型 OCR 与 `pgvector` 混合检索 | 基础文件上传与切片 RAG | 内置知识库流水线（常配独立向量库） |
+| **Skill 与产物预览** | **Anthropic 标准 Skill ZIP** 导入 + 桌面端非阻塞分屏 Canvas 预览（`.docx`/`.pdf`/`.pptx`/`.xlsx`/`.html`/`.md`） | Markdown 对话与轻量网页产物 | 插件市场与工作流文本/JSON 输出 |
+| **可观测与评测** | 零额外容器内置 KPI / P95 / TTFT / Token / 差评回溯看板 + 一键 `OTEL_ENABLED=True`（Langfuse / Phoenix / OTLP） | 内置统计分析较精简 | 开箱提供基础日志，深度追踪依赖外接 Langfuse / OTLP 或商业版 |
+
+> *个人多模型日常对话适合轻量聊天壳，非研发低代码拖拽编排适合重型工作流套件；如果你希望在精简自托管架构下获得工程化多 Agent 协同、受治理的脚本沙箱与开箱即用的观测闭环，**Y-Point** 是更直接的选择。*
+
 ---
 
 ## 界面预览
