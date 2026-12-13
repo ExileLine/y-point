@@ -1,5 +1,5 @@
 import { Alert, App as AntdApp, Button, Drawer, Empty, Segmented, Space, Spin, Table, Tabs, Tag } from "antd";
-import { ChevronLeft, ChevronRight, Copy, Download, Maximize2, Minimize2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Download, Maximize2, Minimize2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -17,6 +17,7 @@ import {
 interface ArtifactPreviewDrawerProps {
   artifact: ArtifactMeta | null;
   onClose: () => void;
+  mode?: "drawer" | "split";
 }
 
 function formatBytes(size: number): string {
@@ -63,7 +64,7 @@ function renderSheetTable(sheet: ArtifactPreviewSheet) {
   );
 }
 
-export function ArtifactPreviewDrawer({ artifact, onClose }: ArtifactPreviewDrawerProps) {
+export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: ArtifactPreviewDrawerProps) {
   const { message } = AntdApp.useApp();
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -202,49 +203,47 @@ export function ArtifactPreviewDrawer({ artifact, onClose }: ArtifactPreviewDraw
   const activeSlide = slides[slideIdx] || null;
   const sheets = preview?.sheets || [];
 
-  return (
-    <Drawer
-      title={
-        artifact ? (
-          <Space size={8} wrap>
-            <span>{artifact.name}</span>
-            {preview?.ext ? (
-              <Tag color="blue" className="yp-mono" style={{ marginInlineEnd: 0 }}>
-                {preview.ext.replace(".", "").toUpperCase()}
-              </Tag>
-            ) : null}
-            <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)", fontWeight: 400 }}>
-              {formatBytes(preview?.size_bytes ?? artifact.size_bytes)}
-            </span>
-          </Space>
-        ) : (
-          "产物预览"
-        )
-      }
-      open={Boolean(artifact)}
-      onClose={onClose}
-      width={expanded ? "94vw" : 840}
-      extra={
-        <Space size={6}>
-          {copyableText ? (
-            <Button size="small" icon={<Copy size={13} />} onClick={() => void handleCopy()}>
-              复制
-            </Button>
-          ) : null}
-          <Button
-            size="small"
-            icon={expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? "收窄" : "宽屏"}
-          </Button>
-          <Button type="primary" size="small" icon={<Download size={13} />} loading={downloading} onClick={() => void handleDownload()}>
-            下载
-          </Button>
-        </Space>
-      }
-    >
-      <Spin spinning={loading} tip="正在渲染预览...">
+  const headerTitle = artifact ? (
+    <Space size={8} wrap>
+      <span style={{ fontWeight: 600 }}>{artifact.name}</span>
+      {preview?.ext ? (
+        <Tag color="blue" className="yp-mono" style={{ marginInlineEnd: 0 }}>
+          {preview.ext.replace(".", "").toUpperCase()}
+        </Tag>
+      ) : null}
+      <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)", fontWeight: 400 }}>
+        {formatBytes(preview?.size_bytes ?? artifact.size_bytes)}
+      </span>
+    </Space>
+  ) : (
+    "产物预览"
+  );
+
+  const headerExtra = (
+    <Space size={6}>
+      {copyableText ? (
+        <Button size="small" icon={<Copy size={13} />} onClick={() => void handleCopy()}>
+          复制
+        </Button>
+      ) : null}
+      <Button
+        size="small"
+        icon={expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        {expanded ? "收窄" : "宽屏"}
+      </Button>
+      <Button type="primary" size="small" icon={<Download size={13} />} loading={downloading} onClick={() => void handleDownload()}>
+        下载
+      </Button>
+      {mode === "split" ? (
+        <Button type="text" size="small" aria-label="关闭预览" icon={<X size={15} />} onClick={onClose} />
+      ) : null}
+    </Space>
+  );
+
+  const previewBody = (
+    <Spin spinning={loading} tip="正在渲染预览...">
         {errorMsg ? (
           <Alert type="error" showIcon message={errorMsg} />
         ) : !preview ? (
@@ -575,6 +574,32 @@ export function ArtifactPreviewDrawer({ artifact, onClose }: ArtifactPreviewDraw
           </div>
         )}
       </Spin>
+  );
+
+  if (mode === "split") {
+    if (!artifact) {
+      return null;
+    }
+    return (
+      <aside className={`yp-canvas-pane${expanded ? " is-expanded" : ""}`} aria-label="产物预览画布">
+        <div className="yp-canvas-pane-header">
+          <div className="yp-canvas-pane-title">{headerTitle}</div>
+          <div className="yp-canvas-pane-actions">{headerExtra}</div>
+        </div>
+        <div className="yp-canvas-pane-body">{previewBody}</div>
+      </aside>
+    );
+  }
+
+  return (
+    <Drawer
+      title={headerTitle}
+      open={Boolean(artifact)}
+      onClose={onClose}
+      width={expanded ? "94vw" : 840}
+      extra={headerExtra}
+    >
+      {previewBody}
     </Drawer>
   );
 }

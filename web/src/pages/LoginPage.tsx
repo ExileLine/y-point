@@ -51,7 +51,7 @@ export default function LoginPage() {
               onClick={() => setPreference(resolvedTheme === "dark" ? "light" : "dark")}
             />
           </div>
-          <p className="yp-page-subtitle">多 Agent 协同运行时工作台</p>
+          <p className="yp-page-subtitle">轻量自托管多 Agent 协同与脚本沙箱运行平台</p>
         </div>
 
         <Form

@@ -127,7 +127,7 @@ export default function AgentsPage() {
           </Button>
         </div>
 
-        <div className="yp-panel">
+        <div className={viewMode === "table" ? "yp-section-card" : ""}>
           <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <Input.Search
               allowClear

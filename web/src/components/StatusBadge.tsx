@@ -1,6 +1,6 @@
-import { Tag } from "antd";
+type StatusTone = "success" | "processing" | "warning" | "error" | "default";
 
-const COLOR_MAP: Record<string, string> = {
+const TONE_MAP: Record<string, StatusTone> = {
   completed: "success",
   published: "success",
   ready: "success",
@@ -9,6 +9,8 @@ const COLOR_MAP: Record<string, string> = {
   callable: "success",
   approved: "success",
   resolved: "success",
+  ok: "success",
+  online: "success",
 
   queued: "processing",
   running: "processing",
@@ -25,10 +27,10 @@ const COLOR_MAP: Record<string, string> = {
   incomplete: "warning",
   repaired: "warning",
   empty: "warning",
+  rejected: "warning",
 
   failed: "error",
   timed_out: "error",
-  rejected: "error",
   expired: "error",
   unreachable: "error",
   misconfigured: "error",
@@ -57,10 +59,18 @@ const LABEL_MAP: Record<string, string> = {
   disabled: "已停用",
   ready: "就绪",
   active: "启用",
+  ok: "正常",
+  rejected: "已拦截",
 };
 
-/** 遵循前端规范的 5 档状态语义标签，未知值按原文 + default 展示。 */
+/** 遵循 Y-Point Aether 语义状态胶囊（微光圆点 + 文本），未知值按原文 + default 展示。 */
 export function StatusBadge({ value }: { value: string | null | undefined }) {
   const key = value || "unknown";
-  return <Tag color={COLOR_MAP[key] || "default"}>{LABEL_MAP[key] || key}</Tag>;
+  const tone: StatusTone = TONE_MAP[key] || "default";
+  return (
+    <span className={`yp-status-pill is-${tone}`}>
+      <span className="yp-status-dot" aria-hidden="true" />
+      <span>{LABEL_MAP[key] || key}</span>
+    </span>
+  );
 }

@@ -1,4 +1,4 @@
-import { App as AntdApp, Input, Modal } from "antd";
+import { Input, Modal } from "antd";
 import {
   Activity,
   BookOpen,
@@ -18,7 +18,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, type SessionItem } from "../api";
+import { request, type AgentItem, type PaginatedResult, type SessionItem } from "../api";
 import { useTheme } from "../ThemeProvider";
 
 interface CommandItem {
@@ -38,37 +38,30 @@ interface CommandPaletteProps {
 
 export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const navigate = useNavigate();
-  const { message } = AntdApp.useApp();
   const { resolvedTheme, setPreference } = useTheme();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [recentSessions, setRecentSessions] = useState<SessionItem[]>([]);
+  const [recentAgents, setRecentAgents] = useState<AgentItem[]>([]);
   const inputRef = useRef<ComponentRef<typeof Input> | null>(null);
 
-  const items: CommandItem[] = useMemo(
-    () => [
+  const items: CommandItem[] = useMemo(() => {
+    const base: CommandItem[] = [
       {
         id: "action-new-chat",
         label: "新建对话",
-        hint: "立即创建并进入新会话",
+        hint: "⌘⇧O",
         group: "快捷操作",
         keywords: "new chat session 新建 对话 会话",
         icon: Plus,
-        action: async () => {
-          try {
-            const sess = await request<SessionItem>("/api/v1/sessions", {
-              method: "POST",
-              body: JSON.stringify({ title: "新对话" }),
-            });
-            navigate(`/chat?session=${sess.session_uid}`);
-          } catch (err) {
-            message.error(err instanceof ApiError ? err.message : "创建对话失败");
-          }
+        action: () => {
+          navigate("/chat?new=1");
         },
       },
       {
         id: "action-toggle-theme",
         label: resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题",
-        hint: resolvedTheme === "dark" ? "Studio Light" : "Obsidian Dark",
+        hint: resolvedTheme === "dark" ? "Daylight Paper" : "Obsidian Neutral",
         group: "快捷操作",
         keywords: "theme dark light 主题 浅色 深色 暗黑",
         icon: resolvedTheme === "dark" ? Sun : Moon,
@@ -157,9 +150,30 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         icon: KeyRound,
         action: () => navigate("/api-keys"),
       },
-    ],
-    [message, navigate, resolvedTheme, setPreference],
-  );
+    ];
+
+    const sessionItems: CommandItem[] = recentSessions.map((s) => ({
+      id: `sess-${s.session_uid}`,
+      label: s.title || "未命名对话",
+      hint: s.default_agent_name,
+      group: "最近对话",
+      keywords: `${s.title || ""} ${s.default_agent_name || ""} 对话 会话`,
+      icon: MessageSquare,
+      action: () => navigate(`/chat?session=${s.session_uid}`),
+    }));
+
+    const agentItems: CommandItem[] = recentAgents.map((a) => ({
+      id: `agent-${a.agent_uid}`,
+      label: a.name,
+      hint: a.code,
+      group: "Agent 配置",
+      keywords: `${a.name} ${a.code} ${a.description || ""} agent 智能体`,
+      icon: Bot,
+      action: () => navigate(`/agents/${a.agent_uid}`),
+    }));
+
+    return [...base, ...sessionItems, ...agentItems];
+  }, [navigate, recentAgents, recentSessions, resolvedTheme, setPreference]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -179,7 +193,24 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
       window.setTimeout(() => {
         inputRef.current?.focus();
       }, 40);
+      let alive = true;
+      Promise.all([
+        request<PaginatedResult<SessionItem>>("/api/v1/sessions?page=1&page_size=15")
+          .then((r) => r.items)
+          .catch(() => [] as SessionItem[]),
+        request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=30")
+          .then((r) => r.items.filter((a) => a.is_enabled))
+          .catch(() => [] as AgentItem[]),
+      ]).then(([sessList, agentList]) => {
+        if (!alive) return;
+        setRecentSessions(sessList);
+        setRecentAgents(agentList);
+      });
+      return () => {
+        alive = false;
+      };
     }
+    return undefined;
   }, [open]);
 
   useEffect(() => {
@@ -220,7 +251,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           <Input
             ref={inputRef}
             variant="borderless"
-            placeholder="输入命令或页面名称…"
+            placeholder="搜索命令、页面、最近对话或 Agent…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ padding: "6px 0", fontSize: 14 }}

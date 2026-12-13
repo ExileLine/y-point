@@ -184,7 +184,7 @@ export default function RunsPage() {
           )}
         </div>
 
-        <div className="yp-panel">
+        <div>
           <Tabs
             activeKey={activeTab}
             onChange={(key) => setActiveTab(key)}
@@ -198,6 +198,7 @@ export default function RunsPage() {
                   </Space>
                 ),
                 children: (
+                  <div className="yp-section-card">
                   <Table<RunSummaryItem>
                     rowKey="run_uid"
                     loading={loading}
@@ -249,6 +250,7 @@ export default function RunsPage() {
                       },
                     ]}
                   />
+                  </div>
                 ),
               },
               {
@@ -262,67 +264,120 @@ export default function RunsPage() {
                 children: (
                   <Spin spinning={loadingAnalytics}>
                     {analytics ? (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                            gap: 12,
-                          }}
-                        >
-                          <div className="yp-process-box">
-                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>运行次数 / 成功率</div>
-                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
-                              {analytics.overview.total_runs} 次 · {analytics.overview.success_rate}%
+                      <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                        <div className="yp-kpi-grid">
+                          <div className="yp-kpi-card">
+                            <div className="yp-kpi-label">
+                              <span>运行次数 / 成功率</span>
+                              <span className="yp-status-pill is-success">
+                                <span className="yp-status-dot" aria-hidden="true" />
+                                <span>{analytics.overview.success_rate}%</span>
+                              </span>
                             </div>
-                            <div style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                              完成 {analytics.overview.completed_runs} · 失败 {analytics.overview.failed_runs}
+                            <div className="yp-kpi-value">{analytics.overview.total_runs} 次</div>
+                            <div className="yp-kpi-bar">
+                              <div
+                                className="yp-kpi-bar-fill is-success"
+                                style={{ width: `${Math.min(100, Math.max(0, analytics.overview.success_rate))}%` }}
+                              />
                             </div>
-                          </div>
-
-                          <div className="yp-process-box">
-                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>Token 总消耗</div>
-                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
-                              {formatCompactTokens(analytics.overview.total_tokens)}
-                            </div>
-                            <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                              入 {formatCompactTokens(analytics.overview.input_tokens)} · 出{" "}
-                              {formatCompactTokens(analytics.overview.output_tokens)}
+                            <div className="yp-kpi-sub">
+                              <span>完成 {analytics.overview.completed_runs}</span>
+                              <span>失败 {analytics.overview.failed_runs}</span>
                             </div>
                           </div>
 
-                          <div className="yp-process-box">
-                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>平均 / P95 耗时 · TTFT</div>
-                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
-                              {analytics.overview.avg_duration_ms} / {analytics.overview.p95_duration_ms} ms
+                          <div className="yp-kpi-card">
+                            <div className="yp-kpi-label">
+                              <span>Token 总消耗</span>
+                              <span className="yp-mono" style={{ fontSize: 11 }}>
+                                {analytics.overview.total_tokens > 0
+                                  ? `入 ${Math.round((analytics.overview.input_tokens / analytics.overview.total_tokens) * 100)}%`
+                                  : "0%"}
+                              </span>
                             </div>
-                            <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                              平均首字延迟 {analytics.overview.avg_ttft_ms} ms · 工具成功率 {analytics.overview.tool_success_rate}%
+                            <div className="yp-kpi-value">{formatCompactTokens(analytics.overview.total_tokens)}</div>
+                            <div className="yp-kpi-bar">
+                              <div
+                                className="yp-kpi-bar-fill"
+                                style={{
+                                  width: `${
+                                    analytics.overview.total_tokens > 0
+                                      ? Math.min(100, Math.round((analytics.overview.input_tokens / analytics.overview.total_tokens) * 100))
+                                      : 0
+                                  }%`,
+                                }}
+                              />
+                            </div>
+                            <div className="yp-kpi-sub yp-mono">
+                              <span>入 {formatCompactTokens(analytics.overview.input_tokens)}</span>
+                              <span>出 {formatCompactTokens(analytics.overview.output_tokens)}</span>
                             </div>
                           </div>
 
-                          <div className="yp-process-box">
-                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>用户反馈好评率</div>
-                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
+                          <div className="yp-kpi-card">
+                            <div className="yp-kpi-label">
+                              <span>平均 / P95 耗时</span>
+                              <span className="yp-mono" style={{ fontSize: 11 }}>
+                                TTFT {analytics.overview.avg_ttft_ms} ms
+                              </span>
+                            </div>
+                            <div className="yp-kpi-value" style={{ fontSize: 20 }}>
+                              <span>{analytics.overview.avg_duration_ms}</span>
+                              <span style={{ fontSize: 13, fontWeight: 400, color: "var(--yp-color-text-muted)" }}>
+                                / {analytics.overview.p95_duration_ms} ms
+                              </span>
+                            </div>
+                            <div className="yp-kpi-bar">
+                              <div
+                                className="yp-kpi-bar-fill is-cyan"
+                                style={{ width: `${Math.min(100, Math.max(0, analytics.overview.tool_success_rate))}%` }}
+                              />
+                            </div>
+                            <div className="yp-kpi-sub yp-mono">
+                              <span>工具成功率</span>
+                              <span>{analytics.overview.tool_success_rate}%</span>
+                            </div>
+                          </div>
+
+                          <div className="yp-kpi-card">
+                            <div className="yp-kpi-label">
+                              <span>用户反馈好评率</span>
+                            </div>
+                            <div className="yp-kpi-value">
                               {analytics.overview.likes + analytics.overview.dislikes > 0
                                 ? `${analytics.overview.positive_rate}%`
                                 : "暂无反馈"}
                             </div>
-                            <div style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                              赞 {analytics.overview.likes} · 踩 {analytics.overview.dislikes}
+                            <div className="yp-kpi-bar">
+                              <div
+                                className="yp-kpi-bar-fill is-success"
+                                style={{
+                                  width: `${
+                                    analytics.overview.likes + analytics.overview.dislikes > 0
+                                      ? Math.min(100, Math.max(0, analytics.overview.positive_rate))
+                                      : 0
+                                  }%`,
+                                }}
+                              />
+                            </div>
+                            <div className="yp-kpi-sub">
+                              <span>赞 {analytics.overview.likes}</span>
+                              <span>踩 {analytics.overview.dislikes}</span>
                             </div>
                           </div>
                         </div>
 
                         <div
-                          className="yp-process-box"
-                          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
+                          className="yp-section-card"
+                          style={{ padding: "12px 18px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
                         >
-                          <Space size={8} wrap>
-                            <span style={{ fontSize: 12, fontWeight: 500 }}>外部 OTLP / Langfuse 导出</span>
-                            <Tag color={analytics.telemetry.active ? "green" : "default"} style={{ marginInlineEnd: 0 }}>
-                              {analytics.telemetry.active ? `${analytics.telemetry.backend.toUpperCase()} 已启用` : "未启用（内置模式）"}
-                            </Tag>
+                          <Space size={10} wrap>
+                            <span style={{ fontSize: 13, fontWeight: 500 }}>外部 OTLP / Langfuse 导出</span>
+                            <span className={`yp-status-pill ${analytics.telemetry.active ? "is-success" : "is-default"}`}>
+                              <span className="yp-status-dot" aria-hidden="true" />
+                              <span>{analytics.telemetry.active ? `${analytics.telemetry.backend.toUpperCase()} 已启用` : "未启用（内置模式）"}</span>
+                            </span>
                           </Space>
                           <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>{analytics.telemetry.note}</span>
                         </div>
@@ -398,8 +453,8 @@ export default function RunsPage() {
                                 {
                                   title: "均耗时",
                                   dataIndex: "avg_duration_ms",
-                                  width: 86,
-                                  render: (v: number) => <span className="yp-mono">{v} ms</span>,
+                                  width: 100,
+                                  render: (v: number) => <span className="yp-mono" style={{ whiteSpace: "nowrap" }}>{v} ms</span>,
                                 },
                               ]}
                             />
@@ -436,8 +491,8 @@ export default function RunsPage() {
                               {
                                 title: "平均耗时",
                                 dataIndex: "avg_duration_ms",
-                                width: 100,
-                                render: (v: number) => <span className="yp-mono">{v} ms</span>,
+                                width: 110,
+                                render: (v: number) => <span className="yp-mono" style={{ whiteSpace: "nowrap" }}>{v} ms</span>,
                               },
                             ]}
                           />

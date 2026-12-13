@@ -116,59 +116,90 @@ export default function SandboxPage() {
           </Button>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-              gap: 12,
-            }}
-          >
-            <div className="yp-panel" style={{ padding: 14 }}>
-              <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>沙箱引擎 / 实时并发</div>
-              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div className="yp-kpi-grid">
+            <div className="yp-kpi-card">
+              <div className="yp-kpi-label">
+                <span>沙箱引擎 / 实时并发</span>
                 <Tag color={status?.sandbox_mode === "opensandbox" ? "purple" : "blue"} style={{ marginInlineEnd: 0 }}>
                   {status?.sandbox_mode || "subprocess"}
                 </Tag>
-                <span className="yp-mono" style={{ fontSize: 15, fontWeight: 600 }}>
-                  {status ? `${status.active_concurrency} / ${status.max_concurrency}` : "-"}
+              </div>
+              <div className="yp-kpi-value">
+                {status ? `${status.active_concurrency} / ${status.max_concurrency}` : "-"}
+              </div>
+              <div className="yp-kpi-bar">
+                <div
+                  className="yp-kpi-bar-fill is-cyan"
+                  style={{
+                    width: `${
+                      status && status.max_concurrency > 0
+                        ? Math.min(100, Math.round((status.active_concurrency / status.max_concurrency) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="yp-kpi-sub">并发槽位实时占用</div>
+            </div>
+
+            <div className="yp-kpi-card">
+              <div className="yp-kpi-label">
+                <span>OpenSandbox 控制面</span>
+                <span className={`yp-status-pill ${status?.opensandbox_health.reachable ? "is-success" : "is-default"}`}>
+                  <span className="yp-status-dot" aria-hidden="true" />
+                  <span>{status?.opensandbox_health.reachable ? "在线" : "未连接"}</span>
                 </span>
               </div>
+              <div className="yp-kpi-value">
+                {status?.opensandbox_health.latency_ms != null ? `${status.opensandbox_health.latency_ms} ms` : "-"}
+              </div>
+              <div className="yp-kpi-sub yp-mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {status?.opensandbox_domain || "local"}
+              </div>
             </div>
 
-            <div className="yp-panel" style={{ padding: 14 }}>
-              <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>OpenSandbox 控制面</div>
-              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
-                <Tag color={status?.opensandbox_health.reachable ? "green" : "default"} style={{ marginInlineEnd: 0 }}>
-                  {status?.opensandbox_health.reachable ? "在线" : "未连接"}
-                </Tag>
-                <span className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-                  {status?.opensandbox_health.latency_ms != null
-                    ? `${status.opensandbox_health.latency_ms} ms`
-                    : status?.opensandbox_domain || "-"}
+            <div className="yp-kpi-card">
+              <div className="yp-kpi-label">
+                <span>近 24h 执行 / 成功率</span>
+                <span className="yp-status-pill is-success">
+                  <span className="yp-status-dot" aria-hidden="true" />
+                  <span>{status ? `${status.metrics_24h.success_rate}%` : "-"}</span>
                 </span>
               </div>
-            </div>
-
-            <div className="yp-panel" style={{ padding: 14 }}>
-              <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>近 24h 执行 / 成功率</div>
-              <div className="yp-mono" style={{ marginTop: 8, fontSize: 15, fontWeight: 600 }}>
-                {status ? `${status.metrics_24h.total} 次 · ${status.metrics_24h.success_rate}%` : "-"}
+              <div className="yp-kpi-value">{status ? `${status.metrics_24h.total} 次` : "-"}</div>
+              <div className="yp-kpi-bar">
+                <div
+                  className="yp-kpi-bar-fill is-success"
+                  style={{ width: `${status ? Math.min(100, Math.max(0, status.metrics_24h.success_rate)) : 0}%` }}
+                />
               </div>
+              <div className="yp-kpi-sub">容器/进程执行稳定性</div>
             </div>
 
-            <div className="yp-panel" style={{ padding: 14 }}>
-              <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>近 24h 平均耗时 / 拦截</div>
-              <div className="yp-mono" style={{ marginTop: 8, fontSize: 15, fontWeight: 600 }}>
-                {status ? `${status.metrics_24h.avg_duration_ms} ms · 拦截 ${status.metrics_24h.rejected}` : "-"}
+            <div className="yp-kpi-card">
+              <div className="yp-kpi-label">
+                <span>近 24h 平均耗时 / 拦截</span>
+                {status && status.metrics_24h.rejected > 0 ? (
+                  <span className="yp-status-pill is-warning">
+                    <span className="yp-status-dot" aria-hidden="true" />
+                    <span>拦截 {status.metrics_24h.rejected}</span>
+                  </span>
+                ) : null}
+              </div>
+              <div className="yp-kpi-value">
+                {status ? `${status.metrics_24h.avg_duration_ms} ms` : "-"}
+              </div>
+              <div className="yp-kpi-sub">
+                <span>拦截 {status?.metrics_24h.rejected ?? 0} 次</span>
+                <span>超时上限 {status?.max_timeout_seconds ?? 120}s</span>
               </div>
             </div>
           </div>
 
           <div
-            className="yp-panel"
+            className="yp-section-card"
             style={{
-              padding: 16,
               display: "flex",
               flexWrap: "wrap",
               alignItems: "center",
@@ -203,7 +234,7 @@ export default function SandboxPage() {
             </Space>
           </div>
 
-          <div className="yp-panel" style={{ padding: 16 }}>
+          <div className="yp-section-card">
             <div
               style={{
                 display: "flex",
@@ -329,18 +360,27 @@ export default function SandboxPage() {
                 {
                   title: "状态",
                   dataIndex: "state",
-                  width: 110,
+                  width: 112,
                   render: (v: string) => {
-                    const color =
-                      v === "ok" ? "green" : v === "rejected" ? "orange" : v === "timed_out" ? "volcano" : "red";
-                    return <Tag color={color}>{v}</Tag>;
+                    const tone =
+                      v === "ok" ? "success" : v === "rejected" ? "warning" : v === "timed_out" || v === "failed" ? "error" : "default";
+                    return (
+                      <span className={`yp-status-pill is-${tone}`}>
+                        <span className="yp-status-dot" aria-hidden="true" />
+                        <span>{v}</span>
+                      </span>
+                    );
                   },
                 },
                 {
                   title: "耗时",
                   dataIndex: "duration_ms",
-                  width: 90,
-                  render: (v: number) => <span className="yp-mono">{v} ms</span>,
+                  width: 112,
+                  render: (v: number) => (
+                    <span className="yp-mono" style={{ whiteSpace: "nowrap" }}>
+                      {v} ms
+                    </span>
+                  ),
                 },
                 {
                   title: "摘要 / 拦截原因",

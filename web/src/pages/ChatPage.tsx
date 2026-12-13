@@ -34,6 +34,7 @@ import {
   Database,
   Download,
   FileText,
+  Filter,
   GitBranch,
   Image as ImageIcon,
   ListChecks,
@@ -54,6 +55,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
   Wrench,
@@ -116,6 +118,21 @@ function formatDurationMs(ms: number | undefined): string {
     return `${val.toLocaleString()} ms`;
   }
   return `${(val / 1000).toFixed(2)} s`;
+}
+
+function getSessionTimeGroup(ts?: string | null): "今天" | "昨天" | "近 7 天" | "更早" {
+  if (!ts) return "更早";
+  const normalized = ts.includes("T") ? ts : ts.replace(" ", "T");
+  const dt = new Date(normalized);
+  if (Number.isNaN(dt.getTime())) return "更早";
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const targetStart = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const diffDays = Math.floor((todayStart - targetStart) / 86_400_000);
+  if (diffDays <= 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (diffDays <= 7) return "近 7 天";
+  return "更早";
 }
 
 function extractDateKey(ts?: string | null): string | null {
@@ -679,6 +696,52 @@ function PersistedToolInvocationsPanel({ items }: { items: RunToolInvocationItem
   );
 }
 
+function TurnProcessSummary({
+  plan,
+  reasoningText,
+  toolInvocations,
+}: {
+  plan?: { agent_name: string; tasks: PlanTaskItem[] };
+  reasoningText?: string | null;
+  toolInvocations?: RunToolInvocationItem[];
+}) {
+  const [open, setOpen] = useState(false);
+  const hasPlan = Boolean(plan && plan.tasks.length > 0);
+  const hasReasoning = Boolean(reasoningText && reasoningText.trim());
+  const toolCount = toolInvocations?.length || 0;
+  if (!hasPlan && !hasReasoning && toolCount === 0) {
+    return null;
+  }
+  const doneCount = hasPlan ? plan!.tasks.filter((t) => t.state === "completed").length : 0;
+  const totalTasks = hasPlan ? plan!.tasks.length : 0;
+
+  return (
+    <div className="yp-turn-trace-box">
+      <button type="button" className="yp-turn-trace-header" onClick={() => setOpen((v) => !v)}>
+        <Space size={8} wrap>
+          <Sparkles size={14} style={{ color: "var(--yp-color-brand)" }} />
+          <span>思考与执行过程</span>
+          {hasReasoning ? <span className="yp-turn-trace-tag">思考</span> : null}
+          {hasPlan ? (
+            <span className="yp-turn-trace-tag">
+              步骤 {doneCount}/{totalTasks}
+            </span>
+          ) : null}
+          {toolCount > 0 ? <span className="yp-turn-trace-tag">工具 × {toolCount}</span> : null}
+        </Space>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </button>
+      {open ? (
+        <div className="yp-turn-trace-body">
+          {hasPlan ? <PlanChecklist title={`${plan!.agent_name} · 任务拆解与进度`} tasks={plan!.tasks} /> : null}
+          {hasReasoning ? <ReasoningPanel text={reasoningText!} defaultOpen /> : null}
+          {toolCount > 0 ? <PersistedToolInvocationsPanel items={toolInvocations!} /> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function SubagentSection({
   sub,
   plans,
@@ -1233,8 +1296,10 @@ function MessageActionBar({
 }
 
 export default function ChatPage() {
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const [searchParams, setSearchParams] = useSearchParams();
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
   const [skills, setSkills] = useState<SkillSummaryItem[]>([]);
@@ -1285,6 +1350,11 @@ export default function ChatPage() {
     });
   };
   const [currentSessionUid, setCurrentSessionUid] = useState<string | null>(searchParams.get("session"));
+  const currentSessionUidRef = useRef<string | null>(currentSessionUid);
+  const setActiveSessionUid = useCallback((uid: string | null) => {
+    currentSessionUidRef.current = uid;
+    setCurrentSessionUid(uid);
+  }, []);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [selectedAgentUid, setSelectedAgentUid] = useState<string>("");
   const [selectedModelUid, setSelectedModelUid] = useState<string>("");
@@ -1350,6 +1420,20 @@ export default function ChatPage() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastUserPromptRef = useRef<string>("");
   const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
+  const initialNewParamRef = useRef<boolean>(searchParams.get("new") === "1");
+  const [agentFilterOpen, setAgentFilterOpen] = useState(false);
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const stageDragDepthRef = useRef(0);
+  const [isWideDesktop, setIsWideDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1200px)").matches : true,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1200px)");
+    const onChange = (ev: MediaQueryListEvent) => setIsWideDesktop(ev.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const enabledModels = useMemo(() => models.filter((m) => m.is_enabled && !isEmbeddingModel(m)), [models]);
 
@@ -1596,10 +1680,21 @@ export default function ChatPage() {
           setSelectedAgentUid(defAgent.agent_uid);
           setSelectedModelUid(defAgent.model_uid);
         }
+        const startNewDraft = initialNewParamRef.current;
+        initialNewParamRef.current = false;
         const fromQuery = initialSessionParamRef.current;
+        initialSessionParamRef.current = null;
+        if (startNewDraft) {
+          setActiveSessionUid(null);
+          setSessionDetail(null);
+          setSearchParamsRef.current({}, { replace: true });
+          window.requestAnimationFrame(() => composerRef.current?.focus());
+          initializedRef.current = true;
+          return;
+        }
         let targetUid = fromQuery || sessList[0]?.session_uid || null;
         if (targetUid) {
-          setCurrentSessionUid(targetUid);
+          setActiveSessionUid(targetUid);
           let detail: SessionDetail | null = null;
           try {
             detail = await loadSessionDetail(targetUid);
@@ -1608,12 +1703,12 @@ export default function ChatPage() {
               message.warning("该运行所属会话已被删除，已切换到最近会话");
               const fallbackUid = sessList[0]?.session_uid || null;
               targetUid = fallbackUid;
-              setCurrentSessionUid(fallbackUid);
+              setActiveSessionUid(fallbackUid);
               if (fallbackUid) {
-                setSearchParams({ session: fallbackUid }, { replace: true });
+                setSearchParamsRef.current({ session: fallbackUid }, { replace: true });
                 detail = await loadSessionDetail(fallbackUid);
               } else {
-                setSearchParams({}, { replace: true });
+                setSearchParamsRef.current({}, { replace: true });
                 setSessionDetail(null);
               }
             } else {
@@ -1634,7 +1729,12 @@ export default function ChatPage() {
                 setLive((prev) => reduceAgUiEvent(prev, ev, evId));
               },
             })
-              .then(() => loadSessionDetail(activeTargetUid))
+              .then(() => {
+                if (!ctrl.signal.aborted) {
+                  return loadSessionDetail(activeTargetUid);
+                }
+                return undefined;
+              })
               .catch(() => {
                 // 忽略主动中止
               });
@@ -1655,12 +1755,30 @@ export default function ChatPage() {
         window.speechSynthesis.cancel();
       }
     };
-  }, [loadSessionDetail, loadSessions, message, setSearchParams]);
+  }, [loadSessionDetail, loadSessions, message, setActiveSessionUid]);
 
-  // 响应 URL ?session= 参数变化（例如浏览器前进/后退或站内跳转回到指定会话）
+  // 响应 URL ?session= / ?new=1 参数变化（例如浏览器前进/后退、⌘K 新建对话或站内跳转回到指定会话）
   const urlSessionUid = searchParams.get("session");
+  const urlNewFlag = searchParams.get("new");
   useEffect(() => {
-    if (!initializedRef.current || !urlSessionUid || urlSessionUid === currentSessionUid) {
+    if (!initializedRef.current) {
+      return;
+    }
+    if (urlNewFlag === "1") {
+      abortRef.current?.abort();
+      setMobileRailOpen(false);
+      setActiveSessionUid(null);
+      setSessionDetail(null);
+      setPreviewArt(null);
+      setPendingUserMsg(null);
+      setLive(createInitialLiveRunState());
+      setShowScrollToBottom(false);
+      isNearBottomRef.current = true;
+      setSearchParamsRef.current({}, { replace: true });
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+      return;
+    }
+    if (!urlSessionUid || urlSessionUid === currentSessionUidRef.current) {
       return;
     }
     if (sessionAgentFilterRef.current) {
@@ -1671,11 +1789,11 @@ export default function ChatPage() {
       setSessionSearch("");
       appliedSessionSearchRef.current = "";
     }
-    setCurrentSessionUid(urlSessionUid);
+    setActiveSessionUid(urlSessionUid);
     void loadSessionDetail(urlSessionUid).catch((err) => {
       message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
     });
-  }, [currentSessionUid, loadSessionDetail, message, urlSessionUid]);
+  }, [loadSessionDetail, message, setActiveSessionUid, urlNewFlag, urlSessionUid]);
 
   // 切换或定位会话时，自动将左侧高亮项滚入可视区
   useEffect(() => {
@@ -1799,49 +1917,58 @@ export default function ChatPage() {
     }
   }, [live.contentText, live.reasoningText, live.subagents.length, live.status, scrollToBottom]);
 
-  const handleCreateSession = async () => {
-    try {
-      const created = await request<SessionItem>("/api/v1/sessions", {
-        method: "POST",
-        body: JSON.stringify({
-          default_agent_uid: selectedAgentUid || undefined,
-          title: "新对话",
-        }),
-      });
-      await loadSessions();
-      setMobileRailOpen(false);
-      setCurrentSessionUid(created.session_uid);
-      setSearchParams({ session: created.session_uid });
-      setPendingUserMsg(null);
-      setLive(createInitialLiveRunState());
-      setShowScrollToBottom(false);
-      isNearBottomRef.current = true;
-      await loadSessionDetail(created.session_uid);
-    } catch (err) {
-      message.error(err instanceof ApiError ? err.message : "创建会话失败");
-    }
+  // 延迟建会话（Lazy Session Creation）：仅切入本地空白草稿迎宾态，发首条消息时才落库创建会话
+  const handleCreateSession = () => {
+    abortRef.current?.abort();
+    setMobileRailOpen(false);
+    setActiveSessionUid(null);
+    setSessionDetail(null);
+    setPreviewArt(null);
+    setSearchParams({}, { replace: true });
+    setPendingUserMsg(null);
+    setLive(createInitialLiveRunState());
+    setShowScrollToBottom(false);
+    isNearBottomRef.current = true;
+    window.requestAnimationFrame(() => composerRef.current?.focus());
   };
 
   const handleDeleteSession = async (uid: string) => {
     try {
+      const deletingCurrent = currentSessionUidRef.current === uid;
+      if (deletingCurrent) {
+        abortRef.current?.abort();
+      }
       await request(`/api/v1/sessions/${uid}`, { method: "DELETE" });
       const list = await loadSessions();
-      if (currentSessionUid === uid) {
+      if (deletingCurrent || currentSessionUidRef.current === uid) {
         const nextUid = list[0]?.session_uid || null;
-        setCurrentSessionUid(nextUid);
+        setActiveSessionUid(nextUid);
         setPendingUserMsg(null);
         setLive(createInitialLiveRunState());
         if (nextUid) {
-          setSearchParams({ session: nextUid });
+          setSearchParams({ session: nextUid }, { replace: true });
           await loadSessionDetail(nextUid);
         } else {
-          setSearchParams({});
+          setSearchParams({}, { replace: true });
           setSessionDetail(null);
         }
       }
+      message.success("已删除会话");
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "删除会话失败");
     }
+  };
+
+  const confirmDeleteSession = (session: SessionItem) => {
+    modal.confirm({
+      title: "确认删除对话",
+      content: `确定删除对话「${session.title || "未命名对话"}」吗？删除后将无法恢复历史消息与产物记录。`,
+      okText: "确认删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      centered: true,
+      onOk: () => handleDeleteSession(session.session_uid),
+    });
   };
 
   const startRenameSession = (s: SessionItem) => {
@@ -1882,7 +2009,7 @@ export default function ChatPage() {
   const handleSelectSession = async (uid: string) => {
     abortRef.current?.abort();
     setMobileRailOpen(false);
-    setCurrentSessionUid(uid);
+    setActiveSessionUid(uid);
     setSearchParams({ session: uid });
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
@@ -1898,7 +2025,12 @@ export default function ChatPage() {
         signal: ctrl.signal,
         onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
       })
-        .then(() => loadSessionDetail(uid))
+        .then(() => {
+          if (!ctrl.signal.aborted) {
+            return loadSessionDetail(uid);
+          }
+          return undefined;
+        })
         .catch(() => undefined);
     }
   };
@@ -1923,7 +2055,7 @@ export default function ChatPage() {
         }),
       });
       sessionUid = created.session_uid;
-      setCurrentSessionUid(sessionUid);
+      setActiveSessionUid(sessionUid);
       setSearchParams({ session: sessionUid });
       await loadSessions();
     }
@@ -2104,7 +2236,27 @@ export default function ChatPage() {
 
   const handleOpenArtifact = (meta: ArtifactMeta) => {
     setPreviewArt(meta);
+    if (isWideDesktop && !sessionRailCollapsed) {
+      setSessionRailCollapsed(true);
+    }
   };
+
+  // Esc 快捷关闭分栏 Canvas / Run Inspector 或中止流式生成
+  useEffect(() => {
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      if (document.querySelector(".ant-modal-wrap")) return;
+      if (previewArt) {
+        setPreviewArt(null);
+      } else if (inspectorOpen) {
+        setInspectorOpen(false);
+      } else if (live.status === "streaming") {
+        void handleCancelRun();
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [inspectorOpen, live.status, previewArt]);
 
   const handleInternalApiLinkClick = useCallback(
     (rawPath: string) => {
@@ -2619,145 +2771,178 @@ export default function ChatPage() {
   const sessionRailInner = (
     <>
       <div className="yp-session-rail-top">
-        <Button type="primary" block icon={<Plus size={15} />} onClick={handleCreateSession}>
-          新建对话
-        </Button>
-        <Select
-          allowClear
-          showSearch
-          size="small"
-          placeholder="按归属 Agent 筛选"
-          optionFilterProp="label"
-          filterOption={(input, option) =>
-            (option?.searchText || "").includes(input.trim().toLowerCase())
-          }
-          value={sessionAgentFilter}
-          onChange={(val) => {
-            setSessionAgentFilter(val);
-            sessionAgentFilterRef.current = val;
-            void loadSessions({ page: 1, agentUid: val, q: appliedSessionSearchRef.current });
-          }}
-          options={agents.map((a) => ({
-            value: a.agent_uid,
-            label: a.is_default ? `${a.name}（默认）` : a.name,
-            searchText: `${a.name} ${a.code} ${a.is_default ? "默认" : ""}`.toLowerCase(),
-          }))}
-        />
-        <Input.Search
-          allowClear
-          size="small"
-          placeholder="搜索对话标题"
-          value={sessionSearch}
-          onChange={(e) => {
-            const v = e.target.value;
-            setSessionSearch(v);
-            if (!v.trim() && appliedSessionSearchRef.current) {
-              appliedSessionSearchRef.current = "";
-              void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: "" });
+        <button type="button" className="yp-new-chat-btn" onClick={handleCreateSession}>
+          <Plus size={15} />
+          <span>新对话</span>
+        </button>
+        <div className="yp-session-search-row">
+          <Input.Search
+            allowClear
+            size="small"
+            placeholder="搜索对话标题"
+            style={{ flex: 1, minWidth: 0 }}
+            value={sessionSearch}
+            onChange={(e) => {
+              const v = e.target.value;
+              setSessionSearch(v);
+              if (!v.trim() && appliedSessionSearchRef.current) {
+                appliedSessionSearchRef.current = "";
+                void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: "" });
+              }
+            }}
+            onSearch={(v) => {
+              const clean = v.trim();
+              appliedSessionSearchRef.current = clean;
+              void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: clean });
+            }}
+          />
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            open={agentFilterOpen}
+            onOpenChange={setAgentFilterOpen}
+            content={
+              <div style={{ width: 224, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 500, color: "var(--yp-color-text-secondary)" }}>按归属 Agent 筛选</div>
+                <Select
+                  allowClear
+                  showSearch
+                  size="small"
+                  style={{ width: "100%" }}
+                  placeholder="全部 Agent"
+                  optionFilterProp="label"
+                  filterOption={(input, option) =>
+                    (option?.searchText || "").includes(input.trim().toLowerCase())
+                  }
+                  value={sessionAgentFilter}
+                  onChange={(val) => {
+                    setSessionAgentFilter(val);
+                    sessionAgentFilterRef.current = val;
+                    setAgentFilterOpen(false);
+                    void loadSessions({ page: 1, agentUid: val, q: appliedSessionSearchRef.current });
+                  }}
+                  options={agents.map((a) => ({
+                    value: a.agent_uid,
+                    label: a.is_default ? `${a.name}（默认）` : a.name,
+                    searchText: `${a.name} ${a.code} ${a.is_default ? "默认" : ""}`.toLowerCase(),
+                  }))}
+                />
+              </div>
             }
-          }}
-          onSearch={(v) => {
-            const clean = v.trim();
-            appliedSessionSearchRef.current = clean;
-            void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: clean });
-          }}
-        />
+          >
+            <Tooltip title={sessionAgentFilter ? "已按 Agent 筛选（点击修改）" : "按归属 Agent 筛选"}>
+              <button
+                type="button"
+                className={`yp-filter-icon-btn${sessionAgentFilter ? " is-active" : ""}`}
+                aria-label="按归属 Agent 筛选"
+              >
+                <Filter size={13} />
+                {sessionAgentFilter ? <span className="yp-filter-active-dot" aria-hidden="true" /> : null}
+              </button>
+            </Tooltip>
+          </Popover>
+        </div>
       </div>
       <div className="yp-session-list" onScroll={handleSessionListScroll}>
         {filteredSessions.length === 0 ? (
           <Empty description="暂无会话" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 48 }} />
         ) : (
-          filteredSessions.map((s) => {
+          filteredSessions.map((s, idx) => {
             const isEditing = editingSessionUid === s.session_uid;
+            const groupLabel = getSessionTimeGroup(s.update_time);
+            const prevGroupLabel = idx > 0 ? getSessionTimeGroup(filteredSessions[idx - 1].update_time) : null;
+            const showGroupHeader = groupLabel !== prevGroupLabel;
             return (
-              <div
-                key={s.session_uid}
-                ref={s.session_uid === currentSessionUid ? activeSessionItemRef : undefined}
-                className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
-                onClick={() => {
-                  if (!isEditing) {
-                    handleSelectSession(s.session_uid);
-                  }
-                }}
-              >
-                <div className="yp-session-item-head">
-                  <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
-                    <Bot size={11} />
-                    <span>{s.default_agent_name}</span>
-                  </span>
-                  <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
-                    <Tooltip title="编辑对话名称">
-                      <Button
-                        type="text"
-                        size="small"
-                        aria-label="编辑对话名称"
-                        icon={<Pencil size={12} />}
-                        onClick={() => startRenameSession(s)}
-                      />
-                    </Tooltip>
-                    <Tooltip title="删除会话">
-                      <Button
-                        type="text"
-                        size="small"
-                        aria-label="删除会话"
-                        icon={<Trash2 size={12} />}
-                        onClick={() => handleDeleteSession(s.session_uid)}
-                      />
-                    </Tooltip>
+              <Fragment key={s.session_uid}>
+                {showGroupHeader ? <div className="yp-session-group-label">{groupLabel}</div> : null}
+                <div
+                  ref={s.session_uid === currentSessionUid ? activeSessionItemRef : undefined}
+                  className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
+                  onClick={() => {
+                    if (!isEditing) {
+                      handleSelectSession(s.session_uid);
+                    }
+                  }}
+                >
+                  <div className="yp-session-item-head">
+                    <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
+                      <Bot size={11} />
+                      <span>{s.default_agent_name}</span>
+                    </span>
+                    <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
+                      <Tooltip title="编辑对话名称">
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label="编辑对话名称"
+                          icon={<Pencil size={12} />}
+                          onClick={() => startRenameSession(s)}
+                        />
+                      </Tooltip>
+                      <Tooltip title="删除会话">
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label="删除会话"
+                          icon={<Trash2 size={12} />}
+                          onClick={() => confirmDeleteSession(s)}
+                        />
+                      </Tooltip>
+                    </div>
                   </div>
-                </div>
 
-                {isEditing ? (
-                  <div className="yp-session-edit-row" onClick={(ev) => ev.stopPropagation()}>
-                    <Input
-                      size="small"
-                      autoFocus
-                      maxLength={120}
-                      value={editingSessionTitle}
-                      disabled={renamingSession}
-                      onChange={(e) => setEditingSessionTitle(e.target.value)}
-                      onPressEnter={() => commitRenameSession(s.session_uid)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          cancelRenameSession();
-                        }
-                      }}
-                    />
-                    <Tooltip title="保存">
-                      <Button
-                        type="text"
+                  {isEditing ? (
+                    <div className="yp-session-edit-row" onClick={(ev) => ev.stopPropagation()}>
+                      <Input
                         size="small"
-                        aria-label="保存对话名称"
-                        loading={renamingSession}
-                        icon={<Check size={13} />}
-                        onClick={() => commitRenameSession(s.session_uid)}
-                      />
-                    </Tooltip>
-                    <Tooltip title="取消">
-                      <Button
-                        type="text"
-                        size="small"
-                        aria-label="取消编辑"
+                        autoFocus
+                        maxLength={120}
+                        value={editingSessionTitle}
                         disabled={renamingSession}
-                        icon={<X size={13} />}
-                        onClick={cancelRenameSession}
+                        onChange={(e) => setEditingSessionTitle(e.target.value)}
+                        onPressEnter={() => commitRenameSession(s.session_uid)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            cancelRenameSession();
+                          }
+                        }}
                       />
-                    </Tooltip>
-                  </div>
-                ) : (
-                  <div
-                    className="yp-session-title"
-                    title={s.title || "未命名对话"}
-                    onDoubleClick={(ev) => {
-                      ev.stopPropagation();
-                      startRenameSession(s);
-                    }}
-                  >
-                    {s.title || "未命名对话"}
-                  </div>
-                )}
-              </div>
+                      <Tooltip title="保存">
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label="保存对话名称"
+                          loading={renamingSession}
+                          icon={<Check size={13} />}
+                          onClick={() => commitRenameSession(s.session_uid)}
+                        />
+                      </Tooltip>
+                      <Tooltip title="取消">
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label="取消编辑"
+                          disabled={renamingSession}
+                          icon={<X size={13} />}
+                          onClick={cancelRenameSession}
+                        />
+                      </Tooltip>
+                    </div>
+                  ) : (
+                    <div
+                      className="yp-session-title"
+                      title={s.title || "未命名对话"}
+                      onDoubleClick={(ev) => {
+                        ev.stopPropagation();
+                        startRenameSession(s);
+                      }}
+                    >
+                      {s.title || "未命名对话"}
+                    </div>
+                  )}
+                </div>
+              </Fragment>
             );
           })
         )}
@@ -2805,7 +2990,47 @@ export default function ChatPage() {
         {sessionRailInner}
       </Drawer>
 
-      <section className="yp-chat-stage">
+      <section
+        className="yp-chat-stage"
+        onDragEnter={(ev) => {
+          if (Array.from(ev.dataTransfer.types || []).includes("Files")) {
+            ev.preventDefault();
+            stageDragDepthRef.current += 1;
+            setStageDragOver(true);
+          }
+        }}
+        onDragOver={(ev) => {
+          if (Array.from(ev.dataTransfer.types || []).includes("Files")) {
+            ev.preventDefault();
+          }
+        }}
+        onDragLeave={() => {
+          stageDragDepthRef.current = Math.max(0, stageDragDepthRef.current - 1);
+          if (stageDragDepthRef.current === 0) {
+            setStageDragOver(false);
+          }
+        }}
+        onDrop={(ev) => {
+          if (ev.dataTransfer.files?.length) {
+            ev.preventDefault();
+            stageDragDepthRef.current = 0;
+            setStageDragOver(false);
+            setComposerDragOver(false);
+            void handleUploadFiles(ev.dataTransfer.files);
+          }
+        }}
+      >
+        {stageDragOver ? (
+          <div className="yp-stage-drop-overlay" aria-hidden="true">
+            <div className="yp-stage-drop-card">
+              <Upload size={26} style={{ color: "var(--yp-color-brand)" }} />
+              <div style={{ fontSize: 15, fontWeight: 600 }}>松开即可上传并解析附件</div>
+              <div style={{ fontSize: 12.5, color: "var(--yp-color-text-muted)" }}>
+                支持 PDF / DOCX / PPTX / XLSX / 图片（自动长文档目录索引与扫描件 OCR）
+              </div>
+            </div>
+          </div>
+        ) : null}
         <header className="yp-chat-toolbar">
           <Space size={8} wrap>
             <Tooltip title={sessionRailCollapsed ? "展开会话列表" : "收起会话列表"}>
@@ -3010,20 +3235,24 @@ export default function ChatPage() {
                     <Fragment key={msg.message_uid}>
                       {dateDivider}
                       <div className="yp-msg-assistant">
-                        {msgPlan && msgPlan.tasks.length > 0 ? (
-                          <PlanChecklist title={`${msgPlan.agent_name} · 任务拆解与进度`} tasks={msgPlan.tasks} />
-                        ) : null}
-                        {msg.reasoning_text ? <ReasoningPanel text={msg.reasoning_text} /> : null}
-                        {isLiveRunMsg && live.toolCalls.length > 0 ? (
-                          <ToolCallChips calls={live.toolCalls} />
-                        ) : msg.run_uid && sessionDetail?.tool_invocations?.[msg.run_uid]?.length ? (
-                          <PersistedToolInvocationsPanel items={sessionDetail.tool_invocations[msg.run_uid]} />
-                        ) : null}
-                        {isLiveRunMsg
-                          ? live.subagents.map((sub) => (
+                        {isLiveRunMsg ? (
+                          <>
+                            {msgPlan && msgPlan.tasks.length > 0 ? (
+                              <PlanChecklist title={`${msgPlan.agent_name} · 任务拆解与进度`} tasks={msgPlan.tasks} />
+                            ) : null}
+                            {msg.reasoning_text ? <ReasoningPanel text={msg.reasoning_text} /> : null}
+                            {live.toolCalls.length > 0 ? <ToolCallChips calls={live.toolCalls} /> : null}
+                            {live.subagents.map((sub) => (
                               <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
-                            ))
-                          : null}
+                            ))}
+                          </>
+                        ) : (
+                          <TurnProcessSummary
+                            plan={msgPlan}
+                            reasoningText={msg.reasoning_text}
+                            toolInvocations={msg.run_uid ? sessionDetail?.tool_invocations?.[msg.run_uid] : undefined}
+                          />
+                        )}
                         {msg.state === "incomplete" || msg.state === "repaired" ? (
                           <StatusBadge value={msg.state} />
                         ) : null}
@@ -3216,20 +3445,37 @@ export default function ChatPage() {
               ) : null}
 
               {visibleArtifacts.length > 0 ? (
-                <div className="yp-process-box">
-                  <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>产物（Artifacts）</div>
-                  <Space wrap>
-                    {visibleArtifacts.map((art) => (
-                      <Button
+                <div className="yp-artifact-grid">
+                  {visibleArtifacts.map((art) => {
+                    const sizeKb =
+                      art.size_bytes >= 1024 * 1024
+                        ? `${(art.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+                        : art.size_bytes >= 1024
+                          ? `${(art.size_bytes / 1024).toFixed(1)} KB`
+                          : `${art.size_bytes} B`;
+                    const ext = art.name.includes(".") ? art.name.split(".").pop()?.toUpperCase() : art.kind.toUpperCase();
+                    return (
+                      <button
                         key={art.artifact_uid}
-                        size="small"
-                        icon={<FileText size={13} />}
+                        type="button"
+                        className="yp-artifact-card"
                         onClick={() => handleOpenArtifact(art)}
                       >
-                        {art.name}
-                      </Button>
-                    ))}
-                  </Space>
+                        <span className="yp-artifact-icon" aria-hidden="true">
+                          <FileText size={16} />
+                        </span>
+                        <span className="yp-artifact-info">
+                          <span className="yp-artifact-name" title={art.name}>
+                            {art.name}
+                          </span>
+                          <span className="yp-artifact-meta yp-mono">
+                            {ext || "FILE"} · {sizeKb} · 点击预览
+                          </span>
+                        </span>
+                        <ChevronRight size={15} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0 }} />
+                      </button>
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -3251,6 +3497,14 @@ export default function ChatPage() {
                     {agents.find((a) => a.agent_uid === selectedAgentUid)?.description ||
                       "主 Agent 将按目标拆解任务并透明呈现思考与进度，按需动态调度专家子 Agent、知识库与工具协同完成。"}
                   </p>
+                  <div className="yp-runtime-pills" aria-label="平台运行时能力">
+                    {["PydanticAI", "AG-UI SSE", "OpenSandbox", "pgvector", "Vision OCR"].map((cap) => (
+                      <span key={cap} className="yp-runtime-pill">
+                        <span className="yp-runtime-pill-dot" aria-hidden="true" />
+                        <span>{cap}</span>
+                      </span>
+                    ))}
+                  </div>
                   <div className="yp-welcome-starters">
                     {WELCOME_STARTERS.map((starter) => {
                       const Icon = starter.icon;
@@ -3314,7 +3568,7 @@ export default function ChatPage() {
           />
 
           <div
-            className={`yp-chat-composer${composerDragOver ? " is-dragover" : ""}`}
+            className={`yp-chat-composer${composerDragOver ? " is-dragover" : ""}${live.status === "streaming" ? " is-streaming" : ""}`}
             onDragOver={(ev) => {
               ev.preventDefault();
               setComposerDragOver(true);
@@ -3500,6 +3754,12 @@ export default function ChatPage() {
                   void handleUploadFiles(pastedFiles);
                 }
               }}
+              onKeyDown={(ev) => {
+                if (ev.key === "ArrowUp" && !draft && lastUserPromptRef.current && !ev.nativeEvent.isComposing) {
+                  ev.preventDefault();
+                  setDraft(lastUserPromptRef.current);
+                }
+              }}
               onPressEnter={(ev) => {
                 if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
                   ev.preventDefault();
@@ -3606,7 +3866,11 @@ export default function ChatPage() {
         ) : null}
       </Modal>
 
-      <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
+      <ArtifactPreviewDrawer
+        artifact={previewArt}
+        mode={isWideDesktop ? "split" : "drawer"}
+        onClose={() => setPreviewArt(null)}
+      />
 
       <Drawer
         title={outlineData ? `文档目录 · ${outlineData.filename}` : "文档目录与解析状态"}

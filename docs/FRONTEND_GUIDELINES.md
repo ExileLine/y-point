@@ -1,6 +1,7 @@
-# Y-Point-x 前端设计与编码规范
+# Y-Point 前端设计与编码规范（Y-Point Aether）
 
 > 适用范围：`web/` 下的全部页面、组件与样式（React 18 + TypeScript + Ant Design 5 + Vite）。
+> 设计体系：**Y-Point Aether（轻墨对话式运行时）**——融合 Gemini / ChatGPT 的极简中性对话体验（Obsidian Neutral 深色 / Daylight Paper 浅色、悬浮胶囊输入框、无框会话栏、Canvas 产物卡片）与工程级运行时观测精度（去套壳 KPI 卡片、微光语义状态胶囊、等宽遥测数字）。
 > 单一真源：`web/src/styles/design-tokens.css` 为设计 Token 的唯一来源，`web/src/ThemeProvider.tsx` 为 Token 到 Ant Design 主题的唯一映射。
 > 新增和修改的代码均须遵守本文的“必须”条款。
 

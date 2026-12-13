@@ -1,6 +1,6 @@
 :root {
   color-scheme: light;
-  --yp-font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --yp-font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --yp-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --yp-font-size-xs: 12px;
@@ -21,98 +21,131 @@
   --yp-space-8: 32px;
 
   --yp-radius-sm: 6px;
-  --yp-radius-md: 8px;
-  --yp-radius-lg: 12px;
-  --yp-radius-xl: 16px;
-  --yp-radius-message: 16px;
+  --yp-radius-md: 10px;
+  --yp-radius-lg: 14px;
+  --yp-radius-card: 16px;
+  --yp-radius-xl: 20px;
+  --yp-radius-composer: 24px;
+  --yp-radius-message: 20px;
   --yp-radius-pill: 999px;
 
   --yp-border-width: 1px;
   --yp-focus-width: 2px;
 
-  --yp-nav-width: 220px;
+  --yp-nav-width: 214px;
   --yp-nav-collapsed-width: 62px;
   --yp-header-height: 52px;
   --yp-content-max-width: 1360px;
-  --yp-message-max-width: 760px;
-  --yp-chat-rail-width: 264px;
+  --yp-message-max-width: 768px;
+  --yp-chat-rail-width: 256px;
 
-  /* Studio Ink · Light Palette */
-  --yp-color-brand: #2b59ff;
-  --yp-color-brand-hover: #1f47d6;
-  --yp-color-brand-soft: rgba(43, 89, 255, 0.08);
+  /* Y-Point Aether · Daylight Paper */
+  --yp-color-brand: #2f5bff;
+  --yp-color-brand-hover: #2148db;
+  --yp-color-brand-soft: rgba(47, 91, 255, 0.08);
   --yp-color-on-brand: #ffffff;
 
-  --yp-color-page: #f6f7f9;
+  --yp-color-cta-bg: #111318;
+  --yp-color-cta-text: #ffffff;
+  --yp-color-cta-hover: #272b34;
+
+  --yp-color-rail: #f5f6f8;
+  --yp-color-page: #ffffff;
   --yp-color-surface: #ffffff;
-  --yp-color-surface-subtle: #f1f3f6;
-  --yp-color-surface-muted: #eef0f4;
-  --yp-color-text: #101318;
-  --yp-color-text-secondary: #475467;
-  --yp-color-text-muted: #667085;
-  --yp-color-border: #e4e7ec;
-  --yp-color-border-subtle: #eef0f4;
-  --yp-color-focus: #2b59ff;
+  --yp-color-surface-subtle: #f4f6f9;
+  --yp-color-surface-muted: #eef1f5;
+  --yp-color-text: #111318;
+  --yp-color-text-secondary: #4b5565;
+  --yp-color-text-muted: #7a8496;
+  --yp-color-border: rgba(15, 23, 42, 0.085);
+  --yp-color-border-subtle: rgba(15, 23, 42, 0.05);
+  --yp-color-border-strong: rgba(15, 23, 42, 0.16);
+  --yp-color-focus: #2f5bff;
 
-  --yp-color-chat-user-bg: #f0f4ff;
-  --yp-color-chat-user-border: rgba(43, 89, 255, 0.22);
+  --yp-color-chat-user-bg: #f3f5f8;
+  --yp-color-chat-user-border: rgba(15, 23, 42, 0.07);
 
-  --yp-color-code-bg: #f5f7fa;
-  --yp-color-code-header: #eceff4;
-  --yp-color-success-text: #15803d;
+  --yp-color-code-bg: #f6f8fb;
+  --yp-color-code-header: #eef1f6;
+
+  --yp-color-success: #10b981;
+  --yp-color-success-bg: rgba(16, 185, 129, 0.1);
+  --yp-color-success-text: #047857;
+  --yp-color-warning: #f59e0b;
+  --yp-color-warning-bg: rgba(245, 158, 11, 0.12);
   --yp-color-warning-text: #b45309;
+  --yp-color-error: #ef4444;
   --yp-color-error-text: #b91c1c;
-  --yp-color-error-soft: #fef2f2;
+  --yp-color-error-soft: rgba(239, 68, 68, 0.1);
+  --yp-color-cyan: #06b6d4;
+  --yp-color-cyan-bg: rgba(6, 182, 212, 0.1);
 
-  --yp-shadow-sm: 0 1px 2px rgba(16, 19, 24, 0.04);
-  --yp-shadow-md: 0 4px 16px rgba(16, 19, 24, 0.06), 0 1px 3px rgba(16, 19, 24, 0.04);
-  --yp-shadow-composer: 0 6px 24px rgba(16, 19, 24, 0.06), 0 1px 3px rgba(16, 19, 24, 0.04);
-  --yp-shadow-focus: 0 0 0 3px rgba(43, 89, 255, 0.14);
+  /* Signature AG-UI Runtime Pulse Gradient (used sparingly for active streaming & brand node) */
+  --yp-pulse-gradient: linear-gradient(135deg, #4f7bff 0%, #7c6bf0 55%, #22b8cf 100%);
 
-  --yp-dot-grid: rgba(16, 19, 24, 0.075);
+  --yp-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --yp-shadow-md: 0 6px 20px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --yp-shadow-composer: 0 8px 28px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --yp-shadow-focus: 0 0 0 3px rgba(47, 91, 255, 0.14);
+
+  --yp-dot-grid: rgba(15, 23, 42, 0.065);
 
   --yp-scrollbar-track: transparent;
-  --yp-scrollbar-thumb: rgba(16, 19, 24, 0.15);
-  --yp-scrollbar-thumb-hover: rgba(16, 19, 24, 0.28);
+  --yp-scrollbar-thumb: rgba(15, 23, 42, 0.14);
+  --yp-scrollbar-thumb-hover: rgba(15, 23, 42, 0.26);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  /* Studio Ink · Obsidian Dark Palette */
-  --yp-color-brand: #5c85ff;
-  --yp-color-brand-hover: #7b9eff;
-  --yp-color-brand-soft: rgba(92, 133, 255, 0.14);
+  /* Y-Point Aether · Obsidian Neutral */
+  --yp-color-brand: #6e94ff;
+  --yp-color-brand-hover: #8aa9ff;
+  --yp-color-brand-soft: rgba(110, 148, 255, 0.13);
   --yp-color-on-brand: #ffffff;
 
-  --yp-color-page: #090b0f;
-  --yp-color-surface: #11141b;
-  --yp-color-surface-subtle: #161a24;
-  --yp-color-surface-muted: #1c212d;
-  --yp-color-text: #f3f5f8;
-  --yp-color-text-secondary: #c4cbd7;
-  --yp-color-text-muted: #8993a4;
-  --yp-color-border: rgba(255, 255, 255, 0.09);
-  --yp-color-border-subtle: rgba(255, 255, 255, 0.055);
-  --yp-color-focus: #5c85ff;
+  --yp-color-cta-bg: #f4f5f7;
+  --yp-color-cta-text: #111318;
+  --yp-color-cta-hover: #ffffff;
 
-  --yp-color-chat-user-bg: rgba(92, 133, 255, 0.14);
-  --yp-color-chat-user-border: rgba(92, 133, 255, 0.28);
+  --yp-color-rail: #0e0f12;
+  --yp-color-page: #151619;
+  --yp-color-surface: #1d1f24;
+  --yp-color-surface-subtle: #22252b;
+  --yp-color-surface-muted: #262930;
+  --yp-color-text: #f4f5f7;
+  --yp-color-text-secondary: #b4bbc6;
+  --yp-color-text-muted: #7c8492;
+  --yp-color-border: rgba(255, 255, 255, 0.075);
+  --yp-color-border-subtle: rgba(255, 255, 255, 0.045);
+  --yp-color-border-strong: rgba(255, 255, 255, 0.15);
+  --yp-color-focus: #6e94ff;
 
-  --yp-color-code-bg: #141821;
-  --yp-color-code-header: #1a1f2b;
-  --yp-color-success-text: #4ade80;
+  --yp-color-chat-user-bg: #262930;
+  --yp-color-chat-user-border: rgba(255, 255, 255, 0.08);
+
+  --yp-color-code-bg: #101216;
+  --yp-color-code-header: #181a20;
+
+  --yp-color-success: #10b981;
+  --yp-color-success-bg: rgba(16, 185, 129, 0.14);
+  --yp-color-success-text: #34d399;
+  --yp-color-warning: #f59e0b;
+  --yp-color-warning-bg: rgba(245, 158, 11, 0.15);
   --yp-color-warning-text: #fbbf24;
+  --yp-color-error: #ef4444;
   --yp-color-error-text: #f87171;
   --yp-color-error-soft: rgba(248, 113, 113, 0.14);
+  --yp-color-cyan: #22d3ee;
+  --yp-color-cyan-bg: rgba(34, 211, 238, 0.12);
 
-  --yp-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --yp-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
-  --yp-shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.35);
-  --yp-shadow-focus: 0 0 0 3px rgba(92, 133, 255, 0.22);
+  --yp-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --yp-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --yp-shadow-composer: 0 10px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --yp-shadow-focus: 0 0 0 3px rgba(110, 148, 255, 0.2);
 
-  --yp-dot-grid: rgba(255, 255, 255, 0.065);
+  --yp-dot-grid: rgba(255, 255, 255, 0.055);
 
   --yp-scrollbar-track: transparent;
-  --yp-scrollbar-thumb: rgba(148, 163, 184, 0.22);
-  --yp-scrollbar-thumb-hover: rgba(148, 163, 184, 0.38);
+  --yp-scrollbar-thumb: rgba(180, 187, 198, 0.18);
+  --yp-scrollbar-thumb-hover: rgba(180, 187, 198, 0.34);
 }
