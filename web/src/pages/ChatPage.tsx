@@ -1414,6 +1414,7 @@ export default function ChatPage() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<ComponentRef<typeof Input.TextArea> | null>(null);
   const activeSessionItemRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledSessionUidRef = useRef<string | null>(null);
   const initializedRef = useRef<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -1795,13 +1796,22 @@ export default function ChatPage() {
     });
   }, [loadSessionDetail, message, setActiveSessionUid, urlNewFlag, urlSessionUid]);
 
-  // 切换或定位会话时，自动将左侧高亮项滚入可视区
+  // 切换或定位会话时，仅在首次定位到该会话时将其滚入可视区，避免向下分页加载更多会话时把滚动条拉回顶部
   useEffect(() => {
     if (!currentSessionUid) {
+      lastScrolledSessionUidRef.current = null;
       return;
     }
+    if (lastScrolledSessionUidRef.current === currentSessionUid) {
+      return;
+    }
+    const el = activeSessionItemRef.current;
+    if (!el) {
+      return;
+    }
+    lastScrolledSessionUidRef.current = currentSessionUid;
     const frame = window.requestAnimationFrame(() => {
-      activeSessionItemRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [currentSessionUid, sessions.length]);
@@ -2865,10 +2875,12 @@ export default function ChatPage() {
                   }}
                 >
                   <div className="yp-session-item-head">
-                    <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
-                      <Bot size={11} />
-                      <span>{s.default_agent_name}</span>
-                    </span>
+                    <Tooltip title={s.default_agent_name} placement="topLeft" mouseEnterDelay={0.25}>
+                      <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
+                        <Bot size={11} />
+                        <span className="yp-session-agent-badge-text">{s.default_agent_name}</span>
+                      </span>
+                    </Tooltip>
                     <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
                       <Tooltip title="编辑对话名称">
                         <Button

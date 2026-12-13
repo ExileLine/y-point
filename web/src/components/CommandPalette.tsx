@@ -44,6 +44,8 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const [recentSessions, setRecentSessions] = useState<SessionItem[]>([]);
   const [recentAgents, setRecentAgents] = useState<AgentItem[]>([]);
   const inputRef = useRef<ComponentRef<typeof Input> | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const scrollOnKeyRef = useRef(false);
 
   const items: CommandItem[] = useMemo(() => {
     const base: CommandItem[] = [
@@ -214,8 +216,25 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   }, [open]);
 
   useEffect(() => {
+    scrollOnKeyRef.current = false;
     setActiveIndex(0);
+    if (listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
   }, [query]);
+
+  useEffect(() => {
+    if (!open || !scrollOnKeyRef.current) return;
+    scrollOnKeyRef.current = false;
+    const listEl = listRef.current;
+    if (!listEl) return;
+    if (activeIndex === 0) {
+      listEl.scrollTop = 0;
+      return;
+    }
+    const target = listEl.querySelector<HTMLElement>(`[data-cmd-index="${activeIndex}"]`);
+    target?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, filtered.length, open]);
 
   const executeItem = (item: CommandItem) => {
     onClose();
@@ -225,9 +244,11 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const handleKeyDown = (e: ReactKeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      scrollOnKeyRef.current = true;
       setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      scrollOnKeyRef.current = true;
       setActiveIndex((prev) => (filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0));
     } else if (e.key === "Enter" && filtered[activeIndex]) {
       e.preventDefault();
@@ -259,7 +280,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           <kbd className="yp-cmd-kbd">ESC</kbd>
         </div>
 
-        <div className="yp-cmd-list">
+        <div ref={listRef} className="yp-cmd-list">
           {filtered.length === 0 ? (
             <div className="yp-cmd-empty">未找到匹配的命令或页面</div>
           ) : (
@@ -272,8 +293,15 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                   {showGroup ? <div className="yp-cmd-group-label">{item.group}</div> : null}
                   <button
                     type="button"
+                    data-cmd-index={idx}
+                    aria-selected={idx === activeIndex}
                     className={`yp-cmd-item${idx === activeIndex ? " active" : ""}`}
-                    onMouseEnter={() => setActiveIndex(idx)}
+                    onMouseMove={() => {
+                      if (activeIndex !== idx) {
+                        scrollOnKeyRef.current = false;
+                        setActiveIndex(idx);
+                      }
+                    }}
                     onClick={() => executeItem(item)}
                   >
                     <span className="yp-cmd-item-left">

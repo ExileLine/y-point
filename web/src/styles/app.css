@@ -412,40 +412,309 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* 登录页：极简坐标点阵画布 */
-.yp-login-page {
+/* 登录页：Y-Point Aether 双栏运行时舞台 + 无框极简登录面 */
+.yp-login-split {
   min-height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: var(--yp-space-6);
+  display: grid;
+  grid-template-columns: minmax(460px, 1.18fr) minmax(400px, 1fr);
   background-color: var(--yp-color-page);
-  background-image: radial-gradient(var(--yp-dot-grid) 1px, transparent 1px);
-  background-size: 24px 24px;
 }
 
-.yp-login-box {
-  width: 100%;
-  max-width: 392px;
-  background-color: var(--yp-color-surface);
+.yp-login-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 28px;
+  padding: 36px 48px 32px;
+  background-color: var(--yp-color-rail);
+  background-image:
+    radial-gradient(640px 420px at 14% 8%, rgba(79, 123, 255, 0.09), transparent 72%),
+    radial-gradient(520px 360px at 88% 84%, rgba(34, 184, 207, 0.07), transparent 72%),
+    radial-gradient(var(--yp-dot-grid) 1px, transparent 1px);
+  background-size: auto, auto, 24px 24px;
+  border-right: var(--yp-border-width) solid var(--yp-color-border-subtle);
+  overflow: hidden;
+}
+
+.yp-login-stage-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.yp-login-version {
+  padding: 2px 8px;
+  border-radius: var(--yp-radius-pill);
   border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
+  color: var(--yp-color-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.yp-login-stage-main {
+  max-width: 560px;
+  width: 100%;
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.yp-login-hero-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.25;
+  color: var(--yp-color-text);
+}
+
+.yp-login-hero-desc {
+  margin: 0 0 8px;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--yp-color-text-secondary);
+}
+
+.yp-login-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
   border-radius: var(--yp-radius-xl);
-  padding: var(--yp-space-8);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
   box-shadow: var(--yp-shadow-md);
 }
 
-.yp-login-head {
+.yp-login-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: var(--yp-border-width) solid var(--yp-color-border-subtle);
+}
+
+.yp-login-preview-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--yp-color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yp-login-preview-trace {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 8px 12px;
+  border-radius: var(--yp-radius-lg);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--yp-color-text-secondary);
+}
+
+.yp-login-timeline {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.yp-login-step {
+  position: relative;
+  display: flex;
   align-items: flex-start;
-  gap: var(--yp-space-2);
-  margin-bottom: var(--yp-space-6);
+  gap: 12px;
+}
+
+.yp-login-step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 30px;
+  bottom: -10px;
+  width: 1px;
+  background-color: var(--yp-color-border);
+}
+
+.yp-login-step-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--yp-radius-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.yp-login-step-icon.is-brand {
+  background-color: var(--yp-color-brand-soft);
+  color: var(--yp-color-brand);
+}
+
+.yp-login-step-icon.is-success {
+  background-color: var(--yp-color-success-bg);
+  color: var(--yp-color-success-text);
+}
+
+.yp-login-step-icon.is-cyan {
+  background-color: var(--yp-color-cyan-bg);
+  color: var(--yp-color-cyan);
+}
+
+.yp-login-step-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.yp-login-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--yp-color-text);
+}
+
+.yp-login-step-meta {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-login-step-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-login-stage-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.yp-login-caps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.yp-login-stage-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-login-auth {
+  display: flex;
+  flex-direction: column;
+  padding: 28px 40px 36px;
+  background-color: var(--yp-color-page);
+}
+
+.yp-login-auth-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.yp-login-mobile-brand {
+  display: none;
+}
+
+.yp-login-theme-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--yp-radius-pill);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle);
+  color: var(--yp-color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.yp-login-theme-btn:hover {
+  border-color: var(--yp-color-border-strong);
+  color: var(--yp-color-text);
+  background-color: var(--yp-color-surface-muted);
+}
+
+.yp-login-form-wrap {
+  width: 100%;
+  max-width: 368px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.yp-login-form-head {
+  margin-bottom: 24px;
+}
+
+.yp-login-form-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: var(--yp-color-text);
+}
+
+.yp-login-form-sub {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-login-submit-btn.ant-btn {
+  margin-top: 6px;
+  height: 44px;
+  border-radius: var(--yp-radius-md);
+  border: none;
+  background-color: var(--yp-color-cta-bg);
+  color: var(--yp-color-cta-text);
+  font-size: 14.5px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  box-shadow: none;
+}
+
+.yp-login-submit-btn.ant-btn:hover:not(:disabled),
+.yp-login-submit-btn.ant-btn:focus-visible:not(:disabled) {
+  background-color: var(--yp-color-cta-hover) !important;
+  color: var(--yp-color-cta-text) !important;
+  border-color: transparent !important;
 }
 
 .yp-login-hint {
-  margin-top: var(--yp-space-5);
-  padding-top: var(--yp-space-3);
+  margin-top: 22px;
+  padding-top: 16px;
   border-top: var(--yp-border-width) solid var(--yp-color-border-subtle);
   font-size: var(--yp-font-size-xs);
   color: var(--yp-color-text-muted);
@@ -455,7 +724,7 @@ body,
 }
 
 .yp-login-fill-btn {
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: var(--yp-radius-pill);
   border: var(--yp-border-width) solid var(--yp-color-border);
   background-color: var(--yp-color-surface-subtle);
@@ -469,6 +738,21 @@ body,
   border-color: var(--yp-color-brand);
   color: var(--yp-color-brand);
   background-color: var(--yp-color-brand-soft);
+}
+
+@media (max-width: 960px) {
+  .yp-login-split {
+    grid-template-columns: 1fr;
+  }
+  .yp-login-stage {
+    display: none;
+  }
+  .yp-login-mobile-brand {
+    display: inline-flex;
+  }
+  .yp-login-auth {
+    padding: 24px 20px 36px;
+  }
 }
 
 /* 对话工作台 */
@@ -635,6 +919,11 @@ body,
   flex-shrink: 0;
 }
 
+.yp-agent-card-icon.is-specialist {
+  background-color: var(--yp-color-success-bg);
+  color: var(--yp-color-success-text);
+}
+
 .yp-agent-card-name {
   font-size: 14px;
   font-weight: 600;
@@ -679,22 +968,36 @@ body,
   align-items: center;
   gap: 4px;
   align-self: flex-start;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
-  padding: 0 6px;
+  padding: 1px 7px;
   border-radius: var(--yp-radius-pill);
   font-size: 11px;
-  font-weight: 450;
-  line-height: 1.6;
-  color: var(--yp-color-text-muted);
-  background-color: var(--yp-color-surface-subtle);
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--yp-color-success-text);
+  background-color: var(--yp-color-success-bg);
+  border: var(--yp-border-width) solid rgba(16, 185, 129, 0.24);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.yp-session-agent-badge svg {
+  flex-shrink: 0;
+}
+
+.yp-session-agent-badge-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .yp-session-agent-badge.is-default {
   color: var(--yp-color-brand);
   background-color: var(--yp-color-brand-soft);
+  border-color: rgba(47, 91, 255, 0.22);
 }
 
 .yp-session-title {

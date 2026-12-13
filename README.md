@@ -59,6 +59,11 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ![Anthropic-Standard Skills Center](docs/images/skills-center.png)
 
+### Y-Point Aether Sign-In Experience (`/login`)
+*Clean dual-column self-hosted workspace entry featuring a live-themed multi-agent runtime stage preview and instant light/dark toggle.*
+
+![Y-Point Aether Sign-In](docs/images/login-page.png)
+
 ---
 
 ## Key Features

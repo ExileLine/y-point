@@ -187,7 +187,7 @@ export default function AgentsPage() {
                   <div key={row.agent_uid} className="yp-agent-card">
                     <div className="yp-agent-card-head">
                       <div className="yp-agent-card-title-wrap">
-                        <span className="yp-agent-card-icon">
+                        <span className={`yp-agent-card-icon${row.is_default ? "" : " is-specialist"}`}>
                           <Bot size={16} />
                         </span>
                         <div style={{ minWidth: 0 }}>

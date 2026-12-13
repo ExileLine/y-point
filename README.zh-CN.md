@@ -59,6 +59,11 @@
 
 ![Anthropic 标准 Skill 技能包中心](docs/images/skills-center.png)
 
+### Y-Point Aether 双栏登录页（`/login`）
+*清爽自托管入口，左侧呈现多 Agent 协同、OpenSandbox 与 Canvas 产物链路微缩舞台，支持浅色 / 深色主题一键切换。*
+
+![Y-Point Aether 双栏登录页](docs/images/login-page.png)
+
 ---
 
 ## 核心能力
