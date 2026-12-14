@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.core.enums import (
+    InterruptKind,
     InterruptState,
     MessageRole,
     MessageState,
@@ -125,8 +126,12 @@ async def submit_or_resume_run(
                 raise CustomException(status_code=400, detail=f"无效或已处理的中断 ID: {int_uid}", custom_code=10005)
             payload_obj = entry.get("payload") or {}
             status_val = str(entry.get("status") or "resolved")
-            if status_val == "cancelled":
+            if status_val == "cancelled" or (
+                int_row.kind == InterruptKind.USER_INPUT and payload_obj.get("skipped") is True
+            ):
                 int_row.state = InterruptState.CANCELLED
+            elif int_row.kind == InterruptKind.USER_INPUT:
+                int_row.state = InterruptState.RESOLVED
             elif payload_obj.get("approved") is True:
                 int_row.state = InterruptState.APPROVED
             elif payload_obj.get("approved") is False:
@@ -229,7 +234,7 @@ async def submit_or_resume_run(
         if active_run and active_run.state in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}:
             raise CustomException(
                 status_code=409,
-                detail="当前会话已有正在执行或等待审批的运行实例，请先等待完成、处理审批或取消当前运行",
+                detail="当前会话已有正在执行或等待确认的运行实例，请先等待完成、处理确认或取消当前运行",
                 custom_code=409,
             )
         session_row.active_run_uid = None

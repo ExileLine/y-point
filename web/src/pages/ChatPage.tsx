@@ -124,6 +124,7 @@ import {
   type TurnUsageMetrics,
   type UploadedAttachment,
 } from "../api";
+import { AskUserInterruptCard } from "../components/AskUserInterruptCard";
 import { BrandLogo } from "../components/BrandLogo";
 import { StatusBadge } from "../components/StatusBadge";
 const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
@@ -383,6 +384,9 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   }
   if (toolSource === "knowledge_base" || toolName === "search_knowledge_base") {
     return { badge: "知识库", badgeColor: "green", label: toolName };
+  }
+  if (toolName === "ask_user") {
+    return { badge: "提问确认", badgeColor: "geekblue", label: toolName };
   }
   return { badge: null, label: toolName };
 }
@@ -2530,7 +2534,12 @@ export default function ChatPage() {
     }
   };
 
-  const handleApproveInterrupt = async (interruptUid: string, toolCallId: string | null, approved: boolean) => {
+  const handleResumeInterrupt = async (
+    interruptUid: string,
+    toolCallId: string | null,
+    payload: Record<string, unknown>,
+    status: "resolved" | "cancelled" = "resolved",
+  ) => {
     const sessionUid = currentSessionUidRef.current;
     if (!sessionUid) {
       return;
@@ -2539,7 +2548,22 @@ export default function ChatPage() {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setLive((prev) => ({ ...prev, status: "streaming", errorMessage: null }));
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setLive((prev) => ({
+      ...prev,
+      status: "streaming",
+      errorMessage: null,
+      interrupts: prev.interrupts.filter((item) => item.interrupt_uid !== interruptUid),
+    }));
+    setSessionDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            pending_interrupts: prev.pending_interrupts.filter((item) => item.interrupt_uid !== interruptUid),
+          }
+        : prev,
+    );
     try {
       await streamAgUiRun({
         payload: {
@@ -2550,8 +2574,8 @@ export default function ChatPage() {
             {
               interruptId: interruptUid,
               toolCallId,
-              status: "resolved",
-              payload: { approved },
+              status,
+              payload,
             },
           ],
           forwardedProps: {
@@ -2578,14 +2602,19 @@ export default function ChatPage() {
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
       }
-      const errMsg = err instanceof Error ? err.message : "提交审批恢复失败";
+      const errMsg = err instanceof Error ? err.message : "提交恢复失败";
       message.error(errMsg);
       setLive((prev) => ({
         ...prev,
         status: "error",
         errorMessage: errMsg,
       }));
+      void loadSessionDetail(sessionUid);
     }
+  };
+
+  const handleApproveInterrupt = async (interruptUid: string, toolCallId: string | null, approved: boolean) => {
+    await handleResumeInterrupt(interruptUid, toolCallId, { approved }, "resolved");
   };
 
   const handleCompactSession = async () => {
@@ -2921,6 +2950,7 @@ export default function ChatPage() {
   const activeInterrupts = live.interrupts.length
     ? live.interrupts
     : sessionDetail?.pending_interrupts || [];
+  const hasPendingUserInputInterrupt = activeInterrupts.some((intr) => intr.kind === "user_input");
   const visibleArtifacts = live.artifacts.length ? live.artifacts : sessionDetail?.artifacts || [];
   const liveSupplementMap = useMemo(
     () => new Map(live.supplements.map((s) => [s.messageId, s])),
@@ -3925,6 +3955,18 @@ export default function ChatPage() {
               ))}
 
               {activeInterrupts.map((intr) => {
+                if (intr.kind === "user_input") {
+                  return (
+                    <AskUserInterruptCard
+                      key={intr.interrupt_uid}
+                      interrupt={intr}
+                      submitting={live.status === "streaming"}
+                      onSubmit={(interruptUid, toolCallId, payload, status) =>
+                        void handleResumeInterrupt(interruptUid, toolCallId, { ...payload }, status)
+                      }
+                    />
+                  );
+                }
                 const reqToolName = intr.request_payload?.tool_name;
                 const reqToolSource = intr.request_payload?.tool_source;
                 const reqArgs = intr.request_payload?.arguments;
@@ -4314,9 +4356,11 @@ export default function ChatPage() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               placeholder={
-                isRunAcceptingSupplements
-                  ? "补充上下文或追加要求（Enter 动态注入当前运行，Shift + Enter 换行；支持拖拽文件或粘贴截图）"
-                  : "输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
+                hasPendingUserInputInterrupt
+                  ? "请先在上方卡片回答 Agent 的问题（也可在此补充额外背景上下文）"
+                  : isRunAcceptingSupplements
+                    ? "补充上下文或追加要求（Enter 动态注入当前运行，Shift + Enter 换行；支持拖拽文件或粘贴截图）"
+                    : "输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
               }
               autoSize={{ minRows: 2, maxRows: 6 }}
               variant="borderless"

@@ -161,7 +161,7 @@ export default function RunsPage() {
                 }}
                 options={[
                   { value: "running", label: "运行中" },
-                  { value: "waiting_resume", label: "等待审批" },
+                  { value: "waiting_resume", label: "等待确认" },
                   { value: "completed", label: "已完成" },
                   { value: "failed", label: "失败" },
                   { value: "cancelled", label: "已取消" },

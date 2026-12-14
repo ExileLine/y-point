@@ -386,6 +386,11 @@ export interface ArtifactMeta {
   state: string;
 }
 
+export interface AskUserOptionItem {
+  label: string;
+  description?: string | null;
+}
+
 export interface InterruptItem {
   interrupt_uid: string;
   run_uid: string;
@@ -398,6 +403,13 @@ export interface InterruptItem {
     tool_name?: string;
     tool_source?: string;
     arguments?: Record<string, unknown>;
+    title?: string;
+    question?: string;
+    context?: string | null;
+    options?: Array<string | AskUserOptionItem>;
+    multi_select?: boolean;
+    allow_custom?: boolean;
+    placeholder?: string | null;
   } | null;
 }
 

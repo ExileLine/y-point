@@ -866,6 +866,117 @@ async def _execute_demo_pipeline(
     # 1. 处理中断恢复续跑
     if resume_entries and not is_subagent:
         await _consume_demo_supplements()
+        async with AsyncSessionLocal() as db:
+            resolved_demo_ints = (
+                await db.execute(
+                    select(RunInterrupt)
+                    .where(
+                        RunInterrupt.root_run_uid == root_run_uid,
+                        RunInterrupt.state != InterruptState.PENDING,
+                        RunInterrupt.is_deleted == 0,
+                    )
+                    .order_by(RunInterrupt.id.desc())
+                )
+            ).scalars().all()
+        user_input_intr = next((i for i in resolved_demo_ints if i.kind == InterruptKind.USER_INPUT), None)
+        if user_input_intr is not None:
+            res_payload = user_input_intr.resolution_payload_json or {}
+            tool_return_str, human_preview = _format_ask_user_tool_result(res_payload, user_input_intr.state)
+            is_skipped = user_input_intr.state == InterruptState.CANCELLED or res_payload.get("skipped") is True
+            tc_id = user_input_intr.tool_call_id
+            if tc_id:
+                async with AsyncSessionLocal() as db:
+                    inv_row = (
+                        await db.execute(
+                            select(RunToolInvocation).where(
+                                RunToolInvocation.run_uid == run_uid,
+                                RunToolInvocation.tool_call_id == tc_id,
+                                RunToolInvocation.is_deleted == 0,
+                            )
+                        )
+                    ).scalars().first()
+                    if inv_row:
+                        inv_row.state = ToolInvocationState.COMPLETED
+                        inv_row.result_preview = human_preview
+                        inv_row.finished_at = shanghai_now(naive=True)
+                        await db.commit()
+                await run_event_bus.publish(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    payload=ag_ui_mapper.tool_call_result(
+                        f"msg_{shortuuid.uuid()[:12]}",
+                        tc_id,
+                        tool_return_str,
+                        subagent_run_id=subagent_run_id,
+                    ),
+                )
+            reason_text = (
+                "用户选择跳过方案偏好提问，将采用推荐默认路线（FastAPI + PostgreSQL）并显式说明假设后继续输出完整方案。"
+                if is_skipped
+                else f"已收到用户确认（{human_preview}），将严格围绕该偏好收敛架构选型与实施计划。"
+            )
+            if consumed_demo_supplements:
+                reason_text += (
+                    "\n\n--- 结合补充上下文继续思考 ---\n\n"
+                    f"[{agent_name}] 已吸收等待确认期间的补充上下文（{'；'.join(s[:40] for s in consumed_demo_supplements)}），将在最终答复中一并回应。"
+                )
+            if show_thinking:
+                await _emit_text_chunks(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    message_id=f"rsn_{shortuuid.uuid()[:12]}",
+                    text=reason_text,
+                    is_reasoning=True,
+                    subagent_run_id=subagent_run_id,
+                )
+            supp_section = (
+                "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
+                if consumed_demo_supplements
+                else ""
+            )
+            if is_skipped:
+                final_text = (
+                    "### 已按推荐默认路线继续生成方案\n\n"
+                    "你选择了跳过偏好确认，已默认采用 **FastAPI + PostgreSQL（含 pgvector）** 路线：\n\n"
+                    "1. **服务层**：FastAPI + Pydantic v2，原生支持 SSE 流式输出与异步任务编排。\n"
+                    "2. **存储与检索**：PostgreSQL + pgvector 统一承载业务表与向量索引，运维成本最低。\n"
+                    f"3. **下一步**：如需更换技术栈或补充约束，随时直接回复即可。{supp_section}"
+                )
+            else:
+                final_text = (
+                    f"### 已根据你的确认继续推进\n\n"
+                    f"- **你的确认**：{human_preview}\n"
+                    f"- **执行结论**：已按上述技术偏好完成方案收敛与里程碑拆解，后续任务将严格遵循你的选择推进。{supp_section}"
+                )
+            await _emit_text_chunks(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                message_id=assistant_msg_uid,
+                text=final_text,
+                is_reasoning=False,
+                subagent_run_id=subagent_run_id,
+            )
+            await _append_message(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                role=MessageRole.ASSISTANT,
+                visibility=MessageVisibility.PUBLIC,
+                content_text=final_text,
+                reasoning_text=reason_text if show_thinking else None,
+                message_uid=assistant_msg_uid,
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.step_finished(f"{snapshot['agent']['code']}_turn", subagent_run_id=subagent_run_id),
+            )
+            return final_text, artifact_uids, False
+
         approved = all(bool((e.get("payload") or {}).get("approved")) and e.get("status") != "cancelled" for e in resume_entries)
         reason_text = (
             "已收到人工审批通过信号，继续执行高风险发布报告写入步骤并整理最终总结。"
@@ -1056,6 +1167,134 @@ async def _execute_demo_pipeline(
             result_summary="外部检索接口超时（模拟失败）",
         )
         raise TimeoutError("外部检索服务响应超时（模拟失败，可直接点击继续对话验证自动修复）")
+
+    # 4.5 模拟 Ask User 结构化提问澄清中断（触发 AG-UI waiting_resume）
+    if not is_subagent and any(k in lower_prompt for k in ("向我提问", "提问澄清", "澄清问题", "ask user", "ask_user")):
+        interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
+        tool_call_id = f"call_{shortuuid.uuid()[:12]}"
+        demo_options = [
+            {
+                "label": "FastAPI + PostgreSQL（推荐）",
+                "description": "异步高性能，原生适配 AI/多 Agent 服务与 pgvector 向量检索",
+            },
+            {
+                "label": "Go + Gin + Redis",
+                "description": "高并发低内存占用，适合高吞吐网关与基础中间件",
+            },
+            {
+                "label": "Next.js 全栈一体化",
+                "description": "前后端同语言交付快，适合轻量级 SaaS 应用快速上线",
+            },
+        ]
+        demo_title = "请确认方案偏好"
+        demo_question = "在生成详细实施方案前，你更倾向哪种技术路线？"
+        demo_context = "不同路线在开发效率、AI 生态适配与长期运维成本上各有权衡，你可以单选并补充额外约束。"
+        ask_args = {
+            "title": demo_title,
+            "question": demo_question,
+            "context": demo_context,
+            "options": [opt["label"] for opt in demo_options],
+            "multi_select": False,
+            "allow_custom": True,
+        }
+        req_payload = {
+            "tool_name": "ask_user",
+            "tool_source": ToolSourceType.BUILTIN_HARNESS,
+            "title": demo_title,
+            "question": demo_question,
+            "context": demo_context,
+            "options": demo_options,
+            "multi_select": False,
+            "allow_custom": True,
+            "placeholder": "可选：补充团队语言栈、部署环境或预算限制…",
+        }
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_start(tool_call_id, "ask_user", assistant_msg_uid),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_args(tool_call_id, json.dumps(ask_args, ensure_ascii=False)),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_end(tool_call_id),
+        )
+        now_dt = shanghai_now(naive=True)
+        async with AsyncSessionLocal() as db:
+            db.add(
+                RunInterrupt(
+                    interrupt_uid=interrupt_uid,
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    tool_call_id=tool_call_id,
+                    kind=InterruptKind.USER_INPUT,
+                    state=InterruptState.PENDING,
+                    title=demo_title,
+                    prompt_text=demo_question,
+                    request_payload_json=req_payload,
+                    response_schema_json={
+                        "type": "object",
+                        "properties": {
+                            "selected_options": {"type": "array", "items": {"type": "string"}},
+                            "custom_text": {"type": "string"},
+                            "answer_text": {"type": "string"},
+                            "skipped": {"type": "boolean"},
+                        },
+                    },
+                )
+            )
+            db.add(
+                RunToolInvocation(
+                    invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                    tool_call_id=tool_call_id,
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    message_uid=assistant_msg_uid,
+                    tool_name="ask_user",
+                    tool_source=ToolSourceType.BUILTIN_HARNESS,
+                    state=ToolInvocationState.WAITING_APPROVAL,
+                    requires_approval=False,
+                    arguments_json=ask_args,
+                    started_at=now_dt,
+                )
+            )
+            await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.state_delta(
+                [
+                    {
+                        "op": "replace",
+                        "path": "/interrupts",
+                        "value": [
+                            {
+                                "interrupt_uid": interrupt_uid,
+                                "run_uid": run_uid,
+                                "tool_call_id": tool_call_id,
+                                "kind": InterruptKind.USER_INPUT,
+                                "state": InterruptState.PENDING,
+                                "title": demo_title,
+                                "prompt_text": demo_question,
+                                "request_payload": req_payload,
+                            },
+                        ],
+                    },
+                ]
+            ),
+        )
+        return "等待用户回答确认后继续执行", artifact_uids, True
 
     # 5. 模拟高风险审批中断场景（触发 AG-UI waiting_resume）
     if not is_subagent and any(k in lower_prompt for k in ("审批", "approve", "写入报告")):
@@ -1583,6 +1822,85 @@ def _build_effective_model_settings(
     return settings
 
 
+def _normalize_ask_user_options(raw_options: Any) -> list[dict[str, str]]:
+    """规范化 ask_user 候选项为统一的 [{label, description}] 列表，兼容字符串与对象格式。"""
+    if not raw_options or not isinstance(raw_options, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    seen_labels: set[str] = set()
+    for item in raw_options:
+        label = ""
+        description = ""
+        if isinstance(item, dict):
+            label = str(item.get("label") or item.get("title") or item.get("name") or item.get("value") or "").strip()
+            description = str(item.get("description") or item.get("desc") or "").strip()
+        elif isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            for sep in ("｜", " | ", " — "):
+                if sep in text:
+                    left, right = text.split(sep, 1)
+                    if left.strip() and right.strip():
+                        label = left.strip()
+                        description = right.strip()
+                        break
+            if not label:
+                label = text
+        else:
+            label = str(item).strip()
+        if not label or label in seen_labels:
+            continue
+        seen_labels.add(label)
+        normalized.append({"label": label[:200], "description": description[:300]})
+        if len(normalized) >= 12:
+            break
+    return normalized
+
+
+def _format_ask_user_tool_result(
+    resolution_payload: dict[str, Any] | None,
+    interrupt_state: str | None,
+) -> tuple[str, str]:
+    """将用户对 ask_user 中断的回复格式化为 (工具返回 JSON 字符串, 审计可读摘要)。"""
+    payload = resolution_payload if isinstance(resolution_payload, dict) else {}
+    if interrupt_state == InterruptState.CANCELLED or payload.get("skipped") is True:
+        skip_msg = "用户选择跳过该问题，请你根据最佳工程实践自行做出合理默认决策并简明说明假设，不要再次重复询问同一问题。"
+        return (
+            json.dumps({"answered": False, "skipped": True, "message": skip_msg}, ensure_ascii=False),
+            "用户跳过（由模型自行决定）",
+        )
+
+    raw_selected = payload.get("selected_options")
+    selected_options: list[str] = []
+    if isinstance(raw_selected, list):
+        for opt in raw_selected:
+            val = str(opt).strip()
+            if val and val not in selected_options:
+                selected_options.append(val)
+    custom_text = str(payload.get("custom_text") or "").strip()
+    explicit_answer = str(payload.get("answer_text") or "").strip()
+
+    if explicit_answer:
+        summary_text = explicit_answer
+    else:
+        parts: list[str] = []
+        if selected_options:
+            parts.append(f"已选择：{'、'.join(selected_options)}")
+        if custom_text:
+            parts.append(f"补充说明：{custom_text}" if selected_options else custom_text)
+        summary_text = "；".join(parts) or "用户已确认继续"
+
+    result_obj = {
+        "answered": True,
+        "skipped": False,
+        "selected_options": selected_options,
+        "custom_text": custom_text,
+        "answer_text": summary_text,
+    }
+    return json.dumps(result_obj, ensure_ascii=False), summary_text[:500]
+
+
 async def _execute_real_pydantic_ai(
     *,
     run_uid: str,
@@ -1616,7 +1934,15 @@ async def _execute_real_pydantic_ai(
         "tool_calls": 0,
     }
     subagent_invoked_count = 0
-    from pydantic_ai import Agent, AgentRunResultEvent, DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDenied
+    from pydantic_ai import (
+        Agent,
+        AgentRunResultEvent,
+        CallDeferred,
+        DeferredToolRequests,
+        DeferredToolResults,
+        ToolApproved,
+        ToolDenied,
+    )
     from pydantic_ai.messages import (
         EnqueuedMessagesEvent,
         FunctionToolCallEvent,
@@ -1674,9 +2000,7 @@ async def _execute_real_pydantic_ai(
     )
     for warn in ext_warnings:
         logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
-    enable_deferred_approval = (not is_subagent) and (
-        bool(resume_entries) or any(bool(e.get("has_approval_tools")) for e in external_toolset_entries)
-    )
+    enable_deferred_requests = not is_subagent
     all_skills_map = {
         str(s["code"]): s
         for s in (snapshot.get("skills") or [])
@@ -1726,9 +2050,47 @@ async def _execute_real_pydantic_ai(
             agent_kwargs["model_settings"] = effective_settings
         if active_toolsets:
             agent_kwargs["toolsets"] = active_toolsets
-        if enable_deferred_approval:
+        if enable_deferred_requests:
             agent_kwargs["output_type"] = [str, DeferredToolRequests]
         ag = Agent(**agent_kwargs)
+
+        if not is_subagent:
+
+            @ag.tool_plain
+            async def ask_user(
+                question: str,
+                options: list[str] | None = None,
+                multi_select: bool = False,
+                allow_custom: bool = True,
+                context: str | None = None,
+                title: str | None = None,
+                placeholder: str | None = None,
+            ) -> str:
+                """向用户发起结构化提问以澄清需求、确认方案偏好或补充缺失参数；仅在确实存在关键歧义或需用户拍板时调用。
+
+                Args:
+                    question: 清晰具体的问题文本。
+                    options: 可选候选项列表（2-5 项为佳，可用「选项名｜简短说明」附带说明）；留空表示开放式文本输入。
+                    multi_select: 是否允许多选，默认 False（单选）。
+                    allow_custom: 存在选项时是否同时允许填写「其他 / 补充说明」，默认 True。
+                    context: 可选的背景说明或方案权衡提示，帮助用户做判断。
+                    title: 可选的卡片短标题，默认「需要你确认」。
+                    placeholder: 可选的自定义输入框提示文案。
+                """
+                clean_question = (question or "").strip()
+                if not clean_question:
+                    return json.dumps({"ok": False, "error": "question 不能为空"}, ensure_ascii=False)
+                norm_options = _normalize_ask_user_options(options)
+                meta = {
+                    "title": (title or "").strip()[:120] or "需要你确认",
+                    "question": clean_question[:1000],
+                    "context": (context or "").strip()[:600] or None,
+                    "options": norm_options,
+                    "multi_select": bool(multi_select),
+                    "allow_custom": bool(allow_custom) if norm_options else True,
+                    "placeholder": (placeholder or "").strip()[:200] or None,
+                }
+                raise CallDeferred(metadata=meta, kind="question")
 
         if on_demand_skills_map:
 
@@ -2224,7 +2586,9 @@ async def _execute_real_pydantic_ai(
     if resume_entries and not is_subagent:
         async with AsyncSessionLocal() as db:
             run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
-            deferred_raw = (run_obj.input_payload_json or {}).get("deferred_messages_json") if run_obj else None
+            run_input_payload = (run_obj.input_payload_json or {}) if run_obj else {}
+            deferred_raw = run_input_payload.get("deferred_messages_json")
+            deferred_reasoning = str(run_input_payload.get("deferred_reasoning_text") or "")
             resolved_ints = (
                 await db.execute(
                     select(RunInterrupt)
@@ -2238,6 +2602,8 @@ async def _execute_real_pydantic_ai(
             ).scalars().all()
 
         if deferred_raw:
+            if deferred_reasoning:
+                reasoning_buf.append(deferred_reasoning)
             pydantic_history = list(ModelMessagesTypeAdapter.validate_python(deferred_raw))
             current_prompt = None
             pending_tc_ids: set[str] = set()
@@ -2248,6 +2614,8 @@ async def _execute_real_pydantic_ai(
                             pending_tc_ids.add(str(part.tool_call_id))
                     break
             approvals_map: dict[str, Any] = {}
+            calls_map: dict[str, Any] = {}
+            intr_by_uid = {i.interrupt_uid: i for i in resolved_ints}
             for intr in resolved_ints:
                 tc_id = intr.tool_call_id
                 if not tc_id:
@@ -2256,7 +2624,10 @@ async def _execute_real_pydantic_ai(
                     continue
                 resumed_tool_call_ids.add(tc_id)
                 res_payload = intr.resolution_payload_json or {}
-                if intr.state == InterruptState.APPROVED or res_payload.get("approved") is True:
+                if intr.kind == InterruptKind.USER_INPUT:
+                    tool_return_str, _ = _format_ask_user_tool_result(res_payload, intr.state)
+                    calls_map[tc_id] = tool_return_str
+                elif intr.state == InterruptState.APPROVED or res_payload.get("approved") is True:
                     approvals_map[tc_id] = ToolApproved()
                 else:
                     denied_tool_call_ids.add(tc_id)
@@ -2266,13 +2637,25 @@ async def _execute_real_pydantic_ai(
                     )
             for entry in resume_entries:
                 tc_id = str(entry.get("toolCallId") or "").strip()
-                if not tc_id or tc_id in approvals_map:
+                if not tc_id or tc_id in approvals_map or tc_id in calls_map:
                     continue
                 if pending_tc_ids and tc_id not in pending_tc_ids:
                     continue
                 resumed_tool_call_ids.add(tc_id)
                 p_obj = entry.get("payload") or {}
-                if p_obj.get("approved") is True and entry.get("status") != "cancelled":
+                matched_intr = intr_by_uid.get(str(entry.get("interruptId") or ""))
+                is_user_input_entry = (
+                    (matched_intr is not None and matched_intr.kind == InterruptKind.USER_INPUT)
+                    or (
+                        "approved" not in p_obj
+                        and any(k in p_obj for k in ("selected_options", "custom_text", "answer_text", "skipped"))
+                    )
+                )
+                if is_user_input_entry:
+                    entry_state = InterruptState.CANCELLED if entry.get("status") == "cancelled" else InterruptState.RESOLVED
+                    tool_return_str, _ = _format_ask_user_tool_result(p_obj, entry_state)
+                    calls_map[tc_id] = tool_return_str
+                elif p_obj.get("approved") is True and entry.get("status") != "cancelled":
                     approvals_map[tc_id] = ToolApproved()
                 else:
                     denied_tool_call_ids.add(tc_id)
@@ -2280,7 +2663,13 @@ async def _execute_real_pydantic_ai(
                     approvals_map[tc_id] = ToolDenied(
                         message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。"
                     )
-            deferred_results_obj = DeferredToolResults(approvals=approvals_map)
+            if reasoning_buf:
+                pending_reasoning_divider = (
+                    "\n\n--- 收到用户回答后继续思考 ---\n\n"
+                    if calls_map
+                    else "\n\n--- 收到审批结果后继续思考 ---\n\n"
+                )
+            deferred_results_obj = DeferredToolResults(approvals=approvals_map, calls=calls_map)
 
     pending_deferred_req: Any = None
     deferred_all_messages: list[Any] = []
@@ -2538,7 +2927,18 @@ async def _execute_real_pydantic_ai(
                             except json.JSONDecodeError:
                                 parsed_args = {"raw": raw_args_str[:500]}
                         duration_ms = int((time.perf_counter() - t0) * 1000)
-                        completed_tool_records.append({"tool_name": tc_name, "result_preview": res_str[:240]})
+                        preview_text = res_str[:500]
+                        if tc_name == "ask_user":
+                            try:
+                                parsed_ask = json.loads(res_str)
+                                if isinstance(parsed_ask, dict):
+                                    if parsed_ask.get("skipped") is True:
+                                        preview_text = "用户跳过（由模型自行决定）"
+                                    elif parsed_ask.get("answer_text"):
+                                        preview_text = str(parsed_ask["answer_text"])[:500]
+                            except json.JSONDecodeError:
+                                pass
+                        completed_tool_records.append({"tool_name": tc_name, "result_preview": preview_text[:240]})
                         final_inv_state = ToolInvocationState.REJECTED if tc_id in denied_tool_call_ids else ToolInvocationState.COMPLETED
                         async with AsyncSessionLocal() as db:
                             existing_inv = (
@@ -2552,11 +2952,11 @@ async def _execute_real_pydantic_ai(
                             ).scalars().first()
                             if existing_inv:
                                 existing_inv.state = final_inv_state
-                                existing_inv.result_preview = res_str[:500]
+                                existing_inv.result_preview = preview_text
                                 existing_inv.duration_ms = duration_ms
                                 existing_inv.finished_at = shanghai_now(naive=True)
                                 if tc_id in denied_tool_call_ids:
-                                    existing_inv.error_message = res_str[:500]
+                                    existing_inv.error_message = preview_text
                             else:
                                 db.add(
                                     RunToolInvocation(
@@ -2569,9 +2969,9 @@ async def _execute_real_pydantic_ai(
                                         tool_name=tc_name,
                                         tool_source=resolve_tool_source(tc_name, tool_source_map),
                                         state=final_inv_state,
-                                        requires_approval=tc_id in resumed_tool_call_ids,
+                                        requires_approval=tc_id in resumed_tool_call_ids and tc_name != "ask_user",
                                         arguments_json=parsed_args,
-                                        result_preview=res_str[:500],
+                                        result_preview=preview_text,
                                         duration_ms=duration_ms,
                                         started_at=started_at,
                                         finished_at=shanghai_now(naive=True),
@@ -2590,7 +2990,9 @@ async def _execute_real_pydantic_ai(
                             ),
                         )
                     elif isinstance(event, AgentRunResultEvent):
-                        if isinstance(event.result.output, DeferredToolRequests) and event.result.output.approvals:
+                        if isinstance(event.result.output, DeferredToolRequests) and (
+                            event.result.output.approvals or event.result.output.calls
+                        ):
                             pending_deferred_req = event.result.output
                             deferred_all_messages = list(event.result.all_messages())
                         else:
@@ -2686,7 +3088,9 @@ async def _execute_real_pydantic_ai(
                                 run_executor.unregister_steer_handler(root_run_uid)
 
                         if agent_run.result is not None:
-                            if isinstance(agent_run.result.output, DeferredToolRequests) and agent_run.result.output.approvals:
+                            if isinstance(agent_run.result.output, DeferredToolRequests) and (
+                                agent_run.result.output.approvals or agent_run.result.output.calls
+                            ):
                                 pending_deferred_req = agent_run.result.output
                                 deferred_all_messages = list(agent_run.all_messages())
                             else:
@@ -2779,8 +3183,8 @@ async def _execute_real_pydantic_ai(
         finally:
             await close_pydantic_ai_model(model)
 
-    # 命中高风险工具延迟审批：持久化消息快照、RunInterrupt 与 WAITING_APPROVAL 审计记录后暂停等待 resume
-    if pending_deferred_req is not None and pending_deferred_req.approvals:
+    # 命中高风险工具延迟审批或 Ask User 结构化提问：持久化消息快照、RunInterrupt 与审计记录后暂停等待 resume
+    if pending_deferred_req is not None and (pending_deferred_req.approvals or pending_deferred_req.calls):
         await _close_open_reasoning()
         if text_started:
             await run_event_bus.publish(
@@ -2791,14 +3195,18 @@ async def _execute_real_pydantic_ai(
             )
             text_started = False
         serialized_msgs = ModelMessagesTypeAdapter.dump_python(deferred_all_messages, mode="json")
+        saved_reasoning = "".join(reasoning_buf).strip()
         interrupt_items_for_ui: list[dict[str, Any]] = []
         now_dt = shanghai_now(naive=True)
+        deferred_meta_map = getattr(pending_deferred_req, "metadata", None) or {}
 
         async with AsyncSessionLocal() as db:
             run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
             if run_obj:
                 new_payload = dict(run_obj.input_payload_json or {})
                 new_payload["deferred_messages_json"] = serialized_msgs
+                if saved_reasoning:
+                    new_payload["deferred_reasoning_text"] = saved_reasoning
                 run_obj.input_payload_json = new_payload
 
             for call in pending_deferred_req.approvals:
@@ -2864,6 +3272,96 @@ async def _execute_real_pydantic_ai(
                         "request_payload": req_payload,
                     }
                 )
+
+            for call in pending_deferred_req.calls:
+                tc_id = str(call.tool_call_id)
+                tc_name = str(call.tool_name)
+                t_source = resolve_tool_source(tc_name, tool_source_map)
+                args_dict = {}
+                try:
+                    raw_args = call.args_as_dict() if hasattr(call, "args_as_dict") else {}
+                    if isinstance(raw_args, dict):
+                        args_dict = raw_args
+                except Exception:
+                    args_dict = {}
+                call_meta = deferred_meta_map.get(tc_id) if isinstance(deferred_meta_map, dict) else None
+                meta_obj = call_meta if isinstance(call_meta, dict) else {}
+
+                ask_title = str(meta_obj.get("title") or args_dict.get("title") or "").strip()[:120] or "需要你确认"
+                ask_question = (
+                    str(meta_obj.get("question") or args_dict.get("question") or "").strip()[:1000]
+                    or "请补充或确认以下信息以便继续执行。"
+                )
+                ask_context = str(meta_obj.get("context") or args_dict.get("context") or "").strip()[:600] or None
+                raw_opts = meta_obj.get("options") if "options" in meta_obj else args_dict.get("options")
+                norm_opts = _normalize_ask_user_options(raw_opts)
+                multi_select = bool(meta_obj.get("multi_select", args_dict.get("multi_select", False)))
+                allow_custom = bool(meta_obj.get("allow_custom", args_dict.get("allow_custom", True))) if norm_opts else True
+                placeholder = str(meta_obj.get("placeholder") or args_dict.get("placeholder") or "").strip()[:200] or None
+
+                interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
+                req_payload = {
+                    "tool_name": tc_name,
+                    "tool_source": t_source,
+                    "title": ask_title,
+                    "question": ask_question,
+                    "context": ask_context,
+                    "options": norm_opts,
+                    "multi_select": multi_select,
+                    "allow_custom": allow_custom,
+                    "placeholder": placeholder,
+                }
+                db.add(
+                    RunInterrupt(
+                        interrupt_uid=interrupt_uid,
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        tool_call_id=tc_id,
+                        kind=InterruptKind.USER_INPUT,
+                        state=InterruptState.PENDING,
+                        title=ask_title,
+                        prompt_text=ask_question,
+                        request_payload_json=req_payload,
+                        response_schema_json={
+                            "type": "object",
+                            "properties": {
+                                "selected_options": {"type": "array", "items": {"type": "string"}},
+                                "custom_text": {"type": "string"},
+                                "answer_text": {"type": "string"},
+                                "skipped": {"type": "boolean"},
+                            },
+                        },
+                    )
+                )
+                db.add(
+                    RunToolInvocation(
+                        invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                        tool_call_id=tc_id,
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        message_uid=assistant_msg_uid,
+                        tool_name=tc_name,
+                        tool_source=t_source,
+                        state=ToolInvocationState.WAITING_APPROVAL,
+                        requires_approval=False,
+                        arguments_json=args_dict,
+                        started_at=now_dt,
+                    )
+                )
+                interrupt_items_for_ui.append(
+                    {
+                        "interrupt_uid": interrupt_uid,
+                        "run_uid": run_uid,
+                        "tool_call_id": tc_id,
+                        "kind": InterruptKind.USER_INPUT,
+                        "state": InterruptState.PENDING,
+                        "title": ask_title,
+                        "prompt_text": ask_question,
+                        "request_payload": req_payload,
+                    }
+                )
             await db.commit()
 
         await run_event_bus.publish(
@@ -2872,14 +3370,23 @@ async def _execute_real_pydantic_ai(
             run_uid=run_uid,
             payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": interrupt_items_for_ui}]),
         )
-        return "等待人工审批后继续执行", artifact_uids, True
+        wait_summary = (
+            "等待用户回答确认后继续执行"
+            if pending_deferred_req.calls and not pending_deferred_req.approvals
+            else "等待人工审批后继续执行"
+        )
+        return wait_summary, artifact_uids, True
 
     if resume_entries and not is_subagent:
         async with AsyncSessionLocal() as db:
             run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
-            if run_obj and run_obj.input_payload_json and "deferred_messages_json" in run_obj.input_payload_json:
+            if run_obj and run_obj.input_payload_json and (
+                "deferred_messages_json" in run_obj.input_payload_json
+                or "deferred_reasoning_text" in run_obj.input_payload_json
+            ):
                 cleaned_payload = dict(run_obj.input_payload_json)
                 cleaned_payload.pop("deferred_messages_json", None)
+                cleaned_payload.pop("deferred_reasoning_text", None)
                 run_obj.input_payload_json = cleaned_payload
                 await db.commit()
 
