@@ -646,24 +646,37 @@ export default function ToolsResourcesPage() {
                       {
                         title: "操作",
                         key: "actions",
-                        width: 220,
+                        width: 210,
                         render: (_v, r) =>
                           r.is_builtin ? (
                             <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>系统内置</span>
                           ) : (
-                            <Space size={6} wrap>
-                              <Button size="small" icon={<Play size={13} />} onClick={() => openTestToolModal(r)}>
+                            <div className="yp-table-actions">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-primary"
+                                icon={<Play size={13} />}
+                                onClick={() => openTestToolModal(r)}
+                              >
                                 试运行
                               </Button>
-                              <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditToolModal(r)}>
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-secondary"
+                                icon={<Pencil size={13} />}
+                                onClick={() => openEditToolModal(r)}
+                              >
                                 编辑
                               </Button>
+                              <span className="yp-table-action-divider" aria-hidden="true" />
                               <Popconfirm title={`确定删除工具「${r.name}」吗？`} onConfirm={() => handleDeleteTool(r.tool_uid)}>
-                                <Button size="small" danger icon={<Trash2 size={13} />}>
+                                <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
                                   删除
                                 </Button>
                               </Popconfirm>
-                            </Space>
+                            </div>
                           ),
                       },
                     ]}
@@ -750,25 +763,35 @@ export default function ToolsResourcesPage() {
                       {
                         title: "操作",
                         key: "actions",
+                        width: 224,
                         render: (_v, r) => (
-                          <Space size={6} wrap>
+                          <div className="yp-table-actions">
                             <Button
+                              type="text"
                               size="small"
+                              className="yp-action-primary"
                               icon={<RefreshCw size={13} />}
                               loading={syncingMcpUid === r.mcp_uid}
                               onClick={() => handleSyncMcp(r.mcp_uid)}
                             >
                               探测同步
                             </Button>
-                            <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditMcpModal(r)}>
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-action-secondary"
+                              icon={<Pencil size={13} />}
+                              onClick={() => openEditMcpModal(r)}
+                            >
                               编辑
                             </Button>
+                            <span className="yp-table-action-divider" aria-hidden="true" />
                             <Popconfirm title={`确定删除 MCP「${r.name}」吗？`} onConfirm={() => handleDeleteMcp(r.mcp_uid)}>
-                              <Button size="small" danger icon={<Trash2 size={13} />}>
+                              <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
                                 删除
                               </Button>
                             </Popconfirm>
-                          </Space>
+                          </div>
                         ),
                       },
                     ]}

@@ -232,20 +232,28 @@ export default function RunsPage() {
                       {
                         title: "操作",
                         key: "actions",
+                        width: 176,
                         render: (_v, row) => (
-                          <Space size={4}>
-                            <Button type="link" size="small" icon={<Eye size={13} />} onClick={() => openTree(row.run_uid)}>
+                          <div className="yp-table-actions">
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-action-primary"
+                              icon={<Eye size={13} />}
+                              onClick={() => openTree(row.run_uid)}
+                            >
                               查看树
                             </Button>
                             <Button
-                              type="link"
+                              type="text"
                               size="small"
+                              className="yp-action-secondary"
                               icon={<ExternalLink size={13} />}
                               onClick={() => navigate(`/chat?session=${row.session_uid}`)}
                             >
                               回到会话
                             </Button>
-                          </Space>
+                          </div>
                         ),
                       },
                     ]}
@@ -544,16 +552,19 @@ export default function RunsPage() {
                                 {
                                   title: "操作",
                                   key: "act",
-                                  width: 110,
+                                  width: 112,
                                   render: (_v, r) => (
-                                    <Button
-                                      type="link"
-                                      size="small"
-                                      icon={<ExternalLink size={13} />}
-                                      onClick={() => navigate(`/chat?session=${r.session_uid}`)}
-                                    >
-                                      回到会话
-                                    </Button>
+                                    <div className="yp-table-actions">
+                                      <Button
+                                        type="text"
+                                        size="small"
+                                        className="yp-action-primary"
+                                        icon={<ExternalLink size={13} />}
+                                        onClick={() => navigate(`/chat?session=${r.session_uid}`)}
+                                      >
+                                        回到会话
+                                      </Button>
+                                    </div>
                                   ),
                                 },
                               ]}

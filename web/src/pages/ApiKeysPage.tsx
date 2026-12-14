@@ -256,18 +256,20 @@ export default function ApiKeysPage() {
                 key: "actions",
                 width: 96,
                 render: (_v, row) => (
-                  <Popconfirm
-                    title={`确定吊销「${row.name}」吗？`}
-                    description="吊销后使用该密钥的所有调用将立即返回 401，且无法恢复。"
-                    okText="确认吊销"
-                    okButtonProps={{ danger: true }}
-                    cancelText="取消"
-                    onConfirm={() => handleRevoke(row)}
-                  >
-                    <Button type="link" danger size="small" icon={<Trash2 size={13} />}>
-                      吊销
-                    </Button>
-                  </Popconfirm>
+                  <div className="yp-table-actions">
+                    <Popconfirm
+                      title={`确定吊销「${row.name}」吗？`}
+                      description="吊销后使用该密钥的所有调用将立即返回 401，且无法恢复。"
+                      okText="确认吊销"
+                      okButtonProps={{ danger: true }}
+                      cancelText="取消"
+                      onConfirm={() => handleRevoke(row)}
+                    >
+                      <Button type="text" danger size="small" icon={<Trash2 size={13} />}>
+                        吊销
+                      </Button>
+                    </Popconfirm>
+                  </div>
                 ),
               },
             ]}

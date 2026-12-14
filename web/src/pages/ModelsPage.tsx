@@ -403,22 +403,37 @@ export default function ModelsPage() {
                       {
                         title: "操作",
                         key: "actions",
+                        width: 256,
                         render: (_v, r) => (
-                          <Space size={8} wrap>
-                            <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditProviderModal(r)}>
-                              编辑
-                            </Button>
-                            <Button size="small" icon={<Wifi size={13} />} onClick={() => handleTestProvider(r.provider_uid)}>
+                          <div className="yp-table-actions">
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-action-primary"
+                              icon={<Wifi size={13} />}
+                              onClick={() => handleTestProvider(r.provider_uid)}
+                            >
                               测试连通性
                             </Button>
                             <Button
+                              type="text"
                               size="small"
+                              className="yp-action-secondary"
                               icon={<Search size={13} />}
                               onClick={() => openAddModelModal(r.provider_uid)}
                             >
                               发现模型
                             </Button>
-                          </Space>
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-action-secondary"
+                              icon={<Pencil size={13} />}
+                              onClick={() => openEditProviderModal(r)}
+                            >
+                              编辑
+                            </Button>
+                          </div>
                         ),
                       },
                     ]}
@@ -493,21 +508,28 @@ export default function ModelsPage() {
                       {
                         title: "操作",
                         key: "actions",
-                        width: 170,
+                        width: 152,
                         render: (_v, r) => (
-                          <Space size={8}>
-                            <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditModelModal(r)}>
+                          <div className="yp-table-actions">
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-action-primary"
+                              icon={<Pencil size={13} />}
+                              onClick={() => openEditModelModal(r)}
+                            >
                               编辑
                             </Button>
+                            <span className="yp-table-action-divider" aria-hidden="true" />
                             <Popconfirm
                               title={`确定删除模型「${r.display_name}」吗？`}
                               onConfirm={() => handleDeleteModel(r.model_uid)}
                             >
-                              <Button size="small" danger icon={<Trash2 size={13} />}>
+                              <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
                                 删除
                               </Button>
                             </Popconfirm>
-                          </Space>
+                          </div>
                         ),
                       },
                     ]}

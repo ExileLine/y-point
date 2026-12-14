@@ -72,6 +72,11 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ![Anthropic-Standard Skills Center](docs/images/skills-center.png)
 
+### Knowledge Bases & Hybrid Retrieval (`/knowledge-bases`)
+*Manage multi-format document bases with `pgvector` hybrid retrieval, Vision OCR for scanned PDFs, per-KB Embedding bindings, and online recall testing.*
+
+![Knowledge Bases & Hybrid Retrieval](docs/images/knowledge-bases.png)
+
 ### Y-Point Aether Sign-In Experience (`/login`)
 *Clean dual-column self-hosted workspace entry featuring a live-themed multi-agent runtime stage preview and instant light/dark toggle.*
 

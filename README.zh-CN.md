@@ -72,6 +72,11 @@
 
 ![Anthropic 标准 Skill 技能包中心](docs/images/skills-center.png)
 
+### 知识库与混合检索中心（`/knowledge-bases`）
+*支持多格式长文档与扫描件 Vision OCR 入库、独立 Embedding 向量模型绑定、混合/语义/关键词召回策略配置及在线召回验证。*
+
+![知识库与混合检索中心](docs/images/knowledge-bases.png)
+
 ### Y-Point Aether 双栏登录页（`/login`）
 *清爽自托管入口，左侧呈现多 Agent 协同、OpenSandbox 与 Canvas 产物链路微缩舞台，支持浅色 / 深色主题一键切换。*
 

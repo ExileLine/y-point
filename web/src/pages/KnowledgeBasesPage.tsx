@@ -48,6 +48,16 @@ interface KbRow {
   is_enabled: boolean;
 }
 
+const RETRIEVAL_MODE_LABELS: Record<string, string> = {
+  hybrid: "混合召回",
+  semantic: "向量语义",
+  keyword: "关键词 BM25",
+};
+
+function formatRetrievalMode(mode: string): string {
+  return RETRIEVAL_MODE_LABELS[mode] || mode;
+}
+
 export default function KnowledgeBasesPage() {
   const { message } = AntdApp.useApp();
   const [kbs, setKbs] = useState<KbRow[]>([]);
@@ -404,74 +414,103 @@ export default function KnowledgeBasesPage() {
               <div className="yp-agent-grid">
                 {filteredKbs.map((row) => {
                   const embModel = row.embedding_model_uid ? modelMap.get(row.embedding_model_uid) : null;
+                  const retrievalLabel = formatRetrievalMode(row.default_retrieval_mode);
+                  const modelLabel = row.embedding_model_uid
+                    ? embModel
+                      ? embModel.display_name
+                      : row.embedding_model_uid
+                    : "仅关键词 BM25";
                   return (
-                    <div key={row.kb_uid} className="yp-agent-card">
-                      <div className="yp-agent-card-head">
-                        <div className="yp-agent-card-title-wrap">
+                    <div key={row.kb_uid} className="yp-agent-card yp-kb-card">
+                      <div className="yp-kb-card-head">
+                        <div className="yp-kb-card-identity">
                           <span className="yp-agent-card-icon">
                             <BookOpen size={16} />
                           </span>
-                          <div style={{ minWidth: 0 }}>
-                            <Space size={6} wrap>
-                              <span className="yp-agent-card-name" title={row.name}>
-                                {row.name}
-                              </span>
-                              {row.allow_auto_match ? (
-                                <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                                  自动匹配
-                                </Tag>
-                              ) : (
-                                <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
-                              )}
-                            </Space>
+                          <div className="yp-kb-card-titles">
+                            <Tooltip title={row.name}>
+                              <div className="yp-kb-card-name">{row.name}</div>
+                            </Tooltip>
+                            <Tooltip title={row.code}>
+                              <div className="yp-kb-card-code yp-mono">{row.code}</div>
+                            </Tooltip>
                           </div>
                         </div>
-                        <StatusBadge value={row.state} />
+                        <StatusBadge value={row.is_enabled ? row.state : "disabled"} />
                       </div>
 
-                      <div className="yp-agent-card-meta yp-mono">
-                        <span>{row.code}</span>
-                        <span>·</span>
-                        <span>{row.document_count} 篇文档</span>
-                        <span>·</span>
-                        <span>{row.default_retrieval_mode}</span>
+                      <div
+                        className={`yp-agent-card-desc${row.description ? "" : " yp-kb-card-desc-empty"}`}
+                        title={row.description || "暂未填写说明"}
+                      >
+                        {row.description || "暂未填写说明"}
                       </div>
 
-                      <div className="yp-agent-card-desc" title={row.description || "未填写说明"}>
-                        {row.description || "未填写说明"}
-                      </div>
+                      <div className="yp-kb-card-specs">
+                        <div className="yp-kb-spec-grid">
+                          <div className="yp-kb-spec-item">
+                            <span className="yp-kb-spec-label">文档数</span>
+                            <span className="yp-kb-spec-value yp-mono">{row.document_count} 篇</span>
+                          </div>
+                          <div className="yp-kb-spec-item">
+                            <span className="yp-kb-spec-label">检索模式</span>
+                            <span className="yp-kb-spec-value" title={retrievalLabel}>
+                              {retrievalLabel}
+                            </span>
+                          </div>
+                          <div className="yp-kb-spec-item">
+                            <span className="yp-kb-spec-label">对话匹配</span>
+                            <span className={`yp-kb-spec-value ${row.allow_auto_match ? "is-brand" : "is-muted"}`}>
+                              {row.allow_auto_match ? "自动匹配" : "仅手动"}
+                            </span>
+                          </div>
+                        </div>
 
-                      <Space size={4} wrap>
-                        {row.embedding_model_uid ? (
-                          <Tag color="purple" style={{ marginInlineEnd: 0 }}>
-                            {embModel ? embModel.display_name : row.embedding_model_uid}
-                          </Tag>
-                        ) : (
-                          <Tag style={{ marginInlineEnd: 0 }}>仅关键词 BM25</Tag>
-                        )}
-                        {!row.is_enabled ? <StatusBadge value="disabled" /> : null}
-                      </Space>
+                        <div className="yp-kb-spec-model">
+                          <span className="yp-kb-spec-label" style={{ flexShrink: 0 }}>
+                            向量模型
+                          </span>
+                          <Tooltip title={modelLabel}>
+                            <span className={`yp-kb-spec-model-value${row.embedding_model_uid ? " is-vector" : ""}`}>
+                              {modelLabel}
+                            </span>
+                          </Tooltip>
+                        </div>
+                      </div>
 
                       <div className="yp-agent-card-footer">
-                        <Space size={4}>
-                          <Button
-                            type="primary"
-                            ghost
-                            size="small"
-                            icon={<BookOpen size={13} />}
-                            onClick={() => openKbDrawer(row)}
-                          >
-                            文档与召回
-                          </Button>
-                          <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditKbModal(row)}>
-                            编辑
-                          </Button>
-                        </Space>
-                        <Popconfirm title={`确定删除知识库「${row.name}」吗？`} onConfirm={() => handleDeleteKb(row.kb_uid)}>
-                          <Button type="text" danger size="small" icon={<Trash2 size={13} />}>
-                            删除
-                          </Button>
-                        </Popconfirm>
+                        <Button
+                          size="small"
+                          className="yp-card-primary-btn"
+                          icon={<BookOpen size={13} />}
+                          onClick={() => openKbDrawer(row)}
+                        >
+                          文档与召回
+                        </Button>
+                        <div className="yp-card-icon-actions">
+                          <Tooltip title="编辑知识库">
+                            <Button
+                              type="text"
+                              size="small"
+                              className="yp-card-icon-btn"
+                              aria-label="编辑知识库"
+                              icon={<Pencil size={14} />}
+                              onClick={() => openEditKbModal(row)}
+                            />
+                          </Tooltip>
+                          <Tooltip title="删除知识库">
+                            <Popconfirm title={`确定删除知识库「${row.name}」吗？`} onConfirm={() => handleDeleteKb(row.kb_uid)}>
+                              <Button
+                                type="text"
+                                danger
+                                size="small"
+                                className="yp-card-icon-btn"
+                                aria-label="删除知识库"
+                                icon={<Trash2 size={14} />}
+                              />
+                            </Popconfirm>
+                          </Tooltip>
+                        </div>
                       </div>
                     </div>
                   );
@@ -545,27 +584,40 @@ export default function KnowledgeBasesPage() {
                   return <Tag color="purple">{mdl ? mdl.display_name : uid}</Tag>;
                 },
               },
-              { title: "检索模式", dataIndex: "default_retrieval_mode", width: 100, render: (v: string) => <Tag>{v}</Tag> },
+              { title: "检索模式", dataIndex: "default_retrieval_mode", width: 110, render: (v: string) => <Tag>{formatRetrievalMode(v)}</Tag> },
               { title: "文档数", dataIndex: "document_count", width: 90, render: (v: number) => <span className="yp-mono">{v}</span> },
               { title: "状态", dataIndex: "state", width: 100, render: (v: string) => <StatusBadge value={v} /> },
               {
                 title: "操作",
                 key: "actions",
-                width: 240,
+                width: 234,
                 render: (_v, r) => (
-                  <Space size={6} wrap>
-                    <Button size="small" icon={<BookOpen size={13} />} onClick={() => openKbDrawer(r)}>
+                  <div className="yp-table-actions">
+                    <Button
+                      type="text"
+                      size="small"
+                      className="yp-action-primary"
+                      icon={<BookOpen size={13} />}
+                      onClick={() => openKbDrawer(r)}
+                    >
                       文档与召回
                     </Button>
-                    <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditKbModal(r)}>
+                    <Button
+                      type="text"
+                      size="small"
+                      className="yp-action-secondary"
+                      icon={<Pencil size={13} />}
+                      onClick={() => openEditKbModal(r)}
+                    >
                       编辑
                     </Button>
+                    <span className="yp-table-action-divider" aria-hidden="true" />
                     <Popconfirm title={`确定删除知识库「${r.name}」吗？`} onConfirm={() => handleDeleteKb(r.kb_uid)}>
-                      <Button size="small" danger icon={<Trash2 size={13} />}>
+                      <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
                         删除
                       </Button>
                     </Popconfirm>
-                  </Space>
+                  </div>
                 ),
               },
             ]}
@@ -686,7 +738,7 @@ export default function KnowledgeBasesPage() {
                       ? `Embedding: ${modelMap.get(activeKb.embedding_model_uid)?.display_name || activeKb.embedding_model_uid}`
                       : "纯关键词 BM25"}
                   </Tag>
-                  <Tag>{activeKb.default_retrieval_mode}</Tag>
+                  <Tag>{formatRetrievalMode(activeKb.default_retrieval_mode)}</Tag>
                 </Space>
               </div>
 
@@ -738,16 +790,32 @@ export default function KnowledgeBasesPage() {
                   {
                     title: "操作",
                     key: "actions",
-                    width: 130,
+                    width: 118,
                     render: (_v, r) => (
-                      <Space size={4}>
-                        <Button size="small" icon={<Eye size={12} />} onClick={() => void handleViewDocChunks(r)}>
+                      <div className="yp-table-actions">
+                        <Button
+                          type="text"
+                          size="small"
+                          className="yp-action-primary"
+                          icon={<Eye size={13} />}
+                          onClick={() => void handleViewDocChunks(r)}
+                        >
                           分块
                         </Button>
-                        <Popconfirm title={`确定删除文档「${r.filename}」吗？`} onConfirm={() => void handleDeleteKbDoc(r.doc_uid)}>
-                          <Button size="small" danger icon={<Trash2 size={12} />} />
-                        </Popconfirm>
-                      </Space>
+                        <span className="yp-table-action-divider" aria-hidden="true" />
+                        <Tooltip title="删除文档">
+                          <Popconfirm title={`确定删除文档「${r.filename}」吗？`} onConfirm={() => void handleDeleteKbDoc(r.doc_uid)}>
+                            <Button
+                              type="text"
+                              size="small"
+                              danger
+                              className="yp-card-icon-btn"
+                              aria-label="删除文档"
+                              icon={<Trash2 size={13} />}
+                            />
+                          </Popconfirm>
+                        </Tooltip>
+                      </div>
                     ),
                   },
                 ]}

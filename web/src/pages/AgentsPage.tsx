@@ -1,4 +1,4 @@
-import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag } from "antd";
+import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { Bot, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -225,34 +225,43 @@ export default function AgentsPage() {
                     ) : null}
 
                     <div className="yp-agent-card-footer">
-                      <Space size={4}>
-                        <Button
-                          size="small"
-                          icon={<Pencil size={13} />}
-                          onClick={() => navigate(`/agents/${row.agent_uid}`)}
-                        >
-                          配置
-                        </Button>
-                        <Button
-                          type="primary"
-                          ghost
-                          size="small"
-                          icon={<MessageSquare size={13} />}
-                          onClick={() => handleStartChat(row.agent_uid)}
-                        >
-                          对话
-                        </Button>
-                      </Space>
-                      {!row.is_default ? (
-                        <Popconfirm
-                          title={`确定删除 Agent「${row.name}」吗？`}
-                          onConfirm={() => handleDelete(row.agent_uid)}
-                        >
-                          <Button type="text" danger size="small" icon={<Trash2 size={13} />}>
-                            删除
-                          </Button>
-                        </Popconfirm>
-                      ) : null}
+                      <Button
+                        size="small"
+                        className="yp-card-primary-btn"
+                        icon={<MessageSquare size={13} />}
+                        onClick={() => handleStartChat(row.agent_uid)}
+                      >
+                        发起对话
+                      </Button>
+                      <div className="yp-card-icon-actions">
+                        <Tooltip title="配置 Agent">
+                          <Button
+                            type="text"
+                            size="small"
+                            className="yp-card-icon-btn"
+                            aria-label="配置 Agent"
+                            icon={<Pencil size={14} />}
+                            onClick={() => navigate(`/agents/${row.agent_uid}`)}
+                          />
+                        </Tooltip>
+                        {!row.is_default ? (
+                          <Tooltip title="删除 Agent">
+                            <Popconfirm
+                              title={`确定删除 Agent「${row.name}」吗？`}
+                              onConfirm={() => handleDelete(row.agent_uid)}
+                            >
+                              <Button
+                                type="text"
+                                danger
+                                size="small"
+                                className="yp-card-icon-btn"
+                                aria-label="删除 Agent"
+                                icon={<Trash2 size={14} />}
+                              />
+                            </Popconfirm>
+                          </Tooltip>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -334,36 +343,41 @@ export default function AgentsPage() {
                 {
                   title: "操作",
                   key: "actions",
-                  width: 200,
+                  width: 210,
                   render: (_val, row) => (
-                    <Space size={4}>
+                    <div className="yp-table-actions">
                       <Button
-                        type="link"
+                        type="text"
                         size="small"
-                        icon={<Pencil size={13} />}
-                        onClick={() => navigate(`/agents/${row.agent_uid}`)}
-                      >
-                        配置
-                      </Button>
-                      <Button
-                        type="link"
-                        size="small"
+                        className="yp-action-primary"
                         icon={<MessageSquare size={13} />}
                         onClick={() => handleStartChat(row.agent_uid)}
                       >
                         对话
                       </Button>
+                      <Button
+                        type="text"
+                        size="small"
+                        className="yp-action-secondary"
+                        icon={<Pencil size={13} />}
+                        onClick={() => navigate(`/agents/${row.agent_uid}`)}
+                      >
+                        配置
+                      </Button>
                       {!row.is_default ? (
-                        <Popconfirm
-                          title={`确定删除 Agent「${row.name}」吗？`}
-                          onConfirm={() => handleDelete(row.agent_uid)}
-                        >
-                          <Button type="link" danger size="small" icon={<Trash2 size={13} />}>
-                            删除
-                          </Button>
-                        </Popconfirm>
+                        <>
+                          <span className="yp-table-action-divider" aria-hidden="true" />
+                          <Popconfirm
+                            title={`确定删除 Agent「${row.name}」吗？`}
+                            onConfirm={() => handleDelete(row.agent_uid)}
+                          >
+                            <Button type="text" danger size="small" icon={<Trash2 size={13} />}>
+                              删除
+                            </Button>
+                          </Popconfirm>
+                        </>
                       ) : null}
-                    </Space>
+                    </div>
                   ),
                 },
               ]}

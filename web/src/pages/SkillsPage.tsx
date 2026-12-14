@@ -7,16 +7,19 @@ import {
   Form,
   Input,
   Modal,
+  Pagination,
   Popconfirm,
   Radio,
+  Segmented,
   Select,
   Space,
   Spin,
   Switch,
   Table,
   Tag,
+  Tooltip,
 } from "antd";
-import { Download, FileCode, FileText, FolderOpen, FolderUp, Package, Pencil, Plus, Trash2, Upload } from "lucide-react";
+import { Download, FileCode, FileText, FolderOpen, FolderUp, LayoutGrid, List, Package, Pencil, Plus, Trash2, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import {
@@ -82,7 +85,8 @@ export default function SkillsPage() {
   const [skills, setSkills] = useState<SkillRow[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(12);
+  const [viewMode, setViewMode] = useState<"card" | "table">("card");
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -459,7 +463,7 @@ export default function SkillsPage() {
         </div>
 
         <div className="yp-panel">
-          <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <Input.Search
               allowClear
               placeholder="搜索技能名称、编码或说明"
@@ -478,113 +482,365 @@ export default function SkillsPage() {
                 setPage(1);
               }}
             />
+            <Segmented
+              value={viewMode}
+              onChange={(val) => setViewMode(val as "card" | "table")}
+              options={[
+                {
+                  value: "card",
+                  label: (
+                    <Space size={4}>
+                      <LayoutGrid size={13} />
+                      <span>卡片</span>
+                    </Space>
+                  ),
+                },
+                {
+                  value: "table",
+                  label: (
+                    <Space size={4}>
+                      <List size={13} />
+                      <span>表格</span>
+                    </Space>
+                  ),
+                },
+              ]}
+            />
           </div>
 
-          <Table<SkillRow>
-            rowKey="skill_uid"
-            loading={loading}
-            dataSource={skills}
-            pagination={{
-              current: page,
-              pageSize,
-              total,
-              showSizeChanger: true,
-              pageSizeOptions: [10, 20, 50],
-              showTotal: (t) => `共 ${t} 个`,
-              onChange: (p, ps) => {
-                setPage(ps !== pageSize ? 1 : p);
-                setPageSize(ps);
-              },
-            }}
-            columns={[
-              {
-                title: "名称",
-                dataIndex: "name",
-                render: (_v, r) => {
-                  const summary = r.package_summary;
-                  return (
-                    <div>
-                      <Space size={6} wrap>
-                        <span style={{ fontWeight: 500 }}>{r.name}</span>
-                        {r.allow_auto_match ? (
-                          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                            自动匹配
-                          </Tag>
-                        ) : (
-                          <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
-                        )}
-                        {r.has_package && summary ? (
-                          <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
-                            技能包 · {summary.scripts} 脚本 / {summary.references} 参考 / {summary.assets} 资产
-                          </Tag>
-                        ) : null}
-                        {summary && summary.scripts > 0 && r.scripts_require_approval ? (
-                          <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                            脚本需审批
-                          </Tag>
-                        ) : null}
-                      </Space>
-                      <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-                        {r.code}
+          {viewMode === "card" ? (
+            loading ? (
+              <div style={{ padding: "48px 0", textAlign: "center" }}>
+                <Spin />
+              </div>
+            ) : skills.length === 0 ? (
+              <Empty description="暂无匹配的技能" style={{ padding: "40px 0" }} />
+            ) : (
+              <>
+                <div className="yp-agent-grid">
+                  {skills.map((r) => {
+                    const summary = r.package_summary;
+                    const hasScripts = Boolean(summary && summary.scripts > 0);
+                    const scriptPolicyLabel = hasScripts
+                      ? r.scripts_require_approval
+                        ? "需审批"
+                        : "直接执行"
+                      : "纯指令";
+                    const scriptPolicyClass = hasScripts
+                      ? r.scripts_require_approval
+                        ? "is-warning"
+                        : "is-success"
+                      : "is-muted";
+                    const bundleLabel =
+                      r.has_package && summary
+                        ? `${summary.scripts} 脚本 / ${summary.references} 参考 / ${summary.assets} 资产`
+                        : "纯 Markdown 指令";
+                    const tags = r.tags_json || [];
+                    const visibleTags = tags.slice(0, 3);
+                    const extraTags = tags.slice(3);
+
+                    return (
+                      <div key={r.skill_uid} className="yp-agent-card yp-kb-card">
+                        <div className="yp-kb-card-head">
+                          <div className="yp-kb-card-identity">
+                            <span className="yp-agent-card-icon">
+                              <Package size={16} />
+                            </span>
+                            <div className="yp-kb-card-titles">
+                              <Tooltip title={r.name}>
+                                <div className="yp-kb-card-name">{r.name}</div>
+                              </Tooltip>
+                              <Tooltip title={r.code}>
+                                <div className="yp-kb-card-code yp-mono">{r.code}</div>
+                              </Tooltip>
+                            </div>
+                          </div>
+                          <StatusBadge value={r.is_enabled ? "active" : "disabled"} />
+                        </div>
+
+                        <div
+                          className={`yp-agent-card-desc${r.description ? "" : " yp-kb-card-desc-empty"}`}
+                          title={r.description || "暂未填写说明"}
+                        >
+                          {r.description || "暂未填写说明"}
+                        </div>
+
+                        <div className="yp-kb-card-specs">
+                          <div className="yp-kb-spec-grid">
+                            <div className="yp-kb-spec-item">
+                              <span className="yp-kb-spec-label">对话匹配</span>
+                              <span className={`yp-kb-spec-value ${r.allow_auto_match ? "is-brand" : "is-muted"}`}>
+                                {r.allow_auto_match ? "自动匹配" : "仅手动"}
+                              </span>
+                            </div>
+                            <div className="yp-kb-spec-item">
+                              <span className="yp-kb-spec-label">版本</span>
+                              <span className="yp-kb-spec-value yp-mono">v{r.version || "1.0.0"}</span>
+                            </div>
+                            <div className="yp-kb-spec-item">
+                              <span className="yp-kb-spec-label">脚本策略</span>
+                              <span className={`yp-kb-spec-value ${scriptPolicyClass}`}>{scriptPolicyLabel}</span>
+                            </div>
+                          </div>
+
+                          <div className="yp-kb-spec-model">
+                            <span className="yp-kb-spec-label" style={{ flexShrink: 0 }}>
+                              技能包
+                            </span>
+                            <Tooltip title={bundleLabel}>
+                              <span
+                                className={`yp-kb-spec-model-value${r.has_package && summary ? " yp-mono is-vector" : ""}`}
+                              >
+                                {bundleLabel}
+                              </span>
+                            </Tooltip>
+                          </div>
+                        </div>
+
+                        <div className="yp-skill-card-tags">
+                          {visibleTags.length > 0 ? (
+                            <>
+                              {visibleTags.map((t) => (
+                                <Tag key={t} style={{ marginInlineEnd: 0 }}>
+                                  {t}
+                                </Tag>
+                              ))}
+                              {extraTags.length > 0 ? (
+                                <Tooltip title={extraTags.join("、")}>
+                                  <Tag style={{ marginInlineEnd: 0 }}>+{extraTags.length}</Tag>
+                                </Tooltip>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span className="yp-skill-card-tags-empty">未设置领域标签</span>
+                          )}
+                        </div>
+
+                        <div className="yp-agent-card-footer">
+                          {r.has_package ? (
+                            <Button
+                              size="small"
+                              className="yp-card-primary-btn"
+                              icon={<FolderOpen size={13} />}
+                              onClick={() => void openFilesDrawer(r)}
+                            >
+                              查看文件
+                            </Button>
+                          ) : (
+                            <Button
+                              size="small"
+                              className="yp-card-primary-btn"
+                              icon={<Pencil size={13} />}
+                              onClick={() => void openEditSkillModal(r)}
+                            >
+                              编辑技能
+                            </Button>
+                          )}
+                          <div className="yp-card-icon-actions">
+                            <Tooltip title="导出技能包">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-card-icon-btn"
+                                aria-label="导出技能包"
+                                icon={<Download size={14} />}
+                                loading={exportingUid === r.skill_uid}
+                                onClick={() => void handleExportSkill(r)}
+                              />
+                            </Tooltip>
+                            {r.has_package ? (
+                              <Tooltip title="编辑技能">
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  className="yp-card-icon-btn"
+                                  aria-label="编辑技能"
+                                  icon={<Pencil size={14} />}
+                                  onClick={() => void openEditSkillModal(r)}
+                                />
+                              </Tooltip>
+                            ) : null}
+                            <Tooltip title="删除技能">
+                              <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
+                                <Button
+                                  type="text"
+                                  danger
+                                  size="small"
+                                  className="yp-card-icon-btn"
+                                  aria-label="删除技能"
+                                  icon={<Trash2 size={14} />}
+                                />
+                              </Popconfirm>
+                            </Tooltip>
+                          </div>
+                        </div>
                       </div>
-                      {r.tags_json?.length ? (
-                        <Space size={4} wrap style={{ marginTop: 4 }}>
-                          {r.tags_json.map((t) => (
-                            <Tag key={t} style={{ marginInlineEnd: 0 }}>
-                              {t}
-                            </Tag>
-                          ))}
-                        </Space>
-                      ) : null}
-                    </div>
-                  );
+                    );
+                  })}
+                </div>
+                {total > pageSize ? (
+                  <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
+                    <Pagination
+                      current={page}
+                      pageSize={pageSize}
+                      total={total}
+                      showSizeChanger
+                      pageSizeOptions={[12, 24, 48]}
+                      showTotal={(t) => `共 ${t} 个`}
+                      onChange={(p, ps) => {
+                        setPage(ps !== pageSize ? 1 : p);
+                        setPageSize(ps);
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </>
+            )
+          ) : (
+            <Table<SkillRow>
+              rowKey="skill_uid"
+              loading={loading}
+              dataSource={skills}
+              pagination={{
+                current: page,
+                pageSize,
+                total,
+                showSizeChanger: true,
+                pageSizeOptions: [12, 24, 48],
+                showTotal: (t) => `共 ${t} 个`,
+                onChange: (p, ps) => {
+                  setPage(ps !== pageSize ? 1 : p);
+                  setPageSize(ps);
                 },
-              },
-              { title: "说明", dataIndex: "description" },
-              {
-                title: "版本",
-                dataIndex: "version",
-                width: 90,
-                render: (v: string) => <span className="yp-mono">{v || "1.0.0"}</span>,
-              },
-              {
-                title: "状态",
-                dataIndex: "is_enabled",
-                width: 90,
-                render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
-              },
-              {
-                title: "操作",
-                key: "actions",
-                width: 260,
-                render: (_v, r) => (
-                  <Space size={6} wrap>
-                    {r.has_package ? (
-                      <Button size="small" icon={<FolderOpen size={13} />} onClick={() => void openFilesDrawer(r)}>
-                        文件
+              }}
+              columns={[
+                {
+                  title: "名称",
+                  dataIndex: "name",
+                  width: 310,
+                  render: (_v, r) => {
+                    const summary = r.package_summary;
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "flex-start",
+                          gap: 6,
+                          minWidth: 240,
+                        }}
+                      >
+                        <div>
+                          {r.allow_auto_match ? (
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                              自动匹配
+                            </Tag>
+                          ) : (
+                            <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
+                          )}
+                        </div>
+                        <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)", lineHeight: 1.4 }}>
+                          {r.code}
+                        </div>
+                        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--yp-color-text)", lineHeight: 1.45 }}>
+                          {r.name}
+                        </div>
+                        {r.has_package && summary ? (
+                          <Space size={6} wrap>
+                            <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                              技能包 · {summary.scripts} 脚本 / {summary.references} 参考 / {summary.assets} 资产
+                            </Tag>
+                            {summary.scripts > 0 && r.scripts_require_approval ? (
+                              <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                脚本需审批
+                              </Tag>
+                            ) : null}
+                          </Space>
+                        ) : null}
+                        {r.tags_json?.length ? (
+                          <Space size={4} wrap>
+                            {r.tags_json.map((t) => (
+                              <Tag key={t} style={{ marginInlineEnd: 0 }}>
+                                {t}
+                              </Tag>
+                            ))}
+                          </Space>
+                        ) : null}
+                      </div>
+                    );
+                  },
+                },
+                {
+                  title: "说明",
+                  dataIndex: "description",
+                  render: (v: string) => (
+                    <Tooltip title={v || "暂未填写说明"}>
+                      <div className={`yp-skill-table-desc${v ? "" : " yp-kb-card-desc-empty"}`}>
+                        {v || "暂未填写说明"}
+                      </div>
+                    </Tooltip>
+                  ),
+                },
+                {
+                  title: "版本",
+                  dataIndex: "version",
+                  width: 96,
+                  render: (v: string) => <span className="yp-mono">v{v || "1.0.0"}</span>,
+                },
+                {
+                  title: "状态",
+                  dataIndex: "is_enabled",
+                  width: 96,
+                  render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
+                },
+                {
+                  title: "操作",
+                  key: "actions",
+                  width: 248,
+                  render: (_v, r) => (
+                    <div className="yp-table-actions">
+                      {r.has_package ? (
+                        <Button
+                          type="text"
+                          size="small"
+                          className="yp-action-primary"
+                          icon={<FolderOpen size={13} />}
+                          onClick={() => void openFilesDrawer(r)}
+                        >
+                          文件
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="text"
+                        size="small"
+                        className="yp-action-secondary"
+                        icon={<Download size={13} />}
+                        loading={exportingUid === r.skill_uid}
+                        onClick={() => void handleExportSkill(r)}
+                      >
+                        导出
                       </Button>
-                    ) : null}
-                    <Button
-                      size="small"
-                      icon={<Download size={13} />}
-                      loading={exportingUid === r.skill_uid}
-                      onClick={() => void handleExportSkill(r)}
-                    >
-                      导出
-                    </Button>
-                    <Button size="small" icon={<Pencil size={13} />} onClick={() => void openEditSkillModal(r)}>
-                      编辑
-                    </Button>
-                    <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
-                      <Button size="small" danger icon={<Trash2 size={13} />}>
-                        删除
+                      <Button
+                        type="text"
+                        size="small"
+                        className={r.has_package ? "yp-action-secondary" : "yp-action-primary"}
+                        icon={<Pencil size={13} />}
+                        onClick={() => void openEditSkillModal(r)}
+                      >
+                        编辑
                       </Button>
-                    </Popconfirm>
-                  </Space>
-                ),
-              },
-            ]}
-          />
+                      <span className="yp-table-action-divider" aria-hidden="true" />
+                      <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
+                        <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                          删除
+                        </Button>
+                      </Popconfirm>
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          )}
         </div>
 
         {/* 新增 / 编辑技能弹窗 */}
