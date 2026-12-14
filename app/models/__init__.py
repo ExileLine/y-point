@@ -13,6 +13,7 @@ from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
+from app.models.prompts.prompt_template import PromptTemplate
 from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_artifact import RunArtifact
 from app.models.runs.run_event import RunEvent
@@ -48,6 +49,7 @@ __all__ = [
     "McpServer",
     "ModelConfig",
     "ModelProvider",
+    "PromptTemplate",
     "RunArtifact",
     "RunEvent",
     "RunInterrupt",

@@ -9,6 +9,7 @@ from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
+from app.runtime.engine.subagent_matcher import load_available_subagents
 from app.schemas.agents.agent import (
     AgentCreateIn,
     AgentUpdateIn,
@@ -42,6 +43,38 @@ async def create_agent(
 ):
     """创建新的业务 Agent 配置。"""
     return api_response(http_code=201, code=201, data=await agent_service.create_agent(db, payload, admin.id, actor=admin))
+
+
+@router.get("/mentionable", summary="查询可供 @ 点名协同的子 Agent 列表")
+async def get_mentionable_agents(
+    exclude_agent_uid: str | None = Query(default=None, description="排除的当前主 Agent UID"),
+    q: str | None = Query(default=None, description="按名称、编码、简介、标签或能力搜索"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回当前用户有权限在输入框通过 @ 点名协同的已启用子 Agent 及其能力摘要。"""
+    excluded = {exclude_agent_uid.strip()} if exclude_agent_uid and exclude_agent_uid.strip() else set()
+    items = await load_available_subagents(db, exclude_agent_uids=excluded, actor=admin)
+    keyword = (q or "").strip().lower()
+    if keyword:
+        filtered = []
+        for item in items:
+            caps = item.get("capabilities_summary") or {}
+            haystack = " ".join(
+                [
+                    str(item.get("name") or ""),
+                    str(item.get("code") or ""),
+                    str(item.get("delegation_description") or ""),
+                    " ".join(str(t) for t in (item.get("tags") or [])),
+                    " ".join(str(x) for x in (caps.get("tools") or [])),
+                    " ".join(str(x) for x in (caps.get("skills") or [])),
+                    " ".join(str(x) for x in (caps.get("knowledge_bases") or [])),
+                ]
+            ).lower()
+            if keyword in haystack:
+                filtered.append(item)
+        items = filtered
+    return api_response(data={"items": items})
 
 
 @router.get("/{agent_uid}", summary="查询 Agent 详情")

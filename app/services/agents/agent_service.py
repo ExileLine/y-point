@@ -469,6 +469,7 @@ async def build_agent_config_snapshot(
     extra_mcp_uids: list[str] | None = None,
     extra_kb_uids: list[str] | None = None,
     extra_tool_uids: list[str] | None = None,
+    extra_subagent_uids: list[str] | None = None,
     actor: Admin | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户权限与消息动态匹配候选子 Agent 与能力池。"""
@@ -557,13 +558,16 @@ async def build_agent_config_snapshot(
     # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）
     excluded = {agent_uid} | set(exclude_agent_uids or set())
     available = await load_available_subagents(db, exclude_agent_uids=excluded, actor=actor)
-    routing = match_subagents_for_message(user_message, available)
+    routing = match_subagents_for_message(user_message, available, pinned_agent_uids=extra_subagent_uids)
     subagents = routing["matched_candidates"]
     subagent_routing = {
         "strategy": routing["strategy"],
         "total_available": routing["total_available"],
         "selected_count": routing["selected_count"],
+        "pinned_count": routing["pinned_count"],
+        "pinned_uids": routing["pinned_uids"],
         "recommended_uids": routing["recommended_uids"],
+        "items": routing["items"],
     }
 
     agent_bound_tools: list[dict] = []

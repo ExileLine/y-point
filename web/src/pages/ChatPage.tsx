@@ -21,6 +21,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  AtSign,
   BookOpen,
   Bot,
   Brain,
@@ -38,6 +39,7 @@ import {
   GitBranch,
   Image as ImageIcon,
   ListChecks,
+  Maximize2,
   Minimize2,
   MoreHorizontal,
   PanelLeftClose,
@@ -50,6 +52,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Slash,
   Sparkles,
   Square,
   ThumbsDown,
@@ -97,10 +100,13 @@ import {
   createClientId,
   downloadAuthenticatedUrl,
   fetchAttachmentOutline,
+  fetchMentionableAgents,
+  fetchPromptTemplates,
   fetchSessionExportMarkdown,
   forkSession,
   isEmbeddingModel,
   request,
+  trackPromptTemplateUse,
   triggerAttachmentOcr,
   uploadAttachment,
   type AgentItem,
@@ -110,12 +116,14 @@ import {
   type KbCitationItem,
   type KbSummaryItem,
   type McpSummaryItem,
+  type MentionableAgentItem,
   type MessageFeedback,
   type MessagePageResult,
   type MessagePartItem,
   type ModelConfigItem,
   type PaginatedResult,
   type PlanTaskItem,
+  type PromptTemplateItem,
   type RunToolInvocationItem,
   type RunTreeDetail,
   type SessionDetail,
@@ -128,10 +136,16 @@ import {
 } from "../api";
 import { AskUserInterruptCard } from "../components/AskUserInterruptCard";
 import { BrandLogo } from "../components/BrandLogo";
+import {
+  ComposerTriggerPopover,
+  detectComposerTrigger,
+  type ComposerTriggerState,
+} from "../components/ComposerTriggerPopover";
+import { PromptTemplateManagerModal } from "../components/PromptTemplateManagerModal";
 import { StatusBadge } from "../components/StatusBadge";
 const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
-import { isSafeHref } from "../utils/sanitize";
+import { isSafeHref, sanitizeAssistantMarkdown } from "../utils/sanitize";
 
 function formatDurationMs(ms: number | undefined): string {
   const val = Math.max(0, Math.round(ms || 0));
@@ -239,6 +253,7 @@ function ReasoningPanel({
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const prevStreamingRef = useRef(streaming);
+  const cleanText = useMemo(() => sanitizeAssistantMarkdown(text), [text]);
 
   useEffect(() => {
     if (!prevStreamingRef.current && streaming) {
@@ -247,7 +262,7 @@ function ReasoningPanel({
     prevStreamingRef.current = streaming;
   }, [streaming]);
 
-  if (!text.trim()) {
+  if (!cleanText.trim()) {
     return null;
   }
   return (
@@ -260,7 +275,7 @@ function ReasoningPanel({
         </Space>
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </div>
-      {open ? <div className="yp-reasoning-body">{text}</div> : null}
+      {open ? <div className="yp-reasoning-body">{cleanText}</div> : null}
     </div>
   );
 }
@@ -295,9 +310,9 @@ function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRo
     phaseText = `子 Agent「${runningSub.agentName}」协同处理中…`;
   } else if (live.isReasoningStreaming) {
     phaseText = "正在深度思考…";
-  } else if (live.contentText) {
+  } else if (sanitizeAssistantMarkdown(live.contentText).trim()) {
     phaseText = "正在流式生成回复…";
-  } else if (live.reasoningText) {
+  } else if (sanitizeAssistantMarkdown(live.reasoningText).trim()) {
     phaseText = "正在整理思路并生成回复…";
   } else if (hasRootPlan) {
     phaseText = "正在按步骤执行任务…";
@@ -544,7 +559,10 @@ function MarkdownWithCitations({
     return map;
   }, [citations]);
 
-  const processed = useMemo(() => injectCitationLinks(content, citations), [content, citations]);
+  const processed = useMemo(
+    () => injectCitationLinks(sanitizeAssistantMarkdown(content), citations),
+    [content, citations],
+  );
 
   return (
     <ReactMarkdown
@@ -860,7 +878,7 @@ function SubagentSection({
           <ToolCallChips calls={sub.toolCalls} />
           {sub.contentText ? (
             <div className="yp-markdown" style={{ fontSize: 13 }}>
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{sub.contentText}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{sanitizeAssistantMarkdown(sub.contentText)}</ReactMarkdown>
             </div>
           ) : null}
           {sub.error ? <Alert type="error" showIcon message={sub.error} /> : null}
@@ -1179,7 +1197,7 @@ function MessageActionBar({
   };
 
   const handleCopy = async () => {
-    const ok = await copyToClipboard(msg.content_text || "");
+    const ok = await copyToClipboard(sanitizeAssistantMarkdown(msg.content_text || ""));
     if (!ok) {
       message.warning("复制失败，请手动选中复制");
       return;
@@ -1194,7 +1212,9 @@ function MessageActionBar({
 
   const handleCopyWithReasoning = async () => {
     setMoreOpen(false);
-    const full = `## 思考过程\n\n${msg.reasoning_text || ""}\n\n## 回复内容\n\n${msg.content_text || ""}`;
+    const cleanReason = sanitizeAssistantMarkdown(msg.reasoning_text || "");
+    const cleanBody = sanitizeAssistantMarkdown(msg.content_text || "");
+    const full = `## 思考过程\n\n${cleanReason}\n\n## 回复内容\n\n${cleanBody}`;
     const ok = await copyToClipboard(full);
     if (ok) {
       message.success("已复制思考过程与回复");
@@ -1210,10 +1230,11 @@ function MessageActionBar({
     if (msg.create_time) {
       parts.push(`> 生成时间：${msg.create_time}`, "");
     }
-    if (msg.reasoning_text) {
-      parts.push("## 思考过程", "", msg.reasoning_text, "");
+    const cleanReason = sanitizeAssistantMarkdown(msg.reasoning_text || "");
+    if (cleanReason) {
+      parts.push("## 思考过程", "", cleanReason, "");
     }
-    parts.push("## 回复内容", "", msg.content_text || "");
+    parts.push("## 回复内容", "", sanitizeAssistantMarkdown(msg.content_text || ""));
     downloadMarkdownFile(`${safeTitle}_turn${msg.seq}.md`, parts.join("\n"));
     message.success("已导出 Markdown 文件");
   };
@@ -1537,10 +1558,19 @@ export default function ChatPage() {
   const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
   const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
   const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
   const [selectedToolUids, setSelectedToolUids] = useState<string[]>([]);
+  const [mentionableAgents, setMentionableAgents] = useState<MentionableAgentItem[]>([]);
+  const [selectedSubagentUids, setSelectedSubagentUids] = useState<string[]>([]);
+  const [promptTemplates, setPromptTemplates] = useState<PromptTemplateItem[]>([]);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [templateModalStartInCreate, setTemplateModalStartInCreate] = useState(false);
+  const [triggerState, setTriggerState] = useState<ComposerTriggerState | null>(null);
+  const [triggerActiveIndex, setTriggerActiveIndex] = useState(0);
+  const [triggerDismissedKey, setTriggerDismissedKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<ComponentRef<typeof Input.TextArea> | null>(null);
@@ -1578,6 +1608,37 @@ export default function ChatPage() {
   }, []);
 
   const enabledModels = useMemo(() => models.filter((m) => m.is_enabled && !isEmbeddingModel(m)), [models]);
+
+  const loadPromptTemplates = useCallback(async () => {
+    try {
+      const list = await fetchPromptTemplates();
+      setPromptTemplates(list);
+    } catch {
+      // 忽略模板加载失败，避免阻断对话主流程
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPromptTemplates();
+  }, [loadPromptTemplates]);
+
+  useEffect(() => {
+    let active = true;
+    fetchMentionableAgents(selectedAgentUid || undefined)
+      .then((list) => {
+        if (!active) return;
+        setMentionableAgents(list);
+        if (selectedAgentUid) {
+          setSelectedSubagentUids((prev) => prev.filter((uid) => uid !== selectedAgentUid));
+        }
+      })
+      .catch(() => {
+        if (active) setMentionableAgents([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedAgentUid]);
 
   const openCitationPreview = useCallback(async (cite: KbCitationItem) => {
     setPreviewCitation(cite);
@@ -2351,8 +2412,17 @@ export default function ChatPage() {
       return;
     }
 
+    const pinnedSubagentsForTurn =
+      opts?.triggerType === "retry_continue" ? [] : [...selectedSubagentUids];
+
     lastUserPromptRef.current = clean;
     setDraft("");
+    setComposerExpanded(false);
+    setTriggerState(null);
+    setTriggerDismissedKey(null);
+    if (opts?.triggerType !== "retry_continue" && selectedSubagentUids.length > 0) {
+      setSelectedSubagentUids([]);
+    }
     if (opts?.attachmentsOverride === undefined && attachedForTurn.length > 0) {
       setUploadedAttachments([]);
     }
@@ -2387,6 +2457,7 @@ export default function ChatPage() {
             extra_mcp_uids: selectedMcpUids,
             extra_kb_uids: selectedKbUids,
             extra_tool_uids: selectedToolUids,
+            extra_subagent_uids: pinnedSubagentsForTurn,
             attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
           },
         },
@@ -2562,6 +2633,7 @@ export default function ChatPage() {
     const activeRunUid = live.runUid || sessionDetail?.active_run_uid || null;
     if (isRunActive) {
       setDraft("");
+      setComposerExpanded(false);
       if (attachedForTurn.length > 0) {
         setUploadedAttachments([]);
       }
@@ -3055,7 +3127,7 @@ export default function ChatPage() {
         setSpeakingMessageUid(null);
         return;
       }
-      const clean = stripMarkdownForSpeech(msg.content_text || "");
+      const clean = stripMarkdownForSpeech(sanitizeAssistantMarkdown(msg.content_text || ""));
       if (!clean) {
         message.info("当前回复没有可朗读的文本内容");
         return;
@@ -3214,10 +3286,147 @@ export default function ChatPage() {
   const hasComposerChips =
     uploadedAttachments.length > 0 ||
     uploadingFiles ||
+    selectedSubagentUids.length > 0 ||
     selectedSkillUids.length > 0 ||
     selectedMcpUids.length > 0 ||
     selectedKbUids.length > 0 ||
     selectedToolUids.length > 0;
+
+  const currentTriggerKey = triggerState ? `${triggerState.kind}:${triggerState.start}:${triggerState.query}` : null;
+  const isTriggerOpen = Boolean(triggerState && currentTriggerKey && triggerDismissedKey !== currentTriggerKey);
+
+  const filteredMentionItems = useMemo(() => {
+    if (!triggerState || triggerState.kind !== "mention") return [];
+    const q = triggerState.query.trim().toLowerCase();
+    if (!q) return mentionableAgents;
+    return mentionableAgents.filter((a) => {
+      const caps = a.capabilities_summary || { tools: [], skills: [], knowledge_bases: [] };
+      const text = [
+        a.name,
+        a.code,
+        a.delegation_description || "",
+        ...(a.tags || []),
+        ...(caps.tools || []),
+        ...(caps.skills || []),
+        ...(caps.knowledge_bases || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return text.includes(q);
+    });
+  }, [mentionableAgents, triggerState]);
+
+  const filteredTemplateItems = useMemo(() => {
+    if (!triggerState || triggerState.kind !== "slash") return [];
+    const q = triggerState.query.trim().toLowerCase();
+    const enabled = promptTemplates.filter((t) => t.is_enabled);
+    if (!q) return enabled;
+    return enabled.filter((t) =>
+      `${t.command} ${t.name} ${t.description} ${t.category}`.toLowerCase().includes(q),
+    );
+  }, [promptTemplates, triggerState]);
+
+  const activeTriggerCount =
+    !isTriggerOpen || !triggerState
+      ? 0
+      : triggerState.kind === "mention"
+        ? filteredMentionItems.length
+        : filteredTemplateItems.length;
+
+  useEffect(() => {
+    if (triggerActiveIndex >= activeTriggerCount && activeTriggerCount > 0) {
+      setTriggerActiveIndex(0);
+    }
+  }, [activeTriggerCount, triggerActiveIndex]);
+
+  const getComposerTextarea = useCallback((): HTMLTextAreaElement | null => {
+    const refObj = composerRef.current as unknown as {
+      resizableTextArea?: { textArea?: HTMLTextAreaElement | null };
+    } | null;
+    return refObj?.resizableTextArea?.textArea || null;
+  }, []);
+
+  const syncTriggerFromValue = useCallback((text: string, caret: number) => {
+    const detected = detectComposerTrigger(text, caret);
+    setTriggerState((prev) => {
+      const prevKey = prev ? `${prev.kind}:${prev.start}:${prev.query}` : null;
+      const nextKey = detected ? `${detected.kind}:${detected.start}:${detected.query}` : null;
+      if (prevKey !== nextKey) {
+        setTriggerActiveIndex(0);
+        if (!detected) {
+          setTriggerDismissedKey(null);
+        }
+      }
+      return detected;
+    });
+  }, []);
+
+  const handleSelectMentionAgent = useCallback(
+    (agent: MentionableAgentItem) => {
+      setSelectedSubagentUids((prev) => (prev.includes(agent.agent_uid) ? prev : [...prev, agent.agent_uid]));
+      const activeTrigger = triggerState;
+      setTriggerState(null);
+      setTriggerDismissedKey(null);
+      if (activeTrigger && activeTrigger.kind === "mention") {
+        const nextText = `${draft.slice(0, activeTrigger.start)}${draft.slice(activeTrigger.end)}`;
+        setDraft(nextText);
+        window.requestAnimationFrame(() => {
+          const ta = getComposerTextarea();
+          if (ta) {
+            ta.focus();
+            ta.setSelectionRange(activeTrigger.start, activeTrigger.start);
+          }
+        });
+      } else {
+        window.requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    },
+    [draft, getComposerTextarea, triggerState],
+  );
+
+  const handleApplyPromptTemplate = useCallback(
+    (tpl: PromptTemplateItem) => {
+      const nextContent = tpl.content || "";
+      setDraft(nextContent);
+      setComposerExpanded(true);
+      setTriggerState(null);
+      setTriggerDismissedKey(null);
+
+      if (tpl.default_subagent_uids?.length) {
+        const validUids = tpl.default_subagent_uids.filter((uid) =>
+          mentionableAgents.some((a) => a.agent_uid === uid),
+        );
+        if (validUids.length > 0) {
+          setSelectedSubagentUids((prev) => Array.from(new Set([...prev, ...validUids])));
+        }
+      }
+      if (tpl.default_thinking_mode) {
+        setThinkingMode(tpl.default_thinking_mode);
+      }
+
+      setPromptTemplates((prev) =>
+        prev.map((item) =>
+          item.template_uid === tpl.template_uid ? { ...item, usage_count: item.usage_count + 1 } : item,
+        ),
+      );
+      void trackPromptTemplateUse(tpl.template_uid).catch(() => undefined);
+
+      window.requestAnimationFrame(() => {
+        const ta = getComposerTextarea();
+        if (!ta) return;
+        ta.focus();
+        const placeholderMatch = /\{\{[^}]+\}\}/.exec(nextContent);
+        if (placeholderMatch && placeholderMatch.index !== undefined) {
+          ta.setSelectionRange(placeholderMatch.index, placeholderMatch.index + placeholderMatch[0].length);
+          ta.scrollTop = ta.scrollHeight;
+        } else {
+          ta.setSelectionRange(nextContent.length, nextContent.length);
+          ta.scrollTop = ta.scrollHeight;
+        }
+      });
+    },
+    [getComposerTextarea, mentionableAgents],
+  );
 
   const switchPlusSubTab = (tab: "skills" | "mcp" | "kb" | "tools" | null) => {
     setPlusSubTab((cur) => {
@@ -3971,7 +4180,7 @@ export default function ChatPage() {
                               </Space>
                             </div>
                             <div className="yp-markdown" style={{ fontSize: 13 }}>
-                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeSummary}</ReactMarkdown>
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{sanitizeAssistantMarkdown(activeSummary)}</ReactMarkdown>
                             </div>
                           </div>
                         ) : null}
@@ -4230,7 +4439,7 @@ export default function ChatPage() {
                   {live.subagents.map((sub) => (
                     <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
                   ))}
-                  {live.contentText ? (
+                  {sanitizeAssistantMarkdown(live.contentText) ? (
                     <div className="yp-markdown">
                       <MarkdownWithCitations
                         content={live.contentText}
@@ -4532,7 +4741,7 @@ export default function ChatPage() {
           />
 
           <div
-            className={`yp-chat-composer${composerDragOver ? " is-dragover" : ""}${live.status === "streaming" ? " is-streaming" : ""}`}
+            className={`yp-chat-composer${composerExpanded ? " is-expanded" : ""}${composerDragOver ? " is-dragover" : ""}${live.status === "streaming" ? " is-streaming" : ""}`}
             onDragOver={(ev) => {
               ev.preventDefault();
               setComposerDragOver(true);
@@ -4546,8 +4755,43 @@ export default function ChatPage() {
               }
             }}
           >
+            {isTriggerOpen && triggerState ? (
+              <ComposerTriggerPopover
+                trigger={triggerState}
+                mentionItems={filteredMentionItems}
+                selectedSubagentUids={selectedSubagentUids}
+                templateItems={filteredTemplateItems}
+                activeIndex={triggerActiveIndex}
+                onHoverIndex={setTriggerActiveIndex}
+                onSelectAgent={handleSelectMentionAgent}
+                onSelectTemplate={handleApplyPromptTemplate}
+                onOpenTemplateManager={(startInCreate) => {
+                  setTriggerState(null);
+                  setTriggerDismissedKey(null);
+                  setTemplateModalStartInCreate(startInCreate);
+                  setTemplateModalOpen(true);
+                }}
+              />
+            ) : null}
             {hasComposerChips ? (
               <div className="yp-composer-chips">
+                {selectedSubagentUids.map((uid) => {
+                  const sub = mentionableAgents.find((a) => a.agent_uid === uid);
+                  return (
+                    <span key={`sub_${uid}`} className="yp-composer-chip is-mention">
+                      <AtSign size={12} />
+                      <span>{sub?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除点名 Agent"
+                        onClick={() => toggleSelection(selectedSubagentUids, uid, setSelectedSubagentUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
                 {uploadedAttachments.map((att) => {
                   const chars = att.extracted_chars || 0;
                   const charLabel = chars >= 10_000 ? `${(chars / 10_000).toFixed(1)}万字` : chars > 0 ? `${chars}字` : "";
@@ -4700,15 +4944,40 @@ export default function ChatPage() {
             <Input.TextArea
               ref={composerRef}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDraft(next);
+                if (!next.trim() && composerExpanded) {
+                  setComposerExpanded(false);
+                }
+                syncTriggerFromValue(next, e.target.selectionStart ?? next.length);
+              }}
+              onClick={(e) => {
+                const ta = e.currentTarget;
+                syncTriggerFromValue(ta.value, ta.selectionStart ?? ta.value.length);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.nativeEvent.isComposing ||
+                  e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Enter" ||
+                  e.key === "Tab" ||
+                  e.key === "Escape"
+                ) {
+                  return;
+                }
+                const ta = e.currentTarget;
+                syncTriggerFromValue(ta.value, ta.selectionStart ?? ta.value.length);
+              }}
               placeholder={
                 hasPendingUserInputInterrupt
                   ? "请先在上方卡片回答 Agent 的问题（也可在此补充额外背景上下文）"
                   : isRunAcceptingSupplements
                     ? "补充上下文或追加要求（Enter 动态注入当前运行，Shift + Enter 换行；支持拖拽文件或粘贴截图）"
-                    : "输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
+                    : "输入任务目标（输入 @ 点名协同子 Agent，行首输入 / 选用快捷模板；Enter 发送，Shift + Enter 换行）"
               }
-              autoSize={{ minRows: 2, maxRows: 6 }}
+              autoSize={composerExpanded ? { minRows: 7, maxRows: 16 } : { minRows: 2, maxRows: 8 }}
               variant="borderless"
               onPaste={(ev) => {
                 const items = ev.clipboardData?.items;
@@ -4725,13 +4994,53 @@ export default function ChatPage() {
                 }
               }}
               onKeyDown={(ev) => {
-                if (ev.key === "ArrowUp" && !draft && lastUserPromptRef.current && !ev.nativeEvent.isComposing) {
+                if (ev.nativeEvent.isComposing) {
+                  return;
+                }
+                if (isTriggerOpen && triggerState) {
+                  if (ev.key === "Escape") {
+                    ev.preventDefault();
+                    setTriggerDismissedKey(currentTriggerKey);
+                    return;
+                  }
+                  if (activeTriggerCount > 0) {
+                    if (ev.key === "ArrowDown") {
+                      ev.preventDefault();
+                      setTriggerActiveIndex((cur) => (cur + 1) % activeTriggerCount);
+                      return;
+                    }
+                    if (ev.key === "ArrowUp") {
+                      ev.preventDefault();
+                      setTriggerActiveIndex((cur) => (cur - 1 + activeTriggerCount) % activeTriggerCount);
+                      return;
+                    }
+                    if ((ev.key === "Enter" && !ev.shiftKey) || ev.key === "Tab") {
+                      ev.preventDefault();
+                      if (triggerState.kind === "mention") {
+                        const target = filteredMentionItems[triggerActiveIndex];
+                        if (target) handleSelectMentionAgent(target);
+                      } else {
+                        const target = filteredTemplateItems[triggerActiveIndex];
+                        if (target) handleApplyPromptTemplate(target);
+                      }
+                      return;
+                    }
+                  }
+                }
+                if (ev.key === "ArrowUp" && !draft && lastUserPromptRef.current) {
                   ev.preventDefault();
                   setDraft(lastUserPromptRef.current);
                 }
               }}
               onPressEnter={(ev) => {
-                if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
+                if (ev.nativeEvent.isComposing) {
+                  return;
+                }
+                if (isTriggerOpen && activeTriggerCount > 0) {
+                  ev.preventDefault();
+                  return;
+                }
+                if (!ev.shiftKey) {
                   ev.preventDefault();
                   if (uploadingFiles || sendingSupplement) {
                     return;
@@ -4764,6 +5073,34 @@ export default function ChatPage() {
                     />
                   </Tooltip>
                 </Popover>
+
+                <Tooltip title="快捷 Prompt 模板（行首输入 / 快速呼出）">
+                  <Button
+                    size="small"
+                    shape="circle"
+                    aria-label="快捷 Prompt 模板"
+                    icon={<Slash size={13} />}
+                    onClick={() => {
+                      setTemplateModalStartInCreate(false);
+                      setTemplateModalOpen(true);
+                    }}
+                  />
+                </Tooltip>
+
+                <Tooltip title={composerExpanded ? "收起输入框" : "展开大输入框"}>
+                  <Button
+                    size="small"
+                    shape="circle"
+                    type={composerExpanded ? "primary" : "default"}
+                    ghost={composerExpanded}
+                    aria-label={composerExpanded ? "收起输入框" : "展开大输入框"}
+                    icon={composerExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                    onClick={() => {
+                      setComposerExpanded((v) => !v);
+                      window.requestAnimationFrame(() => composerRef.current?.focus());
+                    }}
+                  />
+                </Tooltip>
 
                 <div className="yp-composer-controls">
                   <Select
@@ -5048,6 +5385,43 @@ export default function ChatPage() {
                   </div>
                 ))}
               </div>
+
+              {inspectorTree.subagent_routing && (inspectorTree.subagent_routing.items?.length || 0) > 0 ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    子 Agent 路由决策（@ 点名 {inspectorTree.subagent_routing.pinned_count || 0} · 推荐{" "}
+                    {inspectorTree.subagent_routing.recommended_uids?.length || 0} · 候选{" "}
+                    {inspectorTree.subagent_routing.selected_count || 0}）
+                  </div>
+                  {(inspectorTree.subagent_routing.items || []).map((item) => {
+                    const meta = item.pinned
+                      ? { label: "用户 @ 点名", color: "blue" }
+                      : item.recommended
+                        ? { label: "自动匹配", color: "green" }
+                        : { label: "语义候选", color: "default" };
+                    return (
+                      <div key={item.agent_uid} className="yp-inspector-run-row">
+                        <div style={{ minWidth: 0 }}>
+                          <Space size={6} wrap>
+                            <span style={{ fontWeight: 500 }}>{item.name}</span>
+                            <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                              {meta.label}
+                            </Tag>
+                          </Space>
+                          {item.match_reasons?.length ? (
+                            <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                              {item.match_reasons.join(" · ")}
+                            </div>
+                          ) : null}
+                        </div>
+                        <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                          @{item.code}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
 
               {inspectorTree.mcp_routing ? (
                 <div className="yp-inspector-section">
@@ -5422,6 +5796,15 @@ export default function ChatPage() {
           </div>
         ) : null}
       </Drawer>
+
+      <PromptTemplateManagerModal
+        open={templateModalOpen}
+        startInCreate={templateModalStartInCreate}
+        mentionableAgents={mentionableAgents}
+        onClose={() => setTemplateModalOpen(false)}
+        onApplyTemplate={handleApplyPromptTemplate}
+        onChanged={() => void loadPromptTemplates()}
+      />
     </div>
   );
 }

@@ -19,6 +19,7 @@ from app.runtime.engine.agent_factory import (
     resolve_provider_credentials,
     resolve_provider_runtime_config,
 )
+from app.runtime.engine.text_sanitizer import sanitize_llm_output_text
 
 _COMPACTION_SYSTEM_PROMPT = (
     "你是严谨的对话上下文压缩器。请将已有的历史摘要（如有）与新增的历史对话轮次合并提炼为结构化 Markdown 摘要，"
@@ -100,7 +101,9 @@ async def generate_llm_summary(
     transcript_lines.append("【待压缩的新增历史消息】")
     for msg in messages:
         role_label = "用户" if msg.role == MessageRole.USER else "助手"
-        body = (msg.content_text or "").strip()[:1000]
+        raw_body = msg.content_text or ""
+        clean_body = sanitize_llm_output_text(raw_body) if msg.role == MessageRole.ASSISTANT else raw_body
+        body = clean_body.strip()[:1000]
         if body:
             transcript_lines.append(f"{role_label}: {body}")
     prompt = "\n".join(transcript_lines)
@@ -120,7 +123,7 @@ async def generate_llm_summary(
     try:
         ag = Agent(model=model, instructions=_COMPACTION_SYSTEM_PROMPT)
         res = await asyncio.wait_for(ag.run(prompt), timeout=25.0)
-        summary = str(res.output or "").strip()
+        summary = sanitize_llm_output_text(str(res.output or "")).strip()
         return summary[:2400] if summary else None
     except Exception as exc:
         logger.warning(f"LLM 上下文压缩失败，自动降级为提取式摘要: err={type(exc).__name__}: {exc}")

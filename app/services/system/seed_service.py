@@ -30,6 +30,7 @@ from app.models.knowledge.agent_kb_binding import AgentKbBinding
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
+from app.models.prompts.prompt_template import PromptTemplate
 from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
 from app.models.tools.agent_tool_binding import AgentToolBinding
@@ -114,6 +115,117 @@ async def ensure_default_coordinator_agent(db: AsyncSession) -> AgentProfile:
     await db.commit()
     await db.refresh(coordinator)
     return coordinator
+
+
+BUILTIN_PROMPT_TEMPLATES: list[dict] = [
+    {
+        "template_uid": "tpl_builtin_review",
+        "command": "review",
+        "name": "代码质量与安全审查",
+        "description": "从 Bug、边界条件、安全隐患、性能瓶颈与可维护性维度审查代码并给出修复示例",
+        "category": "研发",
+        "content": (
+            "请对以下代码进行全面审查，重点关注：\n"
+            "1) 潜在 Bug 与边界条件；\n"
+            "2) 安全隐患与权限/注入风险；\n"
+            "3) 性能瓶颈与并发问题；\n"
+            "4) 可维护性与改进建议（请给出修复代码示例）。\n\n"
+            "{{粘贴代码或 Git Diff}}"
+        ),
+        "default_thinking_mode": "enabled",
+    },
+    {
+        "template_uid": "tpl_builtin_prd",
+        "command": "prd",
+        "name": "需求拆解与技术方案评审",
+        "description": "将业务需求拆解为架构、数据模型、关键接口、异常边界与分阶段落地计划",
+        "category": "产品与架构",
+        "content": (
+            "请帮我将以下业务需求拆解为可落地的技术方案，按以下结构输出：\n"
+            "1) 核心目标与范围边界；\n"
+            "2) 推荐架构与数据模型；\n"
+            "3) 关键接口与异常边界；\n"
+            "4) 分阶段实施计划与主要风险点。\n\n"
+            "{{描述业务需求或粘贴文档}}"
+        ),
+        "default_thinking_mode": "enabled",
+    },
+    {
+        "template_uid": "tpl_builtin_summary",
+        "command": "summary",
+        "name": "会议纪要与行动项提炼",
+        "description": "将原始记录整理为结论摘要、讨论分歧、责任人行动项表格与待确认问题",
+        "category": "协作效率",
+        "content": (
+            "请将以下记录整理为结构化会议纪要，包含：\n"
+            "1) 核心结论摘要；\n"
+            "2) 关键讨论与分歧点；\n"
+            "3) 行动项清单（Markdown 表格：事项 / 负责人 / 截止时间 / 依赖）；\n"
+            "4) 待确认遗留问题。\n\n"
+            "{{粘贴会议记录或聊天文本}}"
+        ),
+        "default_thinking_mode": "auto",
+    },
+    {
+        "template_uid": "tpl_builtin_sql",
+        "command": "sql",
+        "name": "SQL 性能诊断与索引优化",
+        "description": "诊断慢查询执行计划，给出联合索引字段顺序、SQL 改写及大表治理建议",
+        "category": "数据与存储",
+        "content": (
+            "请分析以下 SQL 查询与表结构，给出：\n"
+            "1) 执行计划瓶颈诊断；\n"
+            "2) 推荐联合索引设计与字段顺序理由；\n"
+            "3) SQL 改写优化版本；\n"
+            "4) 大表数据量下的分批或归档建议。\n\n"
+            "{{粘贴 SQL、表结构或 EXPLAIN 结果}}"
+        ),
+        "default_thinking_mode": "enabled",
+    },
+    {
+        "template_uid": "tpl_builtin_translate",
+        "command": "translate",
+        "name": "技术文档中英专业互译",
+        "description": "中英自动互译，保持技术术语准确并完整保留 Markdown 格式与代码块",
+        "category": "文档写作",
+        "content": (
+            "请将以下技术内容进行中英专业互译（中文译英文、英文译中文），要求：\n"
+            "术语准确、符合技术文档表达习惯，完整保留 Markdown 格式与代码块不翻译：\n\n"
+            "{{粘贴待翻译文本}}"
+        ),
+        "default_thinking_mode": "disabled",
+    },
+]
+
+
+async def ensure_default_prompt_templates(db: AsyncSession) -> None:
+    """幂等初始化内置团队共享快捷 Prompt 模板（若管理员已删除则不重新复活）。"""
+    created = 0
+    for spec in BUILTIN_PROMPT_TEMPLATES:
+        exists = (
+            await db.execute(select(PromptTemplate).where(PromptTemplate.template_uid == spec["template_uid"]))
+        ).scalars().first()
+        if exists:
+            continue
+        db.add(
+            PromptTemplate(
+                template_uid=spec["template_uid"],
+                command=spec["command"],
+                name=spec["name"],
+                description=spec["description"],
+                category=spec["category"],
+                content=spec["content"],
+                default_subagent_uids_json=[],
+                default_thinking_mode=spec.get("default_thinking_mode"),
+                usage_count=0,
+                is_enabled=True,
+                owner_id=None,
+            )
+        )
+        created += 1
+    if created:
+        await db.commit()
+        logger.info(f"已自动初始化 {created} 条内置快捷 Prompt 模板")
 
 
 async def seed_dev_defaults(db: AsyncSession) -> None:

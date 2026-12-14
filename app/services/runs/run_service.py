@@ -33,6 +33,7 @@ from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
 from app.runtime.engine.pydantic_runner import execute_root_run
+from app.runtime.engine.text_sanitizer import sanitize_llm_output_text
 from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
@@ -56,7 +57,7 @@ def _serialize_run(row: AgentRun) -> dict[str, Any]:
         "trigger_type": row.trigger_type,
         "state": row.state,
         "thinking_mode": row.thinking_mode,
-        "output_summary": row.output_summary,
+        "output_summary": sanitize_llm_output_text(row.output_summary) if row.output_summary else row.output_summary,
         "failure_code": row.failure_code,
         "error_message": row.error_message,
         "step_count": row.step_count,
@@ -90,6 +91,7 @@ async def submit_or_resume_run(
     extra_mcp_uids: list[str] | None = None,
     extra_kb_uids: list[str] | None = None,
     extra_tool_uids: list[str] | None = None,
+    extra_subagent_uids: list[str] | None = None,
     attachment_uids: list[str] | None = None,
     actor: Admin | None = None,
 ) -> tuple[AgentRun, int]:
@@ -267,6 +269,7 @@ async def submit_or_resume_run(
         extra_mcp_uids=extra_mcp_uids,
         extra_kb_uids=extra_kb_uids,
         extra_tool_uids=extra_tool_uids,
+        extra_subagent_uids=extra_subagent_uids,
         actor=effective_actor,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
@@ -310,6 +313,7 @@ async def submit_or_resume_run(
         input_payload_json={
             "message": clean_message,
             "attachment_uids": [a.attachment_uid for a in bound_attachments],
+            "extra_subagent_uids": list(extra_subagent_uids or []),
         },
         agent_config_snapshot_json=snapshot,
         resumed_from_run_uid=resumed_from_run_uid,
@@ -406,6 +410,7 @@ async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str
     return {
         "root_run_uid": root_uid,
         "session_uid": target.session_uid,
+        "subagent_routing": root_snapshot.get("subagent_routing"),
         "mcp_routing": root_snapshot.get("mcp_routing"),
         "kb_routing": root_snapshot.get("kb_routing"),
         "skill_routing": root_snapshot.get("skill_routing"),

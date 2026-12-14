@@ -196,15 +196,26 @@ def match_subagents_for_message(
     user_message: str | None,
     candidates: list[dict[str, Any]],
     *,
+    pinned_agent_uids: list[str] | None = None,
     max_candidates: int = 8,
 ) -> dict[str, Any]:
-    """两阶段子 Agent 动态匹配（Stage 1 确定性加权召回 + Stage 2 供主 Agent 语义委派）。
+    """两阶段子 Agent 动态匹配（支持用户 @ 点名强制置顶 + Stage 1 加权召回 + Stage 2 供主 Agent 策略 B 决策）。
 
-    - 小规模（可用子 Agent <= max_candidates）：全部按相关度降序透传给主 Agent，并标记高分推荐项，避免纯词面遗漏同义语义。
-    - 大规模（可用子 Agent > max_candidates）：截断为 Top-K，同时主 Agent 可通过 discover_subagents 工具二次搜索全库。
+    - 用户 @ 点名的子 Agent 永不被 Top-K 截断，并始终排在候选列表最前；同时保留 Top 语义备选，便于不适配时走策略 B 自动补位。
+    - 大规模（可用子 Agent > max_candidates）：非点名候选截断为 Top-K，主 Agent 仍可通过 discover_subagents 工具二次搜索全库。
     """
+    pinned_order: list[str] = []
+    pinned_set: set[str] = set()
+    for raw_uid in pinned_agent_uids or []:
+        uid = str(raw_uid or "").strip()
+        if uid and uid not in pinned_set:
+            pinned_set.add(uid)
+            pinned_order.append(uid)
+    pinned_rank = {uid: idx for idx, uid in enumerate(pinned_order)}
+
     query_tokens = _extract_tokens(user_message or "")
-    scored: list[dict[str, Any]] = []
+    pinned_scored: list[dict[str, Any]] = []
+    non_pinned_scored: list[dict[str, Any]] = []
 
     for item in candidates:
         score = 0.0
@@ -239,20 +250,54 @@ def match_subagents_for_message(
         if prompt_hits:
             score += 1.0 * len(prompt_hits)
 
+        is_pinned = item["agent_uid"] in pinned_set
+        if is_pinned:
+            reasons.insert(0, "用户 @ 点名")
+
         enriched = dict(item)
         enriched["match_score"] = round(score, 2)
         enriched["match_reasons"] = reasons
-        enriched["recommended"] = score > 0
-        scored.append(enriched)
+        enriched["pinned"] = is_pinned
+        enriched["match_source"] = "pinned_user" if is_pinned else ("auto_matched" if score > 0 else "candidate")
+        enriched["recommended"] = True if is_pinned else (score > 0)
+        if is_pinned:
+            pinned_scored.append(enriched)
+        else:
+            non_pinned_scored.append(enriched)
 
-    scored.sort(key=lambda x: (-x["match_score"], x["name"]))
-    selected = scored if len(scored) <= max_candidates else scored[:max_candidates]
+    pinned_scored.sort(key=lambda x: pinned_rank.get(x["agent_uid"], 9999))
+    non_pinned_scored.sort(key=lambda x: (-x["match_score"], x["name"]))
+
+    if pinned_scored:
+        non_pinned_limit = max(3, max_candidates - len(pinned_scored))
+        selected = pinned_scored + non_pinned_scored[:non_pinned_limit]
+    else:
+        selected = non_pinned_scored if len(non_pinned_scored) <= max_candidates else non_pinned_scored[:max_candidates]
+
+    pinned_uids = [c["agent_uid"] for c in pinned_scored]
     recommended_uids = [c["agent_uid"] for c in selected if c["recommended"]]
+    routing_items = [
+        {
+            "agent_uid": c["agent_uid"],
+            "code": c["code"],
+            "name": c["name"],
+            "match_source": c["match_source"],
+            "pinned": bool(c["pinned"]),
+            "recommended": bool(c["recommended"]),
+            "match_score": c["match_score"],
+            "match_reasons": list(c.get("match_reasons") or []),
+            "capabilities_summary": c.get("capabilities_summary") or {},
+        }
+        for c in selected
+    ]
 
     return {
-        "strategy": "two_stage_dynamic_match",
+        "strategy": "pinned_plus_dynamic_match" if pinned_uids else "two_stage_dynamic_match",
         "total_available": len(candidates),
         "selected_count": len(selected),
+        "pinned_count": len(pinned_uids),
+        "pinned_uids": pinned_uids,
         "recommended_uids": recommended_uids,
+        "items": routing_items,
         "matched_candidates": selected,
     }

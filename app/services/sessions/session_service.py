@@ -24,6 +24,7 @@ from app.models.runs.run_plan_task import RunPlanTask
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
+from app.runtime.engine.text_sanitizer import sanitize_llm_output_text
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionForkIn, SessionUpdateIn
 from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
@@ -887,13 +888,13 @@ async def export_session_markdown(
                 lines.append(f"> {' · '.join(meta_bits)}")
             lines.append("")
 
-            if include_reasoning and msg.reasoning_text and msg.reasoning_text.strip():
+            if include_reasoning and msg.reasoning_text and sanitize_llm_output_text(msg.reasoning_text).strip():
                 lines.extend(
                     [
                         "<details>",
                         "<summary>思考过程</summary>",
                         "",
-                        msg.reasoning_text.strip(),
+                        sanitize_llm_output_text(msg.reasoning_text).strip(),
                         "",
                         "</details>",
                         "",
@@ -909,7 +910,7 @@ async def export_session_markdown(
                     lines.append(f"- `{inv.tool_name}` [{inv.state}]{dur_txt}" + (f"：{preview}" if preview else ""))
                 lines.append("")
 
-            lines.append((msg.content_text or "").strip())
+            lines.append(sanitize_llm_output_text(msg.content_text or "").strip())
             lines.append("")
 
             citations: list[dict[str, Any]] = []

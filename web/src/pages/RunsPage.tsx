@@ -18,9 +18,10 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 const ROUTING_SOURCE_META: Record<string, { label: string; color?: string }> = {
-  pinned_user: { label: "手动勾选", color: "blue" },
+  pinned_user: { label: "手动勾选 / @点名", color: "blue" },
   agent_bound: { label: "Agent 绑定", color: "purple" },
   auto_matched: { label: "自动匹配", color: "green" },
+  candidate: { label: "语义候选", color: "default" },
 };
 
 function formatCompactTokens(tokens: number): string {
@@ -640,6 +641,18 @@ export default function RunsPage() {
                   reasons?: string[];
                   extraTag?: string;
                 }> = [];
+                for (const item of tree.subagent_routing?.items || []) {
+                  if (!item.pinned && !item.recommended) continue;
+                  routingRows.push({
+                    key: `subagent-${item.agent_uid}`,
+                    category: "子 Agent",
+                    categoryColor: "blue",
+                    name: item.name,
+                    code: `@${item.code}`,
+                    matchSource: item.pinned ? "pinned_user" : item.match_source,
+                    reasons: item.match_reasons,
+                  });
+                }
                 for (const item of tree.mcp_routing?.items || []) {
                   routingRows.push({
                     key: `mcp-${item.mcp_uid}`,

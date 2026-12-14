@@ -19,7 +19,11 @@ from app.core.telemetry import init_telemetry
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, init_db
 from app.runtime.executor.run_executor import run_executor
-from app.services.system.seed_service import ensure_default_coordinator_agent, seed_dev_defaults
+from app.services.system.seed_service import (
+    ensure_default_coordinator_agent,
+    ensure_default_prompt_templates,
+    seed_dev_defaults,
+)
 from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
@@ -53,6 +57,7 @@ async def _init_db() -> None:
                     )
                 await seed_dev_defaults(db)
             await ensure_default_coordinator_agent(db)
+            await ensure_default_prompt_templates(db)
         except IntegrityError:
             await db.rollback()
             logger.info(">>> 检测到多 Worker 并发初始化，已跳过重复种子写入")

@@ -73,6 +73,7 @@ async def ag_ui_run(
         extra_mcp_uids=forwarded.extra_mcp_uids,
         extra_kb_uids=forwarded.extra_kb_uids,
         extra_tool_uids=forwarded.extra_tool_uids,
+        extra_subagent_uids=forwarded.extra_subagent_uids,
         attachment_uids=forwarded.attachment_uids,
         actor=admin,
     )

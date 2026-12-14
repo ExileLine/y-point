@@ -749,9 +749,36 @@ export interface ToolTestRunResult {
   error_message: string | null;
 }
 
+export interface SubagentRoutingItem {
+  agent_uid: string;
+  code: string;
+  name: string;
+  match_source: "pinned_user" | "auto_matched" | "candidate" | string;
+  pinned: boolean;
+  recommended: boolean;
+  match_score: number;
+  match_reasons: string[];
+  capabilities_summary?: {
+    tools?: string[];
+    skills?: string[];
+    knowledge_bases?: string[];
+  };
+}
+
+export interface SubagentRoutingInfo {
+  strategy: string;
+  total_available: number;
+  selected_count: number;
+  pinned_count: number;
+  pinned_uids: string[];
+  recommended_uids: string[];
+  items?: SubagentRoutingItem[];
+}
+
 export interface RunTreeDetail {
   root_run_uid: string;
   session_uid: string;
+  subagent_routing?: SubagentRoutingInfo | null;
   mcp_routing?: McpRoutingInfo | null;
   kb_routing?: KbRoutingInfo | null;
   skill_routing?: SkillRoutingInfo | null;
@@ -1328,5 +1355,101 @@ export async function appendRunContext(
 export async function cancelRunContext(runUid: string, messageUid: string): Promise<CancelRunContextResult> {
   return request<CancelRunContextResult>(`/api/v1/runs/${runUid}/context/${messageUid}`, {
     method: "DELETE",
+  });
+}
+
+export interface MentionableAgentItem {
+  agent_uid: string;
+  alias_name: string;
+  code: string;
+  name: string;
+  delegation_description: string;
+  tags: string[];
+  capabilities_summary: {
+    tools: string[];
+    skills: string[];
+    knowledge_bases: string[];
+  };
+}
+
+export interface PromptTemplateItem {
+  template_uid: string;
+  command: string;
+  name: string;
+  description: string;
+  category: string;
+  content: string;
+  default_subagent_uids: string[];
+  default_thinking_mode: "enabled" | "auto" | "disabled" | null;
+  usage_count: number;
+  is_enabled: boolean;
+  is_shared: boolean;
+  can_manage: boolean;
+  update_time: string | null;
+}
+
+export interface PromptTemplatePayload {
+  command: string;
+  name: string;
+  description?: string;
+  category?: string;
+  content: string;
+  default_subagent_uids?: string[];
+  default_thinking_mode?: "enabled" | "auto" | "disabled" | null;
+  is_shared?: boolean;
+  is_enabled?: boolean;
+}
+
+export async function fetchMentionableAgents(excludeAgentUid?: string, q?: string): Promise<MentionableAgentItem[]> {
+  const params = new URLSearchParams();
+  if (excludeAgentUid) params.set("exclude_agent_uid", excludeAgentUid);
+  if (q && q.trim()) params.set("q", q.trim());
+  const qs = params.toString();
+  const data = await request<{ items: MentionableAgentItem[] }>(`/api/v1/agents/mentionable${qs ? `?${qs}` : ""}`);
+  return data.items || [];
+}
+
+export async function fetchPromptTemplates(opts?: {
+  q?: string;
+  category?: string;
+  include_disabled?: boolean;
+}): Promise<PromptTemplateItem[]> {
+  const params = new URLSearchParams();
+  if (opts?.q && opts.q.trim()) params.set("q", opts.q.trim());
+  if (opts?.category && opts.category.trim()) params.set("category", opts.category.trim());
+  if (opts?.include_disabled) params.set("include_disabled", "true");
+  const qs = params.toString();
+  const data = await request<{ items: PromptTemplateItem[]; total: number }>(
+    `/api/v1/prompt-templates${qs ? `?${qs}` : ""}`,
+  );
+  return data.items || [];
+}
+
+export async function createPromptTemplate(payload: PromptTemplatePayload): Promise<PromptTemplateItem> {
+  return request<PromptTemplateItem>("/api/v1/prompt-templates", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updatePromptTemplate(
+  templateUid: string,
+  payload: Partial<PromptTemplatePayload>,
+): Promise<PromptTemplateItem> {
+  return request<PromptTemplateItem>(`/api/v1/prompt-templates/${templateUid}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deletePromptTemplate(templateUid: string): Promise<void> {
+  await request<void>(`/api/v1/prompt-templates/${templateUid}`, {
+    method: "DELETE",
+  });
+}
+
+export async function trackPromptTemplateUse(templateUid: string): Promise<{ template_uid: string; usage_count: number }> {
+  return request<{ template_uid: string; usage_count: number }>(`/api/v1/prompt-templates/${templateUid}/use`, {
+    method: "POST",
   });
 }

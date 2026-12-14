@@ -20,6 +20,10 @@ HARNESS_SYSTEM_RULES = (
     "1. 面对复杂任务时，先调用规划工具拆解清晰步骤并持续更新进度。\n"
     "2. 根据用户消息语义判断是否需要委派候选子 Agent：简单问答可直接回答；"
     "需要专业分工时调用 delegate_subagent 按需委派 1 个或多个子 Agent，也可调用 discover_subagents 搜索更多可用子 Agent。\n"
+    "   - 若候选目录中标有 [用户 @ 点名]，先结合该子 Agent 的定位简介及绑定工具/技能/知识库评估适配度："
+    "适配或部分适配时，优先通过 delegate_subagent 委派其负责匹配部分（多个点名子 Agent 可并行委派），超出其范围的部分由你自行补位或改派其他合适子 Agent；"
+    "若明显不适配或缺少完成任务所需的关键工具，切勿盲目委派空耗，也不要打断用户，请直接由你本人或改派更合适的子 Agent（可先 discover_subagents）补位完成，"
+    "并在最终回复开头用一句简短说明告知用户原因；若委派后子 Agent 诚实拒单/失败，请自动补位或转派并如实说明。\n"
     "3. 产出长报告、对比表或代码草稿时，沉淀为命名产物（Artifact），在回复中给出清晰结论。\n"
     "4. 当用户需求存在关键歧义、缺少必要前置参数，或存在多种高影响技术/方案路线需要用户拍板时，"
     "调用 ask_user 向用户提出清晰简洁的结构化问题（优先给出 2-5 个带推荐标识的选项，并默认允许补充说明；"
@@ -31,7 +35,9 @@ SUBAGENT_HARNESS_SYSTEM_RULES = (
     "【子 Agent 专项执行规范】\n"
     "1. 你当前作为被委派的专业子 Agent 执行独立子任务，请先调用规划工具拆解本专业步骤并持续更新进度。\n"
     "2. 请专注直接完成被分配的专业任务，不要随意再次委派其他子 Agent，避免递归套娃与超时。\n"
-    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物，并返回精炼明确的结论供主 Agent 汇总。"
+    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物，并返回精炼明确的结论供主 Agent 汇总。\n"
+    "4. 诚实边界与拒单规范：若委派任务明显超出你的专业职责范围，或你缺少完成任务所必需的工具、数据或权限，"
+    "严禁编造结果或硬撑，请在返回结果中明确说明「无法完成的原因」与「缺失的能力/工具」，交还主 Agent 补位或改派。"
 )
 
 
@@ -222,14 +228,35 @@ def compose_system_instructions(
 
     subagents = [] if is_subagent else (snapshot.get("subagents") or [])
     if subagents:
+        has_pinned = any(sub.get("pinned") for sub in subagents)
         sub_lines = ["【本轮按用户消息动态匹配的候选子 Agent 目录】"]
+        if has_pinned:
+            sub_lines.append(
+                "提示：用户本轮通过 @ 显式点名了标有 [用户 @ 点名] 的子 Agent。"
+                "请先核对下方能力画像（简介、工具、技能、知识库）：适配或部分适配时优先委派其处理对应部分；"
+                "若明显不适配或缺少关键工具，请不打断流程直接由你或更合适子 Agent 补位，并在回复开头简明告知用户原因。"
+            )
         for sub in subagents:
             tags_str = f" | 标签: {', '.join(sub['tags'])}" if sub.get("tags") else ""
+            caps = sub.get("capabilities_summary") or {}
+            cap_parts: list[str] = []
+            if caps.get("tools"):
+                cap_parts.append(f"工具: {', '.join(caps['tools'][:6])}")
+            if caps.get("skills"):
+                cap_parts.append(f"技能: {', '.join(caps['skills'][:6])}")
+            if caps.get("knowledge_bases"):
+                cap_parts.append(f"知识库: {', '.join(caps['knowledge_bases'][:6])}")
+            cap_str = f" | {' / '.join(cap_parts)}" if cap_parts else " | 绑定能力: 无外部工具/知识库（纯语言分析）"
             reasons_str = f" | 匹配依据: {'; '.join(sub['match_reasons'])}" if sub.get("match_reasons") else ""
-            rec_mark = "[推荐] " if sub.get("recommended") else ""
+            if sub.get("pinned"):
+                rec_mark = "[用户 @ 点名] "
+            elif sub.get("recommended"):
+                rec_mark = "[推荐] "
+            else:
+                rec_mark = ""
             sub_lines.append(
                 f"- {rec_mark}{sub.get('name', sub['alias_name'])} (code={sub['alias_name']}): "
-                f"{sub.get('delegation_description') or sub.get('name')}{tags_str}{reasons_str}"
+                f"{sub.get('delegation_description') or sub.get('name')}{tags_str}{cap_str}{reasons_str}"
             )
         sections.append("\n".join(sub_lines))
 

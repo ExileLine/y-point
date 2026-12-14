@@ -60,6 +60,7 @@ from app.runtime.engine.agent_factory import (
     resolve_provider_runtime_config,
 )
 from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
+from app.runtime.engine.text_sanitizer import StreamingProtocolTagFilter, sanitize_llm_output_text
 from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
@@ -1085,10 +1086,11 @@ async def _execute_demo_pipeline(
         items=plan_items,
     )
 
-    # 3. 思考模式流式输出（展示动态子 Agent 匹配依据）
+    # 3. 思考模式流式输出（展示用户 @ 点名或动态子 Agent 匹配依据）
     bound_subagents = snapshot.get("subagents") or []
+    pinned_subs = [s for s in bound_subagents if s.get("pinned")]
     recommended_subs = [s for s in bound_subagents if s.get("recommended")]
-    selected_subs = recommended_subs[:2] if recommended_subs else bound_subagents[:1]
+    selected_subs = pinned_subs[:3] if pinned_subs else (recommended_subs[:2] if recommended_subs else bound_subagents[:1])
     match_hint = ""
     if not is_subagent and selected_subs:
         desc_parts = [
@@ -1096,7 +1098,10 @@ async def _execute_demo_pipeline(
             + (f"（{'；'.join(s['match_reasons'])}）" if s.get("match_reasons") else "（语义候选）")
             for s in selected_subs
         ]
-        match_hint = f" 根据用户消息动态匹配到子 Agent：{'、'.join(desc_parts)}。"
+        if pinned_subs:
+            match_hint = f" 已优先响应用户 @ 点名的协同子 Agent：{'、'.join(desc_parts)}。"
+        else:
+            match_hint = f" 根据用户消息动态匹配到子 Agent：{'、'.join(desc_parts)}。"
     reasoning_text = (
         f"[{agent_name}] 收到目标「{user_prompt[:60]}」。"
         f"先将目标拆解为可追踪的步骤清单，随后通过工具验证依据。{match_hint}"
@@ -2051,7 +2056,8 @@ def _build_pydantic_history(
         supp_part = _find_supplement_part(getattr(m, "parts_json", None))
         if supp_part and supp_part.get("status") == "cancelled":
             continue
-        content = (m.content_text or "").strip()
+        raw_content = m.content_text or ""
+        content = sanitize_llm_output_text(raw_content).strip() if m.role == MessageRole.ASSISTANT else raw_content.strip()
         if not content:
             continue
         if m.role == MessageRole.USER:
@@ -2434,7 +2440,9 @@ async def _execute_real_pydantic_ai(
     text_started = False
     reasoning_started = False
     text_buf: list[str] = []
+    text_filter = StreamingProtocolTagFilter()
     reasoning_buf: list[str] = []
+    reasoning_filter = StreamingProtocolTagFilter()
     pending_reasoning_divider: str | None = None
     result_output = ""
     tool_starts: dict[str, tuple[str, str, float, Any]] = {}
@@ -2470,6 +2478,18 @@ async def _execute_real_pydantic_ai(
     async def _close_open_reasoning() -> None:
         nonlocal reasoning_started
         if reasoning_started:
+            rem = reasoning_filter.flush()
+            if rem:
+                reasoning_buf.append(rem)
+                await run_event_bus.publish(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    payload=ag_ui_mapper.reasoning_message_content(
+                        reasoning_msg_uid, rem, subagent_run_id=subagent_run_id
+                    ),
+                )
+            reasoning_filter.reset()
             await run_event_bus.publish(
                 session_uid=session_uid,
                 root_run_uid=root_run_uid,
@@ -2483,6 +2503,30 @@ async def _execute_real_pydantic_ai(
                 payload=ag_ui_mapper.reasoning_end(reasoning_msg_uid, subagent_run_id=subagent_run_id),
             )
             reasoning_started = False
+
+    async def _publish_text_chunk(raw_chunk: str, *, already_filtered: bool = False) -> None:
+        nonlocal first_token_t, text_started
+        cleaned = raw_chunk if already_filtered else text_filter.feed(raw_chunk)
+        if not cleaned:
+            return
+        if first_token_t is None:
+            first_token_t = time.perf_counter()
+        await _close_open_reasoning()
+        if not text_started:
+            text_started = True
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+            )
+        text_buf.append(cleaned)
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_content(assistant_msg_uid, cleaned, subagent_run_id=subagent_run_id),
+        )
 
     def _build_agent(model_obj: Any, active_toolsets: list[Any]) -> Any:
         agent_kwargs: dict[str, Any] = {"model": model_obj, "instructions": instructions}
@@ -3291,6 +3335,9 @@ async def _execute_real_pydantic_ai(
                                         enqueue_id=enq_id,
                                     ),
                                 )
+                                pending_tail = text_filter.flush()
+                                if pending_tail:
+                                    await _publish_text_chunk(pending_tail, already_filtered=True)
                                 if text_started and text_buf and not "".join(text_buf).endswith("\n\n"):
                                     sep = "\n\n"
                                     text_buf.append(sep)
@@ -3347,38 +3394,35 @@ async def _execute_real_pydantic_ai(
                                         ),
                                     )
                                 if event.part.content:
-                                    reasoning_buf.append(event.part.content)
+                                    cleaned_rsn = reasoning_filter.feed(event.part.content)
+                                    if cleaned_rsn:
+                                        reasoning_buf.append(cleaned_rsn)
+                                        await run_event_bus.publish(
+                                            session_uid=session_uid,
+                                            root_run_uid=root_run_uid,
+                                            run_uid=run_uid,
+                                            payload=ag_ui_mapper.reasoning_message_content(
+                                                reasoning_msg_uid, cleaned_rsn, subagent_run_id=subagent_run_id
+                                            ),
+                                        )
+                            elif isinstance(event.part, TextPart):
+                                if event.part.content:
+                                    await _publish_text_chunk(event.part.content)
+                            elif isinstance(event.part, ToolCallPart):
+                                boundary_tail = text_filter.on_tool_call_boundary()
+                                if boundary_tail:
+                                    await _publish_text_chunk(boundary_tail, already_filtered=True)
+                                rsn_boundary_tail = reasoning_filter.on_tool_call_boundary()
+                                if rsn_boundary_tail and reasoning_started:
+                                    reasoning_buf.append(rsn_boundary_tail)
                                     await run_event_bus.publish(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
                                         payload=ag_ui_mapper.reasoning_message_content(
-                                            reasoning_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                            reasoning_msg_uid, rsn_boundary_tail, subagent_run_id=subagent_run_id
                                         ),
                                     )
-                            elif isinstance(event.part, TextPart):
-                                if first_token_t is None and event.part.content:
-                                    first_token_t = time.perf_counter()
-                                await _close_open_reasoning()
-                                if not text_started:
-                                    text_started = True
-                                    await run_event_bus.publish(
-                                        session_uid=session_uid,
-                                        root_run_uid=root_run_uid,
-                                        run_uid=run_uid,
-                                        payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
-                                    )
-                                if event.part.content:
-                                    text_buf.append(event.part.content)
-                                    await run_event_bus.publish(
-                                        session_uid=session_uid,
-                                        root_run_uid=root_run_uid,
-                                        run_uid=run_uid,
-                                        payload=ag_ui_mapper.text_message_content(
-                                            assistant_msg_uid, event.part.content, subagent_run_id=subagent_run_id
-                                        ),
-                                    )
-                            elif isinstance(event.part, ToolCallPart):
                                 if first_token_t is None:
                                     first_token_t = time.perf_counter()
                                 await _close_open_reasoning()
@@ -3397,37 +3441,21 @@ async def _execute_real_pydantic_ai(
                                     )
                         elif isinstance(event, PartDeltaEvent):
                             if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta and reasoning_started:
-                                if first_token_t is None:
-                                    first_token_t = time.perf_counter()
-                                reasoning_buf.append(event.delta.content_delta)
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.reasoning_message_content(
-                                        reasoning_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
-                                    ),
-                                )
-                            elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
-                                if first_token_t is None:
-                                    first_token_t = time.perf_counter()
-                                if not text_started:
-                                    text_started = True
+                                cleaned_rsn_delta = reasoning_filter.feed(event.delta.content_delta)
+                                if cleaned_rsn_delta:
+                                    if first_token_t is None:
+                                        first_token_t = time.perf_counter()
+                                    reasoning_buf.append(cleaned_rsn_delta)
                                     await run_event_bus.publish(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                        payload=ag_ui_mapper.reasoning_message_content(
+                                            reasoning_msg_uid, cleaned_rsn_delta, subagent_run_id=subagent_run_id
+                                        ),
                                     )
-                                text_buf.append(event.delta.content_delta)
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.text_message_content(
-                                        assistant_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
-                                    ),
-                                )
+                            elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                                await _publish_text_chunk(event.delta.content_delta)
                         elif isinstance(event, FunctionToolCallEvent):
                             tc_id = event.part.tool_call_id
                             tc_name = event.part.tool_name
@@ -3679,6 +3707,8 @@ async def _execute_real_pydantic_ai(
                     )
                     if completed_tool_records or created_artifacts_meta or injected_supplement_texts:
                         current_prompt = _build_checkpoint_recovery_prompt("刚才模型网络连接短暂中断。")
+                    text_filter.reset()
+                    reasoning_filter.reset()
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
 
@@ -3695,8 +3725,8 @@ async def _execute_real_pydantic_ai(
                     )
                     text_started = False
 
-                partial_text = "".join(text_buf).strip()
-                partial_reasoning = "".join(reasoning_buf).strip() or None
+                partial_text = sanitize_llm_output_text("".join(text_buf)).strip()
+                partial_reasoning = sanitize_llm_output_text("".join(reasoning_buf)).strip() or None
                 if partial_text or completed_tool_records or created_artifacts_meta:
                     checkpoint_parts: list[str] = []
                     if partial_text:
@@ -3942,21 +3972,14 @@ async def _execute_real_pydantic_ai(
                 run_obj.input_payload_json = cleaned_payload
                 await db.commit()
 
+    flushed_tail = text_filter.flush()
+    if flushed_tail:
+        await _publish_text_chunk(flushed_tail, already_filtered=True)
+
     if not text_started and result_output:
-        text_started = True
-        text_buf.append(result_output)
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=run_uid,
-            payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
-        )
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=run_uid,
-            payload=ag_ui_mapper.text_message_content(assistant_msg_uid, result_output, subagent_run_id=subagent_run_id),
-        )
+        cleaned_result_output = sanitize_llm_output_text(result_output)
+        if cleaned_result_output:
+            await _publish_text_chunk(cleaned_result_output, already_filtered=True)
 
     await _close_open_reasoning()
     if text_started:
@@ -3967,8 +3990,8 @@ async def _execute_real_pydantic_ai(
             payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
         )
 
-    final_text = "".join(text_buf) or "已完成执行。"
-    final_reasoning = "".join(reasoning_buf) or None
+    final_text = sanitize_llm_output_text("".join(text_buf)) or "已完成执行。"
+    final_reasoning = sanitize_llm_output_text("".join(reasoning_buf)).strip() or None
     duration_ms = max(1, int((time.perf_counter() - turn_t0) * 1000))
     ttft_ms = max(1, int((first_token_t - turn_t0) * 1000)) if first_token_t is not None else None
     breakdown = _build_context_breakdown(
