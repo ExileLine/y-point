@@ -149,8 +149,12 @@ export default function ApiKeysPage() {
   };
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
-  const bearerCurl = `curl -s ${origin}/api/v1/agents \\\n  -H "Authorization: Bearer ${createdKey?.api_key || "yp_sk_YOUR_API_KEY"}"`;
-  const xApiKeyCurl = `curl -s ${origin}/api/v1/agents \\\n  -H "X-API-Key: ${createdKey?.api_key || "yp_sk_YOUR_API_KEY"}"`;
+  const activeKeyPlaceholder = createdKey?.api_key || "yp_sk_YOUR_API_KEY";
+  const openaiModelsCurl = `curl -s ${origin}/v1/models \\\n  -H "Authorization: Bearer ${activeKeyPlaceholder}"`;
+  const openaiChatCurl = `curl -N -X POST ${origin}/v1/chat/completions \\\n  -H "Authorization: Bearer ${activeKeyPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"yp-agent/default_coordinator","stream":true,"messages":[{"role":"user","content":"你好，介绍一下你能做什么"}]}'`;
+  const openaiPythonSnippet = `from openai import OpenAI\n\nclient = OpenAI(\n    api_key="${activeKeyPlaceholder}",\n    base_url="${origin}/v1",\n)\n\nstream = client.chat.completions.create(\n    model="yp-agent/default_coordinator",  # 可从 GET /v1/models 查看所有 Agent\n    messages=[{"role": "user", "content": "帮我分析这份架构方案的潜在风险"}],\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta\n    if delta.content:\n        print(delta.content, end="", flush=True)`;
+  const bearerCurl = `curl -s ${origin}/api/v1/agents \\\n  -H "Authorization: Bearer ${activeKeyPlaceholder}"`;
+  const xApiKeyCurl = `curl -s ${origin}/api/v1/agents \\\n  -H "X-API-Key: ${activeKeyPlaceholder}"`;
   const quickChatCurl = `curl -i -N -X POST ${origin}/api/v1/ag-ui/runs \\\n  -H "Authorization: Bearer yp_sk_YOUR_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"messages":[{"role":"user","content":"你好"}]}'`;
   const createSessionCurl = `curl -s -X POST ${origin}/api/v1/sessions \\\n  -H "Authorization: Bearer yp_sk_YOUR_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"外部调用会话"}'`;
   const multiTurnCurl = `curl -N -X POST ${origin}/api/v1/ag-ui/runs \\\n  -H "Authorization: Bearer yp_sk_YOUR_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"threadId":"<上一步返回的 session_uid>","messages":[{"role":"user","content":"继续上一轮的话题"}]}'`;
@@ -162,7 +166,8 @@ export default function ApiKeysPage() {
           <div>
             <h1 className="yp-page-title">API Keys（程序调用密钥）</h1>
             <p className="yp-page-subtitle">
-              创建与吊销长期程序调用凭证（<span className="yp-mono">yp_sk_</span> 前缀），用于脚本、CI 或外部服务调用平台 API 与 AG-UI SSE 流。
+              创建与吊销长期程序调用凭证（<span className="yp-mono">yp_sk_</span> 前缀），支持标准 OpenAI 兼容网关（
+              <span className="yp-mono">/v1/chat/completions</span>）以及平台 AG-UI SSE 流调用。
             </p>
           </div>
           <Space size={8}>
@@ -292,11 +297,13 @@ export default function ApiKeysPage() {
           <Alert
             type="info"
             showIcon
-            message="鉴权请求头说明"
+            message="OpenAI 兼容网关（支持 Cursor / Cherry Studio / OpenAI SDK 一行直连）"
             description={
               <span>
-                所有业务接口均同时支持 <span className="yp-mono">Authorization: Bearer yp_sk_...</span> 与{" "}
-                <span className="yp-mono">X-API-Key: yp_sk_...</span> 两种方式。
+                Base URL 填写 <span className="yp-mono">{origin}/v1</span>，API Key 填写{" "}
+                <span className="yp-mono">yp_sk_...</span>，模型名按 <span className="yp-mono">yp-agent/&lt;agent_code&gt;</span>{" "}
+                选择（如 <span className="yp-mono">yp-agent/default_coordinator</span>），即可直接调用已绑定知识库、MCP、Skill 与子 Agent 的完整运行时。同时支持{" "}
+                <span className="yp-mono">Authorization: Bearer</span> 与 <span className="yp-mono">X-API-Key</span>。
               </span>
             }
           />
@@ -304,7 +311,68 @@ export default function ApiKeysPage() {
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
-                1. 单轮直连对话（最简：省略 threadId，服务端自动创建会话并在响应头 X-Session-Uid 返回）
+                1. OpenAI Python SDK 直连 Y-Point Agent（流式推荐）
+              </span>
+              <Button
+                type="text"
+                size="small"
+                icon={copiedId === "qs-openai-py" ? <Check size={13} /> : <Copy size={13} />}
+                onClick={() => copyText(openaiPythonSnippet, "qs-openai-py")}
+              >
+                {copiedId === "qs-openai-py" ? "已复制" : "复制"}
+              </Button>
+            </div>
+            <pre className="yp-mono" style={CODE_BLOCK_STYLE}>
+              {openaiPythonSnippet}
+            </pre>
+          </div>
+
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+              <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                2. 查询当前账号可用的 OpenAI 模型列表（GET /v1/models）
+              </span>
+              <Button
+                type="text"
+                size="small"
+                icon={copiedId === "qs-openai-models" ? <Check size={13} /> : <Copy size={13} />}
+                onClick={() => copyText(openaiModelsCurl, "qs-openai-models")}
+              >
+                {copiedId === "qs-openai-models" ? "已复制" : "复制"}
+              </Button>
+            </div>
+            <pre className="yp-mono" style={CODE_BLOCK_STYLE}>
+              {openaiModelsCurl}
+            </pre>
+          </div>
+
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+              <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                3. curl 调用 /v1/chat/completions（可选请求头 X-Session-Uid 复用服务端有状态会话）
+              </span>
+              <Button
+                type="text"
+                size="small"
+                icon={copiedId === "qs-openai-chat" ? <Check size={13} /> : <Copy size={13} />}
+                onClick={() => copyText(openaiChatCurl, "qs-openai-chat")}
+              >
+                {copiedId === "qs-openai-chat" ? "已复制" : "复制"}
+              </Button>
+            </div>
+            <pre className="yp-mono" style={CODE_BLOCK_STYLE}>
+              {openaiChatCurl}
+            </pre>
+          </div>
+
+          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--yp-color-text-secondary)", marginTop: 4 }}>
+            AG-UI 原生协议调用示例
+          </div>
+
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+              <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                4. AG-UI 单轮直连对话（省略 threadId，服务端自动创建会话并在响应头 X-Session-Uid 返回）
               </span>
               <Button
                 type="text"
@@ -323,7 +391,7 @@ export default function ApiKeysPage() {
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
-                2a. 多轮连续对话 — 先创建会话，从返回值 data.session_uid 获取会话 ID
+                5a. AG-UI 多轮连续对话 — 先创建会话，从返回值 data.session_uid 获取会话 ID
               </span>
               <Button
                 type="text"
@@ -342,7 +410,7 @@ export default function ApiKeysPage() {
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
-                2b. 多轮连续对话 — 将 session_uid 作为 threadId 传入以保持上下文记忆
+                5b. AG-UI 多轮连续对话 — 将 session_uid 作为 threadId 传入以保持上下文记忆
               </span>
               <Button
                 type="text"
@@ -361,7 +429,7 @@ export default function ApiKeysPage() {
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
-                3. 获取可用 Agent 列表（可选，如需在 forwardedProps.agent_uid 中指定特定 Agent）
+                6. 获取可用 Agent 列表（可选，如需在 forwardedProps.agent_uid 中指定特定 Agent）
               </span>
               <Button
                 type="text"

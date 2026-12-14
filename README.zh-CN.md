@@ -128,7 +128,8 @@
 - **按需无缝对接外部观测生态**：默认 `OTEL_ENABLED=False` 零额外开销；配置 `OTEL_ENABLED=True` 后通过 PydanticAI 原生 OpenTelemetry 导出完整链路至 Langfuse、Arize Phoenix 或任意 OTLP Collector，并支持用户点赞/点踩评分异步同步至 Langfuse Score。
 
 ### 6. 多协议模型中心、多用户团队隔离与生产安全
-- **7 大模型协议统一纳管**：支持 OpenAI、Anthropic、Google Gemini、DeepSeek、Azure OpenAI、AWS Bedrock 及 OpenAI 兼容网关（Ollama、vLLM、通义千问、Moonshot 等），支持模型探测与健康检查。
+- **7 大模型协议统一纳管与主备自动降级**：支持 OpenAI、Anthropic、Google Gemini、DeepSeek、Azure OpenAI、AWS Bedrock 及 OpenAI 兼容网关（Ollama、vLLM、通义千问、Moonshot 等），支持模型探测、健康检查及单 Agent 主备模型自动降级（`fallback_model_uid`，超时/429/上游异常无感切换）。
+- **OpenAI 兼容 Agent 网关（`/v1/models` & `/v1/chat/completions`）**：将平台中已绑定知识库、Skill、MCP 与子 Agent 的每个 Agent 暴露为标准 OpenAI 模型（`yp-agent/<code>`），凭个人 `yp_sk_` API Key 即可一行接入 Cursor、Cherry Studio、Continue 或任意 OpenAI SDK（支持流式/非流式、`reasoning_content`、`stream_options.include_usage` 及可选 `X-Session-Uid` 续聊）。
 - **轻量团队多用户与统一共享**：提供平台管理员专属「用户管理（`/users`）」控制台、自助修改密码、禁用/重置密码即时吊销会话与 API Key；会话、运行记录、自动匹配池默认按账号严格隔离，同时支持管理员对模型供应商、工具、MCP、技能与知识库一键开启「团队共享」（普通成员只读可用且彻底屏蔽敏感凭据）。
 - **开箱安全边界**：Fernet 静态加密供应商与 MCP 凭据、HttpOnly Cookie 会话认证、登录防爆破限流、修改上游地址防凭据窃取、DOMPurify 产物预览消毒、个人 `yp_sk_` API Key 管理，以及生产环境默认关闭调试与 Swagger 文档。
 

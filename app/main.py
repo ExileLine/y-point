@@ -11,6 +11,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 
 from app.api import api
+from app.api.v1.openai_compat import router as openai_compat_router
 from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan
@@ -59,6 +60,7 @@ def create_app():
 
     # 路由注册
     app.include_router(api)
+    app.include_router(openai_compat_router, prefix="/v1")
 
     # 静态资源(生产环境通过配置获取路径)
     static_dir = Path(__file__).resolve().parent / "static"

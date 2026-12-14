@@ -165,14 +165,14 @@ class RunEventBus:
             self._seq_locks.pop((id(asyncio.get_running_loop()), root_run_uid), None)
         return next_seq
 
-    async def _stream_events_redis(
+    async def _iter_payloads_redis(
         self,
         *,
         pool: Any,
         root_run_uid: str,
         after_seq: int = 0,
         heartbeat_seconds: float = 15.0,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[tuple[int | None, dict[str, Any] | None], None]:
         """Redis 模式：先订阅 Pub/Sub 频道，再回放数据库历史帧，最后去重切入实时流并周期性兜底校验终态。"""
         channel = f"{REDIS_EVENT_CHANNEL_PREFIX}{root_run_uid}"
         pubsub = pool.pubsub()
@@ -193,7 +193,7 @@ class RunEventBus:
 
             for row in history:
                 last_sent_seq = row.seq
-                yield format_sse_frame(row.seq, row.payload_json)
+                yield row.seq, row.payload_json
                 if row.event_type in TERMINAL_EVENT_TYPES:
                     terminal_seen = True
 
@@ -232,14 +232,14 @@ class RunEventBus:
                         for row in missed:
                             last_sent_seq = row.seq
                             last_activity = time.monotonic()
-                            yield format_sse_frame(row.seq, row.payload_json)
+                            yield row.seq, row.payload_json
                             if row.event_type in TERMINAL_EVENT_TYPES:
                                 return
                         if seq <= last_sent_seq:
                             continue
                     last_sent_seq = seq
                     last_activity = time.monotonic()
-                    yield format_sse_frame(seq, payload)
+                    yield seq, payload
                     if payload.get("type") in TERMINAL_EVENT_TYPES:
                         return
                     continue
@@ -258,7 +258,7 @@ class RunEventBus:
 
                     for row in missed:
                         last_sent_seq = row.seq
-                        yield format_sse_frame(row.seq, row.payload_json)
+                        yield row.seq, row.payload_json
                         if row.event_type in TERMINAL_EVENT_TYPES:
                             return
 
@@ -266,27 +266,27 @@ class RunEventBus:
                         return
 
                     last_activity = time.monotonic()
-                    yield ": heartbeat\n\n"
+                    yield None, None
         finally:
             await _close_pubsub(pubsub, channel)
 
-    async def stream_events(
+    async def iter_event_payloads(
         self,
         *,
         root_run_uid: str,
         after_seq: int = 0,
         heartbeat_seconds: float = 15.0,
-    ) -> AsyncGenerator[str, None]:
-        """先订阅实时缓冲（Redis Pub/Sub 或内存队列），再按游标回放数据库历史事件，最后去重无缝切换实时流。"""
+    ) -> AsyncGenerator[tuple[int | None, dict[str, Any] | None], None]:
+        """以结构化 (seq, payload) 形式回放并实时订阅事件流；心跳帧返回 (None, None)。"""
         pool = _get_active_redis()
         if pool is not None:
-            async for frame in self._stream_events_redis(
+            async for item in self._iter_payloads_redis(
                 pool=pool,
                 root_run_uid=root_run_uid,
                 after_seq=after_seq,
                 heartbeat_seconds=heartbeat_seconds,
             ):
-                yield frame
+                yield item
             return
 
         queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(maxsize=2048)
@@ -308,7 +308,7 @@ class RunEventBus:
 
             for row in history:
                 last_sent_seq = row.seq
-                yield format_sse_frame(row.seq, row.payload_json)
+                yield row.seq, row.payload_json
                 if row.event_type in TERMINAL_EVENT_TYPES:
                     terminal_seen = True
 
@@ -332,13 +332,13 @@ class RunEventBus:
 
                     for row in missed:
                         last_sent_seq = row.seq
-                        yield format_sse_frame(row.seq, row.payload_json)
+                        yield row.seq, row.payload_json
                         if row.event_type in TERMINAL_EVENT_TYPES:
                             return
 
                     if run_state in TERMINAL_RUN_STATES:
                         return
-                    yield ": heartbeat\n\n"
+                    yield None, None
                     continue
 
                 if seq <= last_sent_seq:
@@ -354,19 +354,37 @@ class RunEventBus:
                         ).scalars().all()
                     for row in missed:
                         last_sent_seq = row.seq
-                        yield format_sse_frame(row.seq, row.payload_json)
+                        yield row.seq, row.payload_json
                         if row.event_type in TERMINAL_EVENT_TYPES:
                             return
                     if seq <= last_sent_seq:
                         continue
                 last_sent_seq = seq
-                yield format_sse_frame(seq, payload)
+                yield seq, payload
                 if payload.get("type") in TERMINAL_EVENT_TYPES:
                     return
         finally:
             bucket.discard(queue)
             if not bucket:
                 self._subscribers.pop(root_run_uid, None)
+
+    async def stream_events(
+        self,
+        *,
+        root_run_uid: str,
+        after_seq: int = 0,
+        heartbeat_seconds: float = 15.0,
+    ) -> AsyncGenerator[str, None]:
+        """先订阅实时缓冲（Redis Pub/Sub 或内存队列），再按游标回放数据库历史事件，最后去重无缝切换实时流。"""
+        async for seq, payload in self.iter_event_payloads(
+            root_run_uid=root_run_uid,
+            after_seq=after_seq,
+            heartbeat_seconds=heartbeat_seconds,
+        ):
+            if seq is None or payload is None:
+                yield ": heartbeat\n\n"
+            else:
+                yield format_sse_frame(seq, payload)
 
 
 run_event_bus = RunEventBus()

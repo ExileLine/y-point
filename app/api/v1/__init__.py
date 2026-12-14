@@ -10,6 +10,7 @@ from app.api.v1.attachments import router as attachments_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.llm import router as llm_router
+from app.api.v1.openai_compat import router as openai_compat_router
 from app.api.v1.resources import router as resources_router
 from app.api.v1.runs import router as runs_router
 from app.api.v1.sessions import router as sessions_router
@@ -28,3 +29,4 @@ api_router.include_router(sessions_router)
 api_router.include_router(attachments_router)
 api_router.include_router(runs_router)
 api_router.include_router(ag_ui_router)
+api_router.include_router(openai_compat_router, include_in_schema=False)
