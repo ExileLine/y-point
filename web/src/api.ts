@@ -408,6 +408,17 @@ export interface AskUserOptionItem {
   description?: string | null;
 }
 
+export interface AskUserQuestionSpec {
+  id: string;
+  question: string;
+  context?: string | null;
+  options?: Array<string | AskUserOptionItem>;
+  multi_select?: boolean;
+  allow_custom?: boolean;
+  placeholder?: string | null;
+  required?: boolean;
+}
+
 export interface InterruptItem {
   interrupt_uid: string;
   run_uid: string;
@@ -427,6 +438,7 @@ export interface InterruptItem {
     multi_select?: boolean;
     allow_custom?: boolean;
     placeholder?: string | null;
+    questions?: AskUserQuestionSpec[];
   } | null;
 }
 

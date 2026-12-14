@@ -586,3 +586,232 @@ def test_local_demo_ask_user_and_rbac_isolation(monkeypatch):
         last_asst = [m for m in detail2["messages"] if m["role"] == "assistant"][-1]
         assert "Go + Gin + Redis" in (last_asst["content_text"] or "")
         assert "吞吐优先" in (last_asst["content_text"] or "")
+
+
+def test_ask_user_multi_question_helpers():
+    """验证多问题规范化（去重 ID、单选/多选/文本、最多 6 题）与多题回答格式化（含部分跳过）。"""
+    norm = pydantic_runner._normalize_ask_user_questions(
+        [
+            {"id": "stack", "question": "选择语言栈？", "options": ["Python｜AI 生态强", "Go｜高并发"]},
+            {"id": "obs", "question": "监控组件？", "options": ["Prometheus", "Loki"], "multi_select": True},
+            {"question": "额外约束？"},
+        ]
+    )
+    assert len(norm) == 3
+    assert [q["id"] for q in norm] == ["stack", "obs", "q3"]
+    assert norm[0]["options"][0] == {"label": "Python", "description": "AI 生态强"}
+    assert norm[1]["multi_select"] is True
+    assert norm[2]["options"] == [] and norm[2]["allow_custom"] is True
+
+    ret_json, preview = pydantic_runner._format_ask_user_tool_result(
+        {
+            "answers": [
+                {"id": "stack", "question": "选择语言栈？", "selected_options": ["Python"], "custom_text": "用 FastAPI"},
+                {"id": "obs", "question": "监控组件？", "selected_options": ["Prometheus", "Loki"], "custom_text": ""},
+                {"id": "q3", "question": "额外约束？", "selected_options": [], "custom_text": "", "skipped": True},
+            ],
+            "skipped": False,
+        },
+        InterruptState.RESOLVED,
+    )
+    parsed = json.loads(ret_json)
+    assert parsed["answered"] is True
+    assert len(parsed["answers"]) == 3
+    assert parsed["answers"][0]["selected_options"] == ["Python"]
+    assert parsed["answers"][1]["selected_options"] == ["Prometheus", "Loki"]
+    assert parsed["answers"][2]["skipped"] is True
+    assert "Python" in preview and "Prometheus、Loki" in preview and "跳过" in preview
+
+
+def test_real_pydantic_ask_user_multi_question_form_and_openai_fallback(monkeypatch):
+    """验证真实 PydanticAI 单次调用 ask_user 多问题表单（单选 + 多选 + 文本）暂停、恢复及 OpenAI 兼容网关多题提示格式化。"""
+    turn_state = {"calls": 0, "received_returns": []}
+
+    async def stream_fn(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        turn_state["calls"] += 1
+        if turn_state["calls"] == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="ask_user",
+                    json_args=json.dumps(
+                        {
+                            "title": "请确认 3 项架构偏好",
+                            "questions": [
+                                {
+                                    "id": "framework",
+                                    "question": "首选后端框架？",
+                                    "options": ["FastAPI｜异步高性能", "Django｜开箱即用"],
+                                    "multi_select": False,
+                                },
+                                {
+                                    "id": "obs",
+                                    "question": "需要哪些监控组件？",
+                                    "options": ["Prometheus", "Langfuse", "Loki"],
+                                    "multi_select": True,
+                                },
+                                {
+                                    "id": "deadline",
+                                    "question": "期望上线周期或合规要求？",
+                                    "placeholder": "例如：2 周内 MVP",
+                                },
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    tool_call_id="tc_multi_q_1",
+                )
+            }
+            return
+
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, ToolReturnPart) and part.tool_name == "ask_user":
+                        turn_state["received_returns"].append(str(part.content))
+        yield "收到你的 3 项确认！已按 FastAPI + Prometheus/Langfuse（2 周内 MVP）生成完整实施方案。"
+
+    _patch_real_function_model(monkeypatch, FunctionModel(stream_function=stream_fn))
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "Ask User 多问题表单"}).json()["data"]["session_uid"]
+
+        r1 = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=headers,
+            json={"threadId": sess_uid, "messages": [{"role": "user", "content": "从零设计微服务架构"}]},
+        )
+        assert r1.status_code == 200, r1.text
+        run_uid = r1.headers["X-Run-Uid"]
+
+        detail1 = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+        assert len(detail1["pending_interrupts"]) == 1
+        intr = detail1["pending_interrupts"][0]
+        assert intr["kind"] == InterruptKind.USER_INPUT
+        assert intr["title"] == "请确认 3 项架构偏好"
+        qs = intr["request_payload"]["questions"]
+        assert len(qs) == 3
+        assert qs[0]["id"] == "framework" and qs[0]["options"][0]["label"] == "FastAPI"
+        assert qs[1]["id"] == "obs" and qs[1]["multi_select"] is True
+        assert qs[2]["id"] == "deadline" and qs[2]["options"] == []
+
+        # 顺带验证 OpenAI 兼容网关暂停格式化支持多问题渲染
+        from app.api.v1.openai_compat import _format_waiting_resume_fallback_text
+
+        oai_text = asyncio.run(_format_waiting_resume_fallback_text(run_uid, sess_uid))
+        assert "1. 首选后端框架？" in oai_text
+        assert "2. 需要哪些监控组件？（多选）" in oai_text
+        assert "3. 期望上线周期或合规要求？（文本回答）" in oai_text
+
+        # 提交多问题表单回答（第 3 题留空由模型默认决策）
+        r2 = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=headers,
+            json={
+                "threadId": sess_uid,
+                "runId": run_uid,
+                "messages": [],
+                "resume": [
+                    {
+                        "interruptId": intr["interrupt_uid"],
+                        "toolCallId": intr["tool_call_id"],
+                        "status": "resolved",
+                        "payload": {
+                            "selected_options": ["FastAPI", "Prometheus", "Langfuse"],
+                            "custom_text": "2 周内 MVP",
+                            "answer_text": (
+                                "1. 首选后端框架？ -> 已选择：FastAPI；"
+                                "2. 需要哪些监控组件？ -> 已选择：Prometheus、Langfuse；"
+                                "3. 期望上线周期或合规要求？ -> 2 周内 MVP"
+                            ),
+                            "skipped": False,
+                            "answers": [
+                                {
+                                    "id": "framework",
+                                    "question": "首选后端框架？",
+                                    "selected_options": ["FastAPI"],
+                                    "custom_text": "",
+                                    "skipped": False,
+                                },
+                                {
+                                    "id": "obs",
+                                    "question": "需要哪些监控组件？",
+                                    "selected_options": ["Prometheus", "Langfuse"],
+                                    "custom_text": "",
+                                    "skipped": False,
+                                },
+                                {
+                                    "id": "deadline",
+                                    "question": "期望上线周期或合规要求？",
+                                    "selected_options": [],
+                                    "custom_text": "2 周内 MVP",
+                                    "skipped": False,
+                                },
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        ev2 = _parse_sse_events(r2.text)
+        assert any(ev.get("type") == "RUN_FINISHED" and (ev.get("result") or {}).get("outcome") == "completed" for ev in ev2)
+        assert turn_state["calls"] == 2
+        ret_obj = json.loads(turn_state["received_returns"][0])
+        assert ret_obj["answered"] is True
+        assert len(ret_obj["answers"]) == 3
+        assert ret_obj["answers"][0]["selected_options"] == ["FastAPI"]
+        assert ret_obj["answers"][1]["selected_options"] == ["Prometheus", "Langfuse"]
+        assert ret_obj["answers"][2]["custom_text"] == "2 周内 MVP"
+
+
+def test_local_demo_ask_user_multi_question_form(monkeypatch):
+    """验证 local_demo 离线模式通过「多问题」关键词触发 3 题表单并正常恢复。"""
+    _patch_local_demo_snapshot(monkeypatch)
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "Demo 多问题表单"}).json()["data"]["session_uid"]
+
+        r1 = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=headers,
+            json={"threadId": sess_uid, "messages": [{"role": "user", "content": "请发一个多问题表单确认方案"}]},
+        )
+        assert r1.status_code == 200, r1.text
+        run_uid = r1.headers["X-Run-Uid"]
+
+        d1 = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+        assert len(d1["pending_interrupts"]) == 1
+        intr = d1["pending_interrupts"][0]
+        assert len(intr["request_payload"]["questions"]) == 3
+
+        r2 = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=headers,
+            json={
+                "threadId": sess_uid,
+                "runId": run_uid,
+                "messages": [],
+                "resume": [
+                    {
+                        "interruptId": intr["interrupt_uid"],
+                        "toolCallId": intr["tool_call_id"],
+                        "status": "resolved",
+                        "payload": {
+                            "answers": [
+                                {"id": "stack", "question": "技术栈", "selected_options": ["FastAPI + PostgreSQL（推荐）"], "custom_text": ""},
+                                {"id": "observability", "question": "可观测组件", "selected_options": ["OpenTelemetry + Langfuse"], "custom_text": ""},
+                                {"id": "constraints", "question": "合规要求", "selected_options": [], "custom_text": "内网离线部署"},
+                            ],
+                            "skipped": False,
+                        },
+                    }
+                ],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        d2 = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+        assert d2["pending_interrupts"] == []
+        last_asst = [m for m in d2["messages"] if m["role"] == "assistant"][-1]
+        assert "FastAPI + PostgreSQL" in (last_asst["content_text"] or "")
+        assert "内网离线部署" in (last_asst["content_text"] or "")

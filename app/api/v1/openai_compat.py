@@ -220,22 +220,47 @@ async def _format_waiting_resume_fallback_text(root_run_uid: str, session_uid: s
     for intr in pending_ints:
         req = intr.request_payload_json or {}
         if intr.kind == InterruptKind.USER_INPUT:
-            question = str(req.get("question") or intr.prompt_text or intr.title).strip()
-            lines.append(f"### 需要你确认：{intr.title}\n\n{question}")
-            context_text = str(req.get("context") or "").strip()
-            if context_text:
-                lines.append(f"> {context_text}")
-            raw_opts = req.get("options") or []
-            if isinstance(raw_opts, list) and raw_opts:
-                opt_lines: list[str] = []
-                for idx, opt in enumerate(raw_opts, start=1):
-                    if isinstance(opt, dict):
-                        lbl = str(opt.get("label") or "").strip()
-                        desc = str(opt.get("description") or "").strip()
-                        opt_lines.append(f"{idx}. **{lbl}**{f' — {desc}' if desc else ''}")
-                    else:
-                        opt_lines.append(f"{idx}. **{opt}**")
-                lines.append("\n".join(opt_lines))
+            raw_qs = req.get("questions")
+            if isinstance(raw_qs, list) and len(raw_qs) > 1:
+                lines.append(f"### 需要你确认：{intr.title}")
+                for q_idx, q_item in enumerate(raw_qs, start=1):
+                    if not isinstance(q_item, dict):
+                        continue
+                    q_text = str(q_item.get("question") or f"问题 {q_idx}").strip()
+                    q_mode = "多选" if q_item.get("multi_select") else ("单选" if q_item.get("options") else "文本回答")
+                    block: list[str] = [f"#### {q_idx}. {q_text}（{q_mode}）"]
+                    q_ctx = str(q_item.get("context") or "").strip()
+                    if q_ctx:
+                        block.append(f"> {q_ctx}")
+                    q_opts = q_item.get("options") or []
+                    if isinstance(q_opts, list) and q_opts:
+                        opt_lines_q: list[str] = []
+                        for opt in q_opts:
+                            if isinstance(opt, dict):
+                                lbl = str(opt.get("label") or "").strip()
+                                desc = str(opt.get("description") or "").strip()
+                                opt_lines_q.append(f"- **{lbl}**{f' — {desc}' if desc else ''}")
+                            else:
+                                opt_lines_q.append(f"- **{opt}**")
+                        block.append("\n".join(opt_lines_q))
+                    lines.append("\n\n".join(block))
+            else:
+                question = str(req.get("question") or intr.prompt_text or intr.title).strip()
+                lines.append(f"### 需要你确认：{intr.title}\n\n{question}")
+                context_text = str(req.get("context") or "").strip()
+                if context_text:
+                    lines.append(f"> {context_text}")
+                raw_opts = req.get("options") or []
+                if isinstance(raw_opts, list) and raw_opts:
+                    opt_lines: list[str] = []
+                    for idx, opt in enumerate(raw_opts, start=1):
+                        if isinstance(opt, dict):
+                            lbl = str(opt.get("label") or "").strip()
+                            desc = str(opt.get("description") or "").strip()
+                            opt_lines.append(f"{idx}. **{lbl}**{f' — {desc}' if desc else ''}")
+                        else:
+                            opt_lines.append(f"{idx}. **{opt}**")
+                    lines.append("\n".join(opt_lines))
         else:
             tool_name = str(req.get("tool_name") or "高风险工具")
             lines.append(f"### 等待人工审批：{intr.title}\n\n{intr.prompt_text or f'工具 `{tool_name}` 需要人工批准后执行。'}")

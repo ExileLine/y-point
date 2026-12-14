@@ -11,6 +11,7 @@ from typing import Any
 
 import shortuuid
 from loguru import logger
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -1171,6 +1172,152 @@ async def _execute_demo_pipeline(
         )
         raise TimeoutError("外部检索服务响应超时（模拟失败，可直接点击继续对话验证自动修复）")
 
+    # 4.4 模拟 Ask User 单次多问题表单中断（触发 AG-UI waiting_resume）
+    if not is_subagent and any(k in lower_prompt for k in ("多问题", "多题提问", "批量提问", "multi question", "multi_question")):
+        interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
+        tool_call_id = f"call_{shortuuid.uuid()[:12]}"
+        demo_questions = [
+            {
+                "id": "stack",
+                "question": "你希望新服务采用哪种后端技术栈？",
+                "context": "不同技术栈在 AI 生态适配与并发资源占用上各有侧重。",
+                "options": [
+                    {"label": "FastAPI + PostgreSQL（推荐）", "description": "异步高性能，原生适配 AI/多 Agent 与 pgvector"},
+                    {"label": "Go + Gin + Redis", "description": "高并发低内存占用，适合高吞吐网关与中间件"},
+                    {"label": "Next.js 全栈一体化", "description": "前后端同语言交付快，适合轻量级 SaaS"},
+                ],
+                "multi_select": False,
+                "allow_custom": True,
+                "placeholder": "可选：补充指定框架或版本约束…",
+                "required": True,
+            },
+            {
+                "id": "observability",
+                "question": "需要配套哪些可观测与治理组件？（可多选）",
+                "context": "可根据团队现有运维基建勾选。",
+                "options": [
+                    {"label": "OpenTelemetry + Langfuse", "description": "追踪每次 LLM 调用耗时与 Token 成本"},
+                    {"label": "Prometheus + Grafana", "description": "监控接口 QPS、P95 延迟与容器资源"},
+                    {"label": "Loki / ELK 集中日志", "description": "统一检索错误堆栈与工具审计日志"},
+                ],
+                "multi_select": True,
+                "allow_custom": True,
+                "placeholder": "可选：填写其他监控平台名称…",
+                "required": False,
+            },
+            {
+                "id": "constraints",
+                "question": "还有哪些上线时间、部署环境或合规要求需要提前考虑？",
+                "context": "可留空，由模型按常规生产标准给出建议。",
+                "options": [],
+                "multi_select": False,
+                "allow_custom": True,
+                "placeholder": "例如：需内网离线部署、2 周内上线 MVP、数据不出境…",
+                "required": False,
+            },
+        ]
+        demo_title = "请确认以下 3 项架构偏好"
+        demo_prompt = "1. 你希望新服务采用哪种后端技术栈？；2. 需要配套哪些可观测与治理组件？；3. 还有哪些上线时间、部署环境或合规要求？"
+        ask_args = {"title": demo_title, "questions": demo_questions}
+        req_payload = {
+            "tool_name": "ask_user",
+            "tool_source": ToolSourceType.BUILTIN_HARNESS,
+            "title": demo_title,
+            "question": demo_questions[0]["question"],
+            "context": demo_questions[0]["context"],
+            "options": demo_questions[0]["options"],
+            "multi_select": False,
+            "allow_custom": True,
+            "placeholder": demo_questions[0]["placeholder"],
+            "questions": demo_questions,
+        }
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_start(tool_call_id, "ask_user", assistant_msg_uid),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_args(tool_call_id, json.dumps(ask_args, ensure_ascii=False)),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_end(tool_call_id),
+        )
+        now_dt = shanghai_now(naive=True)
+        async with AsyncSessionLocal() as db:
+            db.add(
+                RunInterrupt(
+                    interrupt_uid=interrupt_uid,
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    tool_call_id=tool_call_id,
+                    kind=InterruptKind.USER_INPUT,
+                    state=InterruptState.PENDING,
+                    title=demo_title,
+                    prompt_text=demo_prompt,
+                    request_payload_json=req_payload,
+                    response_schema_json={
+                        "type": "object",
+                        "properties": {
+                            "answers": {"type": "array", "items": {"type": "object"}},
+                            "answer_text": {"type": "string"},
+                            "skipped": {"type": "boolean"},
+                        },
+                    },
+                )
+            )
+            db.add(
+                RunToolInvocation(
+                    invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                    tool_call_id=tool_call_id,
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    message_uid=assistant_msg_uid,
+                    tool_name="ask_user",
+                    tool_source=ToolSourceType.BUILTIN_HARNESS,
+                    state=ToolInvocationState.WAITING_APPROVAL,
+                    requires_approval=False,
+                    arguments_json=ask_args,
+                    started_at=now_dt,
+                )
+            )
+            await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.state_delta(
+                [
+                    {
+                        "op": "replace",
+                        "path": "/interrupts",
+                        "value": [
+                            {
+                                "interrupt_uid": interrupt_uid,
+                                "run_uid": run_uid,
+                                "tool_call_id": tool_call_id,
+                                "kind": InterruptKind.USER_INPUT,
+                                "state": InterruptState.PENDING,
+                                "title": demo_title,
+                                "prompt_text": demo_prompt,
+                                "request_payload": req_payload,
+                            },
+                        ],
+                    },
+                ]
+            ),
+        )
+        return "等待用户回答确认后继续执行", artifact_uids, True
+
     # 4.5 模拟 Ask User 结构化提问澄清中断（触发 AG-UI waiting_resume）
     if not is_subagent and any(k in lower_prompt for k in ("向我提问", "提问澄清", "澄清问题", "ask user", "ask_user")):
         interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
@@ -1957,6 +2104,19 @@ def _build_effective_model_settings(
     return settings
 
 
+class AskUserQuestionItem(BaseModel):
+    """ask_user 多问题表单中的单个问题项定义（保持基础类型以兼容全协议 LLM 工具校验）。"""
+
+    id: str | None = None
+    question: str
+    options: list[str] | None = None
+    multi_select: bool = False
+    allow_custom: bool = True
+    context: str | None = None
+    placeholder: str | None = None
+    required: bool = True
+
+
 def _normalize_ask_user_options(raw_options: Any) -> list[dict[str, str]]:
     """规范化 ask_user 候选项为统一的 [{label, description}] 列表，兼容字符串与对象格式。"""
     if not raw_options or not isinstance(raw_options, list):
@@ -1993,11 +2153,56 @@ def _normalize_ask_user_options(raw_options: Any) -> list[dict[str, str]]:
     return normalized
 
 
+def _normalize_ask_user_questions(
+    raw_questions: Any,
+    *,
+    fallback_single: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """规范化单题或多题 ask_user 提问列表（最多 6 题），统一输出标准结构。"""
+    source_items: list[dict[str, Any]] = []
+    if isinstance(raw_questions, list) and raw_questions:
+        for raw in raw_questions:
+            if isinstance(raw, BaseModel):
+                source_items.append(raw.model_dump())
+            elif isinstance(raw, dict):
+                source_items.append(raw)
+    elif isinstance(fallback_single, dict) and str(fallback_single.get("question") or "").strip():
+        source_items.append(fallback_single)
+
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(source_items, start=1):
+        clean_q = str(item.get("question") or "").strip()[:1000]
+        if not clean_q:
+            continue
+        raw_id = str(item.get("id") or "").strip()[:48]
+        q_id = raw_id if raw_id and raw_id not in seen_ids else f"q{idx}"
+        while q_id in seen_ids:
+            q_id = f"{q_id}_{len(normalized) + 1}"
+        seen_ids.add(q_id)
+        norm_opts = _normalize_ask_user_options(item.get("options"))
+        normalized.append(
+            {
+                "id": q_id,
+                "question": clean_q,
+                "context": str(item.get("context") or "").strip()[:600] or None,
+                "options": norm_opts,
+                "multi_select": bool(item.get("multi_select", False)),
+                "allow_custom": bool(item.get("allow_custom", True)) if norm_opts else True,
+                "placeholder": str(item.get("placeholder") or "").strip()[:200] or None,
+                "required": bool(item.get("required", True)),
+            }
+        )
+        if len(normalized) >= 6:
+            break
+    return normalized
+
+
 def _format_ask_user_tool_result(
     resolution_payload: dict[str, Any] | None,
     interrupt_state: str | None,
 ) -> tuple[str, str]:
-    """将用户对 ask_user 中断的回复格式化为 (工具返回 JSON 字符串, 审计可读摘要)。"""
+    """将用户对 ask_user（单题或多问题表单）中断的回复格式化为 (工具返回 JSON 字符串, 审计可读摘要)。"""
     payload = resolution_payload if isinstance(resolution_payload, dict) else {}
     if interrupt_state == InterruptState.CANCELLED or payload.get("skipped") is True:
         skip_msg = "用户选择跳过该问题，请你根据最佳工程实践自行做出合理默认决策并简明说明假设，不要再次重复询问同一问题。"
@@ -2005,6 +2210,62 @@ def _format_ask_user_tool_result(
             json.dumps({"answered": False, "skipped": True, "message": skip_msg}, ensure_ascii=False),
             "用户跳过（由模型自行决定）",
         )
+
+    raw_answers = payload.get("answers")
+    if isinstance(raw_answers, list) and raw_answers:
+        normalized_answers: list[dict[str, Any]] = []
+        summary_parts: list[str] = []
+        for idx, item in enumerate(raw_answers, start=1):
+            if not isinstance(item, dict):
+                continue
+            q_id = str(item.get("id") or f"q{idx}").strip()
+            q_text = str(item.get("question") or f"问题 {idx}").strip()
+            sel_opts: list[str] = []
+            if isinstance(item.get("selected_options"), list):
+                for opt in item["selected_options"]:
+                    v = str(opt).strip()
+                    if v and v not in sel_opts:
+                        sel_opts.append(v)
+            c_text = str(item.get("custom_text") or "").strip()
+            item_skipped = bool(item.get("skipped")) or (not sel_opts and not c_text and not str(item.get("answer_text") or "").strip())
+            if item_skipped:
+                item_ans = "跳过（由模型自行决定）"
+            else:
+                explicit_item_ans = str(item.get("answer_text") or "").strip()
+                if explicit_item_ans:
+                    item_ans = explicit_item_ans
+                else:
+                    sub_parts: list[str] = []
+                    if sel_opts:
+                        sub_parts.append(f"已选择：{'、'.join(sel_opts)}")
+                    if c_text:
+                        sub_parts.append(f"补充说明：{c_text}" if sel_opts else c_text)
+                    item_ans = "；".join(sub_parts) or "已确认"
+            normalized_answers.append(
+                {
+                    "id": q_id,
+                    "question": q_text,
+                    "selected_options": sel_opts,
+                    "custom_text": c_text,
+                    "skipped": item_skipped,
+                    "answer_text": item_ans,
+                }
+            )
+            short_q = q_text[:28] + ("…" if len(q_text) > 28 else "")
+            summary_parts.append(f"{idx}. {short_q} -> {item_ans}")
+
+        explicit_summary = str(payload.get("answer_text") or "").strip()
+        summary_text = explicit_summary or "；".join(summary_parts) or "用户已提交表单确认"
+        result_obj: dict[str, Any] = {
+            "answered": True,
+            "skipped": False,
+            "answers": normalized_answers,
+            "answer_text": summary_text,
+        }
+        if len(normalized_answers) == 1:
+            result_obj["selected_options"] = normalized_answers[0]["selected_options"]
+            result_obj["custom_text"] = normalized_answers[0]["custom_text"]
+        return json.dumps(result_obj, ensure_ascii=False), summary_text[:500]
 
     raw_selected = payload.get("selected_options")
     selected_options: list[str] = []
@@ -2242,37 +2503,52 @@ async def _execute_real_pydantic_ai(
 
             @ag.tool_plain
             async def ask_user(
-                question: str,
+                question: str | None = None,
                 options: list[str] | None = None,
                 multi_select: bool = False,
                 allow_custom: bool = True,
                 context: str | None = None,
                 title: str | None = None,
                 placeholder: str | None = None,
+                questions: list[AskUserQuestionItem] | None = None,
             ) -> str:
                 """向用户发起结构化提问以澄清需求、确认方案偏好或补充缺失参数；仅在确实存在关键歧义或需用户拍板时调用。
+                若需同时确认 2-5 个关联前置问题，请优先通过 questions 列表一次性提交表单，减少多轮来回打断。
 
                 Args:
-                    question: 清晰具体的问题文本。
-                    options: 可选候选项列表（2-5 项为佳，可用「选项名｜简短说明」附带说明）；留空表示开放式文本输入。
-                    multi_select: 是否允许多选，默认 False（单选）。
-                    allow_custom: 存在选项时是否同时允许填写「其他 / 补充说明」，默认 True。
-                    context: 可选的背景说明或方案权衡提示，帮助用户做判断。
-                    title: 可选的卡片短标题，默认「需要你确认」。
-                    placeholder: 可选的自定义输入框提示文案。
+                    question: 单题模式下的清晰具体问题文本（若已传 questions 可省略）。
+                    options: 单题模式下的可选候选项列表（2-5 项为佳，可用「选项名｜简短说明」附带说明）；留空表示开放式文本输入。
+                    multi_select: 单题模式下是否允许多选，默认 False（单选）。
+                    allow_custom: 单题模式下存在选项时是否同时允许填写「其他 / 补充说明」，默认 True。
+                    context: 单题模式下的可选背景说明或方案权衡提示。
+                    title: 可选的卡片短标题，单题默认「需要你确认」，多题默认「请确认以下 N 个问题」。
+                    placeholder: 单题模式下的自定义输入框提示文案。
+                    questions: 多问题表单列表（2-6 题），每题可独立配置 question/options/multi_select/allow_custom/context/placeholder。
                 """
-                clean_question = (question or "").strip()
-                if not clean_question:
-                    return json.dumps({"ok": False, "error": "question 不能为空"}, ensure_ascii=False)
-                norm_options = _normalize_ask_user_options(options)
+                norm_questions = _normalize_ask_user_questions(
+                    questions,
+                    fallback_single={
+                        "question": question,
+                        "options": options,
+                        "multi_select": multi_select,
+                        "allow_custom": allow_custom,
+                        "context": context,
+                        "placeholder": placeholder,
+                    },
+                )
+                if not norm_questions:
+                    return json.dumps({"ok": False, "error": "question 或 questions 至少需提供一个非空问题"}, ensure_ascii=False)
+                first_q = norm_questions[0]
+                default_title = f"请确认以下 {len(norm_questions)} 个问题" if len(norm_questions) > 1 else "需要你确认"
                 meta = {
-                    "title": (title or "").strip()[:120] or "需要你确认",
-                    "question": clean_question[:1000],
-                    "context": (context or "").strip()[:600] or None,
-                    "options": norm_options,
-                    "multi_select": bool(multi_select),
-                    "allow_custom": bool(allow_custom) if norm_options else True,
-                    "placeholder": (placeholder or "").strip()[:200] or None,
+                    "title": (title or "").strip()[:120] or default_title,
+                    "question": first_q["question"],
+                    "context": first_q["context"],
+                    "options": first_q["options"],
+                    "multi_select": first_q["multi_select"],
+                    "allow_custom": first_q["allow_custom"],
+                    "placeholder": first_q["placeholder"],
+                    "questions": norm_questions,
                 }
                 raise CallDeferred(metadata=meta, kind="question")
 
@@ -3552,29 +3828,39 @@ async def _execute_real_pydantic_ai(
                 call_meta = deferred_meta_map.get(tc_id) if isinstance(deferred_meta_map, dict) else None
                 meta_obj = call_meta if isinstance(call_meta, dict) else {}
 
-                ask_title = str(meta_obj.get("title") or args_dict.get("title") or "").strip()[:120] or "需要你确认"
-                ask_question = (
-                    str(meta_obj.get("question") or args_dict.get("question") or "").strip()[:1000]
-                    or "请补充或确认以下信息以便继续执行。"
+                raw_questions = meta_obj.get("questions") if "questions" in meta_obj else args_dict.get("questions")
+                norm_questions = _normalize_ask_user_questions(
+                    raw_questions,
+                    fallback_single={
+                        "question": meta_obj.get("question") or args_dict.get("question") or "请补充或确认以下信息以便继续执行。",
+                        "context": meta_obj.get("context") or args_dict.get("context"),
+                        "options": meta_obj.get("options") if "options" in meta_obj else args_dict.get("options"),
+                        "multi_select": meta_obj.get("multi_select", args_dict.get("multi_select", False)),
+                        "allow_custom": meta_obj.get("allow_custom", args_dict.get("allow_custom", True)),
+                        "placeholder": meta_obj.get("placeholder") or args_dict.get("placeholder"),
+                    },
                 )
-                ask_context = str(meta_obj.get("context") or args_dict.get("context") or "").strip()[:600] or None
-                raw_opts = meta_obj.get("options") if "options" in meta_obj else args_dict.get("options")
-                norm_opts = _normalize_ask_user_options(raw_opts)
-                multi_select = bool(meta_obj.get("multi_select", args_dict.get("multi_select", False)))
-                allow_custom = bool(meta_obj.get("allow_custom", args_dict.get("allow_custom", True))) if norm_opts else True
-                placeholder = str(meta_obj.get("placeholder") or args_dict.get("placeholder") or "").strip()[:200] or None
+                first_q = norm_questions[0]
+                default_title = f"请确认以下 {len(norm_questions)} 个问题" if len(norm_questions) > 1 else "需要你确认"
+                ask_title = str(meta_obj.get("title") or args_dict.get("title") or "").strip()[:120] or default_title
+                ask_question = (
+                    "；".join(f"{idx}. {q['question']}" for idx, q in enumerate(norm_questions, start=1))[:1000]
+                    if len(norm_questions) > 1
+                    else first_q["question"]
+                )
 
                 interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
                 req_payload = {
                     "tool_name": tc_name,
                     "tool_source": t_source,
                     "title": ask_title,
-                    "question": ask_question,
-                    "context": ask_context,
-                    "options": norm_opts,
-                    "multi_select": multi_select,
-                    "allow_custom": allow_custom,
-                    "placeholder": placeholder,
+                    "question": first_q["question"],
+                    "context": first_q["context"],
+                    "options": first_q["options"],
+                    "multi_select": first_q["multi_select"],
+                    "allow_custom": first_q["allow_custom"],
+                    "placeholder": first_q["placeholder"],
+                    "questions": norm_questions,
                 }
                 db.add(
                     RunInterrupt(
@@ -3591,6 +3877,7 @@ async def _execute_real_pydantic_ai(
                         response_schema_json={
                             "type": "object",
                             "properties": {
+                                "answers": {"type": "array", "items": {"type": "object"}},
                                 "selected_options": {"type": "array", "items": {"type": "string"}},
                                 "custom_text": {"type": "string"},
                                 "answer_text": {"type": "string"},
