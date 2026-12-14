@@ -234,7 +234,10 @@ async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int, 
     if dup:
         raise CustomException(status_code=400, detail=f"Agent 编码 {payload.code} 已存在", custom_code=10003)
     await _assert_can_use_model(db, payload.model_uid, actor)
-    await _assert_can_use_model(db, payload.fallback_model_uid, actor)
+    normalized_fallback_uid = (payload.fallback_model_uid or "").strip() or None
+    if normalized_fallback_uid == payload.model_uid:
+        normalized_fallback_uid = None
+    await _assert_can_use_model(db, normalized_fallback_uid, actor)
 
     item = AgentProfile(
         agent_uid=f"agt_{shortuuid.uuid()[:16]}",
@@ -248,7 +251,7 @@ async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int, 
         is_enabled=payload.is_enabled,
         config_version=1,
         model_uid=payload.model_uid,
-        fallback_model_uid=payload.fallback_model_uid,
+        fallback_model_uid=normalized_fallback_uid,
         model_params_override_json=payload.model_params_override_json,
         system_prompt=payload.system_prompt,
         prompt_variables_schema_json=payload.prompt_variables_schema_json,
@@ -280,8 +283,15 @@ async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn,
     data.pop("config_version", None)
     if "model_uid" in data:
         await _assert_can_use_model(db, data.get("model_uid"), actor)
+    effective_primary_uid = data.get("model_uid") or item.model_uid
     if "fallback_model_uid" in data:
-        await _assert_can_use_model(db, data.get("fallback_model_uid"), actor)
+        fb_val = (data.get("fallback_model_uid") or "").strip() or None
+        if fb_val == effective_primary_uid:
+            fb_val = None
+        data["fallback_model_uid"] = fb_val
+        await _assert_can_use_model(db, fb_val, actor)
+    elif item.fallback_model_uid and item.fallback_model_uid == effective_primary_uid:
+        data["fallback_model_uid"] = None
     if item.is_default and data.get("is_enabled") is False:
         raise CustomException(status_code=400, detail="默认主 Agent 为全局入口，不允许停用", custom_code=10005)
 
@@ -488,6 +498,58 @@ async def build_agent_config_snapshot(
         provider = (
             await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == model.provider_uid, ModelProvider.is_deleted == 0))
         ).scalars().first()
+
+    primary_model_uid = model.model_uid if model else agent.model_uid
+    fallback_model_snapshot: dict | None = None
+    if agent.fallback_model_uid and agent.fallback_model_uid != primary_model_uid:
+        fb_model = (
+            await db.execute(
+                select(ModelConfig).where(
+                    ModelConfig.model_uid == agent.fallback_model_uid,
+                    ModelConfig.is_enabled.is_(True),
+                    ModelConfig.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if fb_model:
+            fb_caps = list(fb_model.capabilities_json or [])
+            is_embedding_only = "embedding" in fb_caps and "chat" not in fb_caps
+            if not is_embedding_only:
+                fb_provider = (
+                    await db.execute(
+                        select(ModelProvider).where(
+                            ModelProvider.provider_uid == fb_model.provider_uid,
+                            ModelProvider.is_enabled.is_(True),
+                            ModelProvider.is_deleted == 0,
+                        )
+                    )
+                ).scalars().first()
+                can_use_fb = fb_provider is not None and (
+                    non_admin_actor is None
+                    or fb_provider.owner_id is None
+                    or fb_provider.code == "local_demo"
+                    or int(fb_provider.owner_id) == int(non_admin_actor.id)
+                )
+                if fb_provider and can_use_fb:
+                    fb_effective_params = {}
+                    if fb_model.default_params_json:
+                        fb_effective_params.update(fb_model.default_params_json)
+                    if agent.model_params_override_json:
+                        fb_effective_params.update(agent.model_params_override_json)
+                    fallback_model_snapshot = {
+                        "model_uid": fb_model.model_uid,
+                        "provider_uid": fb_provider.provider_uid,
+                        "provider_code": fb_provider.code,
+                        "provider_type": fb_provider.provider_type,
+                        "base_url": fb_provider.base_url,
+                        "model_code": fb_model.model_code,
+                        "display_name": fb_model.display_name,
+                        "supports_reasoning": fb_model.supports_reasoning,
+                        "supports_tools": fb_model.supports_tools,
+                        "supports_vision": fb_model.supports_vision,
+                        "max_output_tokens": fb_model.max_output_tokens,
+                        "effective_params": fb_effective_params,
+                    }
 
     runtime_settings = AgentRuntimeSettings.model_validate(agent.runtime_settings_json or {}).model_dump()
     approval_policy = runtime_settings["approval_policy"]
@@ -768,6 +830,7 @@ async def build_agent_config_snapshot(
             "effective_params": effective_params,
             "fallback_model_uid": agent.fallback_model_uid,
         },
+        "fallback_model": fallback_model_snapshot,
         "instructions": {
             "system_prompt": agent.system_prompt or "",
             "prompt_merge_strategy": agent.prompt_merge_strategy,

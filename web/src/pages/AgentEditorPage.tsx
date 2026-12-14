@@ -206,6 +206,8 @@ export default function AgentEditorPage() {
     }
   };
 
+  const selectedPrimaryModelUid = Form.useWatch("model_uid", form) as string | undefined;
+
   const modelOptions = models
     .filter((m) => !isEmbeddingModel(m))
     .map((m) => ({
@@ -214,6 +216,18 @@ export default function AgentEditorPage() {
     }));
   if (agent?.model_uid && !modelOptions.some((o) => o.value === agent.model_uid)) {
     modelOptions.unshift({ value: agent.model_uid, label: `${agent.model_uid}（历史模型已移除）` });
+  }
+
+  const fallbackModelOptions = modelOptions.filter((o) => o.value !== selectedPrimaryModelUid);
+  if (
+    agent?.fallback_model_uid &&
+    agent.fallback_model_uid !== selectedPrimaryModelUid &&
+    !fallbackModelOptions.some((o) => o.value === agent.fallback_model_uid)
+  ) {
+    fallbackModelOptions.unshift({
+      value: agent.fallback_model_uid,
+      label: `${agent.fallback_model_uid}（历史模型已移除）`,
+    });
   }
 
   return (
@@ -295,7 +309,25 @@ export default function AgentEditorPage() {
                         </Form.Item>
                       ) : null}
                       <Form.Item label="主模型" name="model_uid" rules={[{ required: true }]}>
-                        <Select options={modelOptions} />
+                        <Select
+                          options={modelOptions}
+                          onChange={(nextUid) => {
+                            if (form.getFieldValue("fallback_model_uid") === nextUid) {
+                              form.setFieldValue("fallback_model_uid", null);
+                            }
+                          }}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        label="备用模型（自动降级，可选）"
+                        name="fallback_model_uid"
+                        extra="主模型出现超时、429 限流、5xx 服务异常或凭据不可用时，系统将自动无缝切换至该备用模型完成本轮回复。"
+                      >
+                        <Select
+                          allowClear
+                          placeholder="不启用自动降级（可选配备用模型作为高可用兜底）"
+                          options={fallbackModelOptions}
+                        />
                       </Form.Item>
                       <Form.Item label="系统指令（System Prompt）" name="system_prompt">
                         <Input.TextArea rows={6} />

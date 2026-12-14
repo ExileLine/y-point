@@ -604,6 +604,15 @@ export default function RunsPage() {
                           <Tag color={r.depth === 0 ? "blue" : "cyan"} style={{ marginInlineEnd: 0 }}>
                             {r.depth === 0 ? "主 Agent · 深度 0" : `子 Agent · 深度 ${r.depth}`}
                           </Tag>
+                          {r.fallback_used ? (
+                            <Tooltip
+                              title={`主模型「${r.fallback_from_display_name || "原模型"}」异常（${r.fallback_reason || "服务不可用"}），已自动切换至「${r.model_display_name || r.model_code || "备用模型"}」`}
+                            >
+                              <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                                已降级 → {r.model_display_name || r.model_code || "备用模型"}
+                              </Tag>
+                            </Tooltip>
+                          ) : null}
                         </Space>
                         <StatusBadge value={r.state} />
                       </div>

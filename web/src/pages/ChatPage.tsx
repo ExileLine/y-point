@@ -283,6 +283,7 @@ function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRo
     compacting_context: "正在压缩长对话历史上下文…",
     connecting_mcp: "正在连接外部 MCP 工具…",
     waiting_model: "已发送请求，等待模型首包响应…",
+    switching_fallback_model: "主模型异常，正在切换备用模型重试…",
   };
   let phaseText = (live.currentStep && stepLabelMap[live.currentStep]) || "正在连接模型并准备上下文…";
   if (runningTool) {
@@ -866,9 +867,24 @@ function TurnMetricsPanel({
     });
   }
   if (usage?.model_display_name || usage?.model_code) {
+    const modelLabel = usage.model_display_name || usage.model_code;
+    const fromLabel = usage.fallback_from_display_name || usage.fallback_from_model_code;
     summaryItems.push({
       key: "model",
-      node: <span>{usage.model_display_name || usage.model_code}</span>,
+      node: usage.fallback_used ? (
+        <Tooltip
+          title={`主模型「${fromLabel || "原模型"}」异常（${usage.fallback_reason || "服务不可用"}），已自动降级为「${modelLabel}」`}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span>{modelLabel}</span>
+            <Tag color="warning" style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: "16px", padding: "0 5px" }}>
+              已降级
+            </Tag>
+          </span>
+        </Tooltip>
+      ) : (
+        <span>{modelLabel}</span>
+      ),
     });
   }
   if (typeof usage?.duration_ms === "number") {
@@ -4676,9 +4692,20 @@ export default function ChatPage() {
                     style={{ marginLeft: Math.min(r.depth, 3) * 14 }}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 500 }}>
-                        {r.run_kind === "subagent" ? "↳ " : ""}
-                        {r.agent_name}
+                      <div style={{ fontWeight: 500, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>
+                          {r.run_kind === "subagent" ? "↳ " : ""}
+                          {r.agent_name}
+                        </span>
+                        {r.fallback_used ? (
+                          <Tooltip
+                            title={`主模型「${r.fallback_from_display_name || "原模型"}」异常（${r.fallback_reason || "服务不可用"}），已自动降级为「${r.model_display_name || r.model_code || "备用模型"}」`}
+                          >
+                            <Tag color="warning" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                              已降级
+                            </Tag>
+                          </Tooltip>
+                        ) : null}
                       </div>
                       <div className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
                         {r.run_uid} · 步数 {r.step_count} · 思考 {r.thinking_mode}

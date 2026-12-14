@@ -31,9 +31,12 @@ from app.core.enums import (
     ToolInvocationState,
     ToolSourceType,
 )
+from app.core.permissions import is_platform_admin
 from app.db.session import AsyncSessionLocal
 from app.models.admin import Admin
 from app.models.base import shanghai_now
+from app.models.llm.model_config import ModelConfig
+from app.models.llm.model_provider import ModelProvider
 from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_interrupt import RunInterrupt
 from app.models.runs.run_tool_invocation import RunToolInvocation
@@ -1695,6 +1698,138 @@ def _is_transient_connection_error(exc: BaseException) -> bool:
     return False
 
 
+_FALLBACK_HTTP_STATUS_CODES = frozenset({401, 402, 403, 408, 429, 500, 502, 503, 504, 529})
+
+_FALLBACK_ERROR_NAME_MARKERS = (
+    "RateLimit",
+    "Overloaded",
+    "ServiceUnavailable",
+    "InternalServer",
+    "BadGateway",
+    "GatewayTimeout",
+    "ModelHTTPError",
+    "APIStatusError",
+    "AuthenticationError",
+    "PermissionDenied",
+    "Quota",
+    "InsufficientBalance",
+)
+
+
+def _is_fallback_eligible_error(exc: BaseException) -> bool:
+    """判断主模型异常是否适合自动切换至备用模型（排除用户取消与外部 MCP 连接故障）。"""
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    if "client failed to connect" in str(exc).lower():
+        return False
+    if _is_transient_connection_error(exc) or _is_timeout_error(exc):
+        return True
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        status_code = getattr(cur, "status_code", None)
+        if isinstance(status_code, int) and status_code in _FALLBACK_HTTP_STATUS_CODES:
+            return True
+        cls_name = type(cur).__name__
+        if any(marker in cls_name for marker in _FALLBACK_ERROR_NAME_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+    return False
+
+
+def _summarize_fallback_reason(exc: BaseException) -> str:
+    """提取面向用户与审计面板的简短模型降级原因说明。"""
+    if isinstance(exc, ValueError) and "API Key" in str(exc):
+        return "主模型未配置 API Key"
+    if _is_timeout_error(exc):
+        return "主模型请求超时"
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        status_code = getattr(cur, "status_code", None)
+        if isinstance(status_code, int):
+            if status_code == 429:
+                return "HTTP 429 限流"
+            if status_code in {401, 403}:
+                return f"HTTP {status_code} 鉴权失败"
+            if status_code == 402:
+                return "HTTP 402 余额不足"
+            if status_code >= 500:
+                return f"HTTP {status_code} 上游服务异常"
+            return f"HTTP {status_code} 请求失败"
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+    if _is_transient_connection_error(exc):
+        return "主模型上游连接中断"
+    brief = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    return brief[:120]
+
+
+async def _load_fallback_model_cfg_from_db(
+    fallback_model_uid: str | None,
+    *,
+    owner_id: int | None = None,
+) -> dict[str, Any] | None:
+    """按备用模型 UID 从数据库兜底解析可用备用模型配置（含启用态与多用户权限隔离校验）。"""
+    clean_uid = (fallback_model_uid or "").strip()
+    if not clean_uid:
+        return None
+    async with AsyncSessionLocal() as db:
+        actor = await _load_actor(db, owner_id)
+        non_admin_actor = actor if (actor is not None and not is_platform_admin(actor)) else None
+        fb_model = (
+            await db.execute(
+                select(ModelConfig).where(
+                    ModelConfig.model_uid == clean_uid,
+                    ModelConfig.is_enabled.is_(True),
+                    ModelConfig.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not fb_model:
+            return None
+        caps = list(fb_model.capabilities_json or [])
+        if "embedding" in caps and "chat" not in caps:
+            return None
+        fb_provider = (
+            await db.execute(
+                select(ModelProvider).where(
+                    ModelProvider.provider_uid == fb_model.provider_uid,
+                    ModelProvider.is_enabled.is_(True),
+                    ModelProvider.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not fb_provider:
+            return None
+        if (
+            non_admin_actor is not None
+            and fb_provider.owner_id is not None
+            and fb_provider.code != "local_demo"
+            and int(fb_provider.owner_id) != int(non_admin_actor.id)
+        ):
+            return None
+        return {
+            "model_uid": fb_model.model_uid,
+            "provider_uid": fb_provider.provider_uid,
+            "provider_code": fb_provider.code,
+            "provider_type": fb_provider.provider_type,
+            "base_url": fb_provider.base_url,
+            "model_code": fb_model.model_code,
+            "display_name": fb_model.display_name,
+            "supports_reasoning": fb_model.supports_reasoning,
+            "supports_tools": fb_model.supports_tools,
+            "supports_vision": fb_model.supports_vision,
+            "max_output_tokens": fb_model.max_output_tokens,
+            "effective_params": dict(fb_model.default_params_json or {}),
+        }
+
+
 def _extract_error_details(exc: BaseException, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """提取异常根因链并生成面向用户的可读错误消息与结构化诊断详情（不含密钥）。"""
     cur: BaseException | None = exc
@@ -1958,13 +2093,62 @@ async def _execute_real_pydantic_ai(
         ToolCallPart,
     )
 
-    model_cfg = snapshot["model"]
-    provider_uid = model_cfg.get("provider_uid") or ""
-    provider_cfg = await resolve_provider_runtime_config(provider_uid)
-    api_key, base_url, provider_type = await resolve_provider_credentials(provider_uid)
-    allow_keyless = provider_type == ModelProviderType.OPENAI_COMPATIBLE and bool(base_url)
-    if not api_key and not allow_keyless:
-        raise ValueError("所选模型供应商尚未配置 API Key，请在「模型管理」页面填写或切换本地演示模型。")
+    async def _resolve_candidate_runtime(cfg: dict[str, Any]) -> tuple[dict[str, Any], str, str | None, str]:
+        p_uid = cfg.get("provider_uid") or ""
+        p_cfg = await resolve_provider_runtime_config(p_uid)
+        key_val, url_val, p_type = await resolve_provider_credentials(p_uid)
+        allow_keyless_local = p_type == ModelProviderType.OPENAI_COMPATIBLE and bool(url_val)
+        if not key_val and not allow_keyless_local:
+            raise ValueError("所选模型供应商尚未配置 API Key，请在「模型管理」页面填写或切换本地演示模型。")
+        return p_cfg, key_val, url_val, p_type
+
+    primary_model_cfg = snapshot["model"]
+    active_model_cfg = primary_model_cfg
+    fallback_used = False
+    fallback_info: dict[str, Any] | None = None
+
+    try:
+        provider_cfg, api_key, base_url, provider_type = await _resolve_candidate_runtime(active_model_cfg)
+    except ValueError as cred_exc:
+        fb_candidate = snapshot.get("fallback_model")
+        if not fb_candidate and primary_model_cfg.get("fallback_model_uid"):
+            fb_candidate = await _load_fallback_model_cfg_from_db(
+                primary_model_cfg.get("fallback_model_uid"),
+                owner_id=owner_id,
+            )
+        if (
+            isinstance(fb_candidate, dict)
+            and fb_candidate.get("model_uid") != primary_model_cfg.get("model_uid")
+            and fb_candidate.get("provider_code") != "local_demo"
+        ):
+            try:
+                provider_cfg, api_key, base_url, provider_type = await _resolve_candidate_runtime(fb_candidate)
+                active_model_cfg = fb_candidate
+                fallback_used = True
+                fallback_info = {
+                    "from_model_uid": primary_model_cfg.get("model_uid") or "",
+                    "from_model_code": primary_model_cfg.get("model_code") or "",
+                    "from_display_name": primary_model_cfg.get("display_name") or primary_model_cfg.get("model_code") or "",
+                    "to_model_uid": fb_candidate.get("model_uid") or "",
+                    "to_model_code": fb_candidate.get("model_code") or "",
+                    "to_display_name": fb_candidate.get("display_name") or fb_candidate.get("model_code") or "",
+                    "reason": _summarize_fallback_reason(cred_exc),
+                }
+                logger.warning(
+                    f"主模型凭据不可用，已自动切换备用模型: root_run_uid={root_run_uid}, "
+                    f"from={fallback_info['from_model_code']}, to={fallback_info['to_model_code']}"
+                )
+                if not is_subagent:
+                    await run_event_bus.publish(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        payload=ag_ui_mapper.step_started("switching_fallback_model"),
+                    )
+            except Exception:
+                raise cred_exc from None
+        else:
+            raise
 
     instructions = compose_system_instructions(snapshot, is_subagent=is_subagent, context_summary=context_summary)
     agent_name = snapshot["agent"]["name"]
@@ -2043,7 +2227,7 @@ async def _execute_real_pydantic_ai(
         agent_kwargs: dict[str, Any] = {"model": model_obj, "instructions": instructions}
         effective_settings = _build_effective_model_settings(
             provider_type=provider_type,
-            model_cfg=model_cfg,
+            model_cfg=active_model_cfg,
             thinking_mode=thinking_mode,
         )
         if effective_settings:
@@ -2350,7 +2534,7 @@ async def _execute_real_pydantic_ai(
                             start_page=start_page,
                             end_page=end_page,
                             max_pages=5,
-                            preferred_model_cfg=model_cfg,
+                            preferred_model_cfg=active_model_cfg,
                         )
                         file_attachments_map[fresh_att.attachment_uid] = fresh_att
                         return json.dumps(ocr_res, ensure_ascii=False)
@@ -2572,11 +2756,10 @@ async def _execute_real_pydantic_ai(
 
         return ag
 
-    max_stream_attempts = min(max(int(provider_cfg.get("max_retries", 2)), 1), 2) + 1
     multimodal_prompt, turn_att_stats = _prepare_multimodal_turn_input(
         user_prompt,
         attachments,
-        supports_vision=bool(model_cfg.get("supports_vision", False)),
+        supports_vision=bool(active_model_cfg.get("supports_vision", False)),
     )
     current_prompt: Any = multimodal_prompt
     deferred_results_obj: Any = None
@@ -2679,107 +2862,204 @@ async def _execute_real_pydantic_ai(
     streamed_tool_start_ids: set[str] = set()
     mcp_connect_ms = 0
 
-    for attempt in range(max_stream_attempts):
-        model = build_pydantic_ai_model(
-            provider_type=provider_type,
-            model_code=model_cfg["model_code"],
-            api_key=api_key,
-            base_url=base_url,
-            provider_code=model_cfg.get("provider_code") or provider_cfg.get("provider_code"),
-            timeout_seconds=int(provider_cfg.get("timeout_seconds", 120)),
-            max_retries=int(provider_cfg.get("max_retries", 2)),
-            extra_headers=provider_cfg.get("extra_headers") or {},
+    def _build_checkpoint_recovery_prompt(reason_notice: str) -> str:
+        tool_lines = "\n".join(
+            f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:]
         )
-        try:
-            async with AsyncExitStack() as stack:
-                has_mcp_entries = any(e.get("kind") == "mcp" for e in external_toolset_entries)
-                if not is_subagent and has_mcp_entries:
-                    await run_event_bus.publish(
-                        session_uid=session_uid,
-                        root_run_uid=root_run_uid,
-                        run_uid=run_uid,
-                        payload=ag_ui_mapper.step_started("connecting_mcp"),
-                    )
-                mcp_t0 = time.perf_counter()
-                active_toolsets, enter_warnings = await enter_external_toolsets(stack, external_toolset_entries)
-                mcp_connect_ms = int((time.perf_counter() - mcp_t0) * 1000)
-                for w in enter_warnings:
-                    logger.warning(f"外部 MCP 运行期隔离告警: root_run_uid={root_run_uid}, msg={w}")
-                agent = _build_agent(model, active_toolsets)
-                if active_toolsets and hasattr(agent, "__aenter__"):
-                    await stack.enter_async_context(agent)
-                if not is_subagent:
-                    await run_event_bus.publish(
-                        session_uid=session_uid,
-                        root_run_uid=root_run_uid,
-                        run_uid=run_uid,
-                        payload=ag_ui_mapper.step_started("waiting_model"),
-                    )
-                stream_kwargs: dict[str, Any] = {"message_history": pydantic_history or None}
-                if deferred_results_obj is not None:
-                    stream_kwargs["deferred_tool_results"] = deferred_results_obj
+        art_lines = "\n".join(
+            f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta
+        )
+        supp_lines = "\n".join(f"- 用户补充要求：{s}" for s in injected_supplement_texts)
+        return (
+            f"用户原始请求：{user_prompt}\n\n"
+            f"本轮已成功完成以下工具调用、产物与补充要求：\n{tool_lines}\n{art_lines}\n{supp_lines}\n\n"
+            f"{reason_notice}请不要重复调用已完成工具或重复保存同一产物，直接基于上述结果完成最终清晰回复。"
+        )
 
-                async def _handle_stream_event(event: Any) -> None:
-                    nonlocal first_token_t, reasoning_started, text_started, pending_reasoning_divider
-                    nonlocal pending_deferred_req, deferred_all_messages, result_output
-                    if run_executor.is_cancelled(root_run_uid):
-                        raise asyncio.CancelledError()
-                    if isinstance(event, EnqueuedMessagesEvent):
-                        enq_id = str(getattr(event, "enqueue_id", "") or "")
-                        supp_item = enqueue_id_to_item.get(enq_id)
-                        if supp_item and supp_item.message_uid not in injected_msg_uids:
-                            injected_msg_uids.add(supp_item.message_uid)
-                            if supp_item.content:
-                                injected_supplement_texts.append(supp_item.content)
-                            if reasoning_buf:
-                                pending_reasoning_divider = "\n\n--- 结合补充上下文继续思考 ---\n\n"
-                            await _mark_supplement_status(
-                                supp_item.message_uid,
-                                status="injected",
-                                enqueue_id=enq_id,
-                            )
-                            await run_event_bus.publish(
-                                session_uid=session_uid,
-                                root_run_uid=root_run_uid,
-                                run_uid=run_uid,
-                                payload=ag_ui_mapper.context_supplement_injected(
-                                    message_id=supp_item.message_uid,
+    async def _try_activate_fallback(reason_exc: BaseException) -> bool:
+        nonlocal active_model_cfg, provider_cfg, api_key, base_url, provider_type
+        nonlocal fallback_used, fallback_info, current_prompt, turn_att_stats
+        if fallback_used or run_executor.is_cancelled(root_run_uid):
+            return False
+        if "".join(text_buf).strip():
+            return False
+        fb_candidate = snapshot.get("fallback_model")
+        if not fb_candidate and primary_model_cfg.get("fallback_model_uid"):
+            fb_candidate = await _load_fallback_model_cfg_from_db(
+                primary_model_cfg.get("fallback_model_uid"),
+                owner_id=owner_id,
+            )
+        if (
+            not isinstance(fb_candidate, dict)
+            or fb_candidate.get("model_uid") == primary_model_cfg.get("model_uid")
+            or fb_candidate.get("provider_code") == "local_demo"
+        ):
+            return False
+        try:
+            fb_provider_cfg, fb_api_key, fb_base_url, fb_provider_type = await _resolve_candidate_runtime(fb_candidate)
+        except Exception as fb_cred_exc:
+            logger.warning(
+                f"备用模型凭据校验失败，放弃降级: root_run_uid={root_run_uid}, "
+                f"fallback_model={fb_candidate.get('model_code')}, err={fb_cred_exc}"
+            )
+            return False
+
+        active_model_cfg = fb_candidate
+        provider_cfg = fb_provider_cfg
+        api_key = fb_api_key
+        base_url = fb_base_url
+        provider_type = fb_provider_type
+        fallback_used = True
+        fallback_info = {
+            "from_model_uid": primary_model_cfg.get("model_uid") or "",
+            "from_model_code": primary_model_cfg.get("model_code") or "",
+            "from_display_name": primary_model_cfg.get("display_name") or primary_model_cfg.get("model_code") or "",
+            "to_model_uid": fb_candidate.get("model_uid") or "",
+            "to_model_code": fb_candidate.get("model_code") or "",
+            "to_display_name": fb_candidate.get("display_name") or fb_candidate.get("model_code") or "",
+            "reason": _summarize_fallback_reason(reason_exc),
+        }
+        logger.warning(
+            f"主模型调用失败，已自动降级切换至备用模型: root_run_uid={root_run_uid}, "
+            f"from={fallback_info['from_model_code']}, to={fallback_info['to_model_code']}, "
+            f"reason={fallback_info['reason']}"
+        )
+        if not is_subagent:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.step_started("switching_fallback_model"),
+            )
+        if deferred_results_obj is None:
+            if completed_tool_records or created_artifacts_meta or injected_supplement_texts:
+                current_prompt = _build_checkpoint_recovery_prompt("刚才主模型调用异常，系统已自动切换至备用模型。")
+            else:
+                current_prompt, turn_att_stats = _prepare_multimodal_turn_input(
+                    user_prompt,
+                    attachments,
+                    supports_vision=bool(active_model_cfg.get("supports_vision", False)),
+                )
+        return True
+
+    model_execution_done = False
+    while not model_execution_done:
+        max_stream_attempts = min(max(int(provider_cfg.get("max_retries", 2)), 1), 2) + 1
+        switched_to_fallback = False
+
+        for attempt in range(max_stream_attempts):
+            model = build_pydantic_ai_model(
+                provider_type=provider_type,
+                model_code=active_model_cfg["model_code"],
+                api_key=api_key,
+                base_url=base_url,
+                provider_code=active_model_cfg.get("provider_code") or provider_cfg.get("provider_code"),
+                timeout_seconds=int(provider_cfg.get("timeout_seconds", 120)),
+                max_retries=int(provider_cfg.get("max_retries", 2)),
+                extra_headers=provider_cfg.get("extra_headers") or {},
+            )
+            try:
+                async with AsyncExitStack() as stack:
+                    has_mcp_entries = any(e.get("kind") == "mcp" for e in external_toolset_entries)
+                    if not is_subagent and has_mcp_entries:
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.step_started("connecting_mcp"),
+                        )
+                    mcp_t0 = time.perf_counter()
+                    active_toolsets, enter_warnings = await enter_external_toolsets(stack, external_toolset_entries)
+                    mcp_connect_ms = int((time.perf_counter() - mcp_t0) * 1000)
+                    for w in enter_warnings:
+                        logger.warning(f"外部 MCP 运行期隔离告警: root_run_uid={root_run_uid}, msg={w}")
+                    agent = _build_agent(model, active_toolsets)
+                    if active_toolsets and hasattr(agent, "__aenter__"):
+                        await stack.enter_async_context(agent)
+                    if not is_subagent:
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.step_started("waiting_model"),
+                        )
+                    stream_kwargs: dict[str, Any] = {"message_history": pydantic_history or None}
+                    if deferred_results_obj is not None:
+                        stream_kwargs["deferred_tool_results"] = deferred_results_obj
+
+                    async def _handle_stream_event(event: Any) -> None:
+                        nonlocal first_token_t, reasoning_started, text_started, pending_reasoning_divider
+                        nonlocal pending_deferred_req, deferred_all_messages, result_output
+                        if run_executor.is_cancelled(root_run_uid):
+                            raise asyncio.CancelledError()
+                        if isinstance(event, EnqueuedMessagesEvent):
+                            enq_id = str(getattr(event, "enqueue_id", "") or "")
+                            supp_item = enqueue_id_to_item.get(enq_id)
+                            if supp_item and supp_item.message_uid not in injected_msg_uids:
+                                injected_msg_uids.add(supp_item.message_uid)
+                                if supp_item.content:
+                                    injected_supplement_texts.append(supp_item.content)
+                                if reasoning_buf:
+                                    pending_reasoning_divider = "\n\n--- 结合补充上下文继续思考 ---\n\n"
+                                await _mark_supplement_status(
+                                    supp_item.message_uid,
+                                    status="injected",
                                     enqueue_id=enq_id,
-                                ),
-                            )
-                            if text_started and text_buf and not "".join(text_buf).endswith("\n\n"):
-                                sep = "\n\n"
-                                text_buf.append(sep)
+                                )
                                 await run_event_bus.publish(
                                     session_uid=session_uid,
                                     root_run_uid=root_run_uid,
                                     run_uid=run_uid,
-                                    payload=ag_ui_mapper.text_message_content(
-                                        assistant_msg_uid, sep, subagent_run_id=subagent_run_id
+                                    payload=ag_ui_mapper.context_supplement_injected(
+                                        message_id=supp_item.message_uid,
+                                        enqueue_id=enq_id,
                                     ),
                                 )
-                        return
+                                if text_started and text_buf and not "".join(text_buf).endswith("\n\n"):
+                                    sep = "\n\n"
+                                    text_buf.append(sep)
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.text_message_content(
+                                            assistant_msg_uid, sep, subagent_run_id=subagent_run_id
+                                        ),
+                                    )
+                            return
 
-                    if isinstance(event, PartStartEvent):
-                        if isinstance(event.part, ThinkingPart) and thinking_mode != ThinkingMode.DISABLED:
-                            if first_token_t is None and event.part.content:
-                                first_token_t = time.perf_counter()
-                            if not reasoning_started:
-                                reasoning_started = True
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.reasoning_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
-                                )
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.reasoning_message_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
-                                )
-                                if reasoning_buf:
-                                    prefix = pending_reasoning_divider or "\n\n"
+                        if isinstance(event, PartStartEvent):
+                            if isinstance(event.part, ThinkingPart) and thinking_mode != ThinkingMode.DISABLED:
+                                if first_token_t is None and event.part.content:
+                                    first_token_t = time.perf_counter()
+                                if not reasoning_started:
+                                    reasoning_started = True
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.reasoning_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+                                    )
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.reasoning_message_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+                                    )
+                                    if reasoning_buf:
+                                        prefix = pending_reasoning_divider or "\n\n"
+                                        pending_reasoning_divider = None
+                                        reasoning_buf.append(prefix)
+                                        await run_event_bus.publish(
+                                            session_uid=session_uid,
+                                            root_run_uid=root_run_uid,
+                                            run_uid=run_uid,
+                                            payload=ag_ui_mapper.reasoning_message_content(
+                                                reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
+                                            ),
+                                        )
+                                elif pending_reasoning_divider:
+                                    prefix = pending_reasoning_divider
                                     pending_reasoning_divider = None
                                     reasoning_buf.append(prefix)
                                     await run_event_bus.publish(
@@ -2790,312 +3070,202 @@ async def _execute_real_pydantic_ai(
                                             reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
                                         ),
                                     )
-                            elif pending_reasoning_divider:
-                                prefix = pending_reasoning_divider
-                                pending_reasoning_divider = None
-                                reasoning_buf.append(prefix)
+                                if event.part.content:
+                                    reasoning_buf.append(event.part.content)
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.reasoning_message_content(
+                                            reasoning_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                        ),
+                                    )
+                            elif isinstance(event.part, TextPart):
+                                if first_token_t is None and event.part.content:
+                                    first_token_t = time.perf_counter()
+                                await _close_open_reasoning()
+                                if not text_started:
+                                    text_started = True
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                    )
+                                if event.part.content:
+                                    text_buf.append(event.part.content)
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.text_message_content(
+                                            assistant_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                        ),
+                                    )
+                            elif isinstance(event.part, ToolCallPart):
+                                if first_token_t is None:
+                                    first_token_t = time.perf_counter()
+                                await _close_open_reasoning()
+                                tc_id = str(getattr(event.part, "tool_call_id", "") or "")
+                                tc_name = str(getattr(event.part, "tool_name", "") or "")
+                                if tc_id and tc_name and tc_id not in streamed_tool_start_ids and tc_id not in resumed_tool_call_ids:
+                                    streamed_tool_start_ids.add(tc_id)
+                                    tool_starts[tc_id] = (tc_name, "", time.perf_counter(), shanghai_now(naive=True))
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.tool_call_start(
+                                            tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id
+                                        ),
+                                    )
+                        elif isinstance(event, PartDeltaEvent):
+                            if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta and reasoning_started:
+                                if first_token_t is None:
+                                    first_token_t = time.perf_counter()
+                                reasoning_buf.append(event.delta.content_delta)
                                 await run_event_bus.publish(
                                     session_uid=session_uid,
                                     root_run_uid=root_run_uid,
                                     run_uid=run_uid,
                                     payload=ag_ui_mapper.reasoning_message_content(
-                                        reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
+                                        reasoning_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
                                     ),
                                 )
-                            if event.part.content:
-                                reasoning_buf.append(event.part.content)
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.reasoning_message_content(
-                                        reasoning_msg_uid, event.part.content, subagent_run_id=subagent_run_id
-                                    ),
-                                )
-                        elif isinstance(event.part, TextPart):
-                            if first_token_t is None and event.part.content:
-                                first_token_t = time.perf_counter()
-                            await _close_open_reasoning()
-                            if not text_started:
-                                text_started = True
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
-                                )
-                            if event.part.content:
-                                text_buf.append(event.part.content)
+                            elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                                if first_token_t is None:
+                                    first_token_t = time.perf_counter()
+                                if not text_started:
+                                    text_started = True
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                    )
+                                text_buf.append(event.delta.content_delta)
                                 await run_event_bus.publish(
                                     session_uid=session_uid,
                                     root_run_uid=root_run_uid,
                                     run_uid=run_uid,
                                     payload=ag_ui_mapper.text_message_content(
-                                        assistant_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                        assistant_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
                                     ),
                                 )
-                        elif isinstance(event.part, ToolCallPart):
-                            if first_token_t is None:
-                                first_token_t = time.perf_counter()
-                            await _close_open_reasoning()
-                            tc_id = str(getattr(event.part, "tool_call_id", "") or "")
-                            tc_name = str(getattr(event.part, "tool_name", "") or "")
-                            if tc_id and tc_name and tc_id not in streamed_tool_start_ids and tc_id not in resumed_tool_call_ids:
-                                streamed_tool_start_ids.add(tc_id)
-                                tool_starts[tc_id] = (tc_name, "", time.perf_counter(), shanghai_now(naive=True))
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.tool_call_start(
-                                        tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id
-                                    ),
-                                )
-                    elif isinstance(event, PartDeltaEvent):
-                        if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta and reasoning_started:
-                            if first_token_t is None:
-                                first_token_t = time.perf_counter()
-                            reasoning_buf.append(event.delta.content_delta)
-                            await run_event_bus.publish(
-                                session_uid=session_uid,
-                                root_run_uid=root_run_uid,
-                                run_uid=run_uid,
-                                payload=ag_ui_mapper.reasoning_message_content(
-                                    reasoning_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
-                                ),
-                            )
-                        elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
-                            if first_token_t is None:
-                                first_token_t = time.perf_counter()
-                            if not text_started:
-                                text_started = True
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
-                                )
-                            text_buf.append(event.delta.content_delta)
-                            await run_event_bus.publish(
-                                session_uid=session_uid,
-                                root_run_uid=root_run_uid,
-                                run_uid=run_uid,
-                                payload=ag_ui_mapper.text_message_content(
-                                    assistant_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
-                                ),
-                            )
-                    elif isinstance(event, FunctionToolCallEvent):
-                        tc_id = event.part.tool_call_id
-                        tc_name = event.part.tool_name
-                        tc_args = event.part.args_as_json_str()
-                        tool_starts[tc_id] = (tc_name, tc_args or "", time.perf_counter(), shanghai_now(naive=True))
-                        if tc_id not in resumed_tool_call_ids:
-                            if tc_id not in streamed_tool_start_ids:
-                                streamed_tool_start_ids.add(tc_id)
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
-                                )
-                            if tc_args:
-                                await run_event_bus.publish(
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    payload=ag_ui_mapper.tool_call_args(tc_id, tc_args, subagent_run_id=subagent_run_id),
-                                )
-                            await run_event_bus.publish(
-                                session_uid=session_uid,
-                                root_run_uid=root_run_uid,
-                                run_uid=run_uid,
-                                payload=ag_ui_mapper.tool_call_end(tc_id, subagent_run_id=subagent_run_id),
-                            )
-                    elif isinstance(event, FunctionToolResultEvent):
-                        tc_id = event.part.tool_call_id
-                        raw_content = event.part.content
-                        res_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False, default=str)
-                        tc_name, raw_args_str, t0, started_at = tool_starts.pop(
-                            tc_id, (event.part.tool_name, "", time.perf_counter(), shanghai_now(naive=True))
-                        )
-                        parsed_args: dict[str, Any] = {}
-                        if raw_args_str:
-                            try:
-                                loaded_args = json.loads(raw_args_str)
-                                if isinstance(loaded_args, dict):
-                                    parsed_args = loaded_args
-                            except json.JSONDecodeError:
-                                parsed_args = {"raw": raw_args_str[:500]}
-                        duration_ms = int((time.perf_counter() - t0) * 1000)
-                        preview_text = res_str[:500]
-                        if tc_name == "ask_user":
-                            try:
-                                parsed_ask = json.loads(res_str)
-                                if isinstance(parsed_ask, dict):
-                                    if parsed_ask.get("skipped") is True:
-                                        preview_text = "用户跳过（由模型自行决定）"
-                                    elif parsed_ask.get("answer_text"):
-                                        preview_text = str(parsed_ask["answer_text"])[:500]
-                            except json.JSONDecodeError:
-                                pass
-                        completed_tool_records.append({"tool_name": tc_name, "result_preview": preview_text[:240]})
-                        final_inv_state = ToolInvocationState.REJECTED if tc_id in denied_tool_call_ids else ToolInvocationState.COMPLETED
-                        async with AsyncSessionLocal() as db:
-                            existing_inv = (
-                                await db.execute(
-                                    select(RunToolInvocation).where(
-                                        RunToolInvocation.run_uid == run_uid,
-                                        RunToolInvocation.tool_call_id == tc_id,
-                                        RunToolInvocation.is_deleted == 0,
-                                    )
-                                )
-                            ).scalars().first()
-                            if existing_inv:
-                                existing_inv.state = final_inv_state
-                                existing_inv.result_preview = preview_text
-                                existing_inv.duration_ms = duration_ms
-                                existing_inv.finished_at = shanghai_now(naive=True)
-                                if tc_id in denied_tool_call_ids:
-                                    existing_inv.error_message = preview_text
-                            else:
-                                db.add(
-                                    RunToolInvocation(
-                                        invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
-                                        tool_call_id=tc_id,
+                        elif isinstance(event, FunctionToolCallEvent):
+                            tc_id = event.part.tool_call_id
+                            tc_name = event.part.tool_name
+                            tc_args = event.part.args_as_json_str()
+                            tool_starts[tc_id] = (tc_name, tc_args or "", time.perf_counter(), shanghai_now(naive=True))
+                            if tc_id not in resumed_tool_call_ids:
+                                if tc_id not in streamed_tool_start_ids:
+                                    streamed_tool_start_ids.add(tc_id)
+                                    await run_event_bus.publish(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        message_uid=assistant_msg_uid,
-                                        tool_name=tc_name,
-                                        tool_source=resolve_tool_source(tc_name, tool_source_map),
-                                        state=final_inv_state,
-                                        requires_approval=tc_id in resumed_tool_call_ids and tc_name != "ask_user",
-                                        arguments_json=parsed_args,
-                                        result_preview=preview_text,
-                                        duration_ms=duration_ms,
-                                        started_at=started_at,
-                                        finished_at=shanghai_now(naive=True),
+                                        payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
                                     )
+                                if tc_args:
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.tool_call_args(tc_id, tc_args, subagent_run_id=subagent_run_id),
+                                    )
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.tool_call_end(tc_id, subagent_run_id=subagent_run_id),
                                 )
-                            await db.commit()
-                        await run_event_bus.publish(
-                            session_uid=session_uid,
-                            root_run_uid=root_run_uid,
-                            run_uid=run_uid,
-                            payload=ag_ui_mapper.tool_call_result(
-                                f"msg_{shortuuid.uuid()[:12]}",
-                                tc_id,
-                                res_str,
-                                subagent_run_id=subagent_run_id,
-                            ),
-                        )
-                    elif isinstance(event, AgentRunResultEvent):
-                        if isinstance(event.result.output, DeferredToolRequests) and (
-                            event.result.output.approvals or event.result.output.calls
-                        ):
-                            pending_deferred_req = event.result.output
-                            deferred_all_messages = list(event.result.all_messages())
-                        else:
-                            result_output = str(event.result.output or "")
-                        raw_usage = getattr(event.result, "usage", None)
-                        if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
-                            raw_usage = raw_usage()
-                        if raw_usage is not None:
-                            captured_usage["input_tokens"] += int(getattr(raw_usage, "input_tokens", 0) or 0)
-                            captured_usage["output_tokens"] += int(getattr(raw_usage, "output_tokens", 0) or 0)
-                            tot = int(getattr(raw_usage, "total_tokens", 0) or 0)
-                            if tot <= 0:
-                                tot = int(getattr(raw_usage, "input_tokens", 0) or 0) + int(getattr(raw_usage, "output_tokens", 0) or 0)
-                            captured_usage["total_tokens"] += tot
-                            captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
-                            captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
-
-                if hasattr(agent, "iter"):
-                    async with agent.iter(current_prompt, **stream_kwargs) as agent_run:
-                        async def _enqueue_supplement(item: ContextSupplementItem) -> str | None:
-                            item_atts: list[Attachment] = []
-                            if item.attachment_uids:
-                                async with AsyncSessionLocal() as att_db:
-                                    rows = (
-                                        await att_db.execute(
-                                            select(Attachment).where(
-                                                Attachment.attachment_uid.in_(item.attachment_uids),
-                                                Attachment.is_deleted == 0,
-                                            )
+                        elif isinstance(event, FunctionToolResultEvent):
+                            tc_id = event.part.tool_call_id
+                            raw_content = event.part.content
+                            res_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False, default=str)
+                            tc_name, raw_args_str, t0, started_at = tool_starts.pop(
+                                tc_id, (event.part.tool_name, "", time.perf_counter(), shanghai_now(naive=True))
+                            )
+                            parsed_args: dict[str, Any] = {}
+                            if raw_args_str:
+                                try:
+                                    loaded_args = json.loads(raw_args_str)
+                                    if isinstance(loaded_args, dict):
+                                        parsed_args = loaded_args
+                                except json.JSONDecodeError:
+                                    parsed_args = {"raw": raw_args_str[:500]}
+                            duration_ms = int((time.perf_counter() - t0) * 1000)
+                            preview_text = res_str[:500]
+                            if tc_name == "ask_user":
+                                try:
+                                    parsed_ask = json.loads(res_str)
+                                    if isinstance(parsed_ask, dict):
+                                        if parsed_ask.get("skipped") is True:
+                                            preview_text = "用户跳过（由模型自行决定）"
+                                        elif parsed_ask.get("answer_text"):
+                                            preview_text = str(parsed_ask["answer_text"])[:500]
+                                except json.JSONDecodeError:
+                                    pass
+                            completed_tool_records.append({"tool_name": tc_name, "result_preview": preview_text[:240]})
+                            final_inv_state = ToolInvocationState.REJECTED if tc_id in denied_tool_call_ids else ToolInvocationState.COMPLETED
+                            async with AsyncSessionLocal() as db:
+                                existing_inv = (
+                                    await db.execute(
+                                        select(RunToolInvocation).where(
+                                            RunToolInvocation.run_uid == run_uid,
+                                            RunToolInvocation.tool_call_id == tc_id,
+                                            RunToolInvocation.is_deleted == 0,
                                         )
-                                    ).scalars().all()
-                                    by_uid = {a.attachment_uid: a for a in rows}
-                                    item_atts = [by_uid[u] for u in item.attachment_uids if u in by_uid]
-                                for att_obj in item_atts:
-                                    if att_obj.kind == "file" and att_obj.attachment_uid not in file_attachments_map:
-                                        file_attachments_map[att_obj.attachment_uid] = att_obj
-
-                            wrapped_text = _format_supplement_prompt(item.content)
-                            prepared, extra_stats = _prepare_multimodal_turn_input(
-                                wrapped_text,
-                                item_atts,
-                                supports_vision=bool(model_cfg.get("supports_vision", False)),
+                                    )
+                                ).scalars().first()
+                                if existing_inv:
+                                    existing_inv.state = final_inv_state
+                                    existing_inv.result_preview = preview_text
+                                    existing_inv.duration_ms = duration_ms
+                                    existing_inv.finished_at = shanghai_now(naive=True)
+                                    if tc_id in denied_tool_call_ids:
+                                        existing_inv.error_message = preview_text
+                                else:
+                                    db.add(
+                                        RunToolInvocation(
+                                            invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                                            tool_call_id=tc_id,
+                                            session_uid=session_uid,
+                                            root_run_uid=root_run_uid,
+                                            run_uid=run_uid,
+                                            message_uid=assistant_msg_uid,
+                                            tool_name=tc_name,
+                                            tool_source=resolve_tool_source(tc_name, tool_source_map),
+                                            state=final_inv_state,
+                                            requires_approval=tc_id in resumed_tool_call_ids and tc_name != "ask_user",
+                                            arguments_json=parsed_args,
+                                            result_preview=preview_text,
+                                            duration_ms=duration_ms,
+                                            started_at=started_at,
+                                            finished_at=shanghai_now(naive=True),
+                                        )
+                                    )
+                                await db.commit()
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.tool_call_result(
+                                    f"msg_{shortuuid.uuid()[:12]}",
+                                    tc_id,
+                                    res_str,
+                                    subagent_run_id=subagent_run_id,
+                                ),
                             )
-                            for stat_k, stat_v in extra_stats.items():
-                                turn_att_stats[stat_k] = turn_att_stats.get(stat_k, 0) + stat_v
-                            priority = "when_idle" if item.mode == "when_idle" else "asap"
-                            if isinstance(prepared, list):
-                                enq_id = agent_run.enqueue(*prepared, priority=priority)
-                            else:
-                                enq_id = agent_run.enqueue(prepared, priority=priority)
-                            if enq_id:
-                                item.enqueue_id = enq_id
-                                enqueue_id_to_item[enq_id] = item
-                                await _mark_supplement_status(item.message_uid, enqueue_id=enq_id)
-                            return enq_id
-
-                        def _dequeue_supplement(enq_id: str) -> bool:
-                            ok = bool(agent_run.dequeue(enq_id))
-                            if ok:
-                                enqueue_id_to_item.pop(enq_id, None)
-                            return ok
-
-                        if not is_subagent:
-                            buffered_items = run_executor.register_steer_handler(
-                                root_run_uid,
-                                enqueue_fn=_enqueue_supplement,
-                                dequeue_fn=_dequeue_supplement,
-                            )
-                            db_queued = await _load_queued_supplements_from_db(root_run_uid)
-                            seen_muids: set[str] = set()
-                            for item in [*db_queued, *buffered_items]:
-                                if item.message_uid in seen_muids or item.message_uid in injected_msg_uids:
-                                    continue
-                                seen_muids.add(item.message_uid)
-                                enq_id = await _enqueue_supplement(item)
-                                if enq_id:
-                                    run_executor.record_enqueue_id(root_run_uid, item.message_uid, enq_id)
-
-                        try:
-                            async for node in agent_run:
-                                if run_executor.is_cancelled(root_run_uid):
-                                    raise asyncio.CancelledError()
-                                if Agent.is_model_request_node(node):
-                                    async with node.stream(agent_run.ctx) as req_stream:
-                                        async for event in req_stream:
-                                            await _handle_stream_event(event)
-                                elif Agent.is_call_tools_node(node):
-                                    async with node.stream(agent_run.ctx) as tool_stream:
-                                        async for event in tool_stream:
-                                            await _handle_stream_event(event)
-                        finally:
-                            if not is_subagent:
-                                run_executor.unregister_steer_handler(root_run_uid)
-
-                        if agent_run.result is not None:
-                            if isinstance(agent_run.result.output, DeferredToolRequests) and (
-                                agent_run.result.output.approvals or agent_run.result.output.calls
+                        elif isinstance(event, AgentRunResultEvent):
+                            if isinstance(event.result.output, DeferredToolRequests) and (
+                                event.result.output.approvals or event.result.output.calls
                             ):
-                                pending_deferred_req = agent_run.result.output
-                                deferred_all_messages = list(agent_run.all_messages())
+                                pending_deferred_req = event.result.output
+                                deferred_all_messages = list(event.result.all_messages())
                             else:
-                                result_output = str(agent_run.result.output or "")
-                            raw_usage = getattr(agent_run, "usage", None)
+                                result_output = str(event.result.output or "")
+                            raw_usage = getattr(event.result, "usage", None)
                             if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
                                 raw_usage = raw_usage()
                             if raw_usage is not None:
@@ -3107,81 +3277,176 @@ async def _execute_real_pydantic_ai(
                                 captured_usage["total_tokens"] += tot
                                 captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
                                 captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
-                else:
-                    events = await stack.enter_async_context(
-                        agent.run_stream_events(
-                            current_prompt,
-                            **stream_kwargs,
+
+                    if hasattr(agent, "iter"):
+                        async with agent.iter(current_prompt, **stream_kwargs) as agent_run:
+                            async def _enqueue_supplement(item: ContextSupplementItem) -> str | None:
+                                item_atts: list[Attachment] = []
+                                if item.attachment_uids:
+                                    async with AsyncSessionLocal() as att_db:
+                                        rows = (
+                                            await att_db.execute(
+                                                select(Attachment).where(
+                                                    Attachment.attachment_uid.in_(item.attachment_uids),
+                                                    Attachment.is_deleted == 0,
+                                                )
+                                            )
+                                        ).scalars().all()
+                                        by_uid = {a.attachment_uid: a for a in rows}
+                                        item_atts = [by_uid[u] for u in item.attachment_uids if u in by_uid]
+                                    for att_obj in item_atts:
+                                        if att_obj.kind == "file" and att_obj.attachment_uid not in file_attachments_map:
+                                            file_attachments_map[att_obj.attachment_uid] = att_obj
+
+                                wrapped_text = _format_supplement_prompt(item.content)
+                                prepared, extra_stats = _prepare_multimodal_turn_input(
+                                    wrapped_text,
+                                    item_atts,
+                                    supports_vision=bool(active_model_cfg.get("supports_vision", False)),
+                                )
+                                for stat_k, stat_v in extra_stats.items():
+                                    turn_att_stats[stat_k] = turn_att_stats.get(stat_k, 0) + stat_v
+                                priority = "when_idle" if item.mode == "when_idle" else "asap"
+                                if isinstance(prepared, list):
+                                    enq_id = agent_run.enqueue(*prepared, priority=priority)
+                                else:
+                                    enq_id = agent_run.enqueue(prepared, priority=priority)
+                                if enq_id:
+                                    item.enqueue_id = enq_id
+                                    enqueue_id_to_item[enq_id] = item
+                                    await _mark_supplement_status(item.message_uid, enqueue_id=enq_id)
+                                return enq_id
+
+                            def _dequeue_supplement(enq_id: str) -> bool:
+                                ok = bool(agent_run.dequeue(enq_id))
+                                if ok:
+                                    enqueue_id_to_item.pop(enq_id, None)
+                                return ok
+
+                            if not is_subagent:
+                                buffered_items = run_executor.register_steer_handler(
+                                    root_run_uid,
+                                    enqueue_fn=_enqueue_supplement,
+                                    dequeue_fn=_dequeue_supplement,
+                                )
+                                db_queued = await _load_queued_supplements_from_db(root_run_uid)
+                                seen_muids: set[str] = set()
+                                for item in [*db_queued, *buffered_items]:
+                                    if item.message_uid in seen_muids or item.message_uid in injected_msg_uids:
+                                        continue
+                                    seen_muids.add(item.message_uid)
+                                    enq_id = await _enqueue_supplement(item)
+                                    if enq_id:
+                                        run_executor.record_enqueue_id(root_run_uid, item.message_uid, enq_id)
+
+                            try:
+                                async for node in agent_run:
+                                    if run_executor.is_cancelled(root_run_uid):
+                                        raise asyncio.CancelledError()
+                                    if Agent.is_model_request_node(node):
+                                        async with node.stream(agent_run.ctx) as req_stream:
+                                            async for event in req_stream:
+                                                await _handle_stream_event(event)
+                                    elif Agent.is_call_tools_node(node):
+                                        async with node.stream(agent_run.ctx) as tool_stream:
+                                            async for event in tool_stream:
+                                                await _handle_stream_event(event)
+                            finally:
+                                if not is_subagent:
+                                    run_executor.unregister_steer_handler(root_run_uid)
+
+                            if agent_run.result is not None:
+                                if isinstance(agent_run.result.output, DeferredToolRequests) and (
+                                    agent_run.result.output.approvals or agent_run.result.output.calls
+                                ):
+                                    pending_deferred_req = agent_run.result.output
+                                    deferred_all_messages = list(agent_run.all_messages())
+                                else:
+                                    result_output = str(agent_run.result.output or "")
+                                raw_usage = getattr(agent_run, "usage", None)
+                                if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
+                                    raw_usage = raw_usage()
+                                if raw_usage is not None:
+                                    captured_usage["input_tokens"] += int(getattr(raw_usage, "input_tokens", 0) or 0)
+                                    captured_usage["output_tokens"] += int(getattr(raw_usage, "output_tokens", 0) or 0)
+                                    tot = int(getattr(raw_usage, "total_tokens", 0) or 0)
+                                    if tot <= 0:
+                                        tot = int(getattr(raw_usage, "input_tokens", 0) or 0) + int(getattr(raw_usage, "output_tokens", 0) or 0)
+                                    captured_usage["total_tokens"] += tot
+                                    captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
+                                    captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
+                    else:
+                        events = await stack.enter_async_context(
+                            agent.run_stream_events(
+                                current_prompt,
+                                **stream_kwargs,
+                            )
                         )
+                        async for event in events:
+                            await _handle_stream_event(event)
+                model_execution_done = True
+                break
+            except Exception as exc:
+                await _close_open_reasoning()
+                can_retry = (
+                    _is_transient_connection_error(exc)
+                    and not _is_timeout_error(exc)
+                    and not run_executor.is_cancelled(root_run_uid)
+                    and attempt + 1 < max_stream_attempts
+                    and not "".join(text_buf).strip()
+                    and deferred_results_obj is None
+                )
+                if can_retry:
+                    logger.warning(
+                        f"模型流式调用出现瞬时连接中断，准备第 {attempt + 2}/{max_stream_attempts} 次重试: "
+                        f"root_run_uid={root_run_uid}, err={type(exc).__name__}, cause={exc.__cause__!r}"
                     )
-                    async for event in events:
-                        await _handle_stream_event(event)
+                    if completed_tool_records or created_artifacts_meta or injected_supplement_texts:
+                        current_prompt = _build_checkpoint_recovery_prompt("刚才模型网络连接短暂中断。")
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+
+                if _is_fallback_eligible_error(exc) and await _try_activate_fallback(exc):
+                    switched_to_fallback = True
+                    break
+
+                if text_started:
+                    await run_event_bus.publish(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                    )
+                    text_started = False
+
+                partial_text = "".join(text_buf).strip()
+                partial_reasoning = "".join(reasoning_buf).strip() or None
+                if partial_text or completed_tool_records or created_artifacts_meta:
+                    checkpoint_parts: list[str] = []
+                    if partial_text:
+                        checkpoint_parts.append(partial_text)
+                    if created_artifacts_meta:
+                        art_names = "、".join(f"`{a['name']}`（{a['artifact_uid']}）" for a in created_artifacts_meta)
+                        checkpoint_parts.append(f"已保存产物：{art_names}。")
+                    checkpoint_parts.append("（因模型上游连接中断未能完成最终回复，可发送「继续」基于上述进展继续。）")
+                    await _append_message(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        role=MessageRole.ASSISTANT,
+                        visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
+                        content_text="\n\n".join(checkpoint_parts),
+                        reasoning_text=partial_reasoning,
+                        parts_json=[{"type": "kb_citations", "items": collected_citations}] if collected_citations else None,
+                        state=MessageState.INCOMPLETE,
+                        message_uid=assistant_msg_uid,
+                    )
+                raise
+            finally:
+                await close_pydantic_ai_model(model)
+
+        if not switched_to_fallback:
             break
-        except Exception as exc:
-            await _close_open_reasoning()
-            can_retry = (
-                _is_transient_connection_error(exc)
-                and not _is_timeout_error(exc)
-                and not run_executor.is_cancelled(root_run_uid)
-                and attempt + 1 < max_stream_attempts
-                and not "".join(text_buf).strip()
-                and deferred_results_obj is None
-            )
-            if can_retry:
-                logger.warning(
-                    f"模型流式调用出现瞬时连接中断，准备第 {attempt + 2}/{max_stream_attempts} 次重试: "
-                    f"root_run_uid={root_run_uid}, err={type(exc).__name__}, cause={exc.__cause__!r}"
-                )
-                if completed_tool_records or created_artifacts_meta or injected_supplement_texts:
-                    tool_lines = "\n".join(
-                        f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:]
-                    )
-                    art_lines = "\n".join(
-                        f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta
-                    )
-                    supp_lines = "\n".join(f"- 用户补充要求：{s}" for s in injected_supplement_texts)
-                    current_prompt = (
-                        f"用户原始请求：{user_prompt}\n\n"
-                        f"本轮已成功完成以下工具调用、产物与补充要求：\n{tool_lines}\n{art_lines}\n{supp_lines}\n\n"
-                        f"刚才模型网络连接短暂中断。请不要重复调用已完成工具或重复保存同一产物，直接基于上述结果完成最终清晰回复。"
-                    )
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-
-            if text_started:
-                await run_event_bus.publish(
-                    session_uid=session_uid,
-                    root_run_uid=root_run_uid,
-                    run_uid=run_uid,
-                    payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
-                )
-                text_started = False
-
-            partial_text = "".join(text_buf).strip()
-            partial_reasoning = "".join(reasoning_buf).strip() or None
-            if partial_text or completed_tool_records or created_artifacts_meta:
-                checkpoint_parts: list[str] = []
-                if partial_text:
-                    checkpoint_parts.append(partial_text)
-                if created_artifacts_meta:
-                    art_names = "、".join(f"`{a['name']}`（{a['artifact_uid']}）" for a in created_artifacts_meta)
-                    checkpoint_parts.append(f"已保存产物：{art_names}。")
-                checkpoint_parts.append("（因模型上游连接中断未能完成最终回复，可发送「继续」基于上述进展继续。）")
-                await _append_message(
-                    session_uid=session_uid,
-                    root_run_uid=root_run_uid,
-                    run_uid=run_uid,
-                    role=MessageRole.ASSISTANT,
-                    visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
-                    content_text="\n\n".join(checkpoint_parts),
-                    reasoning_text=partial_reasoning,
-                    parts_json=[{"type": "kb_citations", "items": collected_citations}] if collected_citations else None,
-                    state=MessageState.INCOMPLETE,
-                    message_uid=assistant_msg_uid,
-                )
-            raise
-        finally:
-            await close_pydantic_ai_model(model)
 
     # 命中高风险工具延迟审批或 Ask User 结构化提问：持久化消息快照、RunInterrupt 与审计记录后暂停等待 resume
     if pending_deferred_req is not None and (pending_deferred_req.approvals or pending_deferred_req.calls):
@@ -3441,9 +3706,9 @@ async def _execute_real_pydantic_ai(
     in_tokens = captured_usage["input_tokens"] if has_actual_usage else est_input_tokens
     out_tokens = captured_usage["output_tokens"] if has_actual_usage else est_output_tokens
     total_tokens = captured_usage["total_tokens"] if has_actual_usage and captured_usage["total_tokens"] > 0 else (in_tokens + out_tokens)
-    usage_payload = {
-        "model_code": model_cfg.get("model_code") or "",
-        "model_display_name": model_cfg.get("display_name") or model_cfg.get("model_code") or "",
+    usage_payload: dict[str, Any] = {
+        "model_code": active_model_cfg.get("model_code") or "",
+        "model_display_name": active_model_cfg.get("display_name") or active_model_cfg.get("model_code") or "",
         "thinking_mode": thinking_mode,
         "duration_ms": duration_ms,
         "ttft_ms": ttft_ms,
@@ -3456,13 +3721,18 @@ async def _execute_real_pydantic_ai(
         "subagent_count": subagent_invoked_count,
         "context_breakdown": breakdown,
     }
+    if fallback_used and fallback_info:
+        usage_payload["fallback_used"] = True
+        usage_payload["fallback_from_model_code"] = fallback_info["from_model_code"]
+        usage_payload["fallback_from_display_name"] = fallback_info["from_display_name"]
+        usage_payload["fallback_reason"] = fallback_info["reason"]
     if usage_sink is not None:
         usage_sink.update(usage_payload)
     if not is_subagent:
         timings = stage_timings or {}
         logger.info(
-            f"Run 阶段耗时: root_run_uid={root_run_uid}, model={model_cfg.get('model_code')}, "
-            f"thinking={thinking_mode}, history_ms={timings.get('history_ms', 0)}, "
+            f"Run 阶段耗时: root_run_uid={root_run_uid}, model={active_model_cfg.get('model_code')}, "
+            f"fallback={fallback_used}, thinking={thinking_mode}, history_ms={timings.get('history_ms', 0)}, "
             f"compact_ms={timings.get('compact_ms', 0)}, mcp_ms={mcp_connect_ms}, "
             f"ttft_ms={ttft_ms}, total_ms={duration_ms}"
         )

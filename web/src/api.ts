@@ -444,6 +444,10 @@ export interface TurnUsageMetrics {
   llm_requests?: number;
   tool_calls?: number;
   subagent_count?: number;
+  fallback_used?: boolean;
+  fallback_from_model_code?: string | null;
+  fallback_from_display_name?: string | null;
+  fallback_reason?: string | null;
   context_breakdown?: ContextBreakdown | null;
 }
 
@@ -590,6 +594,11 @@ export interface RunSummaryItem {
   failure_code: string | null;
   error_message: string | null;
   step_count: number;
+  model_code?: string | null;
+  model_display_name?: string | null;
+  fallback_used?: boolean;
+  fallback_from_display_name?: string | null;
+  fallback_reason?: string | null;
   started_at: string | null;
   finished_at: string | null;
   create_time: string | null;

@@ -89,9 +89,16 @@ export default function AgentsPage() {
     const values = await form.validateFields();
     setSaving(true);
     try {
+      const payload = {
+        ...values,
+        fallback_model_uid:
+          values.fallback_model_uid && values.fallback_model_uid !== values.model_uid
+            ? values.fallback_model_uid
+            : null,
+      };
       const created = await request<AgentItem>("/api/v1/agents", {
         method: "POST",
-        body: JSON.stringify(values),
+        body: JSON.stringify(payload),
       });
       message.success("已创建 Agent");
       setCreateOpen(false);
@@ -127,6 +134,11 @@ export default function AgentsPage() {
   };
 
   const chatModels = useMemo(() => models.filter((m) => !isEmbeddingModel(m)), [models]);
+  const selectedCreateModelUid = Form.useWatch("model_uid", form) as string | undefined;
+  const fallbackCreateModels = useMemo(
+    () => chatModels.filter((m) => m.model_uid !== selectedCreateModelUid),
+    [chatModels, selectedCreateModelUid],
+  );
 
   const modelNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -436,6 +448,25 @@ export default function AgentsPage() {
             <Form.Item label="默认模型" name="model_uid" rules={[{ required: true, message: "请选择模型" }]}>
               <Select
                 options={chatModels.map((m) => ({
+                  value: m.model_uid,
+                  label: `${m.display_name} (${m.model_code})`,
+                }))}
+                onChange={(nextUid) => {
+                  if (form.getFieldValue("fallback_model_uid") === nextUid) {
+                    form.setFieldValue("fallback_model_uid", null);
+                  }
+                }}
+              />
+            </Form.Item>
+            <Form.Item
+              label="备用模型（自动降级，可选）"
+              name="fallback_model_uid"
+              extra="主模型超时、限流或上游异常时自动无缝切换，不填则不启用。"
+            >
+              <Select
+                allowClear
+                placeholder="可选：选择一个备用模型作为高可用兜底"
+                options={fallbackCreateModels.map((m) => ({
                   value: m.model_uid,
                   label: `${m.display_name} (${m.model_code})`,
                 }))}

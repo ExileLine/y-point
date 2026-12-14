@@ -42,6 +42,7 @@ from app.services.attachments.attachment_service import load_attachments_for_use
 
 def _serialize_run(row: AgentRun) -> dict[str, Any]:
     """序列化单个 Run 实例。"""
+    usage = row.usage_json or {}
     return {
         "run_uid": row.run_uid,
         "session_uid": row.session_uid,
@@ -60,6 +61,11 @@ def _serialize_run(row: AgentRun) -> dict[str, Any]:
         "error_message": row.error_message,
         "step_count": row.step_count,
         "resumed_from_run_uid": row.resumed_from_run_uid,
+        "model_code": usage.get("model_code"),
+        "model_display_name": usage.get("model_display_name"),
+        "fallback_used": bool(usage.get("fallback_used", False)),
+        "fallback_from_display_name": usage.get("fallback_from_display_name"),
+        "fallback_reason": usage.get("fallback_reason"),
         "started_at": row.started_at.strftime("%Y-%m-%d %H:%M:%S") if row.started_at else None,
         "finished_at": row.finished_at.strftime("%Y-%m-%d %H:%M:%S") if row.finished_at else None,
         "create_time": row.create_time.strftime("%Y-%m-%d %H:%M:%S") if row.create_time else None,
