@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : external_toolsets.py
 
+import asyncio
 from contextlib import AsyncExitStack
 import inspect
 import json
@@ -764,6 +765,9 @@ async def assemble_runtime_external_toolsets(
                         "mcp_uid": row.mcp_uid,
                         "name": row.name,
                         "code": row.code,
+                        "transport_type": row.transport_type,
+                        "endpoint_url": row.endpoint_url,
+                        "timeout_seconds": int(row.timeout_seconds or 15),
                         "toolset": ts,
                         "has_approval_tools": has_mcp_approval,
                     }
@@ -843,30 +847,80 @@ async def _mark_mcp_unreachable(mcp_uid: str) -> None:
         pass
 
 
+async def _preflight_tcp_reachable(endpoint_url: str, *, timeout: float = 3.0) -> tuple[bool, str | None]:
+    """对远程 HTTP/SSE MCP 端点执行轻量 TCP 连通性预检，供多 MCP 并行快速剔除不可达节点。"""
+    parsed = urlparse((endpoint_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return True, None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        async with asyncio.timeout(timeout):
+            _reader, writer = await asyncio.open_connection(parsed.hostname, port)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True, None
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 async def enter_external_toolsets(
     stack: AsyncExitStack,
     toolset_entries: list[dict[str, Any]],
 ) -> tuple[list[Any], list[str]]:
-    """逐个安全进入外部 Toolset 上下文；单个 MCP 连接失败时优雅隔离并自动熔断，不拖垮整轮对话。"""
+    """安全进入外部 Toolset 上下文：多远程 MCP 并行 TCP 预检，且同任务内限超时握手以兼容 anyio cancel scope。"""
     active_toolsets: list[Any] = []
     warnings: list[str] = []
 
-    for entry in toolset_entries:
+    remote_mcp_indices: list[tuple[int, str]] = []
+    for idx, entry in enumerate(toolset_entries):
+        if entry.get("kind") != "mcp":
+            continue
+        endpoint_url = str(entry.get("endpoint_url") or "").strip()
+        transport = str(entry.get("transport_type") or "")
+        if endpoint_url and transport != McpTransportType.STDIO:
+            remote_mcp_indices.append((idx, endpoint_url))
+
+    preflight_failures: dict[int, str] = {}
+    if len(remote_mcp_indices) >= 2:
+        results = await asyncio.gather(
+            *(_preflight_tcp_reachable(url, timeout=3.0) for _, url in remote_mcp_indices),
+            return_exceptions=False,
+        )
+        for (idx, _url), (ok, err_str) in zip(remote_mcp_indices, results, strict=False):
+            if not ok:
+                preflight_failures[idx] = err_str or "TCP 连接预检失败"
+
+    for idx, entry in enumerate(toolset_entries):
         ts = entry["toolset"]
         kind = entry.get("kind")
         if kind != "mcp":
             active_toolsets.append(ts)
             continue
 
-        try:
-            await stack.enter_async_context(ts)
-            active_toolsets.append(ts)
-        except Exception as exc:
-            name = entry.get("name") or entry.get("code") or entry.get("mcp_uid")
-            msg = f"MCP Server「{name}」连接失败已自动跳过（{type(exc).__name__}: {str(exc)[:160]}）"
+        name = entry.get("name") or entry.get("code") or entry.get("mcp_uid")
+        mcp_uid = entry.get("mcp_uid")
+        if idx in preflight_failures:
+            msg = f"MCP Server「{name}」连通性预检失败已自动跳过（{preflight_failures[idx]}）"
             logger.warning(msg)
             warnings.append(msg)
-            mcp_uid = entry.get("mcp_uid")
+            if mcp_uid:
+                await _mark_mcp_unreachable(str(mcp_uid))
+            continue
+
+        raw_timeout = entry.get("timeout_seconds")
+        connect_timeout = min(max(float(raw_timeout if raw_timeout is not None else 12), 0.1), 15.0)
+        try:
+            async with asyncio.timeout(connect_timeout):
+                await stack.enter_async_context(ts)
+            active_toolsets.append(ts)
+        except Exception as exc:
+            err_detail = f"连接超时 ({connect_timeout:.1f}s)" if isinstance(exc, TimeoutError) else f"{type(exc).__name__}: {str(exc)[:160]}"
+            msg = f"MCP Server「{name}」连接失败已自动跳过（{err_detail}）"
+            logger.warning(msg)
+            warnings.append(msg)
             if mcp_uid:
                 await _mark_mcp_unreachable(str(mcp_uid))
 

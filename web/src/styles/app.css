@@ -2144,9 +2144,11 @@ body,
 }
 
 .yp-scroll-bottom-btn:hover {
-  background-color: var(--yp-color-brand-soft);
+  background-color: var(--yp-color-surface-subtle);
+  background-color: color-mix(in srgb, var(--yp-color-surface) 90%, var(--yp-color-brand));
   border-color: var(--yp-color-chat-user-border);
   color: var(--yp-color-brand);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
   transform: translateX(-50%) translateY(-1px);
 }
 
@@ -2815,6 +2817,82 @@ body,
 
 .yp-send-circle-btn.is-stop:hover {
   transform: scale(1.05);
+}
+
+.yp-composer-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.yp-msg-user-wrap.is-supplement .yp-msg-user {
+  border-style: dashed;
+}
+
+.yp-supplement-header {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.yp-supplement-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--yp-radius-pill);
+  font-weight: 500;
+  color: var(--yp-color-brand);
+  background-color: var(--yp-color-brand-soft);
+}
+
+.yp-supplement-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--yp-radius-pill);
+  font-weight: 500;
+}
+
+.yp-supplement-status.is-queued {
+  color: var(--yp-color-warning-text);
+  background-color: var(--yp-color-warning-bg);
+}
+
+.yp-supplement-status.is-injected {
+  color: var(--yp-color-success-text);
+  background-color: var(--yp-color-success-bg);
+}
+
+.yp-supplement-withdraw {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--yp-radius-pill);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
+  color: var(--yp-color-text-secondary);
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.yp-supplement-withdraw:hover:not(:disabled) {
+  border-color: var(--yp-color-error-border, var(--yp-color-border));
+  color: var(--yp-color-error-text);
+  background-color: var(--yp-color-error-soft);
+}
+
+.yp-supplement-withdraw:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Y-Point Aether 语义状态胶囊 */

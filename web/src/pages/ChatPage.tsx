@@ -61,7 +61,22 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { type ComponentRef, Fragment, isValidElement, lazy, type ReactNode, Suspense, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentRef,
+  Fragment,
+  isValidElement,
+  lazy,
+  type ReactNode,
+  Suspense,
+  type TouchEvent as ReactTouchEvent,
+  type UIEvent,
+  type WheelEvent as ReactWheelEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import { useSearchParams } from "react-router-dom";
 import remarkGfm from "remark-gfm";
@@ -77,6 +92,8 @@ import {
 } from "../ag-ui";
 import {
   ApiError,
+  appendRunContext,
+  cancelRunContext,
   createClientId,
   downloadAuthenticatedUrl,
   fetchAttachmentOutline,
@@ -218,6 +235,15 @@ function ReasoningPanel({
   streaming?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const prevStreamingRef = useRef(streaming);
+
+  useEffect(() => {
+    if (!prevStreamingRef.current && streaming) {
+      setOpen(true);
+    }
+    prevStreamingRef.current = streaming;
+  }, [streaming]);
+
   if (!text.trim()) {
     return null;
   }
@@ -251,16 +277,24 @@ function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRo
   const runningTool = [...live.toolCalls].reverse().find((tc) => tc.state === "running");
   const runningSub = live.subagents.find((s) => s.state === "running");
 
-  let phaseText = "正在连接模型并准备上下文…";
+  const stepLabelMap: Record<string, string> = {
+    preparing_context: "正在整理对话历史与上下文…",
+    compacting_context: "正在压缩长对话历史上下文…",
+    connecting_mcp: "正在连接外部 MCP 工具…",
+    waiting_model: "已发送请求，等待模型首包响应…",
+  };
+  let phaseText = (live.currentStep && stepLabelMap[live.currentStep]) || "正在连接模型并准备上下文…";
   if (runningTool) {
     const info = formatToolDisplay(runningTool.toolCallName);
     phaseText = info.badge ? `正在调用 ${info.badge} / ${info.label}…` : `正在调用工具 ${info.label}…`;
   } else if (runningSub) {
     phaseText = `子 Agent「${runningSub.agentName}」协同处理中…`;
+  } else if (live.isReasoningStreaming) {
+    phaseText = "正在深度思考…";
   } else if (live.contentText) {
     phaseText = "正在流式生成回复…";
   } else if (live.reasoningText) {
-    phaseText = "正在深度思考…";
+    phaseText = "正在整理思路并生成回复…";
   } else if (hasRootPlan) {
     phaseText = "正在按步骤执行任务…";
   }
@@ -975,9 +1009,18 @@ function findPromptForAssistantMessage(
   msg: SessionMessageItem,
 ): string | null {
   if (msg.run_uid) {
-    const matched = messages.find((m) => m.role === "user" && m.run_uid === msg.run_uid && m.content_text?.trim());
-    if (matched?.content_text) {
-      return matched.content_text;
+    const matched = messages
+      .filter((m) => {
+        if (m.role !== "user" || m.run_uid !== msg.run_uid || !m.content_text?.trim()) {
+          return false;
+        }
+        const supp = (m.parts_json || []).find((p) => p.type === "context_supplement");
+        return !supp || supp.status !== "cancelled";
+      })
+      .map((m) => (m.content_text || "").trim())
+      .filter(Boolean);
+    if (matched.length > 0) {
+      return matched.join("\n\n");
     }
   }
   for (let i = index - 1; i >= 0; i -= 1) {
@@ -1423,7 +1466,15 @@ export default function ChatPage() {
   const abortRef = useRef<AbortController | null>(null);
   const sessionDetailReqSeqRef = useRef<number>(0);
   const submittingRef = useRef<boolean>(false);
+  const [sendingSupplement, setSendingSupplement] = useState(false);
+  const [withdrawingMsgUid, setWithdrawingMsgUid] = useState<string | null>(null);
+  const pendingEarlySteersRef = useRef<Array<{ text: string; attachments: UploadedAttachment[] }>>([]);
+  const restoredErrorRunUidRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const chatColumnRef = useRef<HTMLDivElement | null>(null);
+  const lastScrollTopRef = useRef<number>(0);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const touchStartYRef = useRef<number | null>(null);
   const lastUserPromptRef = useRef<string>("");
   const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
   const initialNewParamRef = useRef<boolean>(searchParams.get("new") === "1");
@@ -1651,6 +1702,7 @@ export default function ChatPage() {
         `/api/v1/sessions/${currentSessionUid}/messages?before_seq=${sessionDetail.earliest_message_seq}&limit=50`,
       );
       isPrependingMessagesRef.current = true;
+      isNearBottomRef.current = false;
       setSessionDetail((prev) => {
         if (!prev || prev.session_uid !== currentSessionUid) return prev;
         const existingIds = new Set(prev.messages.map((m) => m.message_uid));
@@ -1667,7 +1719,11 @@ export default function ChatPage() {
         window.requestAnimationFrame(() => {
           const delta = el.scrollHeight - prevScrollHeight;
           el.scrollTop = prevScrollTop + delta;
+          lastScrollTopRef.current = el.scrollTop;
+          isPrependingMessagesRef.current = false;
         });
+      } else {
+        isPrependingMessagesRef.current = false;
       }
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载更早历史消息失败");
@@ -1926,26 +1982,71 @@ export default function ChatPage() {
     if (!el) return;
     isNearBottomRef.current = true;
     setShowScrollToBottom(false);
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
+    programmaticScrollUntilRef.current = performance.now() + (smooth ? 650 : 120);
+    if (smooth) {
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: "smooth",
+      });
+      return;
+    }
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    window.requestAnimationFrame(() => {
+      const target = scrollRef.current;
+      if (!target || !isNearBottomRef.current || isPrependingMessagesRef.current) return;
+      programmaticScrollUntilRef.current = performance.now() + 120;
+      target.scrollTop = target.scrollHeight;
+      lastScrollTopRef.current = target.scrollTop;
     });
+  }, []);
+
+  const handleMessagesWheel = useCallback((ev: ReactWheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (ev.deltaY < 0 && el.scrollHeight > el.clientHeight + 8) {
+      programmaticScrollUntilRef.current = 0;
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
+    }
+  }, []);
+
+  const handleMessagesTouchStart = useCallback((ev: ReactTouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = ev.touches[0]?.clientY ?? null;
+  }, []);
+
+  const handleMessagesTouchMove = useCallback((ev: ReactTouchEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    const startY = touchStartYRef.current;
+    const curY = ev.touches[0]?.clientY;
+    if (!el || startY == null || curY == null) return;
+    if (curY - startY > 8 && el.scrollHeight > el.clientHeight + 8) {
+      programmaticScrollUntilRef.current = 0;
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
+    }
   }, []);
 
   const handleMessagesScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > 120) {
-      isNearBottomRef.current = false;
-      setShowScrollToBottom(true);
-    } else if (distanceFromBottom <= 48) {
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    const inProgrammatic = performance.now() < programmaticScrollUntilRef.current;
+
+    if (distanceFromBottom <= 64) {
       isNearBottomRef.current = true;
       setShowScrollToBottom(false);
+    } else if (!inProgrammatic && currentTop < prevTop - 4 && distanceFromBottom > 80) {
+      // 仅当用户主动向上拖动滚动条/按键上翻时才解除贴底，避免流式输出增高误判
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
     }
     if (
       sessionReadyForTopLoadRef.current &&
-      el.scrollTop <= 60 &&
+      currentTop <= 60 &&
       sessionDetail?.has_more_messages &&
       !loadingOlderMessagesRef.current
     ) {
@@ -1953,10 +2054,30 @@ export default function ChatPage() {
     }
   }, [handleLoadOlderMessages, sessionDetail?.has_more_messages]);
 
+  // 监听消息列实际高度变化（流式文字、思考面板、工具胶囊、子 Agent、表格/图片渲染）自动贴底
+  useEffect(() => {
+    const col = chatColumnRef.current;
+    if (!col || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (!el || !isNearBottomRef.current || isPrependingMessagesRef.current) {
+        return;
+      }
+      if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
+        programmaticScrollUntilRef.current = performance.now() + 120;
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
+    observer.observe(col);
+    return () => observer.disconnect();
+  }, []);
+
   // 发送新消息或位于底部时自动跟滚；用户向上翻看历史或向上加载更早消息时不抢滚动条
   useEffect(() => {
     if (isPrependingMessagesRef.current) {
-      isPrependingMessagesRef.current = false;
       return;
     }
     if (pendingUserMsg || isNearBottomRef.current) {
@@ -1970,10 +2091,20 @@ export default function ChatPage() {
   }, [pendingUserMsg, sessionDetail?.messages.length, sessionDetail?.session_uid, scrollToBottom]);
 
   useEffect(() => {
-    if (live.status === "streaming" && isNearBottomRef.current) {
+    if (live.status !== "idle" && isNearBottomRef.current && !isPrependingMessagesRef.current) {
       scrollToBottom(false);
     }
-  }, [live.contentText, live.reasoningText, live.subagents.length, live.status, scrollToBottom]);
+  }, [
+    live.contentText,
+    live.reasoningText,
+    live.toolCalls.length,
+    live.subagents,
+    live.supplements.length,
+    live.interrupts.length,
+    live.artifacts.length,
+    live.status,
+    scrollToBottom,
+  ]);
 
   // 延迟建会话（Lazy Session Creation）：仅切入本地空白草稿迎宾态，发首条消息时才落库创建会话
   const handleCreateSession = () => {
@@ -2090,18 +2221,25 @@ export default function ChatPage() {
 
   const runAgUiSubmit = async (
     text: string,
-    opts?: { triggerType?: string; resumedFromRunUid?: string | null },
+    opts?: { triggerType?: string; resumedFromRunUid?: string | null; attachmentsOverride?: UploadedAttachment[] },
   ) => {
     if (submittingRef.current || (live.status === "streaming" && opts?.triggerType !== "retry_continue")) {
       return;
     }
     const cleanText = text.trim();
-    const attachedForTurn = opts?.triggerType === "retry_continue" ? [] : [...uploadedAttachments];
+    const attachedForTurn =
+      opts?.triggerType === "retry_continue"
+        ? []
+        : opts?.attachmentsOverride !== undefined
+          ? [...opts.attachmentsOverride]
+          : [...uploadedAttachments];
     if (!cleanText && attachedForTurn.length === 0) {
       return;
     }
     const clean = cleanText || "请分析我上传的图片或附件内容。";
     submittingRef.current = true;
+    restoredErrorRunUidRef.current = null;
+    pendingEarlySteersRef.current = [];
     let sessionUid = currentSessionUidRef.current;
     try {
       if (!sessionUid) {
@@ -2125,7 +2263,7 @@ export default function ChatPage() {
 
     lastUserPromptRef.current = clean;
     setDraft("");
-    if (attachedForTurn.length > 0) {
+    if (opts?.attachmentsOverride === undefined && attachedForTurn.length > 0) {
       setUploadedAttachments([]);
     }
     isNearBottomRef.current = true;
@@ -2168,6 +2306,14 @@ export default function ChatPage() {
           trackedRunUid = uid;
           setPendingUserMsg((prev) => (prev ? { ...prev, runUid: uid } : prev));
           setLive((prev) => ({ ...prev, runUid: uid }));
+          if (pendingEarlySteersRef.current.length > 0) {
+            const earlyItems = pendingEarlySteersRef.current.splice(0);
+            void (async () => {
+              for (const item of earlyItems) {
+                await submitContextSupplement(uid, item.text, item.attachments);
+              }
+            })();
+          }
         },
         onEvent: (ev, evId) => {
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
@@ -2191,6 +2337,17 @@ export default function ChatPage() {
     } catch (err) {
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
+      }
+      if (pendingEarlySteersRef.current.length > 0) {
+        const earlyRestored = pendingEarlySteersRef.current.splice(0);
+        const restoredText = earlyRestored.map((item) => item.text).filter(Boolean).join("\n\n");
+        const restoredAtts = earlyRestored.flatMap((item) => item.attachments);
+        if (restoredText) {
+          setDraft((prev) => (prev.trim() ? `${prev}\n\n${restoredText}` : restoredText));
+        }
+        if (restoredAtts.length > 0) {
+          setUploadedAttachments((prev) => [...prev, ...restoredAtts]);
+        }
       }
       if (trackedRunUid) {
         try {
@@ -2229,6 +2386,147 @@ export default function ChatPage() {
       }));
     } finally {
       submittingRef.current = false;
+    }
+  };
+
+  const submitContextSupplement = async (
+    runUid: string,
+    text: string,
+    attachments: UploadedAttachment[],
+  ) => {
+    const cleanText = text.trim();
+    const clean = cleanText || (attachments.length > 0 ? "请结合我补充上传的附件内容继续处理。" : "");
+    if (!clean) {
+      return;
+    }
+    setSendingSupplement(true);
+    try {
+      const res = await appendRunContext(runUid, {
+        message: clean,
+        attachment_uids: attachments.map((a) => a.attachment_uid),
+        mode: "steer",
+      });
+      if (res.action === "run_already_finished") {
+        // 临界竞态兜底：目标 Run 刚刚结束，自动无缝开启新一轮对话
+        await runAgUiSubmit(clean, { attachmentsOverride: attachments });
+        return;
+      }
+      if (res.message_uid) {
+        const msgId = res.message_uid;
+        isNearBottomRef.current = true;
+        setShowScrollToBottom(false);
+        setLive((prev) => {
+          const exists = prev.supplements.find((s) => s.messageId === msgId);
+          if (exists) {
+            return {
+              ...prev,
+              supplements: prev.supplements.map((s) =>
+                s.messageId === msgId
+                  ? {
+                      ...s,
+                      content: s.content || res.content || clean,
+                      attachments: s.attachments.length > 0 ? s.attachments : res.attachments || attachments,
+                      enqueueId: res.enqueue_id ?? s.enqueueId,
+                    }
+                  : s,
+              ),
+            };
+          }
+          return {
+            ...prev,
+            supplements: [
+              ...prev.supplements,
+              {
+                messageId: msgId,
+                content: res.content || clean,
+                attachments: res.attachments || attachments,
+                mode: res.mode || "steer",
+                status: "queued",
+                enqueueId: res.enqueue_id ?? null,
+              },
+            ],
+          };
+        });
+      }
+    } catch (err) {
+      setDraft((prev) => (prev.trim() ? `${prev}\n\n${cleanText}` : cleanText));
+      if (attachments.length > 0) {
+        setUploadedAttachments((prev) => [...prev, ...attachments]);
+      }
+      message.error(err instanceof ApiError ? err.message : "补充上下文失败");
+    } finally {
+      setSendingSupplement(false);
+    }
+  };
+
+  const handleComposerSubmit = async (text: string) => {
+    if (uploadingFiles || sendingSupplement) {
+      return;
+    }
+    const cleanText = text.trim();
+    const attachedForTurn = [...uploadedAttachments];
+    if (!cleanText && attachedForTurn.length === 0) {
+      return;
+    }
+    const isRunActive = live.status === "streaming" || live.status === "waiting_resume";
+    const activeRunUid = live.runUid || sessionDetail?.active_run_uid || null;
+    if (isRunActive) {
+      setDraft("");
+      if (attachedForTurn.length > 0) {
+        setUploadedAttachments([]);
+      }
+      if (activeRunUid) {
+        await submitContextSupplement(activeRunUid, cleanText, attachedForTurn);
+      } else {
+        // 首次发送响应头 X-Run-Uid 尚未返回的极短窗口内暂存，onRunUid 到达后自动刷出
+        pendingEarlySteersRef.current.push({ text: cleanText, attachments: attachedForTurn });
+      }
+      return;
+    }
+    await runAgUiSubmit(text);
+  };
+
+  const handleWithdrawSupplement = async (messageId: string) => {
+    const targetRunUid = live.runUid || sessionDetail?.active_run_uid || null;
+    if (!targetRunUid || withdrawingMsgUid) {
+      return;
+    }
+    setWithdrawingMsgUid(messageId);
+    try {
+      const res = await cancelRunContext(targetRunUid, messageId);
+      if (res.cancelled) {
+        setLive((prev) => ({
+          ...prev,
+          supplements: prev.supplements.map((s) =>
+            s.messageId === messageId ? { ...s, status: "cancelled" } : s,
+          ),
+        }));
+        setSessionDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                messages: prev.messages.filter((m) => m.message_uid !== messageId),
+              }
+            : prev,
+        );
+        if (res.content) {
+          setDraft((prev) => (prev.trim() ? `${prev}\n\n${res.content}` : res.content || ""));
+          window.requestAnimationFrame(() => composerRef.current?.focus());
+        }
+        message.info("已撤回补充内容，已放回输入框");
+      } else if (res.already_injected) {
+        setLive((prev) => ({
+          ...prev,
+          supplements: prev.supplements.map((s) =>
+            s.messageId === messageId ? { ...s, status: "injected" } : s,
+          ),
+        }));
+        message.info("该条补充已进入模型上下文，无法撤回");
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "撤回补充内容失败");
+    } finally {
+      setWithdrawingMsgUid(null);
     }
   };
 
@@ -2337,15 +2635,28 @@ export default function ChatPage() {
   const handleCancelRun = async () => {
     const uid = live.runUid || sessionDetail?.active_run_uid;
     const sessionUid = currentSessionUidRef.current;
+    const uninjectedTexts = [
+      ...live.supplements.filter((s) => s.status === "queued" && s.content.trim()).map((s) => s.content.trim()),
+      ...pendingEarlySteersRef.current.splice(0).map((item) => item.text.trim()).filter(Boolean),
+    ];
     abortRef.current?.abort();
     setPendingUserMsg(null);
-    setLive((prev) => ({ ...prev, status: "idle" }));
+    setLive((prev) => ({
+      ...prev,
+      status: "idle",
+      supplements: prev.supplements.map((s) => (s.status === "queued" ? { ...s, status: "cancelled" } : s)),
+    }));
+    if (uninjectedTexts.length > 0) {
+      const joined = uninjectedTexts.join("\n\n");
+      setDraft((prev) => (prev.trim() ? `${prev}\n\n${joined}` : joined));
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    }
     if (!uid) {
       return;
     }
     try {
       await request(`/api/v1/runs/${uid}/cancel`, { method: "POST" });
-      message.info("已取消当前运行");
+      message.info(uninjectedTexts.length > 0 ? "已取消运行，未注入的补充内容已放回输入框" : "已取消当前运行");
       if (sessionUid && currentSessionUidRef.current === sessionUid) {
         await loadSessionDetail(sessionUid);
       }
@@ -2353,6 +2664,28 @@ export default function ChatPage() {
       message.error(err instanceof ApiError ? err.message : "取消失败");
     }
   };
+
+  useEffect(() => {
+    if (live.status !== "error") {
+      return;
+    }
+    const errKey = live.runUid || "__err__";
+    if (restoredErrorRunUidRef.current === errKey) {
+      return;
+    }
+    const queued = live.supplements.filter((s) => s.status === "queued" && s.content.trim());
+    if (queued.length === 0) {
+      return;
+    }
+    restoredErrorRunUidRef.current = errKey;
+    const restored = queued.map((s) => s.content.trim()).join("\n\n");
+    setDraft((prev) => (prev.trim() ? `${prev}\n\n${restored}` : restored));
+    setLive((prev) => ({
+      ...prev,
+      supplements: prev.supplements.map((s) => (s.status === "queued" ? { ...s, status: "cancelled" } : s)),
+    }));
+    message.info("运行异常中断，未注入的补充内容已放回输入框");
+  }, [live.runUid, live.status, live.supplements, message]);
 
   const handleCancelRunRef = useRef(handleCancelRun);
   handleCancelRunRef.current = handleCancelRun;
@@ -2589,6 +2922,20 @@ export default function ChatPage() {
     ? live.interrupts
     : sessionDetail?.pending_interrupts || [];
   const visibleArtifacts = live.artifacts.length ? live.artifacts : sessionDetail?.artifacts || [];
+  const liveSupplementMap = useMemo(
+    () => new Map(live.supplements.map((s) => [s.messageId, s])),
+    [live.supplements],
+  );
+  const persistedMessageIds = useMemo(
+    () => new Set((sessionDetail?.messages || []).map((m) => m.message_uid)),
+    [sessionDetail?.messages],
+  );
+  const unpersistedLiveSupplements = useMemo(
+    () => live.supplements.filter((s) => s.status !== "cancelled" && !persistedMessageIds.has(s.messageId)),
+    [live.supplements, persistedMessageIds],
+  );
+  const activeSteerRunUid = live.runUid || sessionDetail?.active_run_uid || null;
+  const isRunAcceptingSupplements = live.status === "streaming" || live.status === "waiting_resume";
 
   const filteredSessions = sessionAgentFilter
     ? sessions.filter((s) => s.default_agent_uid === sessionAgentFilter)
@@ -3216,8 +3563,15 @@ export default function ChatPage() {
         </header>
 
         <div className="yp-chat-body-wrap">
-          <div className="yp-chat-messages" ref={scrollRef} onScroll={handleMessagesScroll}>
-            <div className="yp-chat-column">
+          <div
+            className="yp-chat-messages"
+            ref={scrollRef}
+            onScroll={handleMessagesScroll}
+            onWheel={handleMessagesWheel}
+            onTouchStart={handleMessagesTouchStart}
+            onTouchMove={handleMessagesTouchMove}
+          >
+            <div className="yp-chat-column" ref={chatColumnRef}>
               {loadingOlderMessages ? (
                 <div style={{ textAlign: "center", padding: "6px 0 12px", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                   <Space size={6}>
@@ -3305,14 +3659,54 @@ export default function ChatPage() {
                     ) : null;
 
                   if (msg.role === "user") {
+                    const suppPart = (msg.parts_json || []).find((p) => p.type === "context_supplement");
+                    const liveSupp = liveSupplementMap.get(msg.message_uid);
+                    const suppStatus = suppPart ? liveSupp?.status || suppPart.status || "injected" : null;
+                    if (suppStatus === "cancelled") {
+                      return null;
+                    }
                     const attParts = (msg.parts_json || []).filter(
                       (p): p is MessagePartItem & { attachment_uid: string; content_url: string; filename: string } =>
                         p.type === "attachment" && Boolean(p.attachment_uid && p.content_url),
                     );
+                    const canWithdrawPersisted =
+                      Boolean(suppPart) &&
+                      suppStatus === "queued" &&
+                      isRunAcceptingSupplements &&
+                      Boolean(activeSteerRunUid);
                     return (
                       <Fragment key={msg.message_uid}>
                         {dateDivider}
-                        <div className="yp-msg-user-wrap">
+                        <div className={`yp-msg-user-wrap${suppPart ? " is-supplement" : ""}`}>
+                          {suppPart ? (
+                            <div className="yp-supplement-header">
+                              <span className="yp-supplement-tag">
+                                <CornerDownRight size={11} />
+                                <span>补充上下文</span>
+                              </span>
+                              <span className={`yp-supplement-status ${suppStatus === "injected" ? "is-injected" : "is-queued"}`}>
+                                {suppStatus === "injected" ? (
+                                  <>
+                                    <Check size={11} />
+                                    <span>已注入上下文</span>
+                                  </>
+                                ) : (
+                                  <span>待注入 · 下一步生效</span>
+                                )}
+                              </span>
+                              {canWithdrawPersisted ? (
+                                <button
+                                  type="button"
+                                  className="yp-supplement-withdraw"
+                                  disabled={withdrawingMsgUid === msg.message_uid}
+                                  onClick={() => void handleWithdrawSupplement(msg.message_uid)}
+                                >
+                                  <X size={11} />
+                                  <span>撤回</span>
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
                           {attParts.length > 0 ? (
                             <div className="yp-msg-attachments">
                               {attParts.map((part) =>
@@ -3454,7 +3848,7 @@ export default function ChatPage() {
                   <ReasoningPanel
                     text={live.reasoningText}
                     defaultOpen={live.status === "streaming"}
-                    streaming={live.status === "streaming" && !live.contentText}
+                    streaming={live.status === "streaming" && live.isReasoningStreaming}
                   />
                   <ToolCallChips calls={live.toolCalls} />
                   {live.subagents.map((sub) => (
@@ -3476,6 +3870,59 @@ export default function ChatPage() {
                   ) : null}
                 </div>
               ) : null}
+
+              {unpersistedLiveSupplements.map((supp) => (
+                <div key={supp.messageId} className="yp-msg-user-wrap is-supplement">
+                  <div className="yp-supplement-header">
+                    <span className="yp-supplement-tag">
+                      <CornerDownRight size={11} />
+                      <span>补充上下文</span>
+                    </span>
+                    <span className={`yp-supplement-status ${supp.status === "injected" ? "is-injected" : "is-queued"}`}>
+                      {supp.status === "injected" ? (
+                        <>
+                          <Check size={11} />
+                          <span>已注入上下文</span>
+                        </>
+                      ) : (
+                        <span>待注入 · 下一步生效</span>
+                      )}
+                    </span>
+                    {supp.status === "queued" && isRunAcceptingSupplements && activeSteerRunUid ? (
+                      <button
+                        type="button"
+                        className="yp-supplement-withdraw"
+                        disabled={withdrawingMsgUid === supp.messageId}
+                        onClick={() => void handleWithdrawSupplement(supp.messageId)}
+                      >
+                        <X size={11} />
+                        <span>撤回</span>
+                      </button>
+                    ) : null}
+                  </div>
+                  {supp.attachments?.length ? (
+                    <div className="yp-msg-attachments">
+                      {supp.attachments.map((att) =>
+                        att.kind === "image" ? (
+                          <img
+                            key={att.attachment_uid}
+                            src={att.content_url}
+                            alt={att.filename}
+                            className="yp-msg-image-thumb"
+                            onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                          />
+                        ) : (
+                          <span key={att.attachment_uid} className="yp-msg-file-pill">
+                            <Paperclip size={12} />
+                            <span>{att.filename}</span>
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="yp-msg-user">{supp.content}</div>
+                </div>
+              ))}
 
               {activeInterrupts.map((intr) => {
                 const reqToolName = intr.request_payload?.tool_name;
@@ -3866,7 +4313,11 @@ export default function ChatPage() {
               ref={composerRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
+              placeholder={
+                isRunAcceptingSupplements
+                  ? "补充上下文或追加要求（Enter 动态注入当前运行，Shift + Enter 换行；支持拖拽文件或粘贴截图）"
+                  : "输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
+              }
               autoSize={{ minRows: 2, maxRows: 6 }}
               variant="borderless"
               onPaste={(ev) => {
@@ -3892,10 +4343,10 @@ export default function ChatPage() {
               onPressEnter={(ev) => {
                 if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
                   ev.preventDefault();
-                  if (live.status === "streaming" || uploadingFiles) {
+                  if (uploadingFiles || sendingSupplement) {
                     return;
                   }
-                  void runAgUiSubmit(draft);
+                  void handleComposerSubmit(draft);
                 }
               }}
             />
@@ -3951,26 +4402,51 @@ export default function ChatPage() {
                 </div>
               </Space>
 
-              <div>
+              <div className="yp-composer-btn-group">
                 {live.status === "streaming" ? (
-                  <Tooltip title="停止生成">
-                    <button
-                      type="button"
-                      className="yp-send-circle-btn is-stop"
-                      aria-label="停止生成"
-                      onClick={handleCancelRun}
-                    >
-                      <Square size={12} fill="currentColor" />
-                    </button>
-                  </Tooltip>
+                  <>
+                    {draft.trim() || uploadedAttachments.length > 0 ? (
+                      <Tooltip title="动态补充上下文 (Enter)">
+                        <button
+                          type="button"
+                          className="yp-send-circle-btn is-ready"
+                          aria-label="动态补充上下文"
+                          disabled={uploadingFiles || sendingSupplement}
+                          onClick={() => void handleComposerSubmit(draft)}
+                        >
+                          <ArrowUp size={16} strokeWidth={2.25} />
+                        </button>
+                      </Tooltip>
+                    ) : null}
+                    <Tooltip title="停止生成 (Esc)">
+                      <button
+                        type="button"
+                        className="yp-send-circle-btn is-stop"
+                        aria-label="停止生成"
+                        onClick={handleCancelRun}
+                      >
+                        <Square size={12} fill="currentColor" />
+                      </button>
+                    </Tooltip>
+                  </>
                 ) : (
-                  <Tooltip title="发送 (Enter)">
+                  <Tooltip
+                    title={
+                      live.status === "waiting_resume"
+                        ? "补充上下文，审批恢复后立即生效 (Enter)"
+                        : "发送 (Enter)"
+                    }
+                  >
                     <button
                       type="button"
                       className={`yp-send-circle-btn${draft.trim() || uploadedAttachments.length > 0 ? " is-ready" : ""}`}
-                      aria-label="发送消息"
-                      disabled={uploadingFiles || (!draft.trim() && uploadedAttachments.length === 0)}
-                      onClick={() => void runAgUiSubmit(draft)}
+                      aria-label={live.status === "waiting_resume" ? "补充上下文" : "发送消息"}
+                      disabled={
+                        uploadingFiles ||
+                        sendingSupplement ||
+                        (!draft.trim() && uploadedAttachments.length === 0)
+                      }
+                      onClick={() => void handleComposerSubmit(draft)}
                     >
                       <ArrowUp size={16} strokeWidth={2.25} />
                     </button>

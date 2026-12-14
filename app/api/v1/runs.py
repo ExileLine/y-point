@@ -16,6 +16,7 @@ from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.runtime.harness.artifact_toolset import resolve_artifact_file_path
 from app.runtime.events.event_bus import run_event_bus
+from app.schemas.sessions.session import RunContextSupplementIn
 from app.services.artifacts.artifact_service import get_artifact_for_user
 from app.services.runs import observability_service, run_service
 from app.services.runs.artifact_preview_service import build_artifact_preview
@@ -75,6 +76,44 @@ async def cancel_run(
 ):
     """级联取消指定根 Run 及其全部活跃子 Run。"""
     return api_response(data=await run_service.cancel_run(db, admin.id, run_uid))
+
+
+@router.post("/runs/{run_uid}/context", summary="运行中动态补充上下文")
+async def append_run_context(
+    run_uid: str,
+    payload: RunContextSupplementIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """向正在执行或等待审批的 Run 热注入补充上下文；若 Run 已结束则返回 run_already_finished 供前端无感转新轮次。"""
+    return api_response(
+        data=await run_service.append_run_context(
+            db,
+            user_id=admin.id,
+            run_uid=run_uid,
+            message=payload.message,
+            attachment_uids=payload.attachment_uids,
+            mode=payload.mode,
+        )
+    )
+
+
+@router.delete("/runs/{run_uid}/context/{message_uid}", summary="撤回尚未注入的补充上下文")
+async def cancel_run_context(
+    run_uid: str,
+    message_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """撤回尚未被模型消费的补充消息（支持运行中原生 dequeue 与审批等待期撤回）。"""
+    return api_response(
+        data=await run_service.cancel_run_context(
+            db,
+            user_id=admin.id,
+            run_uid=run_uid,
+            message_uid=message_uid,
+        )
+    )
 
 
 @router.get("/runs/{run_uid}/events", summary="SSE 订阅与 Last-Event-ID 断线恢复")

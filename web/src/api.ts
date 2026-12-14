@@ -502,6 +502,9 @@ export interface MessagePartItem {
   parse_status?: string;
   content_url?: string;
   items?: KbCitationItem[];
+  mode?: "steer" | "when_idle" | string;
+  status?: "queued" | "injected" | "cancelled" | string;
+  enqueue_id?: string | null;
 }
 
 export interface SessionMessageItem {
@@ -1194,6 +1197,49 @@ export async function resetUserPassword(userId: number, newPassword: string): Pr
 
 export async function deleteUser(userId: number): Promise<void> {
   await request<void>(`/api/v1/users/${userId}`, {
+    method: "DELETE",
+  });
+}
+
+export interface RunContextSupplementResult {
+  action: "queued" | "run_already_finished";
+  run_uid: string;
+  run_state?: string;
+  message_uid?: string;
+  enqueue_id?: string | null;
+  mode?: "steer" | "when_idle" | string;
+  status?: "queued" | "injected" | "cancelled" | string;
+  content?: string;
+  attachments?: UploadedAttachment[];
+}
+
+export interface CancelRunContextResult {
+  cancelled: boolean;
+  already_injected: boolean;
+  message_uid: string;
+  content?: string | null;
+}
+
+export async function appendRunContext(
+  runUid: string,
+  payload: {
+    message: string;
+    attachment_uids?: string[];
+    mode?: "steer" | "when_idle";
+  },
+): Promise<RunContextSupplementResult> {
+  return request<RunContextSupplementResult>(`/api/v1/runs/${runUid}/context`, {
+    method: "POST",
+    body: JSON.stringify({
+      message: payload.message,
+      attachment_uids: payload.attachment_uids || [],
+      mode: payload.mode || "steer",
+    }),
+  });
+}
+
+export async function cancelRunContext(runUid: string, messageUid: string): Promise<CancelRunContextResult> {
+  return request<CancelRunContextResult>(`/api/v1/runs/${runUid}/context/${messageUid}`, {
     method: "DELETE",
   });
 }

@@ -304,3 +304,73 @@ def subagent_error(
     if code:
         payload["code"] = code
     return _with_meta(payload)
+
+
+def custom_event(
+    name: str,
+    value: dict[str, Any],
+    *,
+    subagent_run_id: str | None = None,
+) -> dict[str, Any]:
+    """构造标准 AG-UI CUSTOM 事件。"""
+    return _with_meta(
+        {
+            "type": "CUSTOM",
+            "name": name,
+            "value": value,
+        },
+        subagent_run_id=subagent_run_id,
+    )
+
+
+def context_supplement_queued(
+    *,
+    message_id: str,
+    content: str,
+    attachments: list[dict[str, Any]] | None = None,
+    mode: str = "steer",
+    enqueue_id: str | None = None,
+) -> dict[str, Any]:
+    """构造运行中补充上下文已入队（待注入）事件。"""
+    return custom_event(
+        "CONTEXT_SUPPLEMENT_QUEUED",
+        {
+            "messageId": message_id,
+            "content": content,
+            "attachments": attachments or [],
+            "mode": mode,
+            "enqueueId": enqueue_id,
+        },
+    )
+
+
+def context_supplement_injected(
+    *,
+    message_id: str,
+    enqueue_id: str | None = None,
+) -> dict[str, Any]:
+    """构造运行中补充上下文已被模型消费注入事件。"""
+    return custom_event(
+        "CONTEXT_SUPPLEMENT_INJECTED",
+        {
+            "messageId": message_id,
+            "enqueueId": enqueue_id,
+        },
+    )
+
+
+def context_supplement_cancelled(
+    *,
+    message_id: str,
+    enqueue_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """构造运行中补充上下文已撤回或因运行结束取消事件。"""
+    return custom_event(
+        "CONTEXT_SUPPLEMENT_CANCELLED",
+        {
+            "messageId": message_id,
+            "enqueueId": enqueue_id,
+            "reason": reason,
+        },
+    )

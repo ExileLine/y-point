@@ -1,6 +1,13 @@
 import { createParser } from "eventsource-parser";
 
-import { handleUnauthorized, type ArtifactMeta, type InterruptItem, type KbCitationItem, type PlanTaskItem } from "./api";
+import {
+  handleUnauthorized,
+  type ArtifactMeta,
+  type InterruptItem,
+  type KbCitationItem,
+  type PlanTaskItem,
+  type UploadedAttachment,
+} from "./api";
 
 export interface LiveToolCall {
   toolCallId: string;
@@ -25,14 +32,26 @@ export interface LiveSubagentView {
   error?: string;
 }
 
+export interface LiveContextSupplement {
+  messageId: string;
+  content: string;
+  attachments: UploadedAttachment[];
+  mode: string;
+  status: "queued" | "injected" | "cancelled";
+  enqueueId?: string | null;
+}
+
 export interface LiveRunState {
   runUid: string | null;
   lastEventId: number;
   status: "idle" | "streaming" | "waiting_resume" | "completed" | "error";
+  currentStep: string | null;
+  isReasoningStreaming: boolean;
   reasoningText: string;
   contentText: string;
   toolCalls: LiveToolCall[];
   subagents: LiveSubagentView[];
+  supplements: LiveContextSupplement[];
   plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
   artifacts: ArtifactMeta[];
   interrupts: InterruptItem[];
@@ -45,10 +64,13 @@ export function createInitialLiveRunState(): LiveRunState {
     runUid: null,
     lastEventId: 0,
     status: "idle",
+    currentStep: null,
+    isReasoningStreaming: false,
     reasoningText: "",
     contentText: "",
     toolCalls: [],
     subagents: [],
+    supplements: [],
     plans: {},
     artifacts: [],
     interrupts: [],
@@ -98,12 +120,27 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
       ...s,
       toolCalls: s.toolCalls.map((t) => ({ ...t })),
     })),
+    supplements: prev.supplements.map((s) => ({ ...s })),
   };
 
   if (type === "RUN_STARTED") {
     next.runUid = typeof event.runId === "string" ? event.runId : next.runUid;
     next.status = "streaming";
     next.errorMessage = null;
+    return next;
+  }
+
+  if (type === "STEP_STARTED") {
+    if (!subagentRunId && typeof event.stepName === "string") {
+      next.currentStep = event.stepName;
+    }
+    return next;
+  }
+
+  if (type === "STEP_FINISHED") {
+    if (!subagentRunId && (!event.stepName || next.currentStep === event.stepName)) {
+      next.currentStep = null;
+    }
     return next;
   }
 
@@ -165,6 +202,21 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
     return next;
   }
 
+  if (type === "REASONING_START" || type === "REASONING_MESSAGE_START") {
+    if (!subagentRunId) {
+      next.isReasoningStreaming = true;
+      next.currentStep = null;
+    }
+    return next;
+  }
+
+  if (type === "REASONING_MESSAGE_END" || type === "REASONING_END") {
+    if (!subagentRunId) {
+      next.isReasoningStreaming = false;
+    }
+    return next;
+  }
+
   if (type === "REASONING_MESSAGE_CONTENT") {
     const delta = String(event.delta || "");
     if (subagentRunId) {
@@ -173,7 +225,18 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
         target.reasoningText += delta;
       }
     } else {
+      if (next.status === "streaming") {
+        next.isReasoningStreaming = true;
+      }
       next.reasoningText += delta;
+    }
+    return next;
+  }
+
+  if (type === "TEXT_MESSAGE_START") {
+    if (!subagentRunId) {
+      next.isReasoningStreaming = false;
+      next.currentStep = null;
     }
     return next;
   }
@@ -206,6 +269,7 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
       }
     } else if (!next.toolCalls.some((item) => item.toolCallId === tcId)) {
       next.toolCalls.push(tc);
+      next.currentStep = null;
     }
     return next;
   }
@@ -237,14 +301,80 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
     return next;
   }
 
+  if (type === "CUSTOM") {
+    const name = String(event.name || "");
+    const value = (event.value && typeof event.value === "object" ? event.value : {}) as Record<string, unknown>;
+    const msgId = typeof value.messageId === "string" ? value.messageId : "";
+    const enqueueId = typeof value.enqueueId === "string" ? value.enqueueId : null;
+
+    if (name === "CONTEXT_SUPPLEMENT_QUEUED" && msgId) {
+      const existing = next.supplements.find((s) => s.messageId === msgId);
+      const rawAtts = Array.isArray(value.attachments) ? (value.attachments as UploadedAttachment[]) : [];
+      if (existing) {
+        if (existing.status !== "injected") {
+          existing.status = "queued";
+        }
+        if (enqueueId) existing.enqueueId = enqueueId;
+        if (!existing.content && typeof value.content === "string") existing.content = value.content;
+        if (existing.attachments.length === 0 && rawAtts.length > 0) existing.attachments = rawAtts;
+      } else {
+        next.supplements.push({
+          messageId: msgId,
+          content: typeof value.content === "string" ? value.content : "",
+          attachments: rawAtts,
+          mode: typeof value.mode === "string" ? value.mode : "steer",
+          status: "queued",
+          enqueueId,
+        });
+      }
+      return next;
+    }
+
+    if (name === "CONTEXT_SUPPLEMENT_INJECTED" && (msgId || enqueueId)) {
+      const existing = next.supplements.find(
+        (s) => (msgId && s.messageId === msgId) || (enqueueId && s.enqueueId === enqueueId),
+      );
+      if (existing) {
+        existing.status = "injected";
+        if (enqueueId) existing.enqueueId = enqueueId;
+      } else if (msgId) {
+        next.supplements.push({
+          messageId: msgId,
+          content: "",
+          attachments: [],
+          mode: "steer",
+          status: "injected",
+          enqueueId,
+        });
+      }
+      return next;
+    }
+
+    if (name === "CONTEXT_SUPPLEMENT_CANCELLED" && (msgId || enqueueId)) {
+      const existing = next.supplements.find(
+        (s) => (msgId && s.messageId === msgId) || (enqueueId && s.enqueueId === enqueueId),
+      );
+      if (existing) {
+        existing.status = "cancelled";
+      }
+      return next;
+    }
+
+    return next;
+  }
+
   if (type === "RUN_FINISHED") {
     const result = event.result as Record<string, unknown> | undefined;
     next.status = result?.outcome === "waiting_resume" ? "waiting_resume" : "completed";
+    next.isReasoningStreaming = false;
+    next.currentStep = null;
     return next;
   }
 
   if (type === "RUN_ERROR") {
     next.status = "error";
+    next.isReasoningStreaming = false;
+    next.currentStep = null;
     next.errorMessage = String(event.message || "运行失败");
     return next;
   }

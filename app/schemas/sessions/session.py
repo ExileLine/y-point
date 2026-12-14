@@ -63,3 +63,20 @@ class SessionCompactIn(BaseModel):
     """手动触发会话上下文压缩入参。"""
 
     keep_recent_turns: int = Field(default=2, ge=0, le=20, description="保留最近完整轮次数", examples=[2])
+
+
+class RunContextSupplementIn(BaseModel):
+    """运行中动态补充上下文入参。"""
+
+    message: str = Field(
+        default="",
+        max_length=16000,
+        description="运行中动态补充的上下文或追加要求",
+        examples=["补充：仅聚焦华东二号仓，并对比 97.5% SLA 红线"],
+    )
+    attachment_uids: list[str] = Field(default_factory=list, description="本次补充附带的附件 UID 列表", examples=[[]])
+    mode: Literal["steer", "when_idle"] = Field(
+        default="steer",
+        description="注入时机：steer 立即在下一步模型请求前注入；when_idle 在当前输出收尾后注入",
+        examples=["steer"],
+    )

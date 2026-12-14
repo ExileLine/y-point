@@ -45,7 +45,7 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 | Dimension | Y-Point | Thin Chat Wrappers *(e.g. OpenWebUI-style)* | Heavy Workflow Suites *(e.g. Dify-style)* |
 | :--- | :--- | :--- | :--- |
 | **Deployment footprint** | SQLite (60s local) or single Compose (`PostgreSQL + pgvector` + `Redis` + optional `OpenSandbox`) | Lightweight single or few containers | Multi-container stack (often 8–12+ services incl. separate vector/object/worker/tracing infra) |
-| **Orchestration & streaming** | Native **PydanticAI** Coordinator/Specialist delegation + **AG-UI SSE** + Redis reconnect + HITL approvals | Chat-first UI with plugins/functions | Visual drag-and-drop DAG / low-code workflow builder |
+| **Orchestration & streaming** | Native **PydanticAI** Coordinator/Specialist delegation + **AG-UI SSE** + Redis reconnect + HITL approvals + **Mid-Run Steering** | Chat-first UI with plugins/functions | Visual drag-and-drop DAG / low-code workflow builder |
 | **Code & script sandbox** | Governed **OpenSandbox** ephemeral containers (image allowlist, concurrency backpressure, per-user quotas, `/sandbox` audit) | Basic code interpreter or host-bound execution | Separate sandbox / code-runner service |
 | **Long docs & Vision OCR** | 50 MB / 500K-char multi-format parsing, section-indexed reading tools, Vision LLM OCR & `pgvector` hybrid retrieval | Basic file upload & chunked RAG | Built-in KB pipeline (often separate vector DB) |
 | **Skills & deliverable preview** | **Anthropic-standard Skill ZIP** import + non-blocking split-pane Canvas preview (`.docx`/`.pdf`/`.pptx`/`.xlsx`/`.html`/`.md`) | Markdown chat & lightweight web artifacts | Plugin marketplace & workflow text/JSON outputs |
@@ -105,6 +105,7 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 - **Coordinator + Specialist delegation**: Configure domain agents with tailored prompts, models, tools, skills, and knowledge bases; delegate dynamically or address specialists directly.
 - **AG-UI SSE streaming**: Real-time streaming of reasoning, delegation trees, tool arguments/outputs, and session reconnect recovery backed by Redis Streams/PubSub.
 - **Human-in-the-loop approvals**: Mark sensitive tools as requiring confirmation; runs pause cleanly at safe checkpoints and resume upon approval or rejection.
+- **Mid-run context steering**: Append follow-up instructions, images, or documents while an agent is thinking, calling tools, or paused for approval — natively injected via PydanticAI `enqueue`/`dequeue` without discarding completed tool progress, with secondary reasoning dividers, pre-injection withdrawal, and Redis cross-worker broadcast.
 
 ### 2. Long Documents, Multi-Format Knowledge Base & Vision OCR
 - **Unified multi-format ingestion**: Native Markdown conversion for `.pdf` (PyMuPDF), `.docx`, `.pptx`, `.xlsx`, `.csv`, `.tsv`, `.html`, `.md`, and plain text — up to **50 MB / 500,000 characters** per file.

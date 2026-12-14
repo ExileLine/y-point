@@ -58,7 +58,7 @@ from app.runtime.engine.agent_factory import (
 from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
 from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
-from app.runtime.executor.run_executor import run_executor
+from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
 from app.runtime.harness.artifact_toolset import create_binary_run_artifact, create_run_artifact
 from app.runtime.harness.external_toolsets import (
     assemble_runtime_external_toolsets,
@@ -76,6 +76,116 @@ async def _load_actor(db, owner_id: int | None) -> Admin | None:
     if owner_id is None:
         return None
     return (await db.execute(select(Admin).where(Admin.id == owner_id, Admin.is_deleted == 0))).scalars().first()
+
+
+def _format_supplement_prompt(content: str) -> str:
+    """为运行中动态补充的上下文添加清晰语义引导，避免模型忽略或重复已输出内容。"""
+    return f"[用户在执行过程中补充了以下上下文与要求，请结合此前已获得的工具结果与新要求继续处理]：\n{content}"
+
+
+def _find_supplement_part(parts: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """提取 SessionMessage.parts_json 中的 context_supplement 元数据项。"""
+    for item in parts or []:
+        if isinstance(item, dict) and item.get("type") == "context_supplement":
+            return item
+    return None
+
+
+async def _load_queued_supplements_from_db(root_run_uid: str) -> list[ContextSupplementItem]:
+    """加载数据库中属于指定根 Run 且状态仍为 queued 的补充上下文条目（支持审批恢复与早到达缓冲）。"""
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(SessionMessage)
+                .where(
+                    SessionMessage.root_run_uid == root_run_uid,
+                    SessionMessage.role == MessageRole.USER,
+                    SessionMessage.is_deleted == 0,
+                )
+                .order_by(SessionMessage.seq.asc(), SessionMessage.id.asc())
+            )
+        ).scalars().all()
+
+    items: list[ContextSupplementItem] = []
+    for row in rows:
+        supp = _find_supplement_part(row.parts_json)
+        if not supp or supp.get("status") != "queued":
+            continue
+        att_uids = [
+            str(p["attachment_uid"])
+            for p in (row.parts_json or [])
+            if isinstance(p, dict) and p.get("type") == "attachment" and p.get("attachment_uid")
+        ]
+        items.append(
+            ContextSupplementItem(
+                message_uid=row.message_uid,
+                content=(row.content_text or "").strip(),
+                attachment_uids=att_uids,
+                mode=str(supp.get("mode") or "steer"),
+                enqueue_id=supp.get("enqueue_id"),
+            )
+        )
+    return items
+
+
+async def _mark_supplement_status(
+    message_uid: str,
+    *,
+    status: str | None = None,
+    enqueue_id: str | None = None,
+    soft_delete: bool = False,
+) -> None:
+    """持久化更新补充消息的状态与 enqueue_id（创建新列表确保 SQLAlchemy 捕获 JSON 变更）。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(select(SessionMessage).where(SessionMessage.message_uid == message_uid))
+            ).scalars().first()
+            if not row:
+                return
+            next_parts: list[dict[str, Any]] = []
+            changed = False
+            for part in row.parts_json or []:
+                if isinstance(part, dict) and part.get("type") == "context_supplement":
+                    updated = dict(part)
+                    if status is not None and updated.get("status") != status:
+                        updated["status"] = status
+                        changed = True
+                    if enqueue_id is not None and updated.get("enqueue_id") != enqueue_id:
+                        updated["enqueue_id"] = enqueue_id
+                        changed = True
+                    next_parts.append(updated)
+                else:
+                    next_parts.append(dict(part) if isinstance(part, dict) else part)
+            if changed:
+                row.parts_json = next_parts
+            if soft_delete and row.is_deleted == 0:
+                row.is_deleted = 1
+                changed = True
+            if changed:
+                await db.commit()
+    except Exception as exc:
+        logger.warning(f"更新补充上下文状态失败已忽略: message_uid={message_uid}, err={type(exc).__name__}: {exc}")
+
+
+async def _cancel_unconsumed_supplements(session_uid: str, root_run_uid: str, *, reason: str) -> None:
+    """在 Run 取消或异常终止时清理仍处于 queued 状态的补充消息并通知前端。"""
+    try:
+        queued = await _load_queued_supplements_from_db(root_run_uid)
+        for item in queued:
+            await _mark_supplement_status(item.message_uid, status="cancelled", soft_delete=True)
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.context_supplement_cancelled(
+                    message_id=item.message_uid,
+                    enqueue_id=item.enqueue_id,
+                    reason=reason,
+                ),
+            )
+    except Exception as exc:
+        logger.warning(f"清理未消费补充消息失败已忽略: root_run_uid={root_run_uid}, err={type(exc).__name__}: {exc}")
 
 
 async def _emit_text_chunks(
@@ -718,6 +828,33 @@ async def _execute_demo_pipeline(
     show_thinking = thinking_mode != ThinkingMode.DISABLED
     artifact_uids: list[str] = []
     assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
+    consumed_demo_supplements: list[str] = []
+    consumed_demo_ids: set[str] = set()
+
+    async def _consume_demo_supplements() -> list[str]:
+        if is_subagent:
+            return []
+        buffered = run_executor.drain_pending_steers(root_run_uid)
+        db_items = await _load_queued_supplements_from_db(root_run_uid)
+        newly_consumed: list[str] = []
+        for item in [*db_items, *buffered]:
+            if item.message_uid in consumed_demo_ids:
+                continue
+            consumed_demo_ids.add(item.message_uid)
+            await _mark_supplement_status(item.message_uid, status="injected")
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.context_supplement_injected(
+                    message_id=item.message_uid,
+                    enqueue_id=item.enqueue_id,
+                ),
+            )
+            if item.content:
+                consumed_demo_supplements.append(item.content)
+                newly_consumed.append(item.content)
+        return newly_consumed
 
     await run_event_bus.publish(
         session_uid=session_uid,
@@ -728,12 +865,18 @@ async def _execute_demo_pipeline(
 
     # 1. 处理中断恢复续跑
     if resume_entries and not is_subagent:
+        await _consume_demo_supplements()
         approved = all(bool((e.get("payload") or {}).get("approved")) and e.get("status") != "cancelled" for e in resume_entries)
         reason_text = (
             "已收到人工审批通过信号，继续执行高风险发布报告写入步骤并整理最终总结。"
             if approved
             else "人工审批已拒绝高风险写入操作，改为仅输出只读方案摘要，不执行外部写入。"
         )
+        if consumed_demo_supplements:
+            reason_text += (
+                "\n\n--- 结合补充上下文继续思考 ---\n\n"
+                f"[{agent_name}] 已吸收审批等待期补充上下文（{'；'.join(s[:40] for s in consumed_demo_supplements)}），将在最终答复中一并回应。"
+            )
         if show_thinking:
             await _emit_text_chunks(
                 session_uid=session_uid,
@@ -744,10 +887,15 @@ async def _execute_demo_pipeline(
                 is_reasoning=True,
                 subagent_run_id=subagent_run_id,
             )
+        supp_section = (
+            "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
+            if consumed_demo_supplements
+            else ""
+        )
         final_text = (
-            "### 审批已通过，操作执行完成\n\n已按审批结果完成报告写入，并同步归档了本次协同产物。你可以继续提出下一步指令。"
+            f"### 审批已通过，操作执行完成\n\n已按审批结果完成报告写入，并同步归档了本次协同产物。你可以继续提出下一步指令。{supp_section}"
             if approved
-            else "### 已按审批结果跳过写入操作\n\n高风险工具调用已安全取消，当前会话状态保持一致，可随时继续对话。"
+            else f"### 已按审批结果跳过写入操作\n\n高风险工具调用已安全取消，当前会话状态保持一致，可随时继续对话。{supp_section}"
         )
         await _emit_text_chunks(
             session_uid=session_uid,
@@ -1103,14 +1251,36 @@ async def _execute_demo_pipeline(
         artifact_uids.append(art["artifact_uid"])
         final_text = f"{agent_name} 已完成子任务拆解、工具核验与结论沉淀（产物 `{art['name']}`）。"
     else:
+        newly_consumed = await _consume_demo_supplements()
+        if newly_consumed and show_thinking:
+            followup_reasoning = (
+                "\n\n--- 结合补充上下文继续思考 ---\n\n"
+                f"[{agent_name}] 已吸收运行中补充上下文（{'；'.join(s[:40] for s in newly_consumed)}），"
+                "重新校准分析维度并整合进最终方案。"
+            )
+            reasoning_text += followup_reasoning
+            await _emit_text_chunks(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                message_id=f"rsn_{shortuuid.uuid()[:12]}",
+                text=followup_reasoning,
+                is_reasoning=True,
+                subagent_run_id=subagent_run_id,
+            )
         sub_lines = "\n".join(
             f"- **{r.get('agent_name', '子 Agent')}**（`{r.get('subagent_run_uid', '-')}`）：{r.get('summary') or r.get('error')}"
             for r in subagent_results
         )
+        supp_block = (
+            "\n\n#### 已吸收的运行中补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
+            if consumed_demo_supplements
+            else ""
+        )
         final_text = (
             f"### 协同结论\n\n"
             f"已围绕你的请求 **「{user_prompt[:80]}」** 完成任务拆解、工具核验与多 Agent 协同分析：\n\n"
-            f"{sub_lines or '- 已由当前主 Agent 独立完成分析。'}\n\n"
+            f"{sub_lines or '- 已由当前主 Agent 独立完成分析。'}{supp_block}\n\n"
             f"#### 下一步建议\n"
             f"1. 如需切换真实大模型，可在左侧 **模型管理** 中配置 OpenAI / Anthropic / Gemini / DeepSeek 供应商与 API Key。\n"
             f"2. 发送包含「**审批**」的消息可体验 AG-UI 高风险工具审批暂停与 `resume` 恢复。\n"
@@ -1357,6 +1527,9 @@ def _build_pydantic_history(
 
     pydantic_history: list[Any] = []
     for m in source_messages:
+        supp_part = _find_supplement_part(getattr(m, "parts_json", None))
+        if supp_part and supp_part.get("status") == "cancelled":
+            continue
         content = (m.content_text or "").strip()
         if not content:
             continue
@@ -1382,6 +1555,34 @@ def _build_pydantic_history(
     return pydantic_history
 
 
+def _build_effective_model_settings(
+    *,
+    provider_type: str,
+    model_cfg: dict[str, Any],
+    thinking_mode: str,
+) -> dict[str, Any]:
+    """按当前思考模式与供应商协议拼装安全的 PydanticAI model_settings，避免关闭思考时上游仍空耗推理时间。"""
+    settings: dict[str, Any] = {}
+    raw_params = model_cfg.get("params") or {}
+    if isinstance(raw_params, dict):
+        for k, v in raw_params.items():
+            if v is not None:
+                settings[str(k)] = v
+
+    model_code_lower = str(model_cfg.get("model_code") or "").strip().lower()
+    if thinking_mode == ThinkingMode.DISABLED:
+        settings["thinking"] = False
+        if provider_type == ModelProviderType.OPENAI_COMPATIBLE and any(
+            marker in model_code_lower for marker in ("qwen3", "qwen-3", "qwq")
+        ):
+            extra_body = dict(settings.get("extra_body") or {})
+            extra_body.setdefault("enable_thinking", False)
+            settings["extra_body"] = extra_body
+    elif thinking_mode == ThinkingMode.ENABLED and bool(model_cfg.get("supports_reasoning")):
+        settings["thinking"] = True
+    return settings
+
+
 async def _execute_real_pydantic_ai(
     *,
     run_uid: str,
@@ -1402,6 +1603,7 @@ async def _execute_real_pydantic_ai(
     context_summary: str | None = None,
     effective_max_depth: int | None = None,
     owner_id: int | None = None,
+    stage_timings: dict[str, int] | None = None,
 ) -> tuple[str, list[str], bool]:
     """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具、子 Agent 委派与高风险工具人工审批暂停/恢复。"""
     turn_t0 = time.perf_counter()
@@ -1416,6 +1618,7 @@ async def _execute_real_pydantic_ai(
     subagent_invoked_count = 0
     from pydantic_ai import Agent, AgentRunResultEvent, DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDenied
     from pydantic_ai.messages import (
+        EnqueuedMessagesEvent,
         FunctionToolCallEvent,
         FunctionToolResultEvent,
         ModelMessagesTypeAdapter,
@@ -1461,6 +1664,7 @@ async def _execute_real_pydantic_ai(
     reasoning_started = False
     text_buf: list[str] = []
     reasoning_buf: list[str] = []
+    pending_reasoning_divider: str | None = None
     result_output = ""
     tool_starts: dict[str, tuple[str, str, float, Any]] = {}
     external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(
@@ -1513,6 +1717,13 @@ async def _execute_real_pydantic_ai(
 
     def _build_agent(model_obj: Any, active_toolsets: list[Any]) -> Any:
         agent_kwargs: dict[str, Any] = {"model": model_obj, "instructions": instructions}
+        effective_settings = _build_effective_model_settings(
+            provider_type=provider_type,
+            model_cfg=model_cfg,
+            thinking_mode=thinking_mode,
+        )
+        if effective_settings:
+            agent_kwargs["model_settings"] = effective_settings
         if active_toolsets:
             agent_kwargs["toolsets"] = active_toolsets
         if enable_deferred_approval:
@@ -2073,6 +2284,11 @@ async def _execute_real_pydantic_ai(
 
     pending_deferred_req: Any = None
     deferred_all_messages: list[Any] = []
+    enqueue_id_to_item: dict[str, ContextSupplementItem] = {}
+    injected_msg_uids: set[str] = set()
+    injected_supplement_texts: list[str] = []
+    streamed_tool_start_ids: set[str] = set()
+    mcp_connect_ms = 0
 
     for attempt in range(max_stream_attempts):
         model = build_pydantic_ai_model(
@@ -2087,24 +2303,74 @@ async def _execute_real_pydantic_ai(
         )
         try:
             async with AsyncExitStack() as stack:
+                has_mcp_entries = any(e.get("kind") == "mcp" for e in external_toolset_entries)
+                if not is_subagent and has_mcp_entries:
+                    await run_event_bus.publish(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        payload=ag_ui_mapper.step_started("connecting_mcp"),
+                    )
+                mcp_t0 = time.perf_counter()
                 active_toolsets, enter_warnings = await enter_external_toolsets(stack, external_toolset_entries)
+                mcp_connect_ms = int((time.perf_counter() - mcp_t0) * 1000)
                 for w in enter_warnings:
                     logger.warning(f"外部 MCP 运行期隔离告警: root_run_uid={root_run_uid}, msg={w}")
                 agent = _build_agent(model, active_toolsets)
                 if active_toolsets and hasattr(agent, "__aenter__"):
                     await stack.enter_async_context(agent)
+                if not is_subagent:
+                    await run_event_bus.publish(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        payload=ag_ui_mapper.step_started("waiting_model"),
+                    )
                 stream_kwargs: dict[str, Any] = {"message_history": pydantic_history or None}
                 if deferred_results_obj is not None:
                     stream_kwargs["deferred_tool_results"] = deferred_results_obj
-                events = await stack.enter_async_context(
-                    agent.run_stream_events(
-                        current_prompt,
-                        **stream_kwargs,
-                    )
-                )
-                async for event in events:
+
+                async def _handle_stream_event(event: Any) -> None:
+                    nonlocal first_token_t, reasoning_started, text_started, pending_reasoning_divider
+                    nonlocal pending_deferred_req, deferred_all_messages, result_output
                     if run_executor.is_cancelled(root_run_uid):
                         raise asyncio.CancelledError()
+                    if isinstance(event, EnqueuedMessagesEvent):
+                        enq_id = str(getattr(event, "enqueue_id", "") or "")
+                        supp_item = enqueue_id_to_item.get(enq_id)
+                        if supp_item and supp_item.message_uid not in injected_msg_uids:
+                            injected_msg_uids.add(supp_item.message_uid)
+                            if supp_item.content:
+                                injected_supplement_texts.append(supp_item.content)
+                            if reasoning_buf:
+                                pending_reasoning_divider = "\n\n--- 结合补充上下文继续思考 ---\n\n"
+                            await _mark_supplement_status(
+                                supp_item.message_uid,
+                                status="injected",
+                                enqueue_id=enq_id,
+                            )
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.context_supplement_injected(
+                                    message_id=supp_item.message_uid,
+                                    enqueue_id=enq_id,
+                                ),
+                            )
+                            if text_started and text_buf and not "".join(text_buf).endswith("\n\n"):
+                                sep = "\n\n"
+                                text_buf.append(sep)
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.text_message_content(
+                                        assistant_msg_uid, sep, subagent_run_id=subagent_run_id
+                                    ),
+                                )
+                        return
+
                     if isinstance(event, PartStartEvent):
                         if isinstance(event.part, ThinkingPart) and thinking_mode != ThinkingMode.DISABLED:
                             if first_token_t is None and event.part.content:
@@ -2122,6 +2388,30 @@ async def _execute_real_pydantic_ai(
                                     root_run_uid=root_run_uid,
                                     run_uid=run_uid,
                                     payload=ag_ui_mapper.reasoning_message_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+                                )
+                                if reasoning_buf:
+                                    prefix = pending_reasoning_divider or "\n\n"
+                                    pending_reasoning_divider = None
+                                    reasoning_buf.append(prefix)
+                                    await run_event_bus.publish(
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        payload=ag_ui_mapper.reasoning_message_content(
+                                            reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
+                                        ),
+                                    )
+                            elif pending_reasoning_divider:
+                                prefix = pending_reasoning_divider
+                                pending_reasoning_divider = None
+                                reasoning_buf.append(prefix)
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.reasoning_message_content(
+                                        reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
+                                    ),
                                 )
                             if event.part.content:
                                 reasoning_buf.append(event.part.content)
@@ -2153,6 +2443,23 @@ async def _execute_real_pydantic_ai(
                                     run_uid=run_uid,
                                     payload=ag_ui_mapper.text_message_content(
                                         assistant_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                    ),
+                                )
+                        elif isinstance(event.part, ToolCallPart):
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            await _close_open_reasoning()
+                            tc_id = str(getattr(event.part, "tool_call_id", "") or "")
+                            tc_name = str(getattr(event.part, "tool_name", "") or "")
+                            if tc_id and tc_name and tc_id not in streamed_tool_start_ids and tc_id not in resumed_tool_call_ids:
+                                streamed_tool_start_ids.add(tc_id)
+                                tool_starts[tc_id] = (tc_name, "", time.perf_counter(), shanghai_now(naive=True))
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.tool_call_start(
+                                        tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id
                                     ),
                                 )
                     elif isinstance(event, PartDeltaEvent):
@@ -2194,12 +2501,14 @@ async def _execute_real_pydantic_ai(
                         tc_args = event.part.args_as_json_str()
                         tool_starts[tc_id] = (tc_name, tc_args or "", time.perf_counter(), shanghai_now(naive=True))
                         if tc_id not in resumed_tool_call_ids:
-                            await run_event_bus.publish(
-                                session_uid=session_uid,
-                                root_run_uid=root_run_uid,
-                                run_uid=run_uid,
-                                payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
-                            )
+                            if tc_id not in streamed_tool_start_ids:
+                                streamed_tool_start_ids.add(tc_id)
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                )
                             if tc_args:
                                 await run_event_bus.publish(
                                     session_uid=session_uid,
@@ -2298,6 +2607,111 @@ async def _execute_real_pydantic_ai(
                             captured_usage["total_tokens"] += tot
                             captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
                             captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
+
+                if hasattr(agent, "iter"):
+                    async with agent.iter(current_prompt, **stream_kwargs) as agent_run:
+                        async def _enqueue_supplement(item: ContextSupplementItem) -> str | None:
+                            item_atts: list[Attachment] = []
+                            if item.attachment_uids:
+                                async with AsyncSessionLocal() as att_db:
+                                    rows = (
+                                        await att_db.execute(
+                                            select(Attachment).where(
+                                                Attachment.attachment_uid.in_(item.attachment_uids),
+                                                Attachment.is_deleted == 0,
+                                            )
+                                        )
+                                    ).scalars().all()
+                                    by_uid = {a.attachment_uid: a for a in rows}
+                                    item_atts = [by_uid[u] for u in item.attachment_uids if u in by_uid]
+                                for att_obj in item_atts:
+                                    if att_obj.kind == "file" and att_obj.attachment_uid not in file_attachments_map:
+                                        file_attachments_map[att_obj.attachment_uid] = att_obj
+
+                            wrapped_text = _format_supplement_prompt(item.content)
+                            prepared, extra_stats = _prepare_multimodal_turn_input(
+                                wrapped_text,
+                                item_atts,
+                                supports_vision=bool(model_cfg.get("supports_vision", False)),
+                            )
+                            for stat_k, stat_v in extra_stats.items():
+                                turn_att_stats[stat_k] = turn_att_stats.get(stat_k, 0) + stat_v
+                            priority = "when_idle" if item.mode == "when_idle" else "asap"
+                            if isinstance(prepared, list):
+                                enq_id = agent_run.enqueue(*prepared, priority=priority)
+                            else:
+                                enq_id = agent_run.enqueue(prepared, priority=priority)
+                            if enq_id:
+                                item.enqueue_id = enq_id
+                                enqueue_id_to_item[enq_id] = item
+                                await _mark_supplement_status(item.message_uid, enqueue_id=enq_id)
+                            return enq_id
+
+                        def _dequeue_supplement(enq_id: str) -> bool:
+                            ok = bool(agent_run.dequeue(enq_id))
+                            if ok:
+                                enqueue_id_to_item.pop(enq_id, None)
+                            return ok
+
+                        if not is_subagent:
+                            buffered_items = run_executor.register_steer_handler(
+                                root_run_uid,
+                                enqueue_fn=_enqueue_supplement,
+                                dequeue_fn=_dequeue_supplement,
+                            )
+                            db_queued = await _load_queued_supplements_from_db(root_run_uid)
+                            seen_muids: set[str] = set()
+                            for item in [*db_queued, *buffered_items]:
+                                if item.message_uid in seen_muids or item.message_uid in injected_msg_uids:
+                                    continue
+                                seen_muids.add(item.message_uid)
+                                enq_id = await _enqueue_supplement(item)
+                                if enq_id:
+                                    run_executor.record_enqueue_id(root_run_uid, item.message_uid, enq_id)
+
+                        try:
+                            async for node in agent_run:
+                                if run_executor.is_cancelled(root_run_uid):
+                                    raise asyncio.CancelledError()
+                                if Agent.is_model_request_node(node):
+                                    async with node.stream(agent_run.ctx) as req_stream:
+                                        async for event in req_stream:
+                                            await _handle_stream_event(event)
+                                elif Agent.is_call_tools_node(node):
+                                    async with node.stream(agent_run.ctx) as tool_stream:
+                                        async for event in tool_stream:
+                                            await _handle_stream_event(event)
+                        finally:
+                            if not is_subagent:
+                                run_executor.unregister_steer_handler(root_run_uid)
+
+                        if agent_run.result is not None:
+                            if isinstance(agent_run.result.output, DeferredToolRequests) and agent_run.result.output.approvals:
+                                pending_deferred_req = agent_run.result.output
+                                deferred_all_messages = list(agent_run.all_messages())
+                            else:
+                                result_output = str(agent_run.result.output or "")
+                            raw_usage = getattr(agent_run, "usage", None)
+                            if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
+                                raw_usage = raw_usage()
+                            if raw_usage is not None:
+                                captured_usage["input_tokens"] += int(getattr(raw_usage, "input_tokens", 0) or 0)
+                                captured_usage["output_tokens"] += int(getattr(raw_usage, "output_tokens", 0) or 0)
+                                tot = int(getattr(raw_usage, "total_tokens", 0) or 0)
+                                if tot <= 0:
+                                    tot = int(getattr(raw_usage, "input_tokens", 0) or 0) + int(getattr(raw_usage, "output_tokens", 0) or 0)
+                                captured_usage["total_tokens"] += tot
+                                captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
+                                captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
+                else:
+                    events = await stack.enter_async_context(
+                        agent.run_stream_events(
+                            current_prompt,
+                            **stream_kwargs,
+                        )
+                    )
+                    async for event in events:
+                        await _handle_stream_event(event)
             break
         except Exception as exc:
             await _close_open_reasoning()
@@ -2314,16 +2728,17 @@ async def _execute_real_pydantic_ai(
                     f"模型流式调用出现瞬时连接中断，准备第 {attempt + 2}/{max_stream_attempts} 次重试: "
                     f"root_run_uid={root_run_uid}, err={type(exc).__name__}, cause={exc.__cause__!r}"
                 )
-                if completed_tool_records or created_artifacts_meta:
+                if completed_tool_records or created_artifacts_meta or injected_supplement_texts:
                     tool_lines = "\n".join(
                         f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:]
                     )
                     art_lines = "\n".join(
                         f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta
                     )
+                    supp_lines = "\n".join(f"- 用户补充要求：{s}" for s in injected_supplement_texts)
                     current_prompt = (
                         f"用户原始请求：{user_prompt}\n\n"
-                        f"本轮已成功完成以下工具调用与产物：\n{tool_lines}\n{art_lines}\n\n"
+                        f"本轮已成功完成以下工具调用、产物与补充要求：\n{tool_lines}\n{art_lines}\n{supp_lines}\n\n"
                         f"刚才模型网络连接短暂中断。请不要重复调用已完成工具或重复保存同一产物，直接基于上述结果完成最终清晰回复。"
                     )
                 await asyncio.sleep(1.5 * (attempt + 1))
@@ -2536,6 +2951,14 @@ async def _execute_real_pydantic_ai(
     }
     if usage_sink is not None:
         usage_sink.update(usage_payload)
+    if not is_subagent:
+        timings = stage_timings or {}
+        logger.info(
+            f"Run 阶段耗时: root_run_uid={root_run_uid}, model={model_cfg.get('model_code')}, "
+            f"thinking={thinking_mode}, history_ms={timings.get('history_ms', 0)}, "
+            f"compact_ms={timings.get('compact_ms', 0)}, mcp_ms={mcp_connect_ms}, "
+            f"ttft_ms={ttft_ms}, total_ms={duration_ms}"
+        )
 
     await _append_message(
         session_uid=session_uid,
@@ -2632,47 +3055,8 @@ async def execute_root_run(
         await db.commit()
 
     root_usage: dict[str, Any] = {}
+    stage_timings: dict[str, int] = {}
     try:
-        async with AsyncSessionLocal() as db:
-            turn_attachments: list[Attachment] = []
-            if att_uids:
-                att_rows = (
-                    await db.execute(
-                        select(Attachment).where(
-                            Attachment.attachment_uid.in_(att_uids),
-                            Attachment.is_deleted == 0,
-                        )
-                    )
-                ).scalars().all()
-                by_uid = {a.attachment_uid: a for a in att_rows}
-                turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
-            session_file_attachments = await load_session_file_attachments(db, session_uid)
-
-            history = await repair_session_history(db, session_uid)
-
-            # 长会话自动上下文压缩（仅非 resume 轮次检查，失败绝不阻塞主流程）
-            if not resume_entries:
-                try:
-                    await compact_session_context(
-                        db,
-                        session_uid=session_uid,
-                        snapshot=snapshot,
-                        history_messages=history,
-                        force=False,
-                        exclude_latest_user=True,
-                    )
-                except Exception as exc:
-                    logger.warning(f"自动上下文压缩异常已忽略: session_uid={session_uid}, err={type(exc).__name__}: {exc}")
-
-            sess_for_ctx = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
-            active_context_summary = sess_for_ctx.context_summary if sess_for_ctx else None
-            compacted_up_to_seq = int(((sess_for_ctx.metadata_json or {}).get("compaction") or {}).get("compacted_up_to_seq") or 0) if sess_for_ctx else 0
-            if compacted_up_to_seq > 0 and history:
-                latest_seq = history[-1].seq
-                effective_history = [m for m in history if m.seq > compacted_up_to_seq or m.seq == latest_seq]
-            else:
-                effective_history = history
-
         if not resume_entries:
             await run_event_bus.publish(
                 session_uid=session_uid,
@@ -2692,6 +3076,63 @@ async def execute_root_run(
                     }
                 ),
             )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.step_started("preparing_context"),
+            )
+
+        async with AsyncSessionLocal() as db:
+            hist_t0 = time.perf_counter()
+            turn_attachments: list[Attachment] = []
+            if att_uids:
+                att_rows = (
+                    await db.execute(
+                        select(Attachment).where(
+                            Attachment.attachment_uid.in_(att_uids),
+                            Attachment.is_deleted == 0,
+                        )
+                    )
+                ).scalars().all()
+                by_uid = {a.attachment_uid: a for a in att_rows}
+                turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
+            session_file_attachments = await load_session_file_attachments(db, session_uid)
+
+            history = await repair_session_history(db, session_uid)
+            stage_timings["history_ms"] = int((time.perf_counter() - hist_t0) * 1000)
+
+            # 长会话自动上下文压缩（仅非 resume 轮次检查，失败绝不阻塞主流程）
+            compact_t0 = time.perf_counter()
+            if not resume_entries:
+                if len(history) >= 6:
+                    await run_event_bus.publish(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=root_run_uid,
+                        payload=ag_ui_mapper.step_started("compacting_context"),
+                    )
+                try:
+                    await compact_session_context(
+                        db,
+                        session_uid=session_uid,
+                        snapshot=snapshot,
+                        history_messages=history,
+                        force=False,
+                        exclude_latest_user=True,
+                    )
+                except Exception as exc:
+                    logger.warning(f"自动上下文压缩异常已忽略: session_uid={session_uid}, err={type(exc).__name__}: {exc}")
+            stage_timings["compact_ms"] = int((time.perf_counter() - compact_t0) * 1000)
+
+            sess_for_ctx = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+            active_context_summary = sess_for_ctx.context_summary if sess_for_ctx else None
+            compacted_up_to_seq = int(((sess_for_ctx.metadata_json or {}).get("compaction") or {}).get("compacted_up_to_seq") or 0) if sess_for_ctx else 0
+            if compacted_up_to_seq > 0 and history:
+                latest_seq = history[-1].seq
+                effective_history = [m for m in history if m.seq > compacted_up_to_seq or m.seq == latest_seq]
+            else:
+                effective_history = history
 
         model_cfg = snapshot.get("model") or {}
         is_demo = model_cfg.get("provider_code") == "local_demo" or model_cfg.get("model_code") == "yp-demo-multi-agent"
@@ -2728,6 +3169,7 @@ async def execute_root_run(
                 resume_entries=resume_entries,
                 context_summary=active_context_summary,
                 owner_id=owner_id,
+                stage_timings=stage_timings,
             )
 
         if waiting_resume:
@@ -2781,6 +3223,7 @@ async def execute_root_run(
                 payload=ag_ui_mapper.run_finished(session_uid, root_run_uid, result={"outcome": "completed"}),
             )
     except asyncio.CancelledError:
+        await _cancel_unconsumed_supplements(session_uid, root_run_uid, reason="run_cancelled")
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
             if row:
@@ -2803,6 +3246,7 @@ async def execute_root_run(
             logger.warning(f"发布取消终态事件失败（已更新 DB 状态）: root_run_uid={root_run_uid}, err={pub_exc}")
     except Exception as exc:
         logger.exception(f"根 Run 执行失败: root_run_uid={root_run_uid}")
+        await _cancel_unconsumed_supplements(session_uid, root_run_uid, reason="run_failed")
         safe_msg, error_detail = _extract_error_details(exc, snapshot)
         failure_code = RunFailureCode.TOOL_TIMEOUT if _is_timeout_error(exc) else RunFailureCode.LLM_ERROR
         async with AsyncSessionLocal() as db:
