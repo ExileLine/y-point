@@ -96,7 +96,7 @@ class BaseConfig(BaseSettings):
     DB_BACKEND: str = "sqlite"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: Optional[str] = None
-    DEV_SEED_ENABLED: bool = True
+    DEV_SEED_ENABLED: bool = False
     DEBUG: bool = True
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
@@ -163,6 +163,20 @@ class BaseConfig(BaseSettings):
     SANDBOX_DAILY_QUOTA_PER_USER: int = 500
     SANDBOX_ALLOW_FALLBACK_TO_SUBPROCESS: bool = False
 
+    # 平台超级管理员用户名列表与登录暴力破解限流配置
+    SUPERADMIN_USERNAMES: List[str] = ["admin"]
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
+
+    # 是否允许注册和执行本机进程 stdio MCP（默认关闭，防止宿主机任意命令执行）
+    MCP_STDIO_ENABLED: bool = False
+    MCP_STDIO_ALLOWED_COMMANDS: List[str] = [
+        "uvx",
+        "npx",
+        "mcp-server-fetch",
+        "mcp-server-filesystem",
+    ]
+
     # 大附件与长文档解析/OCR 配置
     ATTACHMENT_MAX_FILE_MB: int = 50
     ATTACHMENT_MAX_FULL_CHARS: int = 500_000
@@ -177,7 +191,7 @@ class BaseConfig(BaseSettings):
     LANGFUSE_PUBLIC_KEY: Optional[str] = None
     LANGFUSE_SECRET_KEY: Optional[str] = None
 
-    @field_validator("SANDBOX_ALLOWED_IMAGES", mode="before")
+    @field_validator("SANDBOX_ALLOWED_IMAGES", "MCP_STDIO_ALLOWED_COMMANDS", "SUPERADMIN_USERNAMES", mode="before")
     @classmethod
     def _parse_sandbox_allowed_images(cls, value: Any) -> Any:
         if isinstance(value, str):

@@ -74,6 +74,10 @@ export default function ApiKeysPage() {
       const res = await request<PaginatedResult<ApiKeyItem>>(
         `/api/v1/auth/api-keys?page=${page}&page_size=${pageSize}`,
       );
+      if (res.items.length === 0 && res.total > 0 && page > 1) {
+        setPage(Math.max(1, Math.ceil(res.total / pageSize)));
+        return;
+      }
       setKeys(res.items);
       setTotal(res.total);
     } catch (err) {

@@ -21,6 +21,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "reac
 import {
   ApiError,
   fetchSandboxStatus,
+  getCachedUser,
   request,
   type PaginatedResult,
   type ToolTestRunResult,
@@ -44,6 +45,8 @@ interface ToolRow {
   timeout_seconds: number;
   is_enabled: boolean;
   is_builtin: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
 }
 
 interface CachedMcpTool {
@@ -68,6 +71,8 @@ interface McpRow {
   default_requires_approval: boolean;
   allow_auto_match: boolean;
   is_enabled: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
 }
 
 const DEFAULT_TOOL_SCHEMA_TEXT = JSON.stringify(
@@ -131,6 +136,7 @@ function renderExecTypeTag(executionType: string, isBuiltin: boolean) {
 
 export default function ToolsResourcesPage() {
   const { message } = AntdApp.useApp();
+  const isAdmin = Boolean(getCachedUser()?.is_admin);
   const [tools, setTools] = useState<ToolRow[]>([]);
   const [toolsTotal, setToolsTotal] = useState(0);
   const [toolsPage, setToolsPage] = useState(1);
@@ -182,6 +188,18 @@ export default function ToolsResourcesPage() {
         request<PaginatedResult<ToolRow>>(`/api/v1/tools?page=${toolsPage}&page_size=${toolsPageSize}`),
         request<PaginatedResult<McpRow>>(`/api/v1/mcp-servers?page=${mcpsPage}&page_size=${mcpsPageSize}`),
       ]);
+      let clamped = false;
+      if (tPage.items.length === 0 && tPage.total > 0 && toolsPage > 1) {
+        setToolsPage(Math.max(1, Math.ceil(tPage.total / toolsPageSize)));
+        clamped = true;
+      }
+      if (mPage.items.length === 0 && mPage.total > 0 && mcpsPage > 1) {
+        setMcpsPage(Math.max(1, Math.ceil(mPage.total / mcpsPageSize)));
+        clamped = true;
+      }
+      if (clamped) {
+        return;
+      }
       setTools(tPage.items);
       setToolsTotal(tPage.total);
       setMcps(mPage.items);
@@ -210,6 +228,7 @@ export default function ToolsResourcesPage() {
       tags_json: [],
       timeout_seconds: 30,
       is_enabled: true,
+      is_shared: false,
       input_schema_text: DEFAULT_TOOL_SCHEMA_TEXT,
       headers_text: "{}",
       script_content: DEFAULT_PYTHON_SCRIPT,
@@ -243,6 +262,7 @@ export default function ToolsResourcesPage() {
       allow_auto_match: row.allow_auto_match ?? true,
       timeout_seconds: row.timeout_seconds ?? 30,
       is_enabled: row.is_enabled,
+      is_shared: Boolean(row.is_shared),
     });
     setToolOpen(true);
   };
@@ -346,7 +366,7 @@ export default function ToolsResourcesPage() {
 
     setSavingTool(true);
     try {
-      const common = {
+      const common: Record<string, unknown> = {
         name: String(values.name || "").trim(),
         description: String(values.description || "").trim(),
         execution_type: execType,
@@ -359,6 +379,9 @@ export default function ToolsResourcesPage() {
         timeout_seconds: values.timeout_seconds ?? 30,
         is_enabled: Boolean(values.is_enabled),
       };
+      if (isAdmin && !editingTool?.is_builtin) {
+        common.is_shared = Boolean(values.is_shared);
+      }
       if (editingTool) {
         await request(`/api/v1/tools/${editingTool.tool_uid}`, {
           method: "PUT",
@@ -445,6 +468,7 @@ export default function ToolsResourcesPage() {
       default_requires_approval: false,
       allow_auto_match: true,
       is_enabled: true,
+      is_shared: false,
     });
     setMcpOpen(true);
   };
@@ -467,6 +491,7 @@ export default function ToolsResourcesPage() {
       default_requires_approval: Boolean(row.default_requires_approval),
       allow_auto_match: row.allow_auto_match ?? true,
       is_enabled: row.is_enabled,
+      is_shared: Boolean(row.is_shared),
     });
     setMcpOpen(true);
   };
@@ -498,6 +523,9 @@ export default function ToolsResourcesPage() {
         allow_auto_match: Boolean(values.allow_auto_match),
         is_enabled: Boolean(values.is_enabled),
       };
+      if (isAdmin) {
+        common.is_shared = Boolean(values.is_shared);
+      }
       const rawAuth = String(values.auth_config_raw || "").trim();
       if (rawAuth) {
         common.auth_config_raw = rawAuth;
@@ -613,6 +641,11 @@ export default function ToolsResourcesPage() {
                             <Space size={6} wrap>
                               <span style={{ fontWeight: 500 }}>{r.name}</span>
                               {renderExecTypeTag(r.execution_type, r.is_builtin)}
+                              {!r.is_builtin && r.is_shared ? (
+                                <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                                  团队共享
+                                </Tag>
+                              ) : null}
                               {!r.is_builtin ? (
                                 r.allow_auto_match ? (
                                   <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
@@ -661,21 +694,27 @@ export default function ToolsResourcesPage() {
                               >
                                 试运行
                               </Button>
-                              <Button
-                                type="text"
-                                size="small"
-                                className="yp-action-secondary"
-                                icon={<Pencil size={13} />}
-                                onClick={() => openEditToolModal(r)}
-                              >
-                                编辑
-                              </Button>
-                              <span className="yp-table-action-divider" aria-hidden="true" />
-                              <Popconfirm title={`确定删除工具「${r.name}」吗？`} onConfirm={() => handleDeleteTool(r.tool_uid)}>
-                                <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
-                                  删除
-                                </Button>
-                              </Popconfirm>
+                              {r.can_manage !== false ? (
+                                <>
+                                  <Button
+                                    type="text"
+                                    size="small"
+                                    className="yp-action-secondary"
+                                    icon={<Pencil size={13} />}
+                                    onClick={() => openEditToolModal(r)}
+                                  >
+                                    编辑
+                                  </Button>
+                                  <span className="yp-table-action-divider" aria-hidden="true" />
+                                  <Popconfirm title={`确定删除工具「${r.name}」吗？`} onConfirm={() => handleDeleteTool(r.tool_uid)}>
+                                    <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                                      删除
+                                    </Button>
+                                  </Popconfirm>
+                                </>
+                              ) : (
+                                <Tag style={{ marginInlineEnd: 0 }}>只读</Tag>
+                              )}
                             </div>
                           ),
                       },
@@ -714,6 +753,11 @@ export default function ToolsResourcesPage() {
                           <div>
                             <Space size={6} wrap>
                               <span style={{ fontWeight: 500 }}>{r.name}</span>
+                              {r.is_shared ? (
+                                <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                                  团队共享
+                                </Tag>
+                              ) : null}
                               {r.allow_auto_match ? (
                                 <Tag color="blue" style={{ marginInlineEnd: 0 }}>
                                   自动匹配
@@ -764,35 +808,38 @@ export default function ToolsResourcesPage() {
                         title: "操作",
                         key: "actions",
                         width: 224,
-                        render: (_v, r) => (
-                          <div className="yp-table-actions">
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-primary"
-                              icon={<RefreshCw size={13} />}
-                              loading={syncingMcpUid === r.mcp_uid}
-                              onClick={() => handleSyncMcp(r.mcp_uid)}
-                            >
-                              探测同步
-                            </Button>
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-secondary"
-                              icon={<Pencil size={13} />}
-                              onClick={() => openEditMcpModal(r)}
-                            >
-                              编辑
-                            </Button>
-                            <span className="yp-table-action-divider" aria-hidden="true" />
-                            <Popconfirm title={`确定删除 MCP「${r.name}」吗？`} onConfirm={() => handleDeleteMcp(r.mcp_uid)}>
-                              <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
-                                删除
+                        render: (_v, r) =>
+                          r.can_manage === false ? (
+                            <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
+                          ) : (
+                            <div className="yp-table-actions">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-primary"
+                                icon={<RefreshCw size={13} />}
+                                loading={syncingMcpUid === r.mcp_uid}
+                                onClick={() => handleSyncMcp(r.mcp_uid)}
+                              >
+                                探测同步
                               </Button>
-                            </Popconfirm>
-                          </div>
-                        ),
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-secondary"
+                                icon={<Pencil size={13} />}
+                                onClick={() => openEditMcpModal(r)}
+                              >
+                                编辑
+                              </Button>
+                              <span className="yp-table-action-divider" aria-hidden="true" />
+                              <Popconfirm title={`确定删除 MCP「${r.name}」吗？`} onConfirm={() => handleDeleteMcp(r.mcp_uid)}>
+                                <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                                  删除
+                                </Button>
+                              </Popconfirm>
+                            </div>
+                          ),
                       },
                     ]}
                   />
@@ -889,6 +936,16 @@ export default function ToolsResourcesPage() {
               <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                 <Switch />
               </Form.Item>
+              {isAdmin ? (
+                <Form.Item
+                  label="团队共享"
+                  name="is_shared"
+                  valuePropName="checked"
+                  tooltip="开启后全体团队成员可在对话与 Agent 中只读使用该 MCP Server（鉴权凭据对成员隐藏）"
+                >
+                  <Switch />
+                </Form.Item>
+              ) : null}
             </Space>
           </Form>
         </Modal>
@@ -971,6 +1028,16 @@ export default function ToolsResourcesPage() {
               <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                 <Switch />
               </Form.Item>
+              {isAdmin ? (
+                <Form.Item
+                  label="团队共享"
+                  name="is_shared"
+                  valuePropName="checked"
+                  tooltip="开启后全体团队成员可在对话自动匹配、试运行与 Agent 绑定中只读使用该工具（静态请求头对成员隐藏）"
+                >
+                  <Switch disabled={Boolean(editingTool?.is_builtin)} />
+                </Form.Item>
+              ) : null}
             </Space>
 
             {watchedExecType === "http_webhook" ? (

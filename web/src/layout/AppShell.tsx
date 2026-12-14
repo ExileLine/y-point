@@ -1,12 +1,14 @@
-import { App as AntdApp, Button, Drawer, Tooltip } from "antd";
+import { App as AntdApp, Button, Drawer, Dropdown, Form, Input, Modal, Tooltip, type MenuProps } from "antd";
 import {
   Activity,
   BookOpen,
   Bot,
   ChevronLeft,
   ChevronRight,
+  ChevronsUpDown,
   Cpu,
   KeyRound,
+  Lock,
   LogOut,
   Menu,
   MessageSquare,
@@ -15,20 +17,35 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Users,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
-import { request, setAuthToken, type UserProfile } from "../api";
+import {
+  ApiError,
+  changeMyPassword,
+  clearAuthenticatedSession,
+  getCachedUser,
+  markAuthenticatedSession,
+  request,
+  type UserProfile,
+} from "../api";
 import { BrandLogo } from "../components/BrandLogo";
 import { CommandPalette } from "../components/CommandPalette";
 import { useTheme } from "../ThemeProvider";
 
 interface NavGroup {
   label: string;
-  items: Array<{ to: string; label: string; icon: LucideIcon }>;
+  items: Array<{ to: string; label: string; icon: LucideIcon; adminOnly?: boolean }>;
+}
+
+interface ChangePasswordFormValues {
+  current_password: string;
+  new_password: string;
+  confirm_password: string;
 }
 
 const NAV_GROUPS: NavGroup[] = [
@@ -50,10 +67,11 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
-    label: "开发者",
+    label: "系统与开发",
     items: [
       { to: "/sandbox", label: "沙箱治理", icon: ShieldCheck },
       { to: "/api-keys", label: "API Keys", icon: KeyRound },
+      { to: "/users", label: "用户管理", icon: Users, adminOnly: true },
     ],
   },
 ];
@@ -72,10 +90,23 @@ export function AppShell() {
   const navigate = useNavigate();
   const { resolvedTheme, setPreference } = useTheme();
   const { message } = AntdApp.useApp();
-  const [user, setUser] = useState<UserProfile | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(() => getCachedUser());
   const [collapsed, setCollapsed] = useState<boolean>(() => readSidebarCollapsed());
   const [cmdOpen, setCmdOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [pwdSubmitting, setPwdSubmitting] = useState(false);
+  const [pwdForm] = Form.useForm<ChangePasswordFormValues>();
+
+  const isAdmin = Boolean(user?.is_admin);
+  const visibleNavGroups = useMemo(
+    () =>
+      NAV_GROUPS.map((group) => ({
+        ...group,
+        items: group.items.filter((item) => !item.adminOnly || isAdmin),
+      })).filter((group) => group.items.length > 0),
+    [isAdmin],
+  );
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -94,6 +125,7 @@ export function AppShell() {
     request<UserProfile>("/api/v1/auth/me")
       .then((profile) => {
         if (active) {
+          markAuthenticatedSession(profile);
           setUser(profile);
         }
       })
@@ -125,7 +157,7 @@ export function AppShell() {
     } catch {
       // 忽略退出异常，强制清理本地令牌
     }
-    setAuthToken(null);
+    clearAuthenticatedSession();
     message.success("已退出登录");
     navigate("/login", { replace: true });
   };
@@ -134,8 +166,49 @@ export function AppShell() {
     setPreference(resolvedTheme === "dark" ? "light" : "dark");
   };
 
+  const handleOpenChangePwd = () => {
+    pwdForm.resetFields();
+    setMobileNavOpen(false);
+    setPwdModalOpen(true);
+  };
+
+  const handleChangePassword = async (values: ChangePasswordFormValues) => {
+    setPwdSubmitting(true);
+    try {
+      const res = await changeMyPassword(values.current_password, values.new_password);
+      if (res?.user) {
+        markAuthenticatedSession(res.user);
+        setUser(res.user);
+      }
+      message.success("密码已更新，其他设备会话已自动失效");
+      setPwdModalOpen(false);
+      pwdForm.resetFields();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "修改密码失败");
+    } finally {
+      setPwdSubmitting(false);
+    }
+  };
+
   const displayName = user?.nickname || user?.username || "管理员";
   const avatarInitial = displayName.trim().slice(0, 1).toUpperCase() || "A";
+
+  const accountMenuItems: MenuProps["items"] = [
+    {
+      key: "change-password",
+      icon: <Lock size={14} />,
+      label: "修改密码",
+      onClick: handleOpenChangePwd,
+    },
+    { type: "divider" },
+    {
+      key: "logout",
+      icon: <LogOut size={14} />,
+      label: "退出登录",
+      danger: true,
+      onClick: () => void handleLogout(),
+    },
+  ];
 
   return (
     <div className="yp-app-shell">
@@ -183,7 +256,7 @@ export function AppShell() {
         </div>
 
         <nav className="yp-sidebar-nav">
-          {NAV_GROUPS.map((group, groupIdx) => (
+          {visibleNavGroups.map((group, groupIdx) => (
             <div key={group.label} className="yp-nav-group">
               {!collapsed ? (
                 <div className="yp-nav-group-label">{group.label}</div>
@@ -216,38 +289,67 @@ export function AppShell() {
 
         <div className="yp-sidebar-footer">
           {!collapsed ? (
-            <div className="yp-sidebar-user">
-              <span className="yp-user-avatar" aria-hidden="true">
-                {avatarInitial}
-              </span>
-              <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                <div style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.3 }}>{displayName}</div>
-                <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", lineHeight: 1.3 }}>
-                  {user?.username || "admin"}
-                </div>
+            <>
+              <Dropdown menu={{ items: accountMenuItems }} trigger={["click"]} placement="topLeft">
+                <button
+                  type="button"
+                  className="yp-sidebar-user-btn"
+                  title={`${displayName} (@${user?.username || "admin"})`}
+                  aria-label="账号菜单"
+                >
+                  <span className="yp-user-avatar" aria-hidden="true">
+                    {avatarInitial}
+                  </span>
+                  <div className="yp-sidebar-user-text">
+                    <div className="yp-sidebar-user-name">{displayName}</div>
+                    <div className="yp-sidebar-user-handle">{user?.username || "admin"}</div>
+                  </div>
+                  <ChevronsUpDown size={13} className="yp-sidebar-user-caret" aria-hidden="true" />
+                </button>
+              </Dropdown>
+              <div style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
+                <Tooltip placement="top" title={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+                  <Button
+                    type="text"
+                    size="small"
+                    aria-label="切换主题"
+                    icon={resolvedTheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+                    onClick={toggleTheme}
+                  />
+                </Tooltip>
               </div>
+            </>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+              <Tooltip placement="right" title="修改密码">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="修改密码"
+                  icon={<Lock size={15} />}
+                  onClick={handleOpenChangePwd}
+                />
+              </Tooltip>
+              <Tooltip placement="right" title={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="切换主题"
+                  icon={resolvedTheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+                  onClick={toggleTheme}
+                />
+              </Tooltip>
+              <Tooltip placement="right" title="退出登录">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="退出登录"
+                  icon={<LogOut size={15} />}
+                  onClick={handleLogout}
+                />
+              </Tooltip>
             </div>
-          ) : null}
-          <div style={{ display: "flex", flexDirection: collapsed ? "column" : "row", alignItems: "center", gap: 4 }}>
-            <Tooltip placement={collapsed ? "right" : "top"} title={resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题"}>
-              <Button
-                type="text"
-                size="small"
-                aria-label="切换主题"
-                icon={resolvedTheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-                onClick={toggleTheme}
-              />
-            </Tooltip>
-            <Tooltip placement={collapsed ? "right" : "top"} title="退出登录">
-              <Button
-                type="text"
-                size="small"
-                aria-label="退出登录"
-                icon={<LogOut size={15} />}
-                onClick={handleLogout}
-              />
-            </Tooltip>
-          </div>
+          )}
         </div>
       </aside>
       <main className="yp-main-area">
@@ -291,7 +393,7 @@ export function AppShell() {
         styles={{ body: { padding: 0, display: "flex", flexDirection: "column" } }}
       >
         <nav className="yp-sidebar-nav" style={{ padding: 12 }}>
-          {NAV_GROUPS.map((group) => (
+          {visibleNavGroups.map((group) => (
             <div key={group.label} className="yp-nav-group">
               <div className="yp-nav-group-label">{group.label}</div>
               {group.items.map((item) => {
@@ -312,28 +414,99 @@ export function AppShell() {
           ))}
         </nav>
         <div className="yp-sidebar-footer">
-          <div className="yp-sidebar-user">
-            <span className="yp-user-avatar" aria-hidden="true">
-              {avatarInitial}
-            </span>
-            <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              <div style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.3 }}>{displayName}</div>
-              <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", lineHeight: 1.3 }}>
-                {user?.username || "admin"}
+          <Dropdown menu={{ items: accountMenuItems }} trigger={["click"]} placement="topLeft">
+            <button
+              type="button"
+              className="yp-sidebar-user-btn"
+              title={`${displayName} (@${user?.username || "admin"})`}
+              aria-label="账号菜单"
+            >
+              <span className="yp-user-avatar" aria-hidden="true">
+                {avatarInitial}
+              </span>
+              <div className="yp-sidebar-user-text">
+                <div className="yp-sidebar-user-name">{displayName}</div>
+                <div className="yp-sidebar-user-handle">{user?.username || "admin"}</div>
               </div>
-            </div>
+              <ChevronsUpDown size={13} className="yp-sidebar-user-caret" aria-hidden="true" />
+            </button>
+          </Dropdown>
+          <div style={{ display: "inline-flex", alignItems: "center", flexShrink: 0 }}>
+            <Button
+              type="text"
+              size="small"
+              aria-label="切换主题"
+              icon={resolvedTheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              onClick={toggleTheme}
+            />
           </div>
-          <Button
-            type="text"
-            size="small"
-            aria-label="退出登录"
-            icon={<LogOut size={15} />}
-            onClick={handleLogout}
-          />
         </div>
       </Drawer>
 
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+      <Modal
+        open={pwdModalOpen}
+        title="修改登录密码"
+        okText="保存新密码"
+        cancelText="取消"
+        confirmLoading={pwdSubmitting}
+        onCancel={() => setPwdModalOpen(false)}
+        onOk={() => pwdForm.submit()}
+        destroyOnHidden
+        width={420}
+      >
+        <Form<ChangePasswordFormValues>
+          form={pwdForm}
+          layout="vertical"
+          onFinish={(values) => void handleChangePassword(values)}
+          style={{ marginTop: 12 }}
+        >
+          <Form.Item
+            name="current_password"
+            label="当前密码"
+            rules={[{ required: true, message: "请输入当前密码" }]}
+          >
+            <Input.Password placeholder="请输入当前密码" autoComplete="current-password" />
+          </Form.Item>
+          <Form.Item
+            name="new_password"
+            label="新密码"
+            rules={[
+              { required: true, message: "请输入新密码" },
+              { min: 8, message: "新密码至少 8 位字符" },
+              {
+                validator: (_, val: string | undefined) => {
+                  if (!val) return Promise.resolve();
+                  const byteLen = new TextEncoder().encode(val).length;
+                  if (byteLen > 72) return Promise.reject(new Error("密码 UTF-8 字节长度不能超过 72"));
+                  return Promise.resolve();
+                },
+              },
+            ]}
+          >
+            <Input.Password placeholder="至少 8 位字符" autoComplete="new-password" />
+          </Form.Item>
+          <Form.Item
+            name="confirm_password"
+            label="确认新密码"
+            dependencies={["new_password"]}
+            rules={[
+              { required: true, message: "请再次输入新密码" },
+              ({ getFieldValue }) => ({
+                validator(_, value) {
+                  if (!value || getFieldValue("new_password") === value) {
+                    return Promise.resolve();
+                  }
+                  return Promise.reject(new Error("两次输入的新密码不一致"));
+                },
+              }),
+            ]}
+          >
+            <Input.Password placeholder="请再次输入新密码" autoComplete="new-password" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <CommandPalette open={cmdOpen} isAdmin={isAdmin} onClose={() => setCmdOpen(false)} />
     </div>
   );
 }

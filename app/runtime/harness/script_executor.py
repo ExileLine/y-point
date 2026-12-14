@@ -7,8 +7,9 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import signal
 import sys
@@ -30,6 +31,7 @@ from app.runtime.harness.sandbox_governance import (
 )
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB stdout/stderr cap
+_MAX_PIPE_CAPTURE_BYTES = _MAX_OUTPUT_BYTES + 4096
 _MAX_FSIZE_BYTES = 10 * 1024 * 1024  # 10 MB max single file write
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _BLOCKED_ENV_KEYS = frozenset(
@@ -44,8 +46,41 @@ _BLOCKED_ENV_KEYS = frozenset(
         "GEMINI_API_KEY",
         "OPENSANDBOX_API_KEY",
         "AWS_SECRET_ACCESS_KEY",
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONOPTIMIZE",
+        "PYTHONINSPECT",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "CDPATH",
+        "HOME",
+        "TMPDIR",
+        "YP_TOOL_ARGS_JSON",
+        "YP_ARGS_FILE",
+        "YP_SKILL_DIR",
     }
 )
+
+
+def _validate_sandbox_rel_script_path(script_rel_path: str | None) -> str:
+    """校验技能脚本相对路径，阻断绝对路径、路径穿越、空字节与反斜杠。"""
+    raw = (script_rel_path or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError("非法的技能脚本路径")
+    stripped = raw.lstrip("/")
+    if not stripped:
+        raise ValueError("非法的技能脚本路径")
+    rel = PurePosixPath(stripped)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+        raise ValueError(f"非法的技能脚本相对路径: {raw}")
+    return rel.as_posix()
 
 
 @dataclass(slots=True)
@@ -168,6 +203,62 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+async def _read_stream_capped(stream: asyncio.StreamReader | None, max_bytes: int) -> tuple[bytes, bool]:
+    """以有界内存读取子进程输出流，超限时丢弃后续字节并持续排空防止子进程写阻塞。"""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    captured = 0
+    capped = False
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        if captured < max_bytes:
+            remaining = max_bytes - captured
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                captured += len(chunk)
+            else:
+                chunks.append(chunk[:remaining])
+                captured += remaining
+                capped = True
+        else:
+            capped = True
+    return b"".join(chunks), capped
+
+
+async def _communicate_capped(
+    proc: asyncio.subprocess.Process,
+    stdin_bytes: bytes,
+    max_bytes: int,
+) -> tuple[bytes, bytes, bool, bool]:
+    """向子进程写入 stdin 并在严格内存上限下并发排空 stdout/stderr。"""
+
+    async def _write_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            if stdin_bytes:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    _, (raw_out, out_capped), (raw_err, err_capped) = await asyncio.gather(
+        _write_stdin(),
+        _read_stream_capped(proc.stdout, max_bytes),
+        _read_stream_capped(proc.stderr, max_bytes),
+    )
+    await proc.wait()
+    return raw_out, raw_err, out_capped, err_capped
+
+
 class SubprocessScriptExecutor:
     """Tier 1 进程级隔离执行器：无 shell 注入、环境变量清零、独立临时目录、进程组超时强杀与输出截断。"""
 
@@ -266,9 +357,15 @@ class SubprocessScriptExecutor:
                 )
 
             try:
-                raw_out, raw_err = await asyncio.wait_for(proc.communicate(input=args_bytes), timeout=float(timeout_sec))
+                raw_out, raw_err, out_capped, err_capped = await asyncio.wait_for(
+                    _communicate_capped(proc, args_bytes, _MAX_PIPE_CAPTURE_BYTES),
+                    timeout=float(timeout_sec),
+                )
             except asyncio.TimeoutError:
-                await _kill_process_group(proc)
+                try:
+                    await asyncio.shield(_kill_process_group(proc))
+                except BaseException:
+                    pass
                 return ScriptExecResult(
                     ok=False,
                     exit_code=None,
@@ -279,6 +376,12 @@ class SubprocessScriptExecutor:
                     sandbox_mode="subprocess",
                     error_message=f"脚本执行超时（>{timeout_sec}s），已强制终止进程组",
                 )
+            except BaseException:
+                try:
+                    await asyncio.shield(_kill_process_group(proc))
+                except BaseException:
+                    pass
+                raise
 
             stdout_text, out_trunc = _truncate_text(raw_out or b"")
             stderr_text, err_trunc = _truncate_text(raw_err or b"")
@@ -292,7 +395,7 @@ class SubprocessScriptExecutor:
                 timed_out=False,
                 sandbox_mode="subprocess",
                 error_message=None if exit_code == 0 else (stderr_text.strip()[:260] or f"脚本返回非零退出码 {exit_code}"),
-                truncated=(out_trunc or err_trunc),
+                truncated=(out_trunc or err_trunc or out_capped or err_capped),
             )
 
 
@@ -370,9 +473,26 @@ class OpenSandboxScriptExecutor:
                 write_entry_cls = WriteEntry
 
             is_python = execution_type == ToolExecutionType.PYTHON_SCRIPT
-            clean_rel_script = (script_rel_path or "").strip().lstrip("/")
-            use_in_place_skill_script = bool(skill_dir is not None and skill_dir.is_dir() and clean_rel_script)
-            script_path = f"/tmp/yp_skill/{clean_rel_script}" if use_in_place_skill_script else ("/tmp/yp_tool.py" if is_python else "/tmp/yp_tool.sh")
+            raw_rel_script = (script_rel_path or "").strip()
+            use_in_place_skill_script = bool(skill_dir is not None and skill_dir.is_dir() and raw_rel_script)
+            if use_in_place_skill_script:
+                try:
+                    clean_rel_script = _validate_sandbox_rel_script_path(raw_rel_script)
+                except ValueError as exc:
+                    return ScriptExecResult(
+                        ok=False,
+                        exit_code=None,
+                        stdout="",
+                        stderr="",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        sandbox_mode="opensandbox",
+                        error_message=str(exc),
+                        rejected=True,
+                        reject_reason="invalid_script_path",
+                    )
+                script_path = f"/tmp/yp_skill/{clean_rel_script}"
+            else:
+                script_path = "/tmp/yp_tool.py" if is_python else "/tmp/yp_tool.sh"
             args_path = "/tmp/yp_args.json"
             args_json = json.dumps(arguments or {}, ensure_ascii=False)
 
@@ -417,13 +537,17 @@ class OpenSandboxScriptExecutor:
             if isinstance(allowed_env, dict):
                 for k, v in allowed_env.items():
                     key = str(k).strip()
-                    if key and key.upper() not in _BLOCKED_ENV_KEYS and _SAFE_ENV_KEY_RE.match(key.upper()):
+                    if not key or key.upper() in _BLOCKED_ENV_KEYS or key.upper().startswith("YP_SECRET"):
+                        continue
+                    if _SAFE_ENV_KEY_RE.match(key.upper()):
                         env_vars[key] = str(v)
             for k, v in env_vars.items():
                 safe_v = str(v).replace("'", "'\"'\"'")
                 env_prefix_parts.append(f"{k}='{safe_v}'")
             env_prefix = " ".join(env_prefix_parts)
-            base_cmd = f"python3 -I {script_path} < {args_path}" if is_python else f"bash --noprofile --norc {script_path} < {args_path}"
+            q_script = shlex.quote(script_path)
+            q_args = shlex.quote(args_path)
+            base_cmd = f"python3 -I {q_script} < {q_args}" if is_python else f"bash --noprofile --norc {q_script} < {q_args}"
             run_cmd = f"{env_prefix} {base_cmd}" if env_prefix else base_cmd
             full_cmd = f"cd /tmp/yp_skill && {run_cmd}" if has_skill_dir else run_cmd
 
@@ -476,8 +600,8 @@ class OpenSandboxScriptExecutor:
         finally:
             if sandbox is not None:
                 try:
-                    await sandbox.destroy()
-                except Exception:
+                    await asyncio.shield(sandbox.destroy())
+                except BaseException:
                     pass
 
 
@@ -505,7 +629,9 @@ async def execute_script_tool(
 ) -> ScriptExecResult:
     """按配置与治理策略分发脚本执行到 subprocess 进程隔离或 OpenSandbox 容器沙箱。"""
     conf = get_config()
-    effective_mode = (sandbox_mode or conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower()
+    configured_mode = (conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower()
+    requested_mode = (sandbox_mode or "").strip().lower() or configured_mode
+    effective_mode = requested_mode
     effective_image = (
         (sandbox_image or conf.OPENSANDBOX_DEFAULT_IMAGE or "python:3.12-slim").strip()
         if effective_mode == "opensandbox"
@@ -539,6 +665,15 @@ async def execute_script_tool(
                 error_message=msg,
             )
         return res
+
+    # 0. 沙箱模式合法性与防降级硬校验
+    if requested_mode not in {"subprocess", "opensandbox"}:
+        return await _reject("invalid_sandbox_mode", f"不支持的脚本沙箱模式：{requested_mode}")
+    if configured_mode == "opensandbox" and requested_mode != "opensandbox" and not conf.SANDBOX_ALLOW_FALLBACK_TO_SUBPROCESS:
+        return await _reject(
+            "sandbox_downgrade_blocked",
+            "当前环境已强制要求 OpenSandbox 容器隔离，禁止降级为宿主机 subprocess 执行",
+        )
 
     # 1. 脚本内容体积与超时硬上限校验
     valid_payload, payload_err, eff_timeout = validate_script_payload(script_content, timeout_seconds)

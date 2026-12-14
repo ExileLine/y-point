@@ -19,8 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode, ModelProviderType
+from app.core.permissions import assert_owner_or_admin
 from app.core.security import decrypt_secret
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.admin import Admin
 from app.models.knowledge.kb_chunk import KbChunk
 from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
@@ -278,11 +280,13 @@ async def list_kb_documents(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询指定知识库下未删除文档，并附带分块向量维度。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库", allow_shared_none=True)
     stmt = select(KbDocument).where(KbDocument.kb_uid == kb_uid, KbDocument.is_deleted == 0)
     keyword = (q or "").strip()
     if keyword:
@@ -319,11 +323,13 @@ async def upload_kb_document(
     enable_ocr: bool = False,
     ocr_max_pages: int = 10,
     http_transport: httpx.AsyncBaseTransport | None = None,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """上传知识库文档：多格式结构化解析（最高 50 MB / 50 万字，支持可选扫描件 OCR）→ 切片 → 向量化。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库")
 
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -341,6 +347,7 @@ async def upload_kb_document(
     extracted = str(parsed.get("full_text") or "").strip()
     ocr_pages_count = 0
 
+    orig_parse_status = parse_status
     if parse_status in {"needs_ocr", "partial_ocr"} and scanned_pages:
         if enable_ocr:
             ocr_map = await document_indexer.ocr_pdf_bytes_pages(
@@ -349,6 +356,13 @@ async def upload_kb_document(
                 page_numbers=scanned_pages,
                 max_pages=max(1, min(int(ocr_max_pages or 10), 20)),
             )
+            has_ocr_text = any(bool(v.strip()) for v in ocr_map.values())
+            if orig_parse_status == "needs_ocr" and not has_ocr_text:
+                raise CustomException(
+                    status_code=400,
+                    detail=f"「{filename}」扫描件 OCR 未识别到任何有效文字，请检查 PDF 清晰度或视觉模型配置",
+                    custom_code=10005,
+                )
             ocr_pages_count = len(ocr_map)
             pages_meta = list(idx_meta.get("pages") or [])
             page_blocks: dict[int, str] = {}
@@ -452,8 +466,14 @@ async def list_document_chunks(
     *,
     page: int = DEFAULT_PAGE,
     page_size: int = 50,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询指定文档的切片列表（不返回大体积原始向量数组，只返回维度信息）。"""
+    if actor is not None:
+        kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
+        if not kb:
+            raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+        assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库", allow_shared_none=True)
     stmt = (
         select(KbChunk)
         .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid == doc_uid, KbChunk.is_deleted == 0)
@@ -477,11 +497,12 @@ async def list_document_chunks(
     return build_page_result(items, total=total, page=safe_page, page_size=safe_size)
 
 
-async def delete_kb_document(db: AsyncSession, kb_uid: str, doc_uid: str) -> None:
+async def delete_kb_document(db: AsyncSession, kb_uid: str, doc_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除知识库文档及其全部切片，并刷新文档计数。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库")
     doc = (
         await db.execute(
             select(KbDocument).where(KbDocument.kb_uid == kb_uid, KbDocument.doc_uid == doc_uid, KbDocument.is_deleted == 0)
@@ -506,11 +527,13 @@ async def reindex_knowledge_base(
     kb_uid: str,
     *,
     http_transport: httpx.AsyncBaseTransport | None = None,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """使用知识库当前绑定的 Embedding 模型为所有切片重新生成向量。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库")
     if not kb.embedding_model_uid:
         raise CustomException(status_code=400, detail="当前知识库尚未配置 Embedding 模型，请先在编辑弹窗中选择", custom_code=10005)
 
@@ -747,10 +770,11 @@ async def retrieve_from_knowledge_bases(
         doc_obj = doc_map.get(chunk.doc_uid)
         kw_score = bm25_scores[idx]
         q_vec = query_vectors_by_model.get(kb_obj.embedding_model_uid or "")
-        if used_pgvector and q_vec and chunk.embedding_json:
-            sem_score = pg_scores_by_chunk.get(chunk.chunk_uid, 0.0)
-        elif q_vec and chunk.embedding_json:
-            sem_score = _cosine_similarity(q_vec, chunk.embedding_json)
+        if q_vec and chunk.embedding_json:
+            if chunk.chunk_uid in pg_scores_by_chunk:
+                sem_score = pg_scores_by_chunk[chunk.chunk_uid]
+            else:
+                sem_score = _cosine_similarity(q_vec, chunk.embedding_json)
         else:
             sem_score = 0.0
 

@@ -129,6 +129,8 @@ class RunEventBus:
             return next_seq
 
         lock = self._get_lock(root_run_uid)
+        event_type = str(payload.get("type", "CUSTOM"))
+        is_terminal = event_type in TERMINAL_EVENT_TYPES
         async with lock:
             async with AsyncSessionLocal() as db:
                 if root_run_uid not in self._seq_counters:
@@ -144,17 +146,23 @@ class RunEventBus:
                     root_run_uid=root_run_uid,
                     run_uid=run_uid,
                     seq=next_seq,
-                    event_type=str(payload.get("type", "CUSTOM")),
+                    event_type=event_type,
                     payload_json=payload,
                 )
                 db.add(event_row)
                 await db.commit()
 
-        for queue in list(self._subscribers.get(root_run_uid, set())):
-            try:
-                queue.put_nowait((next_seq, payload))
-            except asyncio.QueueFull:
-                pass
+            for queue in list(self._subscribers.get(root_run_uid, set())):
+                try:
+                    queue.put_nowait((next_seq, payload))
+                except asyncio.QueueFull:
+                    pass
+
+            if is_terminal:
+                self._seq_counters.pop(root_run_uid, None)
+
+        if is_terminal and not lock.locked():
+            self._seq_locks.pop((id(asyncio.get_running_loop()), root_run_uid), None)
         return next_seq
 
     async def _stream_events_redis(
@@ -212,6 +220,23 @@ class RunEventBus:
 
                     if seq <= last_sent_seq:
                         continue
+                    if seq > last_sent_seq + 1:
+                        async with AsyncSessionLocal() as db:
+                            missed = (
+                                await db.execute(
+                                    select(RunEvent)
+                                    .where(RunEvent.root_run_uid == root_run_uid, RunEvent.seq > last_sent_seq)
+                                    .order_by(RunEvent.seq.asc())
+                                )
+                            ).scalars().all()
+                        for row in missed:
+                            last_sent_seq = row.seq
+                            last_activity = time.monotonic()
+                            yield format_sse_frame(row.seq, row.payload_json)
+                            if row.event_type in TERMINAL_EVENT_TYPES:
+                                return
+                        if seq <= last_sent_seq:
+                            continue
                     last_sent_seq = seq
                     last_activity = time.monotonic()
                     yield format_sse_frame(seq, payload)
@@ -295,14 +320,45 @@ class RunEventBus:
                     seq, payload = await asyncio.wait_for(queue.get(), timeout=heartbeat_seconds)
                 except asyncio.TimeoutError:
                     async with AsyncSessionLocal() as db:
+                        missed = (
+                            await db.execute(
+                                select(RunEvent)
+                                .where(RunEvent.root_run_uid == root_run_uid, RunEvent.seq > last_sent_seq)
+                                .order_by(RunEvent.seq.asc())
+                            )
+                        ).scalars().all()
                         run_row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
-                        if run_row and run_row.state in TERMINAL_RUN_STATES:
+                        run_state = run_row.state if run_row else None
+
+                    for row in missed:
+                        last_sent_seq = row.seq
+                        yield format_sse_frame(row.seq, row.payload_json)
+                        if row.event_type in TERMINAL_EVENT_TYPES:
                             return
+
+                    if run_state in TERMINAL_RUN_STATES:
+                        return
                     yield ": heartbeat\n\n"
                     continue
 
                 if seq <= last_sent_seq:
                     continue
+                if seq > last_sent_seq + 1:
+                    async with AsyncSessionLocal() as db:
+                        missed = (
+                            await db.execute(
+                                select(RunEvent)
+                                .where(RunEvent.root_run_uid == root_run_uid, RunEvent.seq > last_sent_seq)
+                                .order_by(RunEvent.seq.asc())
+                            )
+                        ).scalars().all()
+                    for row in missed:
+                        last_sent_seq = row.seq
+                        yield format_sse_frame(row.seq, row.payload_json)
+                        if row.event_type in TERMINAL_EVENT_TYPES:
+                            return
+                    if seq <= last_sent_seq:
+                        continue
                 last_sent_seq = seq
                 yield format_sse_frame(seq, payload)
                 if payload.get("type") in TERMINAL_EVENT_TYPES:

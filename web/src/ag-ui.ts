@@ -1,6 +1,6 @@
 import { createParser } from "eventsource-parser";
 
-import { getAuthToken, type ArtifactMeta, type InterruptItem, type KbCitationItem, type PlanTaskItem } from "./api";
+import { handleUnauthorized, type ArtifactMeta, type InterruptItem, type KbCitationItem, type PlanTaskItem } from "./api";
 
 export interface LiveToolCall {
   toolCallId: string;
@@ -93,8 +93,11 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
   const next: LiveRunState = {
     ...prev,
     lastEventId: eventId && eventId > prev.lastEventId ? eventId : prev.lastEventId,
-    toolCalls: [...prev.toolCalls],
-    subagents: prev.subagents.map((s) => ({ ...s, toolCalls: [...s.toolCalls] })),
+    toolCalls: prev.toolCalls.map((t) => ({ ...t })),
+    subagents: prev.subagents.map((s) => ({
+      ...s,
+      toolCalls: s.toolCalls.map((t) => ({ ...t })),
+    })),
   };
 
   if (type === "RUN_STARTED") {
@@ -276,10 +279,27 @@ async function consumeSseResponse(
   while (true) {
     const { done, value } = await reader.read();
     if (done) {
+      const tail = decoder.decode();
+      if (tail) {
+        parser.feed(tail);
+      }
       break;
     }
     parser.feed(decoder.decode(value, { stream: true }));
   }
+}
+
+function parseHttpErrorMessage(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim();
+  } catch {
+    // 非 JSON 文本直接返回
+  }
+  return trimmed;
 }
 
 /** 统一经 AG-UI 标准端点提交或恢复运行，并返回流消费 Promise。 */
@@ -293,19 +313,19 @@ export async function streamAgUiRun(params: {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
   });
-  const token = getAuthToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
   const resp = await fetch("/api/v1/ag-ui/runs", {
     method: "POST",
     headers,
     body: JSON.stringify(params.payload),
     signal: params.signal,
+    credentials: "same-origin",
   });
+  if (resp.status === 401) {
+    handleUnauthorized();
+  }
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new Error(errText || `AG-UI 提交失败（HTTP ${resp.status}）`);
+    throw new Error(parseHttpErrorMessage(errText, `AG-UI 提交失败（HTTP ${resp.status}）`));
   }
   const runUid = resp.headers.get("X-Run-Uid");
   if (runUid && params.onRunUid) {
@@ -325,18 +345,18 @@ export async function reconnectRunEvents(params: {
     Accept: "text/event-stream",
     "Last-Event-ID": String(params.afterSeq),
   });
-  const token = getAuthToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
   const resp = await fetch(`/api/v1/runs/${params.runUid}/events?after_seq=${params.afterSeq}`, {
     method: "GET",
     headers,
     signal: params.signal,
+    credentials: "same-origin",
   });
+  if (resp.status === 401) {
+    handleUnauthorized();
+  }
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new Error(errText || `SSE 恢复失败（HTTP ${resp.status}）`);
+    throw new Error(parseHttpErrorMessage(errText, `SSE 恢复失败（HTTP ${resp.status}）`));
   }
   await consumeSseResponse(resp, params.onEvent);
 }

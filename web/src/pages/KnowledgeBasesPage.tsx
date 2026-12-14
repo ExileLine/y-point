@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   ApiError,
+  getCachedUser,
   isEmbeddingModel,
   request,
   uploadKbDocument,
@@ -46,6 +47,8 @@ interface KbRow {
   default_retrieval_mode: string;
   document_count: number;
   is_enabled: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
 }
 
 const RETRIEVAL_MODE_LABELS: Record<string, string> = {
@@ -60,6 +63,7 @@ function formatRetrievalMode(mode: string): string {
 
 export default function KnowledgeBasesPage() {
   const { message } = AntdApp.useApp();
+  const isAdmin = Boolean(getCachedUser()?.is_admin);
   const [kbs, setKbs] = useState<KbRow[]>([]);
   const [kbTotal, setKbTotal] = useState(0);
   const [kbPage, setKbPage] = useState(1);
@@ -69,14 +73,20 @@ export default function KnowledgeBasesPage() {
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
+  const prevDebouncedRef = useRef(debouncedSearch.trim());
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
-    if (trimmed !== appliedQuery) {
-      setAppliedQuery(trimmed);
-      setKbPage(1);
+    if (trimmed === prevDebouncedRef.current) {
+      return;
     }
-  }, [appliedQuery, debouncedSearch]);
+    prevDebouncedRef.current = trimmed;
+    setAppliedQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setKbPage(1);
+      return trimmed;
+    });
+  }, [debouncedSearch]);
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
 
   const [kbOpen, setKbOpen] = useState(false);
@@ -126,6 +136,10 @@ export default function KnowledgeBasesPage() {
         request<PaginatedResult<KbRow>>(`/api/v1/knowledge-bases?${params.toString()}`),
         request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100"),
       ]);
+      if (kPage.items.length === 0 && kPage.total > 0 && kbPage > 1) {
+        setKbPage(Math.max(1, Math.ceil(kPage.total / kbPageSize)));
+        return;
+      }
       setKbs(kPage.items);
       setKbTotal(kPage.total);
       setModels(mPage.items);
@@ -150,6 +164,7 @@ export default function KnowledgeBasesPage() {
       default_retrieval_mode: "hybrid",
       allow_auto_match: true,
       is_enabled: true,
+      is_shared: false,
     });
     setKbOpen(true);
   };
@@ -165,6 +180,7 @@ export default function KnowledgeBasesPage() {
       default_retrieval_mode: row.default_retrieval_mode || "hybrid",
       allow_auto_match: row.allow_auto_match ?? true,
       is_enabled: row.is_enabled ?? true,
+      is_shared: Boolean(row.is_shared),
     });
     setKbOpen(true);
   };
@@ -173,7 +189,7 @@ export default function KnowledgeBasesPage() {
     const values = await kbForm.validateFields();
     setSavingKb(true);
     try {
-      const common = {
+      const common: Record<string, unknown> = {
         name: String(values.name || "").trim(),
         description: String(values.description || "").trim(),
         embedding_model_uid: values.embedding_model_uid || null,
@@ -181,6 +197,9 @@ export default function KnowledgeBasesPage() {
         allow_auto_match: Boolean(values.allow_auto_match),
         is_enabled: Boolean(values.is_enabled),
       };
+      if (isAdmin) {
+        common.is_shared = Boolean(values.is_shared);
+      }
       if (editingKb) {
         await request(`/api/v1/knowledge-bases/${editingKb.kb_uid}`, {
           method: "PUT",
@@ -227,6 +246,17 @@ export default function KnowledgeBasesPage() {
         const res = await request<PaginatedResult<KbDocumentItem>>(
           `/api/v1/knowledge-bases/${kbUid}/documents?page=${nextPage}&page_size=${nextPageSize}`,
         );
+        if (res.items.length === 0 && res.total > 0 && nextPage > 1) {
+          const clampedPage = Math.max(1, Math.ceil(res.total / nextPageSize));
+          const retryRes = await request<PaginatedResult<KbDocumentItem>>(
+            `/api/v1/knowledge-bases/${kbUid}/documents?page=${clampedPage}&page_size=${nextPageSize}`,
+          );
+          setKbDocs(retryRes.items);
+          setKbDocsTotal(retryRes.total);
+          setKbDocsPage(retryRes.page);
+          setKbDocsPageSize(retryRes.page_size);
+          return;
+        }
         setKbDocs(res.items);
         setKbDocsTotal(res.total);
         setKbDocsPage(res.page);
@@ -432,7 +462,10 @@ export default function KnowledgeBasesPage() {
                               <div className="yp-kb-card-name">{row.name}</div>
                             </Tooltip>
                             <Tooltip title={row.code}>
-                              <div className="yp-kb-card-code yp-mono">{row.code}</div>
+                              <div className="yp-kb-card-code yp-mono">
+                                {row.code}
+                                {row.is_shared ? " · 团队共享" : ""}
+                              </div>
                             </Tooltip>
                           </div>
                         </div>
@@ -488,28 +521,34 @@ export default function KnowledgeBasesPage() {
                           文档与召回
                         </Button>
                         <div className="yp-card-icon-actions">
-                          <Tooltip title="编辑知识库">
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-card-icon-btn"
-                              aria-label="编辑知识库"
-                              icon={<Pencil size={14} />}
-                              onClick={() => openEditKbModal(row)}
-                            />
-                          </Tooltip>
-                          <Tooltip title="删除知识库">
-                            <Popconfirm title={`确定删除知识库「${row.name}」吗？`} onConfirm={() => handleDeleteKb(row.kb_uid)}>
-                              <Button
-                                type="text"
-                                danger
-                                size="small"
-                                className="yp-card-icon-btn"
-                                aria-label="删除知识库"
-                                icon={<Trash2 size={14} />}
-                              />
-                            </Popconfirm>
-                          </Tooltip>
+                          {row.can_manage !== false ? (
+                            <>
+                              <Tooltip title="编辑知识库">
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  className="yp-card-icon-btn"
+                                  aria-label="编辑知识库"
+                                  icon={<Pencil size={14} />}
+                                  onClick={() => openEditKbModal(row)}
+                                />
+                              </Tooltip>
+                              <Tooltip title="删除知识库">
+                                <Popconfirm title={`确定删除知识库「${row.name}」吗？`} onConfirm={() => handleDeleteKb(row.kb_uid)}>
+                                  <Button
+                                    type="text"
+                                    danger
+                                    size="small"
+                                    className="yp-card-icon-btn"
+                                    aria-label="删除知识库"
+                                    icon={<Trash2 size={14} />}
+                                  />
+                                </Popconfirm>
+                              </Tooltip>
+                            </>
+                          ) : (
+                            <Tag style={{ marginInlineEnd: 0 }}>只读</Tag>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -559,6 +598,11 @@ export default function KnowledgeBasesPage() {
                   <div>
                     <Space size={6} wrap>
                       <span style={{ fontWeight: 500 }}>{r.name}</span>
+                      {r.is_shared ? (
+                        <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                          团队共享
+                        </Tag>
+                      ) : null}
                       {r.allow_auto_match ? (
                         <Tag color="blue" style={{ marginInlineEnd: 0 }}>
                           自动匹配
@@ -602,21 +646,27 @@ export default function KnowledgeBasesPage() {
                     >
                       文档与召回
                     </Button>
-                    <Button
-                      type="text"
-                      size="small"
-                      className="yp-action-secondary"
-                      icon={<Pencil size={13} />}
-                      onClick={() => openEditKbModal(r)}
-                    >
-                      编辑
-                    </Button>
-                    <span className="yp-table-action-divider" aria-hidden="true" />
-                    <Popconfirm title={`确定删除知识库「${r.name}」吗？`} onConfirm={() => handleDeleteKb(r.kb_uid)}>
-                      <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
-                        删除
-                      </Button>
-                    </Popconfirm>
+                    {r.can_manage !== false ? (
+                      <>
+                        <Button
+                          type="text"
+                          size="small"
+                          className="yp-action-secondary"
+                          icon={<Pencil size={13} />}
+                          onClick={() => openEditKbModal(r)}
+                        >
+                          编辑
+                        </Button>
+                        <span className="yp-table-action-divider" aria-hidden="true" />
+                        <Popconfirm title={`确定删除知识库「${r.name}」吗？`} onConfirm={() => handleDeleteKb(r.kb_uid)}>
+                          <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                            删除
+                          </Button>
+                        </Popconfirm>
+                      </>
+                    ) : (
+                      <Tag style={{ marginInlineEnd: 0 }}>只读</Tag>
+                    )}
                   </div>
                 ),
               },
@@ -685,12 +735,31 @@ export default function KnowledgeBasesPage() {
               <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                 <Switch />
               </Form.Item>
+              {isAdmin ? (
+                <Form.Item
+                  label="团队共享"
+                  name="is_shared"
+                  valuePropName="checked"
+                  tooltip="开启后全体团队成员可在对话自动匹配、Agent 绑定及在线召回测试中只读使用该知识库"
+                >
+                  <Switch />
+                </Form.Item>
+              ) : null}
             </Space>
           </Form>
         </Modal>
 
         <Drawer
-          title={activeKb ? `知识库文档与召回 · ${activeKb.name}` : "知识库文档与召回"}
+          title={
+            activeKb ? (
+              <Space size={8}>
+                <span>知识库文档与召回 · {activeKb.name}</span>
+                {activeKb.can_manage === false ? <Tag color="cyan">团队共享 · 只读</Tag> : null}
+              </Space>
+            ) : (
+              "知识库文档与召回"
+            )
+          }
           open={Boolean(activeKb)}
           onClose={() => setActiveKb(null)}
           width={780}
@@ -706,32 +775,38 @@ export default function KnowledgeBasesPage() {
                 onChange={(e) => void handleUploadKbFiles(e.target.files)}
               />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <Space size={10} wrap>
-                  <Tooltip title="支持 PDF / DOCX / PPTX / XLSX / CSV / HTML / MD / TXT，最高 50 MB / 50 万字">
+                {activeKb.can_manage !== false ? (
+                  <Space size={10} wrap>
+                    <Tooltip title="支持 PDF / DOCX / PPTX / XLSX / CSV / HTML / MD / TXT，最高 50 MB / 50 万字">
+                      <Button
+                        type="primary"
+                        icon={<FileUp size={14} />}
+                        loading={uploadingDoc}
+                        onClick={() => kbFileInputRef.current?.click()}
+                      >
+                        上传文档
+                      </Button>
+                    </Tooltip>
+                    <Tooltip title="开启后上传扫描件 PDF 将自动调用平台视觉模型识别前 10 页并入库">
+                      <Space size={6} style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                        <Switch size="small" checked={enableOcrOnUpload} onChange={setEnableOcrOnUpload} />
+                        <span>扫描件 OCR</span>
+                      </Space>
+                    </Tooltip>
                     <Button
-                      type="primary"
-                      icon={<FileUp size={14} />}
-                      loading={uploadingDoc}
-                      onClick={() => kbFileInputRef.current?.click()}
+                      icon={<RefreshCw size={14} />}
+                      loading={reindexingKb}
+                      disabled={!activeKb.embedding_model_uid}
+                      onClick={handleReindexKb}
                     >
-                      上传文档
+                      重建向量索引
                     </Button>
-                  </Tooltip>
-                  <Tooltip title="开启后上传扫描件 PDF 将自动调用平台视觉模型识别前 10 页并入库">
-                    <Space size={6} style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
-                      <Switch size="small" checked={enableOcrOnUpload} onChange={setEnableOcrOnUpload} />
-                      <span>扫描件 OCR</span>
-                    </Space>
-                  </Tooltip>
-                  <Button
-                    icon={<RefreshCw size={14} />}
-                    loading={reindexingKb}
-                    disabled={!activeKb.embedding_model_uid}
-                    onClick={handleReindexKb}
-                  >
-                    重建向量索引
-                  </Button>
-                </Space>
+                  </Space>
+                ) : (
+                  <span style={{ fontSize: 12.5, color: "var(--yp-color-text-muted)" }}>
+                    该知识库由平台管理员团队共享，仅支持查看文档切片与在线召回测试
+                  </span>
+                )}
                 <Space size={6}>
                   <Tag color={activeKb.embedding_model_uid ? "purple" : "default"}>
                     {activeKb.embedding_model_uid
@@ -802,19 +877,23 @@ export default function KnowledgeBasesPage() {
                         >
                           分块
                         </Button>
-                        <span className="yp-table-action-divider" aria-hidden="true" />
-                        <Tooltip title="删除文档">
-                          <Popconfirm title={`确定删除文档「${r.filename}」吗？`} onConfirm={() => void handleDeleteKbDoc(r.doc_uid)}>
-                            <Button
-                              type="text"
-                              size="small"
-                              danger
-                              className="yp-card-icon-btn"
-                              aria-label="删除文档"
-                              icon={<Trash2 size={13} />}
-                            />
-                          </Popconfirm>
-                        </Tooltip>
+                        {activeKb.can_manage !== false ? (
+                          <>
+                            <span className="yp-table-action-divider" aria-hidden="true" />
+                            <Tooltip title="删除文档">
+                              <Popconfirm title={`确定删除文档「${r.filename}」吗？`} onConfirm={() => void handleDeleteKbDoc(r.doc_uid)}>
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  danger
+                                  className="yp-card-icon-btn"
+                                  aria-label="删除文档"
+                                  icon={<Trash2 size={13} />}
+                                />
+                              </Popconfirm>
+                            </Tooltip>
+                          </>
+                        ) : null}
                       </div>
                     ),
                   },

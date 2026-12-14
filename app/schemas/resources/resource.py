@@ -22,6 +22,7 @@ class SkillCreateIn(BaseModel):
     instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=["优先检查全表扫描。"])
     scripts_require_approval: bool = Field(default=True, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] = Field(default_factory=list, description="标签", examples=[["数据库"]])
+    is_shared: bool = Field(default=False, description="是否设为团队共享（仅平台管理员可开启）", examples=[False])
 
 
 class SkillUpdateIn(BaseModel):
@@ -36,6 +37,7 @@ class SkillUpdateIn(BaseModel):
     instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=[None])
     scripts_require_approval: bool | None = Field(default=None, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] | None = Field(default=None, description="标签", examples=[["数据库"]])
+    is_shared: bool | None = Field(default=None, description="是否设为团队共享（仅平台管理员可切换）", examples=[False])
 
 
 class SkillOut(BaseModel):
@@ -56,6 +58,8 @@ class SkillOut(BaseModel):
     package_manifest_json: list[dict[str, Any]] = Field(default_factory=list, description="技能包文件清单", examples=[[]])
     scripts_require_approval: bool = Field(default=True, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] = Field(default_factory=list, description="标签", examples=[[]])
+    is_shared: bool = Field(default=False, description="是否为团队共享技能", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除该技能", examples=[True])
 
 
 class KnowledgeBaseCreateIn(BaseModel):
@@ -73,6 +77,7 @@ class KnowledgeBaseCreateIn(BaseModel):
         description="默认检索模式",
         examples=[KnowledgeRetrievalMode.HYBRID],
     )
+    is_shared: bool = Field(default=False, description="是否设为团队共享（仅平台管理员可开启）", examples=[False])
 
 
 class KnowledgeBaseUpdateIn(BaseModel):
@@ -85,6 +90,7 @@ class KnowledgeBaseUpdateIn(BaseModel):
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     embedding_model_uid: str | None = Field(default=None, max_length=64, description="Embedding 模型 UID", examples=[None])
     default_retrieval_mode: KnowledgeRetrievalMode | None = Field(default=None, description="默认检索模式", examples=[KnowledgeRetrievalMode.HYBRID])
+    is_shared: bool | None = Field(default=None, description="是否设为团队共享（仅平台管理员可切换）", examples=[False])
 
 
 class KnowledgeBaseOut(BaseModel):
@@ -102,6 +108,8 @@ class KnowledgeBaseOut(BaseModel):
     embedding_model_uid: str | None = Field(default=None, description="Embedding 模型 UID", examples=[None])
     default_retrieval_mode: str = Field(description="默认检索模式", examples=["hybrid"])
     document_count: int = Field(description="文档数", examples=[0])
+    is_shared: bool = Field(default=False, description="是否为团队共享知识库", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除/维护该知识库", examples=[True])
 
 
 class KbRetrieveIn(BaseModel):

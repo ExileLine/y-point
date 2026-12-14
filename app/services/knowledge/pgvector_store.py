@@ -32,10 +32,13 @@ async def ensure_pgvector_schema(db: AsyncSession) -> bool:
         return False
     if _PGVECTOR_READY is True:
         return True
+    if _PGVECTOR_READY is False:
+        return False
     try:
-        await db.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        await db.execute(text("ALTER TABLE yp_kb_chunk ADD COLUMN IF NOT EXISTS embedding_vec vector"))
-        await db.flush()
+        async with db.begin_nested():
+            await db.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await db.execute(text("ALTER TABLE yp_kb_chunk ADD COLUMN IF NOT EXISTS embedding_vec vector"))
+            await db.flush()
         _PGVECTOR_READY = True
         return True
     except Exception as exc:
@@ -50,10 +53,11 @@ async def sync_chunk_vectors_pgvector(db: AsyncSession, chunk_vectors: list[tupl
         return False
     try:
         stmt = text("UPDATE yp_kb_chunk SET embedding_vec = CAST(:vec AS vector) WHERE chunk_uid = :uid")
-        for chunk_uid, vec in chunk_vectors:
-            if not vec:
-                continue
-            await db.execute(stmt, {"uid": chunk_uid, "vec": format_pgvector_literal(vec)})
+        async with db.begin_nested():
+            for chunk_uid, vec in chunk_vectors:
+                if not vec:
+                    continue
+                await db.execute(stmt, {"uid": chunk_uid, "vec": format_pgvector_literal(vec)})
         return True
     except Exception as exc:
         logger.warning(f"同步 pgvector 列失败（已保留 embedding_json 兜底）: {type(exc).__name__}: {exc}")
@@ -84,17 +88,18 @@ async def search_chunks_pgvector(
             LIMIT :lim
             """
         )
-        rows = (
-            await db.execute(
-                sql,
-                {
-                    "qvec": q_literal,
-                    "kb_uids": list(kb_uids),
-                    "dim": len(query_vec),
-                    "lim": max(int(top_k), 1),
-                },
-            )
-        ).all()
+        async with db.begin_nested():
+            rows = (
+                await db.execute(
+                    sql,
+                    {
+                        "qvec": q_literal,
+                        "kb_uids": list(kb_uids),
+                        "dim": len(query_vec),
+                        "lim": max(int(top_k), 1),
+                    },
+                )
+            ).all()
         return {str(r[0]): float(r[1] or 0.0) for r in rows}
     except Exception as exc:
         logger.warning(f"pgvector 原生检索失败，自动回退 Python 余弦相似度: {type(exc).__name__}: {exc}")

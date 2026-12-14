@@ -45,7 +45,7 @@ async def create_session(
     db: AsyncSession = Depends(get_db_session),
 ):
     """创建绑定默认主 Agent 的新对话会话。"""
-    return api_response(http_code=201, code=201, data=await session_service.create_session(db, admin.id, payload))
+    return api_response(http_code=201, code=201, data=await session_service.create_session(db, admin.id, payload, actor=admin))
 
 
 @router.get("/{session_uid}", summary="查询会话详情快照")
@@ -87,7 +87,7 @@ async def update_session(
     db: AsyncSession = Depends(get_db_session),
 ):
     """更新会话标题、状态或默认 Agent。"""
-    return api_response(data=await session_service.update_session(db, admin.id, session_uid, payload))
+    return api_response(data=await session_service.update_session(db, admin.id, session_uid, payload, actor=admin))
 
 
 @router.delete("/{session_uid}", summary="删除会话")
@@ -119,6 +119,7 @@ async def create_session_run(
         idempotency_key=payload.idempotency_key,
         trigger_type=payload.trigger_type.value,
         resumed_from_run_uid=payload.resumed_from_run_uid,
+        actor=admin,
     )
     return api_response(
         http_code=201,

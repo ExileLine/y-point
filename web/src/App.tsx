@@ -1,8 +1,8 @@
 import { Spin } from "antd";
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
-import { getAuthToken } from "./api";
+import { ensureAuthenticatedSession, getCachedUser } from "./api";
 import { AppShell } from "./layout/AppShell";
 
 const LoginPage = lazy(() => import("./pages/LoginPage"));
@@ -16,9 +16,29 @@ const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
 const RunsPage = lazy(() => import("./pages/RunsPage"));
 const SandboxPage = lazy(() => import("./pages/SandboxPage"));
 const ApiKeysPage = lazy(() => import("./pages/ApiKeysPage"));
+const UsersPage = lazy(() => import("./pages/UsersPage"));
 
 function RequireAuth({ children }: { children: ReactNode }) {
-  if (!getAuthToken()) {
+  const [status, setStatus] = useState<"checking" | "authed" | "unauthed">(() =>
+    getCachedUser() ? "authed" : "checking",
+  );
+
+  useEffect(() => {
+    if (status !== "checking") return;
+    let active = true;
+    void ensureAuthenticatedSession().then((profile) => {
+      if (!active) return;
+      setStatus(profile ? "authed" : "unauthed");
+    });
+    return () => {
+      active = false;
+    };
+  }, [status]);
+
+  if (status === "checking") {
+    return <PageLoading />;
+  }
+  if (status === "unauthed") {
     return <Navigate to="/login" replace />;
   }
   return <>{children}</>;
@@ -57,6 +77,7 @@ export default function App() {
             <Route path="runs" element={<RunsPage />} />
             <Route path="sandbox" element={<SandboxPage />} />
             <Route path="api-keys" element={<ApiKeysPage />} />
+            <Route path="users" element={<UsersPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>

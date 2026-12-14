@@ -2,17 +2,18 @@
 # @Author  : yangyuexiong
 # @File    : auth.py
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
-from app.core.enums import Environment
+from app.core.config import BaseConfig, get_config
+from app.core.permissions import is_platform_admin
 from app.core.response import api_response
 from app.core.security import check_admin_existence, get_token_header, require_admin_session
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.schemas.auth import ApiKeyCreateIn, LoginIn
+from app.schemas.auth import ApiKeyCreateIn, ChangePasswordIn, LoginIn
 from app.services.auth.auth_service import (
+    change_my_password,
     create_api_key,
     list_api_keys,
     login_admin,
@@ -23,11 +24,20 @@ from app.services.auth.auth_service import (
 router = APIRouter(prefix="/auth", tags=["认证"])
 
 
+def _should_use_secure_cookie(request: Request, conf: BaseConfig) -> bool:
+    """结合显式配置与实际 HTTPS/反代协议决定是否下发 Secure Cookie。"""
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return bool(conf.AUTH_COOKIE_SECURE) or request.url.scheme == "https" or forwarded_proto == "https"
+
+
 @router.post("/login", summary="管理员登录")
-async def login(payload: LoginIn, db: AsyncSession = Depends(get_db_session)):
+async def login(payload: LoginIn, request: Request, db: AsyncSession = Depends(get_db_session)):
     """校验用户名和密码，签发访问令牌并同步写入 HttpOnly 会话 Cookie。"""
-    data = await login_admin(db, payload)
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = forwarded_for or (request.client.host if request.client else "unknown")
+    data = await login_admin(db, payload, client_ip=client_ip)
     conf = get_config()
+    cookie_secure = _should_use_secure_cookie(request, conf)
     resp = api_response(data=data)
     resp.set_cookie(
         key=conf.AUTH_COOKIE_NAME,
@@ -35,19 +45,30 @@ async def login(payload: LoginIn, db: AsyncSession = Depends(get_db_session)):
         max_age=int(conf.AUTH_TOKEN_TTL_SECONDS),
         httponly=True,
         samesite="lax",
-        secure=bool(conf.AUTH_COOKIE_SECURE or conf.ENV_NAME in {Environment.PRODUCTION, Environment.STAGING}),
+        secure=cookie_secure,
         path="/",
     )
     return resp
 
 
 @router.post("/logout", summary="退出登录")
-async def logout(user_info: dict = Depends(get_token_header)):
-    """注销当前访问令牌并清除 HttpOnly 会话 Cookie。"""
-    await logout_admin(user_info.get("_token"))
+async def logout(request: Request, user_info: dict = Depends(get_token_header)):
+    """注销当前访问令牌（含 Cookie 令牌）并清除 HttpOnly 会话 Cookie。"""
     conf = get_config()
+    header_tok = user_info.get("_token")
+    await logout_admin(header_tok)
+    cookie_tok = request.cookies.get(conf.AUTH_COOKIE_NAME)
+    if cookie_tok and cookie_tok != header_tok:
+        await logout_admin(cookie_tok)
+    cookie_secure = _should_use_secure_cookie(request, conf)
     resp = api_response(message="已退出登录")
-    resp.delete_cookie(key=conf.AUTH_COOKIE_NAME, path="/")
+    resp.delete_cookie(
+        key=conf.AUTH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=cookie_secure,
+    )
     return resp
 
 
@@ -60,8 +81,33 @@ async def get_me(admin: Admin = Depends(check_admin_existence)):
             "username": admin.username or "",
             "nickname": admin.nickname,
             "mail": admin.mail,
+            "is_admin": is_platform_admin(admin),
         }
     )
+
+
+@router.post("/change-password", summary="自助修改本人密码")
+async def post_change_password(
+    payload: ChangePasswordIn,
+    request: Request,
+    admin: Admin = Depends(require_admin_session),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """仅限人工登录会话修改当前用户密码，成功后撤销旧令牌并刷新当前 HttpOnly 会话 Cookie。"""
+    data = await change_my_password(db, admin, payload)
+    conf = get_config()
+    cookie_secure = _should_use_secure_cookie(request, conf)
+    resp = api_response(data=data, message="密码已更新，其他设备会话已失效")
+    resp.set_cookie(
+        key=conf.AUTH_COOKIE_NAME,
+        value=data["token"],
+        max_age=int(conf.AUTH_TOKEN_TTL_SECONDS),
+        httponly=True,
+        samesite="lax",
+        secure=cookie_secure,
+        path="/",
+    )
+    return resp
 
 
 @router.get("/api-keys", summary="分页查询程序调用 API Key 列表")

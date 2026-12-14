@@ -70,6 +70,29 @@ _TEXT_DOC_EXTS = {
     ".env",
 }
 _DOC_EXTS = _TEXT_DOC_EXTS | {".pdf", ".docx", ".pptx", ".xlsx"}
+_EXT_TO_MIME: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".css": "text/css",
+    ".js": "text/plain",
+    ".jsx": "text/plain",
+    ".ts": "text/plain",
+    ".tsx": "text/plain",
+}
 
 
 def _safe_filename(raw_name: str | None, fallback: str) -> str:
@@ -91,7 +114,11 @@ def _detect_kind_and_mime(filename: str, content_type: str | None) -> tuple[str,
         safe_ext = _IMAGE_MIME_TO_EXT.get(mime) or (ext if ext in _IMAGE_EXTS else ".png")
         return "image", mime, safe_ext
 
-    if ext in _DOC_EXTS or raw_mime.startswith("text/") or raw_mime in {
+    if ext in _DOC_EXTS:
+        safe_mime = _EXT_TO_MIME.get(ext, "text/plain")
+        return "file", safe_mime, ext
+
+    if raw_mime.startswith("text/") or raw_mime in {
         "application/json",
         "application/pdf",
         "application/xml",
@@ -99,9 +126,8 @@ def _detect_kind_and_mime(filename: str, content_type: str | None) -> tuple[str,
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }:
-        guessed = raw_mime or mimetypes.guess_type(filename)[0] or "text/plain"
-        safe_ext = ext if ext in _DOC_EXTS else ".txt"
-        return "file", guessed, safe_ext
+        safe_mime = "text/plain" if raw_mime in {"text/html", "application/xhtml+xml", "text/javascript"} else (raw_mime or "text/plain")
+        return "file", safe_mime, ".txt"
 
     raise CustomException(
         status_code=400,

@@ -50,6 +50,11 @@ class RunExecutor:
                 logger.warning(f"检查 Redis 取消标志失败: root_run_uid={root_run_uid}")
         return False
 
+    def has_active_local_task(self, root_run_uid: str) -> bool:
+        """判断当前进程内是否存在尚未结束的对应根 Run 后台协程。"""
+        task = self._tasks.get(root_run_uid)
+        return bool(task is not None and not task.done())
+
     def submit(self, root_run_uid: str, coro_factory: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
         """提交解耦的后台异步执行任务。"""
         self._cancel_events[root_run_uid] = asyncio.Event()
@@ -62,8 +67,10 @@ class RunExecutor:
             except Exception:
                 logger.exception(f"后台 Run 执行未捕获异常: root_run_uid={root_run_uid}")
             finally:
-                self._tasks.pop(root_run_uid, None)
-                self._cancel_events.pop(root_run_uid, None)
+                current = asyncio.current_task()
+                if self._tasks.get(root_run_uid) is current:
+                    self._tasks.pop(root_run_uid, None)
+                    self._cancel_events.pop(root_run_uid, None)
 
         task = asyncio.create_task(_runner(), name=f"yp-run-{root_run_uid}")
         self._tasks[root_run_uid] = task
@@ -98,39 +105,46 @@ class RunExecutor:
         return local_hit
 
     async def start_cancel_listener(self) -> None:
-        """在启用 Redis 时启动后台取消信号监听协程，接收其他 Worker 发起的取消广播。"""
-        pool = redis_client.redis_pool
-        if pool is None:
+        """在启用 Redis 时启动后台取消信号监听协程（断线自动指数退避重连），接收其他 Worker 发起的取消广播。"""
+        if redis_client.redis_pool is None:
             return
         if self._cancel_listener_task is not None and not self._cancel_listener_task.done():
             return
 
         async def _listen() -> None:
-            pubsub = pool.pubsub()
-            await pubsub.subscribe(REDIS_CANCEL_CHANNEL)
-            try:
-                while True:
-                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                    if msg and msg.get("type") == "message":
-                        raw = msg.get("data")
-                        target_uid = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")
-                        if target_uid:
-                            self._cancel_local(target_uid)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("Redis 取消广播监听协程异常退出")
-            finally:
+            backoff = 1.0
+            while True:
+                active_pool = redis_client.redis_pool
+                if active_pool is None:
+                    return
+                pubsub = active_pool.pubsub()
                 try:
-                    await pubsub.unsubscribe(REDIS_CANCEL_CHANNEL)
-                except Exception:
-                    pass
-                try:
-                    close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
-                    if close_fn:
-                        await close_fn()
-                except Exception:
-                    pass
+                    await pubsub.subscribe(REDIS_CANCEL_CHANNEL)
+                    backoff = 1.0
+                    while True:
+                        msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                        if msg and msg.get("type") == "message":
+                            raw = msg.get("data")
+                            target_uid = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")
+                            if target_uid:
+                                self._cancel_local(target_uid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"Redis 取消广播监听协程异常，将在 {backoff:.1f}s 后自动重连: {type(exc).__name__}: {exc}")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2.0, 15.0)
+                finally:
+                    try:
+                        await pubsub.unsubscribe(REDIS_CANCEL_CHANNEL)
+                    except Exception:
+                        pass
+                    try:
+                        close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                        if close_fn:
+                            await close_fn()
+                    except Exception:
+                        pass
 
         self._cancel_listener_task = asyncio.create_task(_listen(), name="yp-redis-cancel-listener")
 
@@ -144,6 +158,19 @@ class RunExecutor:
                 await task
             except asyncio.CancelledError:
                 pass
+
+    async def shutdown_all(self, timeout: float = 5.0) -> None:
+        """优雅停机：先停止取消监听并取消所有在途后台 Run 协程，等待清理完成。"""
+        await self.stop_cancel_listener()
+        for ev in list(self._cancel_events.values()):
+            ev.set()
+        pending = [t for t in list(self._tasks.values()) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            _, still_pending = await asyncio.wait(pending, timeout=max(0.5, float(timeout)))
+            if still_pending:
+                logger.warning(f"停机等待超时，仍有 {len(still_pending)} 个后台 Run 协程未退出")
 
 
 run_executor = RunExecutor()

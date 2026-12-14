@@ -27,11 +27,11 @@ async def get_agents(
     q: str | None = Query(default=None, description="按名称、编码或简介搜索"),
     page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """分页返回未删除的 Agent 配置列表（不含 system_prompt 大字段）。"""
-    return api_response(data=await agent_service.list_agents(db, q=q, page=page, page_size=page_size))
+    return api_response(data=await agent_service.list_agents(db, q=q, page=page, page_size=page_size, actor=admin))
 
 
 @router.post("", summary="创建 Agent")
@@ -41,38 +41,38 @@ async def create_agent(
     db: AsyncSession = Depends(get_db_session),
 ):
     """创建新的业务 Agent 配置。"""
-    return api_response(http_code=201, code=201, data=await agent_service.create_agent(db, payload, admin.id))
+    return api_response(http_code=201, code=201, data=await agent_service.create_agent(db, payload, admin.id, actor=admin))
 
 
 @router.get("/{agent_uid}", summary="查询 Agent 详情")
 async def get_agent(
     agent_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """返回指定 Agent 完整配置及全部资源绑定。"""
-    return api_response(data=await agent_service.get_agent_detail(db, agent_uid))
+    return api_response(data=await agent_service.get_agent_detail(db, agent_uid, actor=admin))
 
 
 @router.put("/{agent_uid}", summary="保存 Agent 配置")
 async def update_agent(
     agent_uid: str,
     payload: AgentUpdateIn,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """按乐观锁版本保存 Agent 配置。"""
-    return api_response(data=await agent_service.update_agent(db, agent_uid, payload))
+    return api_response(data=await agent_service.update_agent(db, agent_uid, payload, actor=admin))
 
 
 @router.delete("/{agent_uid}", summary="删除 Agent")
 async def delete_agent(
     agent_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """逻辑删除非默认 Agent。"""
-    await agent_service.delete_agent(db, agent_uid)
+    await agent_service.delete_agent(db, agent_uid, actor=admin)
     return api_response(code=204)
 
 
@@ -80,41 +80,41 @@ async def delete_agent(
 async def put_tools(
     agent_uid: str,
     items: list[ToolBindingItemIn],
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """原子更新 Agent 的工具绑定列表。"""
-    return api_response(data=await agent_service.replace_tool_bindings(db, agent_uid, items))
+    return api_response(data=await agent_service.replace_tool_bindings(db, agent_uid, items, actor=admin))
 
 
 @router.put("/{agent_uid}/mcp-servers", summary="保存 MCP Server 绑定")
 async def put_mcp_servers(
     agent_uid: str,
     items: list[McpBindingItemIn],
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """原子更新 Agent 的 MCP Server 绑定列表。"""
-    return api_response(data=await agent_service.replace_mcp_bindings(db, agent_uid, items))
+    return api_response(data=await agent_service.replace_mcp_bindings(db, agent_uid, items, actor=admin))
 
 
 @router.put("/{agent_uid}/skills", summary="保存技能绑定")
 async def put_skills(
     agent_uid: str,
     items: list[SkillBindingItemIn],
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """原子更新 Agent 的技能绑定列表。"""
-    return api_response(data=await agent_service.replace_skill_bindings(db, agent_uid, items))
+    return api_response(data=await agent_service.replace_skill_bindings(db, agent_uid, items, actor=admin))
 
 
 @router.put("/{agent_uid}/knowledge-bases", summary="保存知识库绑定")
 async def put_knowledge_bases(
     agent_uid: str,
     items: list[KbBindingItemIn],
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """原子更新 Agent 的知识库绑定列表。"""
-    return api_response(data=await agent_service.replace_kb_bindings(db, agent_uid, items))
+    return api_response(data=await agent_service.replace_kb_bindings(db, agent_uid, items, actor=admin))

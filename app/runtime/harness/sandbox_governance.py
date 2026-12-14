@@ -86,12 +86,20 @@ class SandboxSlotManager:
                     ) from exc
             self._active_count += 1
 
-        try:
-            yield
-        finally:
+        async def _release() -> None:
             async with cond:
                 self._active_count = max(0, self._active_count - 1)
                 cond.notify(1)
+
+        try:
+            yield
+        finally:
+            release_task = asyncio.ensure_future(_release())
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError:
+                await release_task
+                raise
 
 
 sandbox_slot_manager = SandboxSlotManager()
@@ -122,7 +130,7 @@ def is_sandbox_image_allowed(image: str, allowed_patterns: list[str] | None = No
         return False
     patterns = allowed_patterns if allowed_patterns is not None else get_allowed_sandbox_images()
     if not patterns:
-        return True
+        return False
     return any(fnmatchcase(candidate, pat) for pat in patterns)
 
 
@@ -310,22 +318,22 @@ def serialize_sandbox_audit(row: SandboxAudit) -> dict[str, Any]:
     }
 
 
-async def get_sandbox_governance_status(db: AsyncSession) -> dict[str, Any]:
+async def get_sandbox_governance_status(db: AsyncSession, *, owner_id: int | None = None) -> dict[str, Any]:
     """返回沙箱治理全局状态、实时并发、白名单、OpenSandbox 健康态与近 24 小时统计。"""
     conf = get_config()
     since = shanghai_now(naive=True) - timedelta(hours=24)
 
-    rows = (
-        await db.execute(
-            select(
-                SandboxAudit.state,
-                func.count(SandboxAudit.id),
-                func.avg(SandboxAudit.duration_ms),
-            )
-            .where(SandboxAudit.is_deleted == 0, SandboxAudit.create_time >= since)
-            .group_by(SandboxAudit.state)
+    audit_stmt = (
+        select(
+            SandboxAudit.state,
+            func.count(SandboxAudit.id),
+            func.avg(SandboxAudit.duration_ms),
         )
-    ).all()
+        .where(SandboxAudit.is_deleted == 0, SandboxAudit.create_time >= since)
+    )
+    if owner_id is not None:
+        audit_stmt = audit_stmt.where(SandboxAudit.owner_id == owner_id)
+    rows = (await db.execute(audit_stmt.group_by(SandboxAudit.state))).all()
 
     counts: dict[str, int] = {"ok": 0, "failed": 0, "timed_out": 0, "rejected": 0}
     weighted_duration = 0.0
@@ -377,9 +385,12 @@ async def list_sandbox_audits(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    owner_id: int | None = None,
 ) -> dict[str, Any]:
     """分页查询沙箱执行与治理拦截审计记录（按最新时间倒序）。"""
     stmt = select(SandboxAudit).where(SandboxAudit.is_deleted == 0)
+    if owner_id is not None:
+        stmt = stmt.where(SandboxAudit.owner_id == owner_id)
     if state and state.strip():
         stmt = stmt.where(SandboxAudit.state == state.strip())
     if source_type and source_type.strip():

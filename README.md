@@ -57,6 +57,16 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ## Screenshots
 
+### Run Inspector — Multi-Agent Delegation, Layer 1 Routing & Tool Audit (`/chat`)
+*Inspect every turn end-to-end inside the chat workspace: 3-level coordinator/subagent execution tree, Layer 1 routing decisions (MCP, Knowledge Base, Skill, Custom Tool), per-agent task breakdown, tool call audit with latency previews, and linked deliverables.*
+
+![Run Inspector Multi-Agent Routing & Audit](docs/images/run-inspector.png)
+
+### Execution Trace Tree (`/runs`)
+*Drill down into any historical multi-agent run to inspect nested agent depth (`depth 0 → 1 → 2`), Layer 1 routing hit/skip decisions, grouped plan tasks, tool invocation timings, and one-click artifact previews.*
+
+![Execution Trace Tree](docs/images/execution-trace-tree.png)
+
 ### Built-in Analytics & Eval Dashboard
 *Zero-extra-container KPIs, token usage, P95/TTFT latency, model & agent breakdown, tool health, and one-click dislike replay.*
 
@@ -67,15 +77,20 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ![OpenSandbox Governance & Audit Console](docs/images/sandbox-governance.png)
 
-### Anthropic-Standard Skills Center
-*Import standard Skill ZIP bundles (`SKILL.md`, `references/`, `assets/`, `scripts/`) with per-skill approval policies and auto-matching.*
+### Anthropic-Standard Skills Center (`/skills`)
+*Import standard Skill ZIP bundles (`SKILL.md`, `references/`, `assets/`, `scripts/`) with per-skill approval policies, auto-matching, and team sharing.*
 
 ![Anthropic-Standard Skills Center](docs/images/skills-center.png)
 
 ### Knowledge Bases & Hybrid Retrieval (`/knowledge-bases`)
-*Manage multi-format document bases with `pgvector` hybrid retrieval, Vision OCR for scanned PDFs, per-KB Embedding bindings, and online recall testing.*
+*Manage multi-format document bases with `pgvector` hybrid retrieval, Vision OCR for scanned PDFs, per-KB Embedding bindings, team sharing, and online recall testing.*
 
 ![Knowledge Bases & Hybrid Retrieval](docs/images/knowledge-bases.png)
+
+### Team User Management & Multi-User Isolation (`/users`)
+*Admin-only team member console with single/multi-session login policies, instant session & API-key revocation on disable or password reset, and per-account private/shared resource isolation.*
+
+![Team User Management](docs/images/users-management.png)
 
 ### Y-Point Aether Sign-In Experience (`/login`)
 *Clean dual-column self-hosted workspace entry featuring a live-themed multi-agent runtime stage preview and instant light/dark toggle.*
@@ -110,9 +125,10 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 - **Zero-extra-container analytics**: Built-in **Runs → Analytics & Eval** dashboard tracking run success rate, input/output/total tokens, avg/P95 latency, TTFT, model/agent/tool health, and recent user dislikes with one-click session jump-back.
 - **Standard OpenTelemetry ready**: Keep `OTEL_ENABLED=False` for zero overhead, or configure OTLP / Langfuse credentials anytime to stream full PydanticAI spans and sync like/dislike feedback scores asynchronously.
 
-### 6. Multi-Provider LLM Hub & Production Security
+### 6. Multi-Provider LLM Hub, Team Multi-User Isolation & Production Security
 - **7 protocol integrations**: OpenAI, Anthropic, Google Gemini, DeepSeek, Azure OpenAI, AWS Bedrock, and OpenAI-Compatible gateways (Ollama, vLLM, Qwen, Moonshot, etc.) with model discovery and health checks.
-- **Security built in**: Fernet-encrypted provider & MCP credentials, HttpOnly cookie / JWT authentication, scoped `yp_sk_` personal API keys, and production debug/docs lockdown.
+- **Lightweight team multi-user & unified sharing**: Admin-only **User Management (`/users`)** console with instant session/API-key revocation on disable or password reset, self-service password change, strict per-user isolation across sessions/runs/runtime auto-matching, and admin-controlled **Team Sharing (`is_shared`)** across Providers, Tools, MCP Servers, Skills, and Knowledge Bases (read-only access with secret masking for members).
+- **Security built in**: Fernet-encrypted provider & MCP credentials, HttpOnly Cookie session authentication, login brute-force rate limiting, credential-swap URL protection, DOMPurify preview sanitization, scoped `yp_sk_` personal API keys, and production debug/docs lockdown.
 
 ---
 
@@ -232,7 +248,7 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 ```text
 .
 ├── app/
-│   ├── api/v1/          # FastAPI routers (AG-UI, sessions, agents, tools, skills, KB, runs, sandbox)
+│   ├── api/v1/          # FastAPI routers (AG-UI, sessions, agents, tools, skills, KB, runs, sandbox, users)
 │   ├── core/            # Config, auth, encryption, telemetry, middleware, lifespan
 │   ├── models/          # SQLAlchemy 2.0 async models
 │   ├── runtime/         # Multi-agent engine, Layer 1/2 routing, OpenSandbox & governance
@@ -259,8 +275,8 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 Contributions, bug reports, and feature ideas are welcome via [GitHub Issues](https://github.com/ExileLine/y-point/issues) and Pull Requests. Please review [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) before submitting. Before opening a PR, verify locally:
 
 ```bash
-.venv/bin/ruff check .
-REDIS_ENABLED=False .venv/bin/pytest -q
+.venv/bin/ruff check app tests
+.venv/bin/pytest -q
 npm --prefix web run typecheck && npm --prefix web run build
 ```
 

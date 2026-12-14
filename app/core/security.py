@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
+from app.core.permissions import is_admin_disabled
 from app.db import redis_client
 from app.db.session import get_db_session
 from app.models.admin import Admin
@@ -286,6 +287,8 @@ async def require_admin_session(
     admin = (await db.execute(stmt)).scalars().first()
     if not admin:
         raise CustomException(status_code=404, detail=f"后台用户 {admin_id} 不存在", custom_code=10002)
+    if is_admin_disabled(admin):
+        raise CustomException(status_code=403, detail="当前账号已被禁用，请联系平台管理员", custom_code=403)
     return admin
 
 
@@ -318,6 +321,8 @@ async def check_admin_existence(
         admin = (await db.execute(select(Admin).where(Admin.id == key_row.owner_id, Admin.is_deleted == 0))).scalars().first()
         if not admin:
             raise CustomException(status_code=401, detail="API Key 所属用户不存在")
+        if is_admin_disabled(admin):
+            raise CustomException(status_code=403, detail="当前账号已被禁用，请联系平台管理员", custom_code=403)
 
         key_row.last_used_at = now
         await db.commit()

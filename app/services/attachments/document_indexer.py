@@ -4,6 +4,7 @@
 
 """大附件与长文档结构化解析、章节/页码目录索引、全文检索及可插拔 Vision LLM OCR 引擎。"""
 
+import asyncio
 import csv
 from html.parser import HTMLParser
 import io
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
+from app.core.enums import ModelProviderType
 from app.models.llm.model_config import ModelConfig
 from app.models.sessions.attachment import Attachment
 
@@ -1105,6 +1107,25 @@ async def _resolve_vision_model_cfg(
     }
 
 
+_ATTACHMENT_OCR_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _get_attachment_ocr_lock(attachment_uid: str) -> asyncio.Lock:
+    """获取当前事件循环下指定附件的 OCR sidecar 写入锁，避免并发 OCR 互相覆盖。"""
+    key = (id(asyncio.get_running_loop()), attachment_uid)
+    lock = _ATTACHMENT_OCR_LOCKS.get(key)
+    if lock is None:
+        if len(_ATTACHMENT_OCR_LOCKS) > 512:
+            for old_key, old_lock in list(_ATTACHMENT_OCR_LOCKS.items()):
+                if not old_lock.locked():
+                    _ATTACHMENT_OCR_LOCKS.pop(old_key, None)
+                    if len(_ATTACHMENT_OCR_LOCKS) <= 256:
+                        break
+        lock = asyncio.Lock()
+        _ATTACHMENT_OCR_LOCKS[key] = lock
+    return lock
+
+
 async def _default_vision_ocr_page(
     model_cfg: dict[str, Any],
     page_no: int,
@@ -1122,14 +1143,20 @@ async def _default_vision_ocr_page(
     provider_uid = str(model_cfg.get("provider_uid") or "")
     model_code = str(model_cfg.get("model_code") or "")
     provider_cfg = await resolve_provider_runtime_config(provider_uid)
-    if not provider_cfg or not provider_cfg.get("api_key"):
+    if not provider_cfg:
+        raise CustomException(status_code=400, detail="视觉模型所属提供商不可用，无法执行 OCR", custom_code=10005)
+    provider_type = str(provider_cfg["provider_type"])
+    api_key = str(provider_cfg.get("api_key") or "")
+    base_url = provider_cfg.get("base_url")
+    allow_keyless = provider_type == ModelProviderType.OPENAI_COMPATIBLE and bool(base_url)
+    if not api_key and not allow_keyless:
         raise CustomException(status_code=400, detail="视觉模型所属提供商未配置有效 API Key，无法执行 OCR", custom_code=10005)
 
     model_obj = build_pydantic_ai_model(
-        provider_type=str(provider_cfg["provider_type"]),
+        provider_type=provider_type,
         model_code=model_code,
-        api_key=str(provider_cfg["api_key"]),
-        base_url=provider_cfg.get("base_url"),
+        api_key=api_key,
+        base_url=base_url,
         timeout_seconds=int(provider_cfg.get("timeout_seconds") or 90),
         max_retries=int(provider_cfg.get("max_retries") or 1),
         extra_headers=provider_cfg.get("extra_headers") or {},
@@ -1145,6 +1172,24 @@ async def _default_vision_ocr_page(
         return str(res.output or "").strip()
     finally:
         await close_pydantic_ai_model(model_obj)
+
+
+async def _invoke_ocr_page_with_timeout(
+    page_no: int,
+    png_bytes: bytes,
+    *,
+    model_cfg: dict[str, Any] | None,
+    ocr_page_fn: OcrPageCallback | None,
+    timeout_seconds: float = 90.0,
+) -> str:
+    """执行单页视觉 OCR 并强制施加超时护栏，防止单页卡死阻塞整份文档。"""
+    if ocr_page_fn is not None:
+        coro = ocr_page_fn(page_no, png_bytes)
+    else:
+        assert model_cfg is not None
+        coro = _default_vision_ocr_page(model_cfg, page_no, png_bytes)
+    txt = await asyncio.wait_for(coro, timeout=max(1.0, float(timeout_seconds)))
+    return (txt or "").strip()
 
 
 async def ocr_pdf_attachment_pages(
@@ -1205,100 +1250,122 @@ async def ocr_pdf_attachment_pages(
         doc.close()
 
     ocr_results: dict[int, str] = {}
+    failed_pages: dict[int, str] = {}
+    first_custom_exc: CustomException | None = None
     for page_no, png_bytes in rendered_pages:
-        if ocr_page_fn is not None:
-            txt = await ocr_page_fn(page_no, png_bytes)
-        else:
-            assert model_cfg is not None
-            txt = await _default_vision_ocr_page(model_cfg, page_no, png_bytes)
-        ocr_results[page_no] = (txt or "").strip()
+        try:
+            ocr_results[page_no] = await _invoke_ocr_page_with_timeout(
+                page_no,
+                png_bytes,
+                model_cfg=model_cfg,
+                ocr_page_fn=ocr_page_fn,
+            )
+        except CustomException as exc:
+            if first_custom_exc is None:
+                first_custom_exc = exc
+            failed_pages[page_no] = f"CustomException: {str(exc.detail)[:160]}"
+            logger.warning(f"附件 PDF 单页 OCR 失败: attachment_uid={att.attachment_uid}, page={page_no}, err={exc.detail}")
+        except Exception as exc:
+            failed_pages[page_no] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            logger.warning(f"附件 PDF 单页 OCR 失败: attachment_uid={att.attachment_uid}, page={page_no}, err={type(exc).__name__}: {exc}")
 
-    # 将新 OCR 文本合并回现有逐页结构并重建完整文本与目录索引
-    old_full_text = read_attachment_full_text(att)
-    idx = read_attachment_index(att)
-    old_pages = list(idx.get("pages") or [])
-    existing_ocr_pages = set(int(p) for p in (idx.get("ocr_pages") or []))
-    existing_scanned_pages = set(int(p) for p in (idx.get("scanned_pages") or []))
-    pdf_toc = list(idx.get("pdf_toc") or [])
-
-    page_blocks_by_no: dict[int, str] = {}
-    for p in old_pages:
-        pno = int(p["page"])
-        s, e = int(p["start_char"]), int(p["end_char"])
-        page_blocks_by_no[pno] = old_full_text[s:e]
-
-    for pno, ocr_text in ocr_results.items():
-        page_blocks_by_no[pno] = f"[第 {pno} 页（OCR）]\n{ocr_text}" if ocr_text else f"[第 {pno} 页（OCR 无文字）]"
-        existing_ocr_pages.add(pno)
-        existing_scanned_pages.discard(pno)
-
-    max_full_chars = max(60_000, int(conf.ATTACHMENT_MAX_FULL_CHARS or 500_000))
-    rebuilt_parts: list[str] = []
-    rebuilt_pages: list[dict[str, Any]] = []
-    cursor = 0
-    for pno in range(1, total_pages + 1):
-        blk = page_blocks_by_no.get(pno) or f"[第 {pno} 页]"
-        if rebuilt_parts:
-            cursor += 2
-        start_c = cursor
-        rebuilt_parts.append(blk)
-        cursor += len(blk)
-        body_chars = max(0, len(blk.split("\n", 1)[1]) if "\n" in blk else 0)
-        rebuilt_pages.append(
-            {
-                "page": pno,
-                "start_char": start_c,
-                "end_char": cursor,
-                "chars": body_chars,
-                "is_scanned": pno in existing_scanned_pages,
-                "ocr_done": pno in existing_ocr_pages,
-            }
+    if not ocr_results and failed_pages:
+        if first_custom_exc is not None:
+            raise first_custom_exc
+        raise CustomException(
+            status_code=502,
+            detail=f"所有目标页面 OCR 均失败（示例：{next(iter(failed_pages.values()))}）",
+            custom_code=10005,
         )
 
-    new_full_text = "\n\n".join(rebuilt_parts).strip()
-    truncated = False
-    if len(new_full_text) > max_full_chars:
-        new_full_text = new_full_text[:max_full_chars]
-        truncated = True
-        for p in rebuilt_pages:
-            p["start_char"] = min(int(p["start_char"]), max_full_chars)
-            p["end_char"] = min(int(p["end_char"]), max_full_chars)
+    # 将新 OCR 文本合并回现有逐页结构并重建完整文本与目录索引（按附件加锁防并发覆盖）
+    async with _get_attachment_ocr_lock(att.attachment_uid):
+        old_full_text = read_attachment_full_text(att)
+        idx = read_attachment_index(att)
+        old_pages = list(idx.get("pages") or [])
+        existing_ocr_pages = set(int(p) for p in (idx.get("ocr_pages") or []))
+        existing_scanned_pages = set(int(p) for p in (idx.get("scanned_pages") or []))
+        pdf_toc = list(idx.get("pdf_toc") or [])
 
-    remaining_scanned = sorted(existing_scanned_pages)
-    done_ocr = sorted(existing_ocr_pages)
-    new_sections = build_sections_index(new_full_text, pages=rebuilt_pages, pdf_toc=pdf_toc)
-    new_total_chars = len(new_full_text)
-    new_status = "ocr_parsed" if not remaining_scanned else "partial_ocr"
+        page_blocks_by_no: dict[int, str] = {}
+        for p in old_pages:
+            pno = int(p["page"])
+            s, e = int(p["start_char"]), int(p["end_char"])
+            page_blocks_by_no[pno] = old_full_text[s:e]
 
-    new_index = {
-        "total_chars": new_total_chars,
-        "page_count": total_pages,
-        "section_count": len(new_sections),
-        "is_long_document": new_total_chars > LONG_DOCUMENT_THRESHOLD_CHARS,
-        "is_scanned_pdf": bool(remaining_scanned or done_ocr),
-        "scanned_pages": remaining_scanned,
-        "ocr_pages": done_ocr,
-        "truncated": truncated,
-        "sections": new_sections,
-        "pages": rebuilt_pages,
-        "pdf_toc": pdf_toc,
-    }
-    write_attachment_sidecars(disk_path, new_full_text, new_index)
+        for pno, ocr_text in ocr_results.items():
+            page_blocks_by_no[pno] = f"[第 {pno} 页（OCR）]\n{ocr_text}" if ocr_text else f"[第 {pno} 页（OCR 无文字）]"
+            existing_ocr_pages.add(pno)
+            existing_scanned_pages.discard(pno)
 
-    db_preview = new_full_text[:_DB_PREVIEW_CHARS]
-    if new_total_chars > _DB_PREVIEW_CHARS:
-        db_preview += "\n...[正文较长，完整内容已存入分段索引]"
-    att.extracted_text = db_preview
-    att.extracted_chars = new_total_chars
-    att.parse_status = new_status
-    await db.commit()
-    await db.refresh(att)
+        max_full_chars = max(60_000, int(conf.ATTACHMENT_MAX_FULL_CHARS or 500_000))
+        rebuilt_parts: list[str] = []
+        rebuilt_pages: list[dict[str, Any]] = []
+        cursor = 0
+        for pno in range(1, total_pages + 1):
+            blk = page_blocks_by_no.get(pno) or f"[第 {pno} 页]"
+            if rebuilt_parts:
+                cursor += 2
+            start_c = cursor
+            rebuilt_parts.append(blk)
+            cursor += len(blk)
+            body_chars = max(0, len(blk.split("\n", 1)[1]) if "\n" in blk else 0)
+            rebuilt_pages.append(
+                {
+                    "page": pno,
+                    "start_char": start_c,
+                    "end_char": cursor,
+                    "chars": body_chars,
+                    "is_scanned": pno in existing_scanned_pages,
+                    "ocr_done": pno in existing_ocr_pages,
+                }
+            )
+
+        new_full_text = "\n\n".join(rebuilt_parts).strip()
+        truncated = False
+        if len(new_full_text) > max_full_chars:
+            new_full_text = new_full_text[:max_full_chars]
+            truncated = True
+            for p in rebuilt_pages:
+                p["start_char"] = min(int(p["start_char"]), max_full_chars)
+                p["end_char"] = min(int(p["end_char"]), max_full_chars)
+
+        remaining_scanned = sorted(existing_scanned_pages)
+        done_ocr = sorted(existing_ocr_pages)
+        new_sections = build_sections_index(new_full_text, pages=rebuilt_pages, pdf_toc=pdf_toc)
+        new_total_chars = len(new_full_text)
+        new_status = "ocr_parsed" if not remaining_scanned else "partial_ocr"
+
+        new_index = {
+            "total_chars": new_total_chars,
+            "page_count": total_pages,
+            "section_count": len(new_sections),
+            "is_long_document": new_total_chars > LONG_DOCUMENT_THRESHOLD_CHARS,
+            "is_scanned_pdf": bool(remaining_scanned or done_ocr),
+            "scanned_pages": remaining_scanned,
+            "ocr_pages": done_ocr,
+            "truncated": truncated,
+            "sections": new_sections,
+            "pages": rebuilt_pages,
+            "pdf_toc": pdf_toc,
+        }
+        write_attachment_sidecars(disk_path, new_full_text, new_index)
+
+        db_preview = new_full_text[:_DB_PREVIEW_CHARS]
+        if new_total_chars > _DB_PREVIEW_CHARS:
+            db_preview += "\n...[正文较长，完整内容已存入分段索引]"
+        att.extracted_text = db_preview
+        att.extracted_chars = new_total_chars
+        att.parse_status = new_status
+        await db.commit()
+        await db.refresh(att)
 
     return {
         "ok": True,
         "attachment_uid": att.attachment_uid,
         "filename": att.filename,
-        "processed_pages": list(range(p1, p2 + 1)),
+        "processed_pages": sorted(ocr_results.keys()),
+        "failed_pages": {str(k): v for k, v in failed_pages.items()},
         "remaining_scanned_pages": remaining_scanned,
         "ocr_pages": done_ocr,
         "parse_status": new_status,
@@ -1347,11 +1414,31 @@ async def ocr_pdf_bytes_pages(
         doc.close()
 
     results: dict[int, str] = {}
+    failed_pages: dict[int, str] = {}
+    first_custom_exc: CustomException | None = None
     for pno, png_bytes in rendered:
-        if ocr_page_fn is not None:
-            txt = await ocr_page_fn(pno, png_bytes)
-        else:
-            assert model_cfg is not None
-            txt = await _default_vision_ocr_page(model_cfg, pno, png_bytes)
-        results[pno] = (txt or "").strip()
+        try:
+            results[pno] = await _invoke_ocr_page_with_timeout(
+                pno,
+                png_bytes,
+                model_cfg=model_cfg,
+                ocr_page_fn=ocr_page_fn,
+            )
+        except CustomException as exc:
+            if first_custom_exc is None:
+                first_custom_exc = exc
+            failed_pages[pno] = f"CustomException: {str(exc.detail)[:160]}"
+            logger.warning(f"知识库 PDF 单页 OCR 失败: page={pno}, err={exc.detail}")
+        except Exception as exc:
+            failed_pages[pno] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            logger.warning(f"知识库 PDF 单页 OCR 失败: page={pno}, err={type(exc).__name__}: {exc}")
+
+    if not results and failed_pages:
+        if first_custom_exc is not None:
+            raise first_custom_exc
+        raise CustomException(
+            status_code=502,
+            detail=f"所有目标页面 OCR 均失败（示例：{next(iter(failed_pages.values()))}）",
+            custom_code=10005,
+        )
     return results

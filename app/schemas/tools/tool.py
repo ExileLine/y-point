@@ -33,6 +33,7 @@ class ToolCreateIn(BaseModel):
     tags_json: list[str] = Field(default_factory=list, description="工具领域标签列表", examples=[["运维", "端口检测"]])
     timeout_seconds: int = Field(default=30, ge=1, le=300, description="超时秒数", examples=[30])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    is_shared: bool = Field(default=False, description="是否设为团队共享（仅平台管理员可开启）", examples=[False])
 
 
 class ToolUpdateIn(BaseModel):
@@ -50,6 +51,7 @@ class ToolUpdateIn(BaseModel):
     tags_json: list[str] | None = Field(default=None, description="工具领域标签列表", examples=[["运维", "端口检测"]])
     timeout_seconds: int | None = Field(default=None, ge=1, le=300, description="超时秒数", examples=[30])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    is_shared: bool | None = Field(default=None, description="是否设为团队共享（仅平台管理员可切换）", examples=[False])
 
 
 class ToolTestRunIn(BaseModel):
@@ -86,6 +88,8 @@ class ToolOut(BaseModel):
     timeout_seconds: int = Field(description="超时秒数", examples=[30])
     is_enabled: bool = Field(description="是否启用", examples=[True])
     is_builtin: bool = Field(description="是否内置工具", examples=[True])
+    is_shared: bool = Field(default=False, description="是否为团队共享工具", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除该工具", examples=[True])
 
 
 class McpServerCreateIn(BaseModel):
@@ -107,6 +111,7 @@ class McpServerCreateIn(BaseModel):
     default_requires_approval: bool = Field(default=False, description="默认需审批", examples=[False])
     allow_auto_match: bool = Field(default=True, description="是否允许对话按消息自动匹配挂载", examples=[True])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    is_shared: bool = Field(default=False, description="是否设为团队共享（仅平台管理员可开启）", examples=[False])
 
 
 class McpServerUpdateIn(BaseModel):
@@ -123,6 +128,7 @@ class McpServerUpdateIn(BaseModel):
     default_requires_approval: bool | None = Field(default=None, description="默认需审批", examples=[False])
     allow_auto_match: bool | None = Field(default=None, description="是否允许对话按消息自动匹配挂载", examples=[True])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    is_shared: bool | None = Field(default=None, description="是否设为团队共享（仅平台管理员可切换）", examples=[False])
 
 
 class McpServerOut(BaseModel):
@@ -145,3 +151,5 @@ class McpServerOut(BaseModel):
     default_requires_approval: bool = Field(description="默认需审批", examples=[False])
     allow_auto_match: bool = Field(default=True, description="是否允许自动匹配", examples=[True])
     is_enabled: bool = Field(description="是否启用", examples=[True])
+    is_shared: bool = Field(default=False, description="是否为团队共享 MCP Server", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除该 MCP Server", examples=[True])

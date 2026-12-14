@@ -19,6 +19,14 @@ class UserProfileOut(BaseModel):
     username: str = Field(description="用户名", examples=["admin"])
     nickname: str | None = Field(default=None, description="昵称", examples=["系统管理员"])
     mail: str | None = Field(default=None, description="邮箱", examples=["admin@y-point.local"])
+    is_admin: bool = Field(default=False, description="是否为平台超级管理员", examples=[True])
+
+
+class ChangePasswordIn(BaseModel):
+    """当前登录用户自助修改密码请求契约。"""
+
+    current_password: str = Field(min_length=1, max_length=128, description="当前密码")
+    new_password: str = Field(min_length=8, max_length=128, description="新密码（8~72 字节）")
 
 
 class LoginOut(BaseModel):

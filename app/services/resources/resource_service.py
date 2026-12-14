@@ -9,7 +9,16 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.permissions import (
+    assert_owner_or_admin,
+    can_manage_resource,
+    is_platform_admin,
+    require_platform_admin,
+    resolve_resource_owner_id,
+)
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.admin import Admin
+from app.models.base import build_deleted_code
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.skills.skill_definition import SkillDefinition
 from app.schemas.resources.resource import (
@@ -18,10 +27,11 @@ from app.schemas.resources.resource import (
     SkillCreateIn,
     SkillUpdateIn,
 )
+from app.services.agents.agent_service import assert_can_use_model
 from app.services.resources.skill_package_service import summarize_package_manifest
 
 
-def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True) -> dict[str, Any]:
+def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True, actor: Admin | None = None) -> dict[str, Any]:
     """序列化技能记录；列表态可裁剪 instructions_markdown 与完整清单大字段。"""
     manifest = list(item.package_manifest_json or [])
     summary = summarize_package_manifest(manifest)
@@ -40,6 +50,8 @@ def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True
         "has_package": bool(item.package_uri and manifest),
         "package_summary": summary,
         "tags_json": item.tags_json or [],
+        "is_shared": item.owner_id is None,
+        "can_manage": can_manage_resource(actor, item.owner_id),
     }
     if include_instructions:
         data["instructions_markdown"] = item.instructions_markdown
@@ -47,7 +59,7 @@ def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True
     return data
 
 
-def _serialize_kb(item: KnowledgeBase) -> dict:
+def _serialize_kb(item: KnowledgeBase, *, actor: Admin | None = None) -> dict:
     """序列化知识库记录。"""
     return {
         "kb_uid": item.kb_uid,
@@ -60,6 +72,8 @@ def _serialize_kb(item: KnowledgeBase) -> dict:
         "embedding_model_uid": item.embedding_model_uid,
         "default_retrieval_mode": item.default_retrieval_mode,
         "document_count": item.document_count,
+        "is_shared": item.owner_id is None,
+        "can_manage": can_manage_resource(actor, item.owner_id),
     }
 
 
@@ -69,9 +83,12 @@ async def list_skills(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询未删除技能列表（列表态裁剪 instructions_markdown）。"""
     stmt = select(SkillDefinition).where(SkillDefinition.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(or_(SkillDefinition.owner_id == actor.id, SkillDefinition.owner_id.is_(None)))
     keyword = (q or "").strip()
     if keyword:
         pat = f"%{keyword}%"
@@ -85,23 +102,25 @@ async def list_skills(
     stmt = stmt.order_by(SkillDefinition.create_time.desc(), SkillDefinition.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result(
-        [_serialize_skill(r, include_instructions=False) for r in rows],
+        [_serialize_skill(r, include_instructions=False, actor=actor) for r in rows],
         total=total,
         page=safe_page,
         page_size=safe_size,
     )
 
 
-async def get_skill_detail(db: AsyncSession, skill_uid: str) -> dict[str, Any]:
+async def get_skill_detail(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> dict[str, Any]:
     """查询单个技能完整详情（包含完整 instructions_markdown）。"""
     item = (await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
-    return _serialize_skill(item, include_instructions=True)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="技能", allow_shared_none=True)
+    return _serialize_skill(item, include_instructions=True, actor=actor)
 
 
-async def create_skill(db: AsyncSession, payload: SkillCreateIn, owner_id: int) -> dict:
-    """注册新技能。"""
+async def create_skill(db: AsyncSession, payload: SkillCreateIn, owner_id: int, *, actor: Admin | None = None) -> dict:
+    """注册新技能（仅平台管理员可设为团队共享）。"""
+    resolved_owner_id = resolve_resource_owner_id(actor, owner_id, payload.is_shared)
     dup = (await db.execute(select(SkillDefinition).where(SkillDefinition.code == payload.code, SkillDefinition.is_deleted == 0))).scalars().first()
     if dup:
         raise CustomException(status_code=400, detail=f"技能编码 {payload.code} 已存在", custom_code=10003)
@@ -118,33 +137,46 @@ async def create_skill(db: AsyncSession, payload: SkillCreateIn, owner_id: int) 
         is_enabled=payload.is_enabled,
         instructions_markdown=payload.instructions_markdown,
         tags_json=payload.tags_json,
-        owner_id=owner_id,
+        owner_id=resolved_owner_id,
     )
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return _serialize_skill(item)
+    return _serialize_skill(item, actor=actor)
 
 
-async def update_skill(db: AsyncSession, skill_uid: str, payload: SkillUpdateIn) -> dict:
+async def update_skill(db: AsyncSession, skill_uid: str, payload: SkillUpdateIn, *, actor: Admin | None = None) -> dict:
     """更新技能定义。"""
     item = (await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="技能")
 
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    is_shared = data.pop("is_shared", None)
+    if is_shared is True:
+        require_platform_admin(actor, action_desc="设置技能为团队共享")
+        item.owner_id = None
+    elif is_shared is False and item.owner_id is None:
+        require_platform_admin(actor, action_desc="取消技能团队共享")
+        if actor is not None:
+            item.owner_id = actor.id
+
+    for key, value in data.items():
         setattr(item, key, value.value if hasattr(value, "value") else value)
 
     await db.commit()
     await db.refresh(item)
-    return _serialize_skill(item)
+    return _serialize_skill(item, actor=actor)
 
 
-async def delete_skill(db: AsyncSession, skill_uid: str) -> None:
+async def delete_skill(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除技能。"""
     item = (await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="技能")
+    item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
@@ -156,9 +188,12 @@ async def list_knowledge_bases(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询未删除知识库列表。"""
     stmt = select(KnowledgeBase).where(KnowledgeBase.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(or_(KnowledgeBase.owner_id == actor.id, KnowledgeBase.owner_id.is_(None)))
     keyword = (q or "").strip()
     if keyword:
         pat = f"%{keyword}%"
@@ -171,11 +206,19 @@ async def list_knowledge_bases(
         )
     stmt = stmt.order_by(KnowledgeBase.create_time.desc(), KnowledgeBase.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
-    return build_page_result([_serialize_kb(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+    return build_page_result([_serialize_kb(r, actor=actor) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
-async def create_knowledge_base(db: AsyncSession, payload: KnowledgeBaseCreateIn, owner_id: int) -> dict:
-    """注册新知识库。"""
+async def create_knowledge_base(
+    db: AsyncSession,
+    payload: KnowledgeBaseCreateIn,
+    owner_id: int,
+    *,
+    actor: Admin | None = None,
+) -> dict:
+    """注册新知识库（仅平台管理员可设为团队共享，并校验 Embedding 模型归属权限）。"""
+    resolved_owner_id = resolve_resource_owner_id(actor, owner_id, payload.is_shared)
+    await assert_can_use_model(db, payload.embedding_model_uid, actor)
     dup = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.code == payload.code, KnowledgeBase.is_deleted == 0))).scalars().first()
     if dup:
         raise CustomException(status_code=400, detail=f"知识库编码 {payload.code} 已存在", custom_code=10003)
@@ -191,33 +234,54 @@ async def create_knowledge_base(db: AsyncSession, payload: KnowledgeBaseCreateIn
         embedding_model_uid=payload.embedding_model_uid,
         default_retrieval_mode=payload.default_retrieval_mode.value,
         document_count=0,
-        owner_id=owner_id,
+        owner_id=resolved_owner_id,
     )
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return _serialize_kb(item)
+    return _serialize_kb(item, actor=actor)
 
 
-async def update_knowledge_base(db: AsyncSession, kb_uid: str, payload: KnowledgeBaseUpdateIn) -> dict:
+async def update_knowledge_base(
+    db: AsyncSession,
+    kb_uid: str,
+    payload: KnowledgeBaseUpdateIn,
+    *,
+    actor: Admin | None = None,
+) -> dict:
     """更新知识库注册信息。"""
     item = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="知识库")
 
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    is_shared = data.pop("is_shared", None)
+    if is_shared is True:
+        require_platform_admin(actor, action_desc="设置知识库为团队共享")
+        item.owner_id = None
+    elif is_shared is False and item.owner_id is None:
+        require_platform_admin(actor, action_desc="取消知识库团队共享")
+        if actor is not None:
+            item.owner_id = actor.id
+    if "embedding_model_uid" in data:
+        await assert_can_use_model(db, data.get("embedding_model_uid"), actor)
+
+    for key, value in data.items():
         setattr(item, key, value.value if hasattr(value, "value") else value)
 
     await db.commit()
     await db.refresh(item)
-    return _serialize_kb(item)
+    return _serialize_kb(item, actor=actor)
 
 
-async def delete_knowledge_base(db: AsyncSession, kb_uid: str) -> None:
+async def delete_knowledge_base(db: AsyncSession, kb_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除知识库。"""
     item = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="知识库")
+    item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()

@@ -12,13 +12,14 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Users,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { request, type AgentItem, type PaginatedResult, type SessionItem } from "../api";
+import { getCachedUser, request, type AgentItem, type PaginatedResult, type SessionItem } from "../api";
 import { useTheme } from "../ThemeProvider";
 
 interface CommandItem {
@@ -33,12 +34,14 @@ interface CommandItem {
 
 interface CommandPaletteProps {
   open: boolean;
+  isAdmin?: boolean;
   onClose: () => void;
 }
 
-export function CommandPalette({ open, onClose }: CommandPaletteProps) {
+export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { resolvedTheme, setPreference } = useTheme();
+  const effectiveIsAdmin = isAdmin ?? Boolean(getCachedUser()?.is_admin);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [recentSessions, setRecentSessions] = useState<SessionItem[]>([]);
@@ -152,6 +155,19 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         icon: KeyRound,
         action: () => navigate("/api-keys"),
       },
+      ...(effectiveIsAdmin
+        ? [
+            {
+              id: "nav-users",
+              label: "用户管理",
+              hint: "/users",
+              group: "页面导航",
+              keywords: "users 成员 账号 权限 用户管理",
+              icon: Users,
+              action: () => navigate("/users"),
+            },
+          ]
+        : []),
     ];
 
     const sessionItems: CommandItem[] = recentSessions.map((s) => ({
@@ -175,7 +191,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     }));
 
     return [...base, ...sessionItems, ...agentItems];
-  }, [navigate, recentAgents, recentSessions, resolvedTheme, setPreference]);
+  }, [effectiveIsAdmin, navigate, recentAgents, recentSessions, resolvedTheme, setPreference]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

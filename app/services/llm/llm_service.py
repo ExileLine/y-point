@@ -11,8 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ModelProviderType
+from app.core.permissions import (
+    assert_owner_or_admin,
+    can_manage_resource,
+    is_platform_admin,
+    require_platform_admin,
+    resolve_resource_owner_id,
+)
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.admin import Admin
+from app.models.base import build_deleted_code
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
 from app.schemas.llm.llm import (
@@ -23,26 +32,30 @@ from app.schemas.llm.llm import (
 )
 
 
-def _serialize_provider(item: ModelProvider) -> dict:
-    """序列化供应商模型并屏蔽密文字段。"""
+def _serialize_provider(item: ModelProvider, *, actor: Admin | None = None) -> dict:
+    """序列化供应商模型并屏蔽密文字段；非管理员查看共享供应商时同步隐藏脱敏 Key 与自定义头。"""
+    is_shared = item.owner_id is None or item.code == "local_demo"
+    can_manage = can_manage_resource(actor, item.owner_id)
     return {
         "provider_uid": item.provider_uid,
         "code": item.code,
         "name": item.name,
         "provider_type": item.provider_type,
         "base_url": item.base_url,
-        "api_key_masked": item.api_key_masked,
+        "api_key_masked": item.api_key_masked if can_manage else None,
         "has_api_key": bool(item.api_key_encrypted),
-        "extra_headers_json": item.extra_headers_json or {},
+        "extra_headers_json": (item.extra_headers_json or {}) if can_manage else {},
         "timeout_seconds": item.timeout_seconds,
         "max_retries": item.max_retries,
         "is_enabled": item.is_enabled,
         "is_default": item.is_default,
+        "is_shared": is_shared,
+        "can_manage": can_manage,
         "remark": item.remark,
     }
 
 
-def _serialize_model(item: ModelConfig) -> dict:
+def _serialize_model(item: ModelConfig, *, is_shared: bool = False, can_manage: bool = True) -> dict:
     """序列化模型配置记录。"""
     return {
         "model_uid": item.model_uid,
@@ -60,6 +73,8 @@ def _serialize_model(item: ModelConfig) -> dict:
         "default_params_json": item.default_params_json or {},
         "pricing_json": item.pricing_json or {},
         "sort_order": item.sort_order,
+        "is_shared": is_shared,
+        "can_manage": can_manage,
     }
 
 
@@ -69,9 +84,18 @@ async def list_providers(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询未删除的模型供应商列表。"""
     stmt = select(ModelProvider).where(ModelProvider.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(
+            or_(
+                ModelProvider.owner_id == actor.id,
+                ModelProvider.owner_id.is_(None),
+                ModelProvider.code == "local_demo",
+            )
+        )
     keyword = (q or "").strip()
     if keyword:
         pat = f"%{keyword}%"
@@ -84,11 +108,18 @@ async def list_providers(
         )
     stmt = stmt.order_by(ModelProvider.is_default.desc(), ModelProvider.id.asc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
-    return build_page_result([_serialize_provider(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+    return build_page_result([_serialize_provider(r, actor=actor) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
-async def create_provider(db: AsyncSession, payload: ModelProviderCreateIn, owner_id: int) -> dict:
-    """新增模型供应商配置并加密保存 API Key。"""
+async def create_provider(
+    db: AsyncSession,
+    payload: ModelProviderCreateIn,
+    owner_id: int,
+    *,
+    actor: Admin | None = None,
+) -> dict:
+    """新增模型供应商配置并加密保存 API Key（仅平台管理员可设为团队共享）。"""
+    resolved_owner_id = resolve_resource_owner_id(actor, owner_id, payload.is_shared)
     dup = (await db.execute(select(ModelProvider).where(ModelProvider.code == payload.code, ModelProvider.is_deleted == 0))).scalars().first()
     if dup:
         raise CustomException(status_code=400, detail=f"供应商编码 {payload.code} 已存在", custom_code=10003)
@@ -111,29 +142,61 @@ async def create_provider(db: AsyncSession, payload: ModelProviderCreateIn, owne
         max_retries=payload.max_retries,
         is_enabled=payload.is_enabled,
         is_default=payload.is_default,
-        owner_id=owner_id,
+        owner_id=resolved_owner_id,
         remark=payload.remark,
     )
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return _serialize_provider(item)
+    return _serialize_provider(item, actor=actor)
 
 
-async def update_provider(db: AsyncSession, provider_uid: str, payload: ModelProviderUpdateIn) -> dict:
-    """更新模型供应商配置；api_key 留空时保留原密文。"""
+async def update_provider(
+    db: AsyncSession,
+    provider_uid: str,
+    payload: ModelProviderUpdateIn,
+    *,
+    actor: Admin | None = None,
+) -> dict:
+    """更新模型供应商配置；api_key 留空时保留原密文（变更上游地址或协议时必须重填 API Key）。"""
     item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="模型供应商")
 
     data = payload.model_dump(exclude_unset=True)
+    is_shared = data.pop("is_shared", None)
+    if is_shared is True:
+        require_platform_admin(actor, action_desc="设置模型供应商为团队共享")
+        item.owner_id = None
+    elif is_shared is False:
+        if item.code == "local_demo":
+            raise CustomException(status_code=400, detail="系统预置演示供应商不支持取消团队共享", custom_code=10005)
+        if item.owner_id is None:
+            require_platform_admin(actor, action_desc="取消模型供应商团队共享")
+            if actor is not None:
+                item.owner_id = actor.id
+    api_key = data.pop("api_key", None)
+    has_stored_key = bool(item.api_key_encrypted)
+    replacing_key = bool(api_key is not None and api_key.strip())
+    old_base = (item.base_url or "").strip().rstrip("/")
+    next_base = (data["base_url"] or "").strip().rstrip("/") if "base_url" in data else old_base
+    old_ptype = str(item.provider_type or "")
+    raw_next_ptype = data.get("provider_type", item.provider_type)
+    next_ptype = raw_next_ptype.value if hasattr(raw_next_ptype, "value") else str(raw_next_ptype or "")
+    if has_stored_key and not replacing_key and (next_base != old_base or next_ptype != old_ptype):
+        raise CustomException(
+            status_code=400,
+            detail="修改上游 Base URL 或供应商协议类型时必须重新填写 API Key，防止既有凭据发往新端点",
+            custom_code=10005,
+        )
+
     if data.get("is_default"):
         others = (await db.execute(select(ModelProvider).where(ModelProvider.is_default.is_(True), ModelProvider.provider_uid != provider_uid))).scalars().all()
         for other in others:
             other.is_default = False
 
-    api_key = data.pop("api_key", None)
-    if api_key is not None and api_key.strip():
+    if replacing_key and api_key is not None:
         item.api_key_encrypted = encrypt_secret(api_key.strip())
         item.api_key_masked = mask_secret(api_key.strip())
 
@@ -145,14 +208,16 @@ async def update_provider(db: AsyncSession, provider_uid: str, payload: ModelPro
 
     await db.commit()
     await db.refresh(item)
-    return _serialize_provider(item)
+    return _serialize_provider(item, actor=actor)
 
 
-async def delete_provider(db: AsyncSession, provider_uid: str) -> None:
+async def delete_provider(db: AsyncSession, provider_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除模型供应商。"""
     item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="模型供应商")
+    item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
@@ -313,11 +378,12 @@ def _parse_discovered_models(provider_type: str, payload: Any) -> list[dict[str,
     return parsed
 
 
-async def test_provider_connection(db: AsyncSession, provider_uid: str) -> dict:
+async def test_provider_connection(db: AsyncSession, provider_uid: str, *, actor: Admin | None = None) -> dict:
     """探测模型供应商端点连通性。"""
     item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="模型供应商")
 
     if item.code == "local_demo":
         return {
@@ -353,11 +419,12 @@ async def test_provider_connection(db: AsyncSession, provider_uid: str) -> dict:
         }
 
 
-async def discover_provider_models(db: AsyncSession, provider_uid: str) -> dict:
+async def discover_provider_models(db: AsyncSession, provider_uid: str, *, actor: Admin | None = None) -> dict:
     """调用模型供应商上游目录接口，自动发现可添加的模型列表。"""
     item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="模型供应商")
 
     existing_rows = (
         (
@@ -450,9 +517,20 @@ async def list_models(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询模型目录列表。"""
     stmt = select(ModelConfig).where(ModelConfig.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        visible_providers = select(ModelProvider.provider_uid).where(
+            ModelProvider.is_deleted == 0,
+            or_(
+                ModelProvider.owner_id == actor.id,
+                ModelProvider.owner_id.is_(None),
+                ModelProvider.code == "local_demo",
+            ),
+        )
+        stmt = stmt.where(ModelConfig.provider_uid.in_(visible_providers))
     if provider_uid:
         stmt = stmt.where(ModelConfig.provider_uid == provider_uid)
     keyword = (q or "").strip()
@@ -466,16 +544,30 @@ async def list_models(
         )
     stmt = stmt.order_by(ModelConfig.is_default.desc(), ModelConfig.sort_order.asc(), ModelConfig.id.asc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
-    return build_page_result([_serialize_model(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
+    provider_uids = {r.provider_uid for r in rows if r.provider_uid}
+    provider_map: dict[str, ModelProvider] = {}
+    if provider_uids:
+        p_rows = (
+            await db.execute(select(ModelProvider).where(ModelProvider.provider_uid.in_(provider_uids)))
+        ).scalars().all()
+        provider_map = {p.provider_uid: p for p in p_rows}
+    serialized_models = []
+    for r in rows:
+        prov = provider_map.get(r.provider_uid)
+        p_shared = bool(prov is not None and (prov.owner_id is None or prov.code == "local_demo"))
+        p_manage = can_manage_resource(actor, prov.owner_id if prov is not None else None)
+        serialized_models.append(_serialize_model(r, is_shared=p_shared, can_manage=p_manage))
+    return build_page_result(serialized_models, total=total, page=safe_page, page_size=safe_size)
 
 
-async def create_model(db: AsyncSession, payload: ModelConfigCreateIn) -> dict:
+async def create_model(db: AsyncSession, payload: ModelConfigCreateIn, *, actor: Admin | None = None) -> dict:
     """新增模型目录配置。"""
     provider = (
         await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == payload.provider_uid, ModelProvider.is_deleted == 0))
     ).scalars().first()
     if not provider:
         raise CustomException(status_code=404, detail="所属模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, provider.owner_id, resource_name="模型供应商")
 
     dup = (
         await db.execute(
@@ -514,14 +606,28 @@ async def create_model(db: AsyncSession, payload: ModelConfigCreateIn) -> dict:
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return _serialize_model(item)
+    return _serialize_model(
+        item,
+        is_shared=provider.owner_id is None or provider.code == "local_demo",
+        can_manage=can_manage_resource(actor, provider.owner_id),
+    )
 
 
-async def update_model(db: AsyncSession, model_uid: str, payload: ModelConfigUpdateIn) -> dict:
+async def update_model(
+    db: AsyncSession,
+    model_uid: str,
+    payload: ModelConfigUpdateIn,
+    *,
+    actor: Admin | None = None,
+) -> dict:
     """更新模型目录配置。"""
     item = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型配置不存在", custom_code=10002)
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == item.provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    assert_owner_or_admin(actor, provider.owner_id if provider else None, resource_name="模型配置")
 
     data = payload.model_dump(exclude_unset=True)
     if data.get("is_default"):
@@ -539,14 +645,23 @@ async def update_model(db: AsyncSession, model_uid: str, payload: ModelConfigUpd
 
     await db.commit()
     await db.refresh(item)
-    return _serialize_model(item)
+    return _serialize_model(
+        item,
+        is_shared=bool(provider is not None and (provider.owner_id is None or provider.code == "local_demo")),
+        can_manage=can_manage_resource(actor, provider.owner_id if provider else None),
+    )
 
 
-async def delete_model(db: AsyncSession, model_uid: str) -> None:
+async def delete_model(db: AsyncSession, model_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除模型目录配置。"""
     item = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型配置不存在", custom_code=10002)
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == item.provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    assert_owner_or_admin(actor, provider.owner_id if provider else None, resource_name="模型配置")
+    item.model_code = build_deleted_code(item.model_code, item.id, max_len=128)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()

@@ -252,6 +252,56 @@ body,
   flex: 1;
 }
 
+.yp-sidebar-user-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  padding: 5px 6px;
+  margin: -5px 0 -5px -6px;
+  border: none;
+  border-radius: var(--yp-radius-md);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.yp-sidebar-user-btn:hover {
+  background-color: var(--yp-color-surface-subtle);
+}
+
+.yp-sidebar-user-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.yp-sidebar-user-name {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yp-sidebar-user-handle {
+  font-size: 11.5px;
+  color: var(--yp-color-text-muted);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yp-sidebar-user-caret {
+  flex-shrink: 0;
+  color: var(--yp-color-text-muted);
+}
+
 .yp-user-avatar {
   width: 28px;
   height: 28px;

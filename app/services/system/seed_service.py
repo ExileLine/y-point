@@ -144,11 +144,13 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
             base_url="http://127.0.0.1/demo",
             is_enabled=True,
             is_default=True,
-            owner_id=admin.id,
+            owner_id=None,
             remark="无需外部 API Key 即可完整体验任务拆解、思考流、子 Agent 协同与 SSE 恢复",
         )
         db.add(provider)
         await db.flush()
+    elif provider.owner_id is not None:
+        provider.owner_id = None
 
     model = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == "mdl_demo_multi_agent", ModelConfig.is_deleted == 0))).scalars().first()
     if not model:
@@ -237,9 +239,11 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                     timeout_seconds=30,
                     is_enabled=True,
                     is_builtin=True,
-                    owner_id=admin.id,
+                    owner_id=None,
                 )
             )
+        elif exists.owner_id is not None:
+            exists.owner_id = None
     await db.flush()
 
     await ensure_default_coordinator_agent(db)
@@ -281,7 +285,7 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                     system_prompt=spec["system_prompt"],
                     prompt_merge_strategy=PromptMergeStrategy.APPEND_HARNESS,
                     runtime_settings_json=DEFAULT_RUNTIME_SETTINGS,
-                    owner_id=admin.id,
+                    owner_id=None,
                 )
             )
     await db.flush()
@@ -324,7 +328,7 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                 is_enabled=True,
                 instructions_markdown="输出最终报告时，优先给出核心结论，其次列出对比表与可执行下一步。",
                 tags_json=["报告", "规范"],
-                owner_id=admin.id,
+                owner_id=None,
             )
         )
         db.add(
@@ -336,6 +340,8 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                 sort_order=0,
             )
         )
+    elif skill.owner_id is not None:
+        skill.owner_id = None
 
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == "kb_platform_docs"))).scalars().first()
     if not kb:
@@ -349,7 +355,7 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                 is_enabled=True,
                 default_retrieval_mode=KnowledgeRetrievalMode.HYBRID,
                 document_count=2,
-                owner_id=admin.id,
+                owner_id=None,
             )
         )
         db.add(
@@ -362,5 +368,7 @@ async def seed_dev_defaults(db: AsyncSession) -> None:
                 sort_order=0,
             )
         )
+    elif kb.owner_id is not None:
+        kb.owner_id = None
 
     await db.commit()

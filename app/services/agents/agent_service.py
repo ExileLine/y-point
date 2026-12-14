@@ -10,8 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ApprovalPolicy, ToolCallability
+from app.core.permissions import assert_owner_or_admin, is_platform_admin
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
+from app.models.base import build_deleted_code
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
 from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
@@ -37,6 +40,41 @@ from app.schemas.agents.agent import (
     SkillBindingItemIn,
     ToolBindingItemIn,
 )
+
+
+def assert_can_use_agent(agent: AgentProfile, actor: Admin | None) -> None:
+    """校验当前用户是否有权在会话或运行态中使用目标 Agent。"""
+    if actor is None or is_platform_admin(actor):
+        return
+    if agent.is_default or agent.visibility in {"workspace", "public"}:
+        return
+    if agent.owner_id is not None and int(agent.owner_id) == int(actor.id):
+        return
+    raise CustomException(status_code=403, detail="无权使用该私有 Agent", custom_code=403)
+
+
+async def assert_can_use_model(db: AsyncSession, model_uid: str | None, actor: Admin | None) -> None:
+    """校验非管理员用户是否有权绑定或调用指定模型（仅允许本人、共享或 local_demo 供应商下的模型）。"""
+    if not model_uid or actor is None or is_platform_admin(actor):
+        return
+    model = (
+        await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))
+    ).scalars().first()
+    if not model:
+        return
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == model.provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    if not provider:
+        return
+    if provider.owner_id is None or provider.code == "local_demo":
+        return
+    if int(provider.owner_id) == int(actor.id):
+        return
+    raise CustomException(status_code=403, detail="无权使用该模型", custom_code=403)
+
+
+_assert_can_use_model = assert_can_use_model
 
 
 def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True) -> dict[str, Any]:
@@ -90,9 +128,18 @@ async def list_agents(
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
+    actor: Admin | None = None,
 ) -> dict[str, Any]:
     """分页查询未删除的 Agent 列表（列表态裁剪 system_prompt 大字段）。"""
     stmt = select(AgentProfile).where(AgentProfile.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(
+            or_(
+                AgentProfile.owner_id == actor.id,
+                AgentProfile.is_default.is_(True),
+                AgentProfile.visibility.in_(["workspace", "public"]),
+            )
+        )
     keyword = (q or "").strip()
     if keyword:
         pat = f"%{keyword}%"
@@ -113,11 +160,13 @@ async def list_agents(
     )
 
 
-async def get_agent_detail(db: AsyncSession, agent_uid: str) -> dict:
+async def get_agent_detail(db: AsyncSession, agent_uid: str, *, actor: Admin | None = None) -> dict:
     """查询单个 Agent 完整配置及全部关联绑定。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    if actor is not None and not is_platform_admin(actor) and not agent.is_default and agent.visibility == "private":
+        assert_owner_or_admin(actor, agent.owner_id, resource_name="Agent")
 
     tool_rows = (
         await db.execute(select(AgentToolBinding).where(AgentToolBinding.agent_uid == agent_uid).order_by(AgentToolBinding.sort_order.asc()))
@@ -179,11 +228,13 @@ async def get_agent_detail(db: AsyncSession, agent_uid: str) -> dict:
     return data
 
 
-async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int) -> dict:
+async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int, *, actor: Admin | None = None) -> dict:
     """新增业务 Agent 配置记录（默认主 Agent 全局唯一由系统初始化，新建 Agent 恒为普通业务 Agent）。"""
     dup = (await db.execute(select(AgentProfile).where(AgentProfile.code == payload.code, AgentProfile.is_deleted == 0))).scalars().first()
     if dup:
         raise CustomException(status_code=400, detail=f"Agent 编码 {payload.code} 已存在", custom_code=10003)
+    await _assert_can_use_model(db, payload.model_uid, actor)
+    await _assert_can_use_model(db, payload.fallback_model_uid, actor)
 
     item = AgentProfile(
         agent_uid=f"agt_{shortuuid.uuid()[:16]}",
@@ -211,11 +262,12 @@ async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int) 
     return await get_agent_detail(db, item.agent_uid)
 
 
-async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn) -> dict:
+async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn, *, actor: Admin | None = None) -> dict:
     """更新 Agent 配置并执行 config_version 乐观锁校验（禁止停用或篡改默认主 Agent）。"""
     item = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="Agent")
 
     if payload.config_version != item.config_version:
         raise CustomException(
@@ -226,6 +278,10 @@ async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn)
 
     data = payload.model_dump(exclude_unset=True)
     data.pop("config_version", None)
+    if "model_uid" in data:
+        await _assert_can_use_model(db, data.get("model_uid"), actor)
+    if "fallback_model_uid" in data:
+        await _assert_can_use_model(db, data.get("fallback_model_uid"), actor)
     if item.is_default and data.get("is_enabled") is False:
         raise CustomException(status_code=400, detail="默认主 Agent 为全局入口，不允许停用", custom_code=10005)
 
@@ -245,23 +301,35 @@ async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn)
     return await get_agent_detail(db, item.agent_uid)
 
 
-async def delete_agent(db: AsyncSession, agent_uid: str) -> None:
+async def delete_agent(db: AsyncSession, agent_uid: str, *, actor: Admin | None = None) -> None:
     """逻辑删除 Agent（不允许删除全局唯一默认主 Agent）。"""
     item = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="Agent")
     if item.is_default:
         raise CustomException(status_code=400, detail="默认主 Agent 全局唯一，不允许删除", custom_code=10005)
+    item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
 
 
-async def replace_tool_bindings(db: AsyncSession, agent_uid: str, items: list[ToolBindingItemIn]) -> dict:
+async def replace_tool_bindings(db: AsyncSession, agent_uid: str, items: list[ToolBindingItemIn], *, actor: Admin | None = None) -> dict:
     """原子替换 Agent 的工具绑定列表。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, agent.owner_id, resource_name="Agent")
+
+    if actor is not None and not is_platform_admin(actor) and items:
+        req_uids = {entry.tool_uid for entry in items}
+        rows = (
+            await db.execute(select(ToolDefinition).where(ToolDefinition.tool_uid.in_(req_uids), ToolDefinition.is_deleted == 0))
+        ).scalars().all()
+        for row in rows:
+            if not row.is_builtin and row.owner_id is not None and int(row.owner_id) != int(actor.id):
+                raise CustomException(status_code=403, detail="无权绑定其他用户的私有工具", custom_code=403)
 
     await db.execute(delete(AgentToolBinding).where(AgentToolBinding.agent_uid == agent_uid))
     for idx, entry in enumerate(items):
@@ -277,14 +345,24 @@ async def replace_tool_bindings(db: AsyncSession, agent_uid: str, items: list[To
         )
     agent.config_version += 1
     await db.commit()
-    return await get_agent_detail(db, agent_uid)
+    return await get_agent_detail(db, agent_uid, actor=actor)
 
 
-async def replace_mcp_bindings(db: AsyncSession, agent_uid: str, items: list[McpBindingItemIn]) -> dict:
+async def replace_mcp_bindings(db: AsyncSession, agent_uid: str, items: list[McpBindingItemIn], *, actor: Admin | None = None) -> dict:
     """原子替换 Agent 的 MCP Server 绑定列表。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, agent.owner_id, resource_name="Agent")
+
+    if actor is not None and not is_platform_admin(actor) and items:
+        req_uids = {entry.mcp_uid for entry in items}
+        rows = (
+            await db.execute(select(McpServer).where(McpServer.mcp_uid.in_(req_uids), McpServer.is_deleted == 0))
+        ).scalars().all()
+        for row in rows:
+            if row.owner_id is not None and int(row.owner_id) != int(actor.id):
+                raise CustomException(status_code=403, detail="无权绑定其他用户的私有 MCP Server", custom_code=403)
 
     await db.execute(delete(AgentMcpBinding).where(AgentMcpBinding.agent_uid == agent_uid))
     for idx, entry in enumerate(items):
@@ -301,14 +379,24 @@ async def replace_mcp_bindings(db: AsyncSession, agent_uid: str, items: list[Mcp
         )
     agent.config_version += 1
     await db.commit()
-    return await get_agent_detail(db, agent_uid)
+    return await get_agent_detail(db, agent_uid, actor=actor)
 
 
-async def replace_skill_bindings(db: AsyncSession, agent_uid: str, items: list[SkillBindingItemIn]) -> dict:
+async def replace_skill_bindings(db: AsyncSession, agent_uid: str, items: list[SkillBindingItemIn], *, actor: Admin | None = None) -> dict:
     """原子替换 Agent 的技能绑定列表。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, agent.owner_id, resource_name="Agent")
+
+    if actor is not None and not is_platform_admin(actor) and items:
+        req_uids = {entry.skill_uid for entry in items}
+        rows = (
+            await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid.in_(req_uids), SkillDefinition.is_deleted == 0))
+        ).scalars().all()
+        for row in rows:
+            if row.owner_id is not None and int(row.owner_id) != int(actor.id):
+                raise CustomException(status_code=403, detail="无权绑定其他用户的私有技能", custom_code=403)
 
     await db.execute(delete(AgentSkillBinding).where(AgentSkillBinding.agent_uid == agent_uid))
     for idx, entry in enumerate(items):
@@ -323,14 +411,24 @@ async def replace_skill_bindings(db: AsyncSession, agent_uid: str, items: list[S
         )
     agent.config_version += 1
     await db.commit()
-    return await get_agent_detail(db, agent_uid)
+    return await get_agent_detail(db, agent_uid, actor=actor)
 
 
-async def replace_kb_bindings(db: AsyncSession, agent_uid: str, items: list[KbBindingItemIn]) -> dict:
+async def replace_kb_bindings(db: AsyncSession, agent_uid: str, items: list[KbBindingItemIn], *, actor: Admin | None = None) -> dict:
     """原子替换 Agent 的知识库绑定列表。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_owner_or_admin(actor, agent.owner_id, resource_name="Agent")
+
+    if actor is not None and not is_platform_admin(actor) and items:
+        req_uids = {entry.kb_uid for entry in items}
+        rows = (
+            await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid.in_(req_uids), KnowledgeBase.is_deleted == 0))
+        ).scalars().all()
+        for row in rows:
+            if row.owner_id is not None and int(row.owner_id) != int(actor.id):
+                raise CustomException(status_code=403, detail="无权绑定其他用户的私有知识库", custom_code=403)
 
     await db.execute(delete(AgentKbBinding).where(AgentKbBinding.agent_uid == agent_uid))
     for idx, entry in enumerate(items):
@@ -347,7 +445,7 @@ async def replace_kb_bindings(db: AsyncSession, agent_uid: str, items: list[KbBi
         )
     agent.config_version += 1
     await db.commit()
-    return await get_agent_detail(db, agent_uid)
+    return await get_agent_detail(db, agent_uid, actor=actor)
 
 
 async def build_agent_config_snapshot(
@@ -361,14 +459,19 @@ async def build_agent_config_snapshot(
     extra_mcp_uids: list[str] | None = None,
     extra_kb_uids: list[str] | None = None,
     extra_tool_uids: list[str] | None = None,
+    actor: Admin | None = None,
 ) -> dict:
-    """构建无明文密钥的完整 Agent 运行时配置快照，并按用户消息动态匹配候选子 Agent。"""
+    """构建无明文密钥的完整 Agent 运行时配置快照，并按用户权限与消息动态匹配候选子 Agent 与能力池。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
     if not agent:
         raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_can_use_agent(agent, actor)
+
+    non_admin_actor = actor if (actor is not None and not is_platform_admin(actor)) else None
 
     model = None
     if model_uid_override:
+        await _assert_can_use_model(db, model_uid_override, actor)
         model = (
             await db.execute(
                 select(ModelConfig).where(
@@ -389,9 +492,9 @@ async def build_agent_config_snapshot(
     runtime_settings = AgentRuntimeSettings.model_validate(agent.runtime_settings_json or {}).model_dump()
     approval_policy = runtime_settings["approval_policy"]
 
-    # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派）
+    # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）
     excluded = {agent_uid} | set(exclude_agent_uids or set())
-    available = await load_available_subagents(db, exclude_agent_uids=excluded)
+    available = await load_available_subagents(db, exclude_agent_uids=excluded, actor=actor)
     routing = match_subagents_for_message(user_message, available)
     subagents = routing["matched_candidates"]
     subagent_routing = {
@@ -446,17 +549,20 @@ async def build_agent_config_snapshot(
             }
         )
 
-    all_enabled_tools = (
-        await db.execute(
-            select(ToolDefinition)
-            .where(
-                ToolDefinition.is_enabled.is_(True),
-                ToolDefinition.is_deleted == 0,
-                ToolDefinition.is_builtin.is_(False),
-            )
-            .order_by(ToolDefinition.id.asc())
+    tool_pool_stmt = (
+        select(ToolDefinition)
+        .where(
+            ToolDefinition.is_enabled.is_(True),
+            ToolDefinition.is_deleted == 0,
+            ToolDefinition.is_builtin.is_(False),
         )
-    ).scalars().all()
+        .order_by(ToolDefinition.id.asc())
+    )
+    if non_admin_actor is not None:
+        tool_pool_stmt = tool_pool_stmt.where(
+            or_(ToolDefinition.owner_id == non_admin_actor.id, ToolDefinition.owner_id.is_(None))
+        )
+    all_enabled_tools = (await db.execute(tool_pool_stmt)).scalars().all()
     tool_route_result = resolve_tool_candidates_for_turn(
         user_message=user_message,
         agent_bound_specs=agent_bound_tools,
@@ -503,13 +609,10 @@ async def build_agent_config_snapshot(
             }
         )
 
-    all_enabled_mcps = (
-        await db.execute(
-            select(McpServer)
-            .where(McpServer.is_enabled.is_(True), McpServer.is_deleted == 0)
-            .order_by(McpServer.id.asc())
-        )
-    ).scalars().all()
+    mcp_pool_stmt = select(McpServer).where(McpServer.is_enabled.is_(True), McpServer.is_deleted == 0).order_by(McpServer.id.asc())
+    if non_admin_actor is not None:
+        mcp_pool_stmt = mcp_pool_stmt.where(or_(McpServer.owner_id == non_admin_actor.id, McpServer.owner_id.is_(None)))
+    all_enabled_mcps = (await db.execute(mcp_pool_stmt)).scalars().all()
     mcp_route_result = resolve_mcp_candidates_for_turn(
         user_message=user_message,
         agent_bound_specs=agent_bound_mcps,
@@ -553,13 +656,16 @@ async def build_agent_config_snapshot(
                 }
             )
 
-    all_enabled_skills = (
-        await db.execute(
-            select(SkillDefinition)
-            .where(SkillDefinition.is_enabled.is_(True), SkillDefinition.is_deleted == 0)
-            .order_by(SkillDefinition.id.asc())
+    skill_pool_stmt = (
+        select(SkillDefinition)
+        .where(SkillDefinition.is_enabled.is_(True), SkillDefinition.is_deleted == 0)
+        .order_by(SkillDefinition.id.asc())
+    )
+    if non_admin_actor is not None:
+        skill_pool_stmt = skill_pool_stmt.where(
+            or_(SkillDefinition.owner_id == non_admin_actor.id, SkillDefinition.owner_id.is_(None))
         )
-    ).scalars().all()
+    all_enabled_skills = (await db.execute(skill_pool_stmt)).scalars().all()
     skill_route_result = resolve_skill_candidates_for_turn(
         user_message=user_message,
         agent_bound_specs=agent_bound_skills,
@@ -600,13 +706,14 @@ async def build_agent_config_snapshot(
                 }
             )
 
-    all_enabled_kbs = (
-        await db.execute(
-            select(KnowledgeBase)
-            .where(KnowledgeBase.is_enabled.is_(True), KnowledgeBase.is_deleted == 0)
-            .order_by(KnowledgeBase.id.asc())
-        )
-    ).scalars().all()
+    kb_pool_stmt = (
+        select(KnowledgeBase)
+        .where(KnowledgeBase.is_enabled.is_(True), KnowledgeBase.is_deleted == 0)
+        .order_by(KnowledgeBase.id.asc())
+    )
+    if non_admin_actor is not None:
+        kb_pool_stmt = kb_pool_stmt.where(or_(KnowledgeBase.owner_id == non_admin_actor.id, KnowledgeBase.owner_id.is_(None)))
+    all_enabled_kbs = (await db.execute(kb_pool_stmt)).scalars().all()
     doc_filenames_by_kb: dict[str, list[str]] = {}
     if all_enabled_kbs:
         enabled_kb_uids = [k.kb_uid for k in all_enabled_kbs]

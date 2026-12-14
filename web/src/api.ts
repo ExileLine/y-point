@@ -12,32 +12,68 @@ export class ApiError extends Error {
   }
 }
 
-let memoryToken: string | null = null;
+let cachedUser: UserProfile | null = null;
+let sessionCheckPromise: Promise<UserProfile | null> | null = null;
 
-/** 仅在内存保存访问令牌（开发环境按需从 sessionStorage 恢复刷新态）。 */
-export function getAuthToken(): string | null {
-  if (memoryToken) {
-    return memoryToken;
-  }
+function clearLegacySessionStorageToken(): void {
   try {
-    memoryToken = sessionStorage.getItem("yp.auth_token");
-  } catch {
-    memoryToken = null;
-  }
-  return memoryToken;
-}
-
-export function setAuthToken(token: string | null): void {
-  memoryToken = token;
-  try {
-    if (token) {
-      sessionStorage.setItem("yp.auth_token", token);
-    } else {
-      sessionStorage.removeItem("yp.auth_token");
-    }
+    sessionStorage.removeItem("yp.auth_token");
   } catch {
     // 忽略存储限制
   }
+}
+
+clearLegacySessionStorageToken();
+
+export function getCachedUser(): UserProfile | null {
+  return cachedUser;
+}
+
+export function markAuthenticatedSession(user: UserProfile): void {
+  cachedUser = user;
+  sessionCheckPromise = null;
+  clearLegacySessionStorageToken();
+}
+
+export function clearAuthenticatedSession(): void {
+  cachedUser = null;
+  sessionCheckPromise = null;
+  clearLegacySessionStorageToken();
+}
+
+export function handleUnauthorized(): never {
+  clearAuthenticatedSession();
+  if (typeof window !== "undefined" && window.location.pathname !== "/login") {
+    window.location.href = "/login";
+  }
+  throw new ApiError("登录状态已失效，请重新登录", 401, 401);
+}
+
+/** 通过 HttpOnly 会话 Cookie 核验当前登录态，支持多标签页无缝复用且不在 JS 存储令牌。 */
+export async function ensureAuthenticatedSession(): Promise<UserProfile | null> {
+  if (cachedUser) {
+    return cachedUser;
+  }
+  if (!sessionCheckPromise) {
+    sessionCheckPromise = (async () => {
+      try {
+        const resp = await fetch("/api/v1/auth/me", { credentials: "same-origin" });
+        if (!resp.ok) {
+          cachedUser = null;
+          return null;
+        }
+        const parsed = (await resp.json()) as { data?: UserProfile };
+        const profile = parsed?.data || null;
+        cachedUser = profile;
+        return profile;
+      } catch {
+        return null;
+      } finally {
+        sessionCheckPromise = null;
+      }
+    })();
+  }
+  return sessionCheckPromise;
 }
 
 export function createClientId(prefix = "req"): string {
@@ -50,18 +86,10 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   if (!headers.has("Content-Type") && init.body && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  const token = getAuthToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
 
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(path, { ...init, headers, credentials: "same-origin" });
   if (resp.status === 401) {
-    setAuthToken(null);
-    if (window.location.pathname !== "/login") {
-      window.location.href = "/login";
-    }
-    throw new ApiError("登录状态已失效，请重新登录", 401, 401);
+    handleUnauthorized();
   }
 
   const text = await resp.text();
@@ -92,12 +120,10 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 }
 
 export async function downloadArtifactText(artifactUid: string): Promise<string> {
-  const token = getAuthToken();
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
+  const resp = await fetch(`/api/v1/artifacts/${artifactUid}/download`, { credentials: "same-origin" });
+  if (resp.status === 401) {
+    handleUnauthorized();
   }
-  const resp = await fetch(`/api/v1/artifacts/${artifactUid}/download`, { headers });
   if (!resp.ok) {
     throw new ApiError(`获取产物失败（HTTP ${resp.status}）`, resp.status);
   }
@@ -198,6 +224,7 @@ export interface UserProfile {
   username: string;
   nickname: string | null;
   mail: string | null;
+  is_admin?: boolean;
 }
 
 export interface ModelProviderItem {
@@ -212,6 +239,8 @@ export interface ModelProviderItem {
   max_retries: number;
   is_enabled: boolean;
   is_default: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
   remark: string | null;
 }
 
@@ -223,6 +252,8 @@ export interface ModelConfigItem {
   state: string;
   is_enabled: boolean;
   is_default: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
   capabilities_json: string[];
   supports_reasoning: boolean;
   supports_tools: boolean;
@@ -283,7 +314,9 @@ export interface AgentItem {
   config_version: number;
   model_uid: string;
   fallback_model_uid: string | null;
+  model_params_override_json?: Record<string, unknown>;
   system_prompt?: string;
+  prompt_variables_schema_json?: Record<string, unknown>;
   prompt_merge_strategy: string;
   runtime_settings_json: AgentRuntimeSettings;
   update_time: string | null;
@@ -292,6 +325,7 @@ export interface AgentItem {
       tool_uid: string;
       is_enabled: boolean;
       requires_approval_override: boolean | null;
+      parameter_overrides_json?: Record<string, unknown>;
       sort_order: number;
     }>;
     mcp_servers: Array<{
@@ -803,18 +837,9 @@ export interface SkillFileContentResult {
 }
 
 async function triggerAuthenticatedDownload(url: string, fallbackFilename: string): Promise<void> {
-  const token = getAuthToken();
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const resp = await fetch(url, { headers, credentials: "include" });
+  const resp = await fetch(url, { credentials: "same-origin" });
   if (resp.status === 401) {
-    setAuthToken(null);
-    if (window.location.pathname !== "/login") {
-      window.location.href = "/login";
-    }
-    throw new ApiError("登录状态已失效，请重新登录", 401, 401);
+    handleUnauthorized();
   }
   if (!resp.ok) {
     throw new ApiError(`下载失败（HTTP ${resp.status}）`, resp.status);
@@ -905,12 +930,10 @@ export async function fetchArtifactPreview(artifactUid: string): Promise<Artifac
 }
 
 async function fetchAuthenticatedBlob(url: string): Promise<{ blob: Blob; contentType: string }> {
-  const token = getAuthToken();
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
+  const resp = await fetch(url, { credentials: "same-origin" });
+  if (resp.status === 401) {
+    handleUnauthorized();
   }
-  const resp = await fetch(url, { headers });
   if (!resp.ok) {
     throw new ApiError(`获取文件内容失败（HTTP ${resp.status}）`, resp.status);
   }
@@ -1079,4 +1102,98 @@ export interface RunsAnalyticsResult {
 
 export async function fetchRunsAnalytics(days = 7): Promise<RunsAnalyticsResult> {
   return request<RunsAnalyticsResult>(`/api/v1/runs/analytics?days=${days}`);
+}
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  nickname: string | null;
+  mail: string | null;
+  phone: string | null;
+  department: string | null;
+  position: string | null;
+  login_type: "single" | "many" | string;
+  is_enabled: boolean;
+  status: number;
+  is_admin: boolean;
+  remark: string | null;
+  create_time: string | null;
+  update_time: string | null;
+}
+
+export interface UserCreatePayload {
+  username: string;
+  password: string;
+  nickname?: string | null;
+  mail?: string | null;
+  phone?: string | null;
+  department?: string | null;
+  position?: string | null;
+  login_type?: "single" | "many";
+  remark?: string | null;
+}
+
+export interface UserUpdatePayload {
+  nickname?: string | null;
+  mail?: string | null;
+  phone?: string | null;
+  department?: string | null;
+  position?: string | null;
+  login_type?: "single" | "many";
+  is_enabled?: boolean;
+  remark?: string | null;
+}
+
+export async function changeMyPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ token: string; user: UserProfile }> {
+  return request<{ token: string; user: UserProfile }>("/api/v1/auth/change-password", {
+    method: "POST",
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+}
+
+export async function listUsers(params: {
+  q?: string;
+  is_enabled?: boolean | null;
+  page?: number;
+  page_size?: number;
+}): Promise<PaginatedResult<AdminUserItem>> {
+  const qs = new URLSearchParams();
+  if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+  if (typeof params.is_enabled === "boolean") qs.set("is_enabled", String(params.is_enabled));
+  qs.set("page", String(params.page || 1));
+  qs.set("page_size", String(params.page_size || 20));
+  return request<PaginatedResult<AdminUserItem>>(`/api/v1/users?${qs.toString()}`);
+}
+
+export async function createUser(payload: UserCreatePayload): Promise<AdminUserItem> {
+  return request<AdminUserItem>("/api/v1/users", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateUser(userId: number, payload: UserUpdatePayload): Promise<AdminUserItem> {
+  return request<AdminUserItem>(`/api/v1/users/${userId}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resetUserPassword(userId: number, newPassword: string): Promise<AdminUserItem> {
+  return request<AdminUserItem>(`/api/v1/users/${userId}/reset-password`, {
+    method: "POST",
+    body: JSON.stringify({ new_password: newPassword }),
+  });
+}
+
+export async function deleteUser(userId: number): Promise<void> {
+  await request<void>(`/api/v1/users/${userId}`, {
+    method: "DELETE",
+  });
 }

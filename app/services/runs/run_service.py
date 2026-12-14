@@ -15,11 +15,13 @@ from app.core.enums import (
     MessageRole,
     MessageState,
     MessageVisibility,
+    RunFailureCode,
     RunKind,
     RunState,
     RunTriggerType,
     ThinkingMode,
 )
+from app.models.admin import Admin
 from app.models.base import shanghai_now
 from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_artifact import RunArtifact
@@ -82,6 +84,7 @@ async def submit_or_resume_run(
     extra_kb_uids: list[str] | None = None,
     extra_tool_uids: list[str] | None = None,
     attachment_uids: list[str] | None = None,
+    actor: Admin | None = None,
 ) -> tuple[AgentRun, int]:
     """提交新 Run 或按 AG-UI resume 契约唤醒等待审批的 Run，返回 (root_run, start_after_seq)。"""
     session_row = (
@@ -238,6 +241,11 @@ async def submit_or_resume_run(
     if not clean_message:
         raise CustomException(status_code=400, detail="用户输入消息不能为空", custom_code=10001)
 
+    effective_actor = (
+        actor
+        if actor is not None
+        else (await db.execute(select(Admin).where(Admin.id == user_id, Admin.is_deleted == 0))).scalars().first()
+    )
     target_agent_uid = agent_uid or session_row.default_agent_uid
     snapshot = await build_agent_config_snapshot(
         db,
@@ -248,6 +256,7 @@ async def submit_or_resume_run(
         extra_mcp_uids=extra_mcp_uids,
         extra_kb_uids=extra_kb_uids,
         extra_tool_uids=extra_tool_uids,
+        actor=effective_actor,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
 
@@ -445,16 +454,50 @@ async def cancel_run(db: AsyncSession, user_id: int, run_uid: str) -> dict[str, 
         raise CustomException(status_code=403, detail="无权操作该运行实例", custom_code=403)
 
     root_uid = target.root_run_uid
+    had_local_task = run_executor.has_active_local_task(root_uid)
     await run_executor.request_cancel_async(root_uid)
+    now_dt = shanghai_now(naive=True)
     rows = (await db.execute(select(AgentRun).where(AgentRun.root_run_uid == root_uid))).scalars().all()
     for row in rows:
         if row.state in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}:
             row.state = RunState.CANCELLED
+            row.failure_code = RunFailureCode.CANCELLED_BY_USER
             row.error_message = "运行已被用户取消"
-            row.finished_at = shanghai_now(naive=True)
+            row.finished_at = now_dt
+    pending_ints = (
+        await db.execute(
+            select(RunInterrupt).where(
+                RunInterrupt.root_run_uid == root_uid,
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.is_deleted == 0,
+            )
+        )
+    ).scalars().all()
+    for intr in pending_ints:
+        intr.state = InterruptState.CANCELLED
+        intr.resolved_at = now_dt
     if sess.active_run_uid == root_uid:
         sess.active_run_uid = None
     await db.commit()
+
+    if not had_local_task:
+        try:
+            if pending_ints:
+                await run_event_bus.publish(
+                    session_uid=sess.session_uid,
+                    root_run_uid=root_uid,
+                    run_uid=root_uid,
+                    payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": []}]),
+                )
+            await run_event_bus.publish(
+                session_uid=sess.session_uid,
+                root_run_uid=root_uid,
+                run_uid=root_uid,
+                payload=ag_ui_mapper.run_error("运行已被用户取消", code=RunFailureCode.CANCELLED_BY_USER),
+            )
+        except Exception:
+            pass
+
     return {
         "run_uid": root_uid,
         "state": RunState.CANCELLED,

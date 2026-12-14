@@ -87,18 +87,20 @@ async def stream_run_events(
 ):
     """凭 Last-Event-ID 或 after_seq 回放历史 AG-UI 事件并无缝切入实时 SSE 流。"""
     tree = await run_service.get_run_tree(db, admin.id, run_uid)
+    root_run_uid = tree["root_run_uid"]
+    await db.close()
     cursor = after_seq
     if last_event_id and last_event_id.isdigit():
         cursor = max(cursor, int(last_event_id))
 
     return StreamingResponse(
-        run_event_bus.stream_events(root_run_uid=tree["root_run_uid"], after_seq=cursor),
+        run_event_bus.stream_events(root_run_uid=root_run_uid, after_seq=cursor),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "X-Run-Uid": tree["root_run_uid"],
+            "X-Run-Uid": root_run_uid,
         },
     )
 
@@ -139,15 +141,30 @@ async def download_artifact(
             headers={
                 "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
             },
         )
 
     content = art.content_text or ""
+    media_type = art.mime_type or "text/plain; charset=utf-8"
+    base_mime = media_type.split(";", 1)[0].strip().lower()
+    lower_name = clean_name.lower()
+    is_active = base_mime in {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/xml",
+        "text/xml",
+        "text/javascript",
+        "application/javascript",
+    } or lower_name.endswith((".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs"))
+    disposition = "attachment" if is_active else "inline"
     return Response(
         content=content.encode("utf-8"),
-        media_type=art.mime_type or "text/plain; charset=utf-8",
+        media_type=media_type,
         headers={
-            "Content-Disposition": f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+            "Content-Disposition": f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
         },
     )

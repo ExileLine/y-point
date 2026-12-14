@@ -25,11 +25,11 @@ async def get_providers(
     q: str | None = Query(default=None, description="按名称、编码或地址搜索"),
     page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """分页返回未删除的模型供应商配置（密钥已脱敏）。"""
-    return api_response(data=await llm_service.list_providers(db, q=q, page=page, page_size=page_size))
+    return api_response(data=await llm_service.list_providers(db, q=q, page=page, page_size=page_size, actor=admin))
 
 
 @router.post("/providers", summary="新增模型供应商")
@@ -39,49 +39,49 @@ async def create_provider(
     db: AsyncSession = Depends(get_db_session),
 ):
     """创建模型供应商并加密保存 API Key。"""
-    return api_response(http_code=201, code=201, data=await llm_service.create_provider(db, payload, admin.id))
+    return api_response(http_code=201, code=201, data=await llm_service.create_provider(db, payload, admin.id, actor=admin))
 
 
 @router.put("/providers/{provider_uid}", summary="更新模型供应商")
 async def update_provider(
     provider_uid: str,
     payload: ModelProviderUpdateIn,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """更新模型供应商配置；留空 API Key 时保留原密文。"""
-    return api_response(data=await llm_service.update_provider(db, provider_uid, payload))
+    return api_response(data=await llm_service.update_provider(db, provider_uid, payload, actor=admin))
 
 
 @router.delete("/providers/{provider_uid}", summary="删除模型供应商")
 async def delete_provider(
     provider_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """逻辑删除指定模型供应商。"""
-    await llm_service.delete_provider(db, provider_uid)
+    await llm_service.delete_provider(db, provider_uid, actor=admin)
     return api_response(code=204)
 
 
 @router.post("/providers/{provider_uid}/test", summary="测试模型供应商连通性")
 async def test_provider(
     provider_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """探测模型供应商上游端点是否可正常访问。"""
-    return api_response(data=await llm_service.test_provider_connection(db, provider_uid))
+    return api_response(data=await llm_service.test_provider_connection(db, provider_uid, actor=admin))
 
 
 @router.get("/providers/{provider_uid}/discover-models", summary="发现供应商可用模型")
 async def discover_provider_models(
     provider_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """调用供应商上游模型目录接口，自动发现可添加的模型列表。"""
-    return api_response(data=await llm_service.discover_provider_models(db, provider_uid))
+    return api_response(data=await llm_service.discover_provider_models(db, provider_uid, actor=admin))
 
 
 @router.get("/models", summary="分页查询模型目录列表")
@@ -90,40 +90,40 @@ async def get_models(
     q: str | None = Query(default=None, description="按展示名称或模型编码搜索"),
     page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """分页返回未删除的模型目录配置。"""
-    return api_response(data=await llm_service.list_models(db, provider_uid, q=q, page=page, page_size=page_size))
+    return api_response(data=await llm_service.list_models(db, provider_uid, q=q, page=page, page_size=page_size, actor=admin))
 
 
 @router.post("/models", summary="新增模型目录配置")
 async def create_model(
     payload: ModelConfigCreateIn,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """新增模型目录项与能力元数据。"""
-    return api_response(http_code=201, code=201, data=await llm_service.create_model(db, payload))
+    return api_response(http_code=201, code=201, data=await llm_service.create_model(db, payload, actor=admin))
 
 
 @router.put("/models/{model_uid}", summary="更新模型目录配置")
 async def update_model(
     model_uid: str,
     payload: ModelConfigUpdateIn,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """更新指定模型目录配置。"""
-    return api_response(data=await llm_service.update_model(db, model_uid, payload))
+    return api_response(data=await llm_service.update_model(db, model_uid, payload, actor=admin))
 
 
 @router.delete("/models/{model_uid}", summary="删除模型目录配置")
 async def delete_model(
     model_uid: str,
-    _admin: Admin = Depends(check_admin_existence),
+    admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
     """逻辑删除指定模型目录配置。"""
-    await llm_service.delete_model(db, model_uid)
+    await llm_service.delete_model(db, model_uid, actor=admin)
     return api_response(code=204)

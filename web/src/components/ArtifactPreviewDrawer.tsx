@@ -1,6 +1,6 @@
 import { Alert, App as AntdApp, Button, Drawer, Empty, Segmented, Space, Spin, Table, Tabs, Tag } from "antd";
 import { ChevronLeft, ChevronRight, Copy, Download, Maximize2, Minimize2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -13,6 +13,7 @@ import {
   type ArtifactPreviewResult,
   type ArtifactPreviewSheet,
 } from "../api";
+import { sanitizeDocxContainer } from "../utils/sanitize";
 
 interface ArtifactPreviewDrawerProps {
   artifact: ArtifactMeta | null;
@@ -76,38 +77,54 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
   const [slideIdx, setSlideIdx] = useState(0);
   const [downloading, setDownloading] = useState(false);
   const docxContainerRef = useRef<HTMLDivElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+  const artifactUid = artifact?.artifact_uid ?? null;
+
+  const replaceBlobUrl = useCallback((nextUrl: string | null) => {
+    if (blobUrlRef.current && blobUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = nextUrl;
+    setBlobUrl(nextUrl);
+  }, []);
 
   useEffect(() => {
-    if (!artifact) {
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!artifactUid) {
       setPreview(null);
       setErrorMsg(null);
       setDocxFallback(false);
       setViewMode("rendered");
       setSlideIdx(0);
-      setBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      replaceBlobUrl(null);
       return;
     }
 
     let cancelled = false;
-    let createdObjUrl: string | null = null;
     setLoading(true);
     setErrorMsg(null);
     setPreview(null);
     setDocxFallback(false);
     setViewMode("rendered");
     setSlideIdx(0);
+    replaceBlobUrl(null);
 
     const run = async () => {
       try {
-        const res = await fetchArtifactPreview(artifact.artifact_uid);
+        const res = await fetchArtifactPreview(artifactUid);
         if (cancelled) return;
         setPreview(res);
 
         if (res.preview_type === "pdf" || res.preview_type === "image") {
-          const { blob, contentType } = await fetchArtifactBlob(artifact.artifact_uid);
+          const { blob, contentType } = await fetchArtifactBlob(artifactUid);
           if (cancelled) return;
           const typedBlob =
             res.preview_type === "pdf" && blob.type !== "application/pdf"
@@ -115,13 +132,9 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
               : blob.type
                 ? blob
                 : new Blob([blob], { type: contentType });
-          createdObjUrl = URL.createObjectURL(typedBlob);
-          setBlobUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return createdObjUrl;
-          });
+          replaceBlobUrl(URL.createObjectURL(typedBlob));
         } else if (res.preview_type === "docx") {
-          const { blob } = await fetchArtifactBlob(artifact.artifact_uid);
+          const { blob } = await fetchArtifactBlob(artifactUid);
           if (cancelled) return;
           try {
             const { renderAsync } = await import("docx-preview");
@@ -136,7 +149,12 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
               ignoreWidth: false,
               ignoreHeight: true,
               breakPages: true,
+              useBase64URL: true,
+              renderAltChunks: false,
             });
+            if (!cancelled && docxContainerRef.current) {
+              sanitizeDocxContainer(docxContainerRef.current);
+            }
           } catch {
             if (!cancelled) {
               setDocxFallback(true);
@@ -157,11 +175,8 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
     void run();
     return () => {
       cancelled = true;
-      if (createdObjUrl) {
-        URL.revokeObjectURL(createdObjUrl);
-      }
     };
-  }, [artifact]);
+  }, [artifactUid, replaceBlobUrl]);
 
   const formattedCode = useMemo(() => {
     if (!preview?.content) return "";
@@ -603,3 +618,5 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
     </Drawer>
   );
 }
+
+export default ArtifactPreviewDrawer;

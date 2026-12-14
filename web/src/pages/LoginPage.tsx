@@ -3,7 +3,7 @@ import { ArrowRight, Bot, FileText, Moon, ShieldCheck, Sparkles, Sun, Terminal }
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, setAuthToken, type UserProfile } from "../api";
+import { ApiError, markAuthenticatedSession, request, type UserProfile } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
 import { useTheme } from "../ThemeProvider";
 
@@ -23,7 +23,7 @@ export default function LoginPage() {
         method: "POST",
         body: JSON.stringify(values),
       });
-      setAuthToken(data.token);
+      markAuthenticatedSession(data.user);
       message.success("登录成功");
       navigate("/chat", { replace: true });
     } catch (err) {

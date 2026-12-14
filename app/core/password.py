@@ -8,16 +8,30 @@ import asyncio
 import bcrypt
 
 
+_BCRYPT_MAX_BYTES = 72
+
+
 def hash_password(password: str) -> str:
-    """为明文密码生成随机盐并返回 bcrypt 密码哈希。"""
+    """为明文密码生成随机盐并返回 bcrypt 密码哈希（超出 bcrypt 72 字节上限直接拒绝）。"""
+    raw = password.encode("utf-8")
+    if len(raw) > _BCRYPT_MAX_BYTES:
+        raise ValueError("密码 UTF-8 编码长度不能超过 72 字节")
     salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(password.encode(), salt)
-    return hashed.decode()
+    hashed = bcrypt.hashpw(raw, salt)
+    return hashed.decode("utf-8")
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    """验证明文密码是否与已存储的 bcrypt 哈希匹配。"""
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+    """验证明文密码是否与已存储的 bcrypt 哈希匹配（安全拦截 >72B 密码避免 500 崩溃）。"""
+    if not hashed:
+        return False
+    raw = password.encode("utf-8")
+    if len(raw) > _BCRYPT_MAX_BYTES:
+        return False
+    try:
+        return bcrypt.checkpw(raw, hashed.encode("utf-8"))
+    except ValueError:
+        return False
 
 
 async def async_hash_password(password: str) -> str:

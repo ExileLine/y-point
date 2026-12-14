@@ -1,6 +1,6 @@
 import { App as AntdApp, Button, Drawer, Empty, Input, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip } from "antd";
-import { BarChart3, ExternalLink, Eye, FileText, ListTree, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { BarChart3, ExternalLink, Eye, FileText, ListTree, RefreshCw, Wrench } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
@@ -11,25 +11,17 @@ import {
   type PaginatedResult,
   type RunsAnalyticsResult,
   type RunSummaryItem,
+  type RunTreeDetail,
 } from "../api";
-import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
+const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
-interface RunTreeData {
-  root_run_uid: string;
-  session_uid: string;
-  runs: RunSummaryItem[];
-  plan_tasks: Array<{ task_uid: string; run_uid: string; title: string; state: string; progress_percent: number }>;
-  tool_invocations: Array<{
-    invocation_uid: string;
-    run_uid: string;
-    tool_name: string;
-    state: string;
-    duration_ms: number | null;
-  }>;
-  artifacts: ArtifactMeta[];
-}
+const ROUTING_SOURCE_META: Record<string, { label: string; color?: string }> = {
+  pinned_user: { label: "手动勾选", color: "blue" },
+  agent_bound: { label: "Agent 绑定", color: "purple" },
+  auto_matched: { label: "自动匹配", color: "green" },
+};
 
 function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
@@ -50,6 +42,7 @@ export default function RunsPage() {
   const [searchText, setSearchText] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(searchText, 300);
+  const prevDebouncedRef = useRef(debouncedSearch.trim());
 
   const [analyticsDays, setAnalyticsDays] = useState<number>(7);
   const [analytics, setAnalytics] = useState<RunsAnalyticsResult | null>(null);
@@ -57,14 +50,19 @@ export default function RunsPage() {
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
-    if (trimmed !== appliedQuery) {
-      setAppliedQuery(trimmed);
-      setPage(1);
+    if (trimmed === prevDebouncedRef.current) {
+      return;
     }
-  }, [appliedQuery, debouncedSearch]);
+    prevDebouncedRef.current = trimmed;
+    setAppliedQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setPage(1);
+      return trimmed;
+    });
+  }, [debouncedSearch]);
 
   const [loading, setLoading] = useState(true);
-  const [tree, setTree] = useState<RunTreeData | null>(null);
+  const [tree, setTree] = useState<RunTreeDetail | null>(null);
   const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
 
   const loadRuns = useCallback(async () => {
@@ -80,6 +78,10 @@ export default function RunsPage() {
         params.set("q", appliedQuery);
       }
       const res = await request<PaginatedResult<RunSummaryItem>>(`/api/v1/runs?${params.toString()}`);
+      if (res.items.length === 0 && res.total > 0 && page > 1) {
+        setPage(Math.max(1, Math.ceil(res.total / pageSize)));
+        return;
+      }
       setRuns(res.items);
       setTotal(res.total);
     } catch (err) {
@@ -113,7 +115,7 @@ export default function RunsPage() {
 
   const openTree = async (runUid: string) => {
     try {
-      const data = await request<RunTreeData>(`/api/v1/runs/${runUid}/tree`);
+      const data = await request<RunTreeDetail>(`/api/v1/runs/${runUid}/tree`);
       setTree(data);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载运行树失败");
@@ -589,19 +591,24 @@ export default function RunsPage() {
           {tree ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div>
-                <div style={{ fontWeight: 500, marginBottom: 8 }}>主 / 子 Agent 节点（{tree.runs.length}）</div>
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>主 / 子 Agent 节点（{tree.runs.length}）</div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {tree.runs.map((r) => (
-                    <div key={r.run_uid} className="yp-process-box" style={{ marginLeft: r.depth * 16 }}>
+                    <div key={r.run_uid} className="yp-process-box" style={{ marginLeft: Math.min(r.depth, 3) * 18 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <Space size={6}>
-                          <span style={{ fontWeight: 500 }}>{r.agent_name}</span>
-                          <Tag>深度 {r.depth}</Tag>
+                        <Space size={6} wrap>
+                          <span style={{ fontWeight: 500 }}>
+                            {r.run_kind === "subagent" ? "↳ " : ""}
+                            {r.agent_name}
+                          </span>
+                          <Tag color={r.depth === 0 ? "blue" : "cyan"} style={{ marginInlineEnd: 0 }}>
+                            {r.depth === 0 ? "主 Agent · 深度 0" : `子 Agent · 深度 ${r.depth}`}
+                          </Tag>
                         </Space>
                         <StatusBadge value={r.state} />
                       </div>
-                      <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)", marginTop: 4 }}>
-                        {r.run_uid}
+                      <div className="yp-mono" style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", marginTop: 4 }}>
+                        {r.run_uid} · 步数 {r.step_count} · 思考 {r.thinking_mode}
                       </div>
                       {r.error_message ? (
                         <div style={{ marginTop: 6, color: "var(--yp-color-error-text)", fontSize: 12 }}>
@@ -613,39 +620,158 @@ export default function RunsPage() {
                 </div>
               </div>
 
-              <div>
-                <div style={{ fontWeight: 500, marginBottom: 8 }}>任务拆解清单（{tree.plan_tasks.length}）</div>
-                {tree.plan_tasks.map((t) => (
-                  <div key={t.task_uid} className="yp-plan-row" style={{ padding: "4px 0" }}>
-                    <span>
-                      <span className="yp-mono" style={{ fontSize: 11, marginRight: 6, color: "var(--yp-color-text-muted)" }}>
-                        [{t.run_uid.slice(-6)}]
-                      </span>
-                      {t.title}
-                    </span>
-                    <StatusBadge value={t.state} />
+              {(() => {
+                const routingRows: Array<{
+                  key: string;
+                  category: string;
+                  categoryColor: string;
+                  name: string;
+                  code: string;
+                  matchSource: string;
+                  reasons?: string[];
+                  extraTag?: string;
+                }> = [];
+                for (const item of tree.mcp_routing?.items || []) {
+                  routingRows.push({
+                    key: `mcp-${item.mcp_uid}`,
+                    category: "MCP",
+                    categoryColor: "geekblue",
+                    name: item.name,
+                    code: item.code,
+                    matchSource: item.match_source,
+                    reasons: item.match_reasons,
+                  });
+                }
+                for (const item of tree.kb_routing?.items || []) {
+                  routingRows.push({
+                    key: `kb-${item.kb_uid}`,
+                    category: "知识库",
+                    categoryColor: "purple",
+                    name: item.name,
+                    code: item.code,
+                    matchSource: item.match_source,
+                    reasons: item.match_reasons,
+                  });
+                }
+                for (const item of tree.skill_routing?.items || []) {
+                  routingRows.push({
+                    key: `skill-${item.skill_uid}`,
+                    category: "技能",
+                    categoryColor: "cyan",
+                    name: item.name,
+                    code: item.code,
+                    matchSource: item.match_source,
+                    reasons: item.match_reasons,
+                    extraTag: item.load_mode === "always_inject" ? "常驻" : "按需",
+                  });
+                }
+                for (const item of tree.tool_routing?.selected || []) {
+                  routingRows.push({
+                    key: `tool-${item.tool_uid}`,
+                    category: "工具",
+                    categoryColor: "orange",
+                    name: item.name,
+                    code: item.code,
+                    matchSource: item.match_source,
+                    reasons: item.match_reasons,
+                    extraTag: item.requires_approval ? "需审批" : undefined,
+                  });
+                }
+                if (routingRows.length === 0) return null;
+                const skippedTotal =
+                  (tree.mcp_routing?.skipped_count || 0) +
+                  (tree.kb_routing?.skipped_count || 0) +
+                  (tree.skill_routing?.skipped_count || 0) +
+                  (tree.tool_routing?.skipped?.length || 0);
+                return (
+                  <div>
+                    <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                      路由策略决策（Layer 1 · 命中 {routingRows.length} · 跳过 {skippedTotal}）
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {routingRows.map((row) => {
+                        const srcMeta = ROUTING_SOURCE_META[row.matchSource] || { label: row.matchSource };
+                        return (
+                          <div key={row.key} className="yp-inspector-run-row">
+                            <div style={{ minWidth: 0 }}>
+                              <Space size={6} wrap>
+                                <Tag color={row.categoryColor} style={{ marginInlineEnd: 0 }}>
+                                  {row.category}
+                                </Tag>
+                                <span style={{ fontWeight: 500 }}>{row.name}</span>
+                                <Tag color={srcMeta.color} style={{ marginInlineEnd: 0 }}>
+                                  {srcMeta.label}
+                                </Tag>
+                                {row.extraTag ? (
+                                  <Tag style={{ marginInlineEnd: 0 }}>{row.extraTag}</Tag>
+                                ) : null}
+                              </Space>
+                              {row.reasons?.length ? (
+                                <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                  {row.reasons.join(" · ")}
+                                </div>
+                              ) : null}
+                            </div>
+                            <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)", flexShrink: 0 }}>
+                              {row.code}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                ))}
+                );
+              })()}
+
+              <div>
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>任务拆解清单（{tree.plan_tasks.length}）</div>
+                {tree.plan_tasks.map((t) => {
+                  const ownerAgent = tree.runs.find((r) => r.run_uid === t.run_uid)?.agent_name;
+                  return (
+                    <div key={t.task_uid} className="yp-plan-row" style={{ padding: "5px 0" }}>
+                      <span>
+                        <span className="yp-mono" style={{ fontSize: 11, marginRight: 6, color: "var(--yp-color-text-muted)" }}>
+                          [{ownerAgent || t.run_uid.slice(-6)}]
+                        </span>
+                        {t.title}
+                      </span>
+                      <StatusBadge value={t.state} />
+                    </div>
+                  );
+                })}
               </div>
 
               <div>
-                <div style={{ fontWeight: 500, marginBottom: 8 }}>工具调用审计（{tree.tool_invocations.length}）</div>
-                {tree.tool_invocations.map((inv) => (
-                  <div key={inv.invocation_uid} className="yp-plan-row" style={{ padding: "4px 0" }}>
-                    <span className="yp-mono">{inv.tool_name}</span>
-                    <Space size={6}>
-                      <span className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-                        {inv.duration_ms ?? 0} ms
-                      </span>
-                      <StatusBadge value={inv.state} />
-                    </Space>
-                  </div>
-                ))}
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>工具调用审计（{tree.tool_invocations.length}）</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {tree.tool_invocations.map((inv) => (
+                    <div key={inv.invocation_uid} className="yp-inspector-tool-row">
+                      <div className="yp-inspector-tool-head">
+                        <Space size={6}>
+                          <Wrench size={12} />
+                          <span className="yp-mono" style={{ fontWeight: 500 }}>
+                            {inv.tool_name}
+                          </span>
+                          {inv.tool_source ? <Tag style={{ marginInlineEnd: 0 }}>{inv.tool_source}</Tag> : null}
+                        </Space>
+                        <Space size={6}>
+                          <span className="yp-mono" style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>
+                            {inv.duration_ms ?? 0} ms
+                          </span>
+                          <StatusBadge value={inv.state} />
+                        </Space>
+                      </div>
+                      {inv.result_preview ? (
+                        <div className="yp-inspector-tool-preview">{inv.result_preview}</div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {tree.artifacts.length > 0 ? (
                 <div>
-                  <div style={{ fontWeight: 500, marginBottom: 8 }}>关联产物（{tree.artifacts.length}）</div>
+                  <div style={{ fontWeight: 600, marginBottom: 8 }}>关联产物（{tree.artifacts.length}）</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {tree.artifacts.map((art) => (
                       <div
@@ -677,7 +803,11 @@ export default function RunsPage() {
           ) : null}
         </Drawer>
 
-        <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
+        {previewArt ? (
+          <Suspense fallback={null}>
+            <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
+          </Suspense>
+        ) : null}
       </div>
     </div>
   );

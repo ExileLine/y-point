@@ -22,6 +22,7 @@ class ModelProviderCreateIn(BaseModel):
     max_retries: int = Field(default=2, ge=0, le=5, description="重试次数", examples=[2])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
     is_default: bool = Field(default=False, description="是否默认供应商", examples=[False])
+    is_shared: bool = Field(default=False, description="是否设为团队共享（仅平台管理员可开启）", examples=[False])
     remark: str | None = Field(default=None, max_length=512, description="备注", examples=["主力生产渠道"])
 
 
@@ -37,6 +38,7 @@ class ModelProviderUpdateIn(BaseModel):
     max_retries: int | None = Field(default=None, ge=0, le=5, description="重试次数", examples=[2])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     is_default: bool | None = Field(default=None, description="是否默认供应商", examples=[False])
+    is_shared: bool | None = Field(default=None, description="是否设为团队共享（仅平台管理员可切换）", examples=[False])
     remark: str | None = Field(default=None, max_length=512, description="备注", examples=["主力生产渠道"])
 
 
@@ -57,6 +59,8 @@ class ModelProviderOut(BaseModel):
     max_retries: int = Field(description="重试次数", examples=[2])
     is_enabled: bool = Field(description="是否启用", examples=[True])
     is_default: bool = Field(description="是否默认供应商", examples=[False])
+    is_shared: bool = Field(default=False, description="是否为团队共享供应商", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除该供应商", examples=[True])
     remark: str | None = Field(default=None, description="备注", examples=[None])
 
 
@@ -120,6 +124,8 @@ class ModelConfigOut(BaseModel):
     default_params_json: dict[str, Any] = Field(default_factory=dict, description="默认参数", examples=[{}])
     pricing_json: dict[str, Any] = Field(default_factory=dict, description="参考单价", examples=[{}])
     sort_order: int = Field(description="排序权重", examples=[0])
+    is_shared: bool = Field(default=False, description="所属供应商是否为团队共享", examples=[False])
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除该模型", examples=[True])
 
 
 class DiscoveredModelOut(BaseModel):

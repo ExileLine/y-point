@@ -95,41 +95,105 @@ export default function AgentEditorPage() {
     if (!agent) {
       return;
     }
-    const values = await form.validateFields();
+    const validated = await form.validateFields();
+    const allValues = {
+      ...form.getFieldsValue(true),
+      ...validated,
+    };
+    const mergedRuntimeSettings = {
+      ...(agent.runtime_settings_json || {}),
+      ...(allValues.runtime_settings || {}),
+    };
+    const prevToolsByUid = new Map((agent.bindings?.tools || []).map((b) => [b.tool_uid, b]));
+    const prevMcpsByUid = new Map((agent.bindings?.mcp_servers || []).map((b) => [b.mcp_uid, b]));
+    const prevSkillsByUid = new Map((agent.bindings?.skills || []).map((b) => [b.skill_uid, b]));
+    const prevKbsByUid = new Map((agent.bindings?.knowledge_bases || []).map((b) => [b.kb_uid, b]));
+
     setSaving(true);
     try {
       const updated = await request<AgentItem>(`/api/v1/agents/${agentUid}`, {
         method: "PUT",
         body: JSON.stringify({
           config_version: agent.config_version,
-          name: values.name,
-          description: values.description,
-          tags_json: values.tags_json || [],
-          is_enabled: agent.is_default ? true : values.is_enabled,
-          visibility: values.visibility,
-          model_uid: values.model_uid,
-          fallback_model_uid: values.fallback_model_uid || null,
-          system_prompt: values.system_prompt,
-          prompt_merge_strategy: values.prompt_merge_strategy,
-          runtime_settings: values.runtime_settings,
+          name: allValues.name,
+          avatar_url: allValues.avatar_url !== undefined ? allValues.avatar_url : (agent.avatar_url ?? null),
+          description: allValues.description,
+          tags_json: allValues.tags_json || [],
+          is_enabled: agent.is_default ? true : allValues.is_enabled,
+          visibility: allValues.visibility ?? agent.visibility,
+          model_uid: allValues.model_uid,
+          fallback_model_uid:
+            allValues.fallback_model_uid !== undefined
+              ? allValues.fallback_model_uid || null
+              : (agent.fallback_model_uid ?? null),
+          model_params_override_json: agent.model_params_override_json ?? {},
+          system_prompt: allValues.system_prompt,
+          prompt_variables_schema_json: agent.prompt_variables_schema_json ?? {},
+          prompt_merge_strategy: allValues.prompt_merge_strategy ?? agent.prompt_merge_strategy,
+          runtime_settings: mergedRuntimeSettings,
         }),
       });
       await Promise.all([
         request(`/api/v1/agents/${agentUid}/tools`, {
           method: "PUT",
-          body: JSON.stringify(selectedTools.map((uid, idx) => ({ tool_uid: uid, sort_order: idx }))),
+          body: JSON.stringify(
+            selectedTools.map((uid, idx) => {
+              const prev = prevToolsByUid.get(uid);
+              return {
+                tool_uid: uid,
+                is_enabled: true,
+                requires_approval_override: prev?.requires_approval_override ?? null,
+                parameter_overrides_json: prev?.parameter_overrides_json ?? {},
+                sort_order: idx,
+              };
+            }),
+          ),
         }),
         request(`/api/v1/agents/${agentUid}/mcp-servers`, {
           method: "PUT",
-          body: JSON.stringify(selectedMcps.map((uid, idx) => ({ mcp_uid: uid, sort_order: idx }))),
+          body: JSON.stringify(
+            selectedMcps.map((uid, idx) => {
+              const prev = prevMcpsByUid.get(uid);
+              return {
+                mcp_uid: uid,
+                is_enabled: true,
+                allowed_tool_names_json: prev?.allowed_tool_names_json ?? null,
+                blocked_tool_names_json: prev?.blocked_tool_names_json ?? [],
+                approval_tool_names_json: prev?.approval_tool_names_json ?? [],
+                sort_order: idx,
+              };
+            }),
+          ),
         }),
         request(`/api/v1/agents/${agentUid}/skills`, {
           method: "PUT",
-          body: JSON.stringify(selectedSkills.map((uid, idx) => ({ skill_uid: uid, load_mode: "on_demand", sort_order: idx }))),
+          body: JSON.stringify(
+            selectedSkills.map((uid, idx) => {
+              const prev = prevSkillsByUid.get(uid);
+              return {
+                skill_uid: uid,
+                load_mode: prev?.load_mode || "on_demand",
+                is_enabled: true,
+                sort_order: idx,
+              };
+            }),
+          ),
         }),
         request(`/api/v1/agents/${agentUid}/knowledge-bases`, {
           method: "PUT",
-          body: JSON.stringify(selectedKbs.map((uid, idx) => ({ kb_uid: uid, top_k: 5, score_threshold: 50, sort_order: idx }))),
+          body: JSON.stringify(
+            selectedKbs.map((uid, idx) => {
+              const prev = prevKbsByUid.get(uid);
+              return {
+                kb_uid: uid,
+                retrieval_mode_override: prev?.retrieval_mode_override ?? null,
+                top_k: prev?.top_k ?? 5,
+                score_threshold: prev?.score_threshold ?? 50,
+                is_enabled: true,
+                sort_order: idx,
+              };
+            }),
+          ),
         }),
       ]);
       setAgent(updated);
@@ -205,6 +269,7 @@ export default function AgentEditorPage() {
                 {
                   key: "basic",
                   label: "基本信息与指令",
+                  forceRender: true,
                   children: (
                     <>
                       <Form.Item label="名称" name="name" rules={[{ required: true }]}>
@@ -241,6 +306,7 @@ export default function AgentEditorPage() {
                 {
                   key: "tools",
                   label: `Tools 与 MCP (${selectedTools.length + selectedMcps.length})`,
+                  forceRender: true,
                   children: (
                     <Space direction="vertical" size={20} style={{ width: "100%" }}>
                       <div>
@@ -283,6 +349,7 @@ export default function AgentEditorPage() {
                 {
                   key: "resources",
                   label: `Skills 与知识库 (${selectedSkills.length + selectedKbs.length})`,
+                  forceRender: true,
                   children: (
                     <Space direction="vertical" size={20} style={{ width: "100%" }}>
                       <div>
@@ -319,6 +386,7 @@ export default function AgentEditorPage() {
                 {
                   key: "runtime",
                   label: "运行设置",
+                  forceRender: true,
                   children: (
                     <Space direction="vertical" size={4} style={{ width: "100%", maxWidth: 420 }}>
                       <Form.Item label="默认思考模式" name={["runtime_settings", "thinking_mode"]}>

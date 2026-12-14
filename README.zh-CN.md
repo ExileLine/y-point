@@ -57,6 +57,16 @@
 
 ## 界面预览
 
+### 运行检查（Run Inspector）—— 多 Agent 协同、Layer 1 路由与工具审计（`/chat`）
+*在对话工作台右侧一键展开本轮全链路透视：主 / 子 Agent 3 层执行树、MCP / 知识库 / 技能 / 自定义工具 Layer 1 路由决策、分 Agent 任务拆解、工具调用耗时与摘要审计及关联产物。*
+
+![运行检查 Run Inspector 多 Agent 路由与审计](docs/images/run-inspector.png)
+
+### 运行记录（Execution Trace）查看树（`/runs`）
+*随时回溯任意历史多 Agent 运行实例，直观查看主/子 Agent 嵌套深度（`深度 0 → 1 → 2`）、Layer 1 路由命中与跳过明细、任务拆解清单、工具调用审计及关联产物在线预览。*
+
+![运行记录 Execution Trace 查看树](docs/images/execution-trace-tree.png)
+
 ### 内置「分析与评测」观测看板
 *零额外容器开箱即用：总览 KPI、Token 成本、P95/TTFT 延迟、模型与 Agent 分布、工具健康度及差评一键回溯。*
 
@@ -67,15 +77,20 @@
 
 ![沙箱治理与审计控制台](docs/images/sandbox-governance.png)
 
-### Anthropic 标准 Skill 技能包中心
-*支持标准 Skill ZIP 包（`SKILL.md`、`references/`、`assets/`、`scripts/`）导入导出、自动匹配与脚本人工审批策略。*
+### Anthropic 标准 Skill 技能包中心（`/skills`）
+*支持标准 Skill ZIP 包（`SKILL.md`、`references/`、`assets/`、`scripts/`）导入导出、自动匹配、团队共享与脚本人工审批策略。*
 
 ![Anthropic 标准 Skill 技能包中心](docs/images/skills-center.png)
 
 ### 知识库与混合检索中心（`/knowledge-bases`）
-*支持多格式长文档与扫描件 Vision OCR 入库、独立 Embedding 向量模型绑定、混合/语义/关键词召回策略配置及在线召回验证。*
+*支持多格式长文档与扫描件 Vision OCR 入库、独立 Embedding 向量模型绑定、团队共享、混合/语义/关键词召回策略配置及在线召回验证。*
 
 ![知识库与混合检索中心](docs/images/knowledge-bases.png)
+
+### 团队成员管理与多用户隔离（`/users`）
+*平台管理员专属用户管理控制台，支持多端/单端互踢登录策略、禁用与重置密码即时吊销会话与 API Key，以及跨账号私有资产隔离与受控团队共享。*
+
+![团队成员管理与多用户隔离](docs/images/users-management.png)
 
 ### Y-Point Aether 双栏登录页（`/login`）
 *清爽自托管入口，左侧呈现多 Agent 协同、OpenSandbox 与 Canvas 产物链路微缩舞台，支持浅色 / 深色主题一键切换。*
@@ -110,9 +125,10 @@
 - **零额外容器观测看板**：在「运行记录 → 分析与评测」查看 1/7/30 天核心 KPI（成功率、入/出/总 Token、平均与 P95 耗时、TTFT、好评率）、模型/Agent/工具健康度分布，以及近期差评一键「回到会话」复盘。
 - **按需无缝对接外部观测生态**：默认 `OTEL_ENABLED=False` 零额外开销；配置 `OTEL_ENABLED=True` 后通过 PydanticAI 原生 OpenTelemetry 导出完整链路至 Langfuse、Arize Phoenix 或任意 OTLP Collector，并支持用户点赞/点踩评分异步同步至 Langfuse Score。
 
-### 6. 多协议模型中心与生产安全
+### 6. 多协议模型中心、多用户团队隔离与生产安全
 - **7 大模型协议统一纳管**：支持 OpenAI、Anthropic、Google Gemini、DeepSeek、Azure OpenAI、AWS Bedrock 及 OpenAI 兼容网关（Ollama、vLLM、通义千问、Moonshot 等），支持模型探测与健康检查。
-- **开箱安全边界**：Fernet 静态加密供应商与 MCP 凭据、HttpOnly Cookie / JWT 鉴权、个人 `yp_sk_` API Key 管理，以及生产环境默认关闭调试与 Swagger 文档。
+- **轻量团队多用户与统一共享**：提供平台管理员专属「用户管理（`/users`）」控制台、自助修改密码、禁用/重置密码即时吊销会话与 API Key；会话、运行记录、自动匹配池默认按账号严格隔离，同时支持管理员对模型供应商、工具、MCP、技能与知识库一键开启「团队共享」（普通成员只读可用且彻底屏蔽敏感凭据）。
+- **开箱安全边界**：Fernet 静态加密供应商与 MCP 凭据、HttpOnly Cookie 会话认证、登录防爆破限流、修改上游地址防凭据窃取、DOMPurify 产物预览消毒、个人 `yp_sk_` API Key 管理，以及生产环境默认关闭调试与 Swagger 文档。
 
 ---
 
@@ -232,7 +248,7 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 ```text
 .
 ├── app/
-│   ├── api/v1/          # FastAPI 路由（AG-UI、会话、Agent、工具、Skill、知识库、运行、沙箱治理）
+│   ├── api/v1/          # FastAPI 路由（AG-UI、会话、Agent、工具、Skill、知识库、运行、沙箱治理、用户管理）
 │   ├── core/            # 配置、鉴权、凭据加密、OTel 遥测、中间件与生命周期
 │   ├── models/          # SQLAlchemy 2.0 异步数据模型
 │   ├── runtime/         # 多 Agent 执行引擎、Layer 1/2 路由、OpenSandbox 与沙箱治理
@@ -259,8 +275,8 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 欢迎通过 [GitHub Issues](https://github.com/ExileLine/y-point/issues) 反馈问题、提出建议或提交 Pull Request。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)，并建议在本地完成校验：
 
 ```bash
-.venv/bin/ruff check .
-REDIS_ENABLED=False .venv/bin/pytest -q
+.venv/bin/ruff check app tests
+.venv/bin/pytest -q
 npm --prefix web run typecheck && npm --prefix web run build
 ```
 

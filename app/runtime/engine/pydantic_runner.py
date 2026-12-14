@@ -11,7 +11,8 @@ from typing import Any
 
 import shortuuid
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.enums import (
     ArtifactKind,
@@ -31,6 +32,7 @@ from app.core.enums import (
     ToolSourceType,
 )
 from app.db.session import AsyncSessionLocal
+from app.models.admin import Admin
 from app.models.base import shanghai_now
 from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_interrupt import RunInterrupt
@@ -67,6 +69,13 @@ from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_
 from app.runtime.recovery.context_compactor import compact_session_context
 from app.runtime.recovery.history_repair import repair_session_history
 from app.services.agents.agent_service import build_agent_config_snapshot
+
+
+async def _load_actor(db, owner_id: int | None) -> Admin | None:
+    """按会话所属用户主键加载操作者实体，确保子 Agent 发现与快照继承多用户权限边界。"""
+    if owner_id is None:
+        return None
+    return (await db.execute(select(Admin).where(Admin.id == owner_id, Admin.is_deleted == 0))).scalars().first()
 
 
 async def _emit_text_chunks(
@@ -456,6 +465,25 @@ def _build_context_breakdown(
     }
 
 
+_SESSION_MSG_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _get_session_msg_lock(session_uid: str) -> asyncio.Lock:
+    """获取当前事件循环下指定会话的消息序号串行锁，防止并发子 Agent 写入同一 seq 碰撞。"""
+    key = (id(asyncio.get_running_loop()), session_uid)
+    lock = _SESSION_MSG_LOCKS.get(key)
+    if lock is None:
+        if len(_SESSION_MSG_LOCKS) > 1024:
+            for old_key, old_lock in list(_SESSION_MSG_LOCKS.items()):
+                if not old_lock.locked():
+                    _SESSION_MSG_LOCKS.pop(old_key, None)
+                    if len(_SESSION_MSG_LOCKS) <= 512:
+                        break
+        lock = asyncio.Lock()
+        _SESSION_MSG_LOCKS[key] = lock
+    return lock
+
+
 async def _append_message(
     *,
     session_uid: str,
@@ -470,30 +498,45 @@ async def _append_message(
     message_uid: str | None = None,
     token_usage_json: dict[str, Any] | None = None,
 ) -> str:
-    """持久化会话消息并自增会话消息序号。"""
+    """持久化会话消息并原子自增会话消息序号（进程内锁 + PostgreSQL 行锁 + 唯一键冲突重试）。"""
     uid = message_uid or f"msg_{shortuuid.uuid()[:16]}"
-    async with AsyncSessionLocal() as db:
-        sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
-        next_seq = (sess.last_message_seq + 1) if sess else 1
-        if sess:
-            sess.last_message_seq = next_seq
-        db.add(
-            SessionMessage(
-                message_uid=uid,
-                session_uid=session_uid,
-                root_run_uid=root_run_uid,
-                run_uid=run_uid,
-                seq=next_seq,
-                role=role.value,
-                state=state.value,
-                visibility=visibility.value,
-                content_text=content_text,
-                reasoning_text=reasoning_text,
-                parts_json=parts_json or [],
-                token_usage_json=token_usage_json or {},
-            )
-        )
-        await db.commit()
+    async with _get_session_msg_lock(session_uid):
+        for attempt in range(3):
+            async with AsyncSessionLocal() as db:
+                try:
+                    dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "")
+                    sess_stmt = select(AgentSession).where(AgentSession.session_uid == session_uid)
+                    if dialect_name == "postgresql":
+                        sess_stmt = sess_stmt.with_for_update()
+                    sess = (await db.execute(sess_stmt)).scalars().first()
+                    max_seq = (
+                        await db.execute(select(func.max(SessionMessage.seq)).where(SessionMessage.session_uid == session_uid))
+                    ).scalar()
+                    next_seq = max(int(sess.last_message_seq or 0) if sess else 0, int(max_seq or 0)) + 1
+                    if sess:
+                        sess.last_message_seq = next_seq
+                    db.add(
+                        SessionMessage(
+                            message_uid=uid,
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            seq=next_seq,
+                            role=role.value,
+                            state=state.value,
+                            visibility=visibility.value,
+                            content_text=content_text,
+                            reasoning_text=reasoning_text,
+                            parts_json=parts_json or [],
+                            token_usage_json=token_usage_json or {},
+                        )
+                    )
+                    await db.commit()
+                    return uid
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt >= 2:
+                        raise
     return uid
 
 
@@ -510,6 +553,7 @@ async def _spawn_and_run_subagent(
     thinking_mode: str,
     ancestor_agent_uids: set[str] | None = None,
     subagent_semaphore: asyncio.Semaphore | None = None,
+    owner_id: int | None = None,
 ) -> dict[str, Any]:
     """创建子 Agent Run 并递归执行同构流程（拆解任务、思考、调工具、产产物），将事件透传至主 SSE 流。"""
     if parent_depth + 1 > max_depth:
@@ -529,11 +573,13 @@ async def _spawn_and_run_subagent(
     next_ancestors = ancestors | {child_agent_uid}
     child_run_uid = f"run_{shortuuid.uuid()[:16]}"
     async with AsyncSessionLocal() as db:
+        actor = await _load_actor(db, owner_id)
         child_snapshot = await build_agent_config_snapshot(
             db,
             child_agent_uid,
             user_message=task_prompt,
             exclude_agent_uids=next_ancestors,
+            actor=actor,
         )
         child_name = child_snapshot["agent"]["name"]
         child_run = AgentRun(
@@ -587,11 +633,13 @@ async def _spawn_and_run_subagent(
                 is_subagent=True,
                 history_messages=[],
                 ancestor_agent_uids=next_ancestors,
-                subagent_semaphore=sem,
+                subagent_semaphore=None,
+                effective_max_depth=max_depth,
+                owner_id=owner_id,
             )
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
-            if row:
+            if row and row.state not in {RunState.CANCELLED, RunState.TIMED_OUT}:
                 row.state = RunState.COMPLETED
                 row.output_summary = summary
                 row.finished_at = shanghai_now(naive=True)
@@ -1279,12 +1327,36 @@ def _extract_error_details(exc: BaseException, snapshot: dict[str, Any]) -> tupl
     return safe_msg, detail
 
 
-def _build_pydantic_history(history_messages: list[SessionMessage]) -> list[Any]:
-    """将历史会话消息规整为严格交替的 ModelRequest / ModelResponse，避免连续 user 消息触发上游模板异常。"""
+def _build_pydantic_history(
+    history_messages: list[SessionMessage],
+    *,
+    exclude_run_uid: str | None = None,
+) -> list[Any]:
+    """将历史会话消息规整为严格交替的 ModelRequest / ModelResponse，避免连续 user 消息或重复当前轮次输入。"""
     from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
+    if exclude_run_uid is not None:
+        source_messages = [
+            m
+            for m in history_messages
+            if not (m.role == MessageRole.USER and m.run_uid == exclude_run_uid)
+        ]
+    else:
+        skip_idx: int | None = None
+        for idx in range(len(history_messages) - 1, -1, -1):
+            role = history_messages[idx].role
+            if role == MessageRole.USER:
+                skip_idx = idx
+                break
+            if role == MessageRole.ASSISTANT:
+                break
+        if skip_idx is not None:
+            source_messages = [m for i, m in enumerate(history_messages) if i != skip_idx]
+        else:
+            source_messages = list(history_messages[:-1])
+
     pydantic_history: list[Any] = []
-    for m in history_messages[:-1]:
+    for m in source_messages:
         content = (m.content_text or "").strip()
         if not content:
             continue
@@ -1328,6 +1400,8 @@ async def _execute_real_pydantic_ai(
     session_file_attachments: list[Attachment] | None = None,
     resume_entries: list[dict[str, Any]] | None = None,
     context_summary: str | None = None,
+    effective_max_depth: int | None = None,
+    owner_id: int | None = None,
 ) -> tuple[str, list[str], bool]:
     """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具、子 Agent 委派与高风险工具人工审批暂停/恢复。"""
     turn_t0 = time.perf_counter()
@@ -1345,12 +1419,14 @@ async def _execute_real_pydantic_ai(
         FunctionToolCallEvent,
         FunctionToolResultEvent,
         ModelMessagesTypeAdapter,
+        ModelResponse,
         PartDeltaEvent,
         PartStartEvent,
         TextPart,
         TextPartDelta,
         ThinkingPart,
         ThinkingPartDelta,
+        ToolCallPart,
     )
 
     model_cfg = snapshot["model"]
@@ -1372,11 +1448,12 @@ async def _execute_real_pydantic_ai(
     collected_citations: list[dict[str, Any]] = []
     citation_index_by_key: dict[tuple[str, int], int] = {}
     runtime_settings = snapshot.get("runtime_settings") or {}
-    max_depth = int(runtime_settings.get("max_subagent_depth", 3))
+    configured_max_depth = int(runtime_settings.get("max_subagent_depth", 3))
+    max_depth = min(configured_max_depth, effective_max_depth) if effective_max_depth is not None else configured_max_depth
     max_concurrent = min(max(int(runtime_settings.get("max_concurrent_subagents", 3)), 1), 3)
     sem = subagent_semaphore or asyncio.Semaphore(max_concurrent)
     bound_subagents = {s["alias_name"]: s for s in (snapshot.get("subagents") or []) if s.get("agent_uid") not in chain_uids}
-    pydantic_history = _build_pydantic_history(history_messages)
+    pydantic_history = _build_pydantic_history(history_messages, exclude_run_uid=None if is_subagent else run_uid)
 
     assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
     reasoning_msg_uid = f"rsn_{shortuuid.uuid()[:12]}"
@@ -1386,7 +1463,11 @@ async def _execute_real_pydantic_ai(
     reasoning_buf: list[str] = []
     result_output = ""
     tool_starts: dict[str, tuple[str, str, float, Any]] = {}
-    external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(snapshot)
+    external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(
+        snapshot,
+        is_subagent=is_subagent,
+        owner_id=owner_id,
+    )
     for warn in ext_warnings:
         logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
     enable_deferred_approval = (not is_subagent) and (
@@ -1856,7 +1937,8 @@ async def _execute_real_pydantic_ai(
             async def discover_subagents(query: str) -> str:
                 """按任务关键词动态搜索全平台可用子 Agent 及其擅长领域。"""
                 async with AsyncSessionLocal() as db:
-                    all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids)
+                    actor = await _load_actor(db, owner_id)
+                    all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids, actor=actor)
                 routing = match_subagents_for_message(query, all_avail, max_candidates=6)
                 return json.dumps(
                     [
@@ -1883,7 +1965,8 @@ async def _execute_real_pydantic_ai(
                             break
                 if not spec:
                     async with AsyncSessionLocal() as db:
-                        all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids)
+                        actor = await _load_actor(db, owner_id)
+                        all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids, actor=actor)
                     for candidate in all_avail:
                         if agent_code in {candidate["alias_name"], candidate["agent_uid"], candidate["name"]}:
                             spec = candidate
@@ -1910,6 +1993,7 @@ async def _execute_real_pydantic_ai(
                     thinking_mode=thinking_mode,
                     ancestor_agent_uids=chain_uids,
                     subagent_semaphore=sem,
+                    owner_id=owner_id,
                 )
                 return json.dumps(res, ensure_ascii=False)
 
@@ -1945,10 +2029,19 @@ async def _execute_real_pydantic_ai(
         if deferred_raw:
             pydantic_history = list(ModelMessagesTypeAdapter.validate_python(deferred_raw))
             current_prompt = None
+            pending_tc_ids: set[str] = set()
+            for hist_msg in reversed(pydantic_history):
+                if isinstance(hist_msg, ModelResponse):
+                    for part in hist_msg.parts:
+                        if isinstance(part, ToolCallPart) and getattr(part, "tool_call_id", None):
+                            pending_tc_ids.add(str(part.tool_call_id))
+                    break
             approvals_map: dict[str, Any] = {}
             for intr in resolved_ints:
                 tc_id = intr.tool_call_id
                 if not tc_id:
+                    continue
+                if pending_tc_ids and tc_id not in pending_tc_ids:
                     continue
                 resumed_tool_call_ids.add(tc_id)
                 res_payload = intr.resolution_payload_json or {}
@@ -1963,6 +2056,8 @@ async def _execute_real_pydantic_ai(
             for entry in resume_entries:
                 tc_id = str(entry.get("toolCallId") or "").strip()
                 if not tc_id or tc_id in approvals_map:
+                    continue
+                if pending_tc_ids and tc_id not in pending_tc_ids:
                     continue
                 resumed_tool_call_ids.add(tc_id)
                 p_obj = entry.get("payload") or {}
@@ -2212,6 +2307,7 @@ async def _execute_real_pydantic_ai(
                 and not run_executor.is_cancelled(root_run_uid)
                 and attempt + 1 < max_stream_attempts
                 and not "".join(text_buf).strip()
+                and deferred_results_obj is None
             )
             if can_retry:
                 logger.warning(
@@ -2271,6 +2367,14 @@ async def _execute_real_pydantic_ai(
     # 命中高风险工具延迟审批：持久化消息快照、RunInterrupt 与 WAITING_APPROVAL 审计记录后暂停等待 resume
     if pending_deferred_req is not None and pending_deferred_req.approvals:
         await _close_open_reasoning()
+        if text_started:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
+            )
+            text_started = False
         serialized_msgs = ModelMessagesTypeAdapter.dump_python(deferred_all_messages, mode="json")
         interrupt_items_for_ui: list[dict[str, Any]] = []
         now_dt = shanghai_now(naive=True)
@@ -2462,6 +2566,8 @@ async def _execute_single_agent_turn(
     resume_entries: list[dict[str, Any]] | None = None,
     ancestor_agent_uids: set[str] | None = None,
     subagent_semaphore: asyncio.Semaphore | None = None,
+    effective_max_depth: int | None = None,
+    owner_id: int | None = None,
 ) -> tuple[str, list[str]]:
     """根据模型配置自动路由至本地演示引擎或真实 PydanticAI 执行引擎。"""
     model_cfg = snapshot.get("model") or {}
@@ -2492,6 +2598,8 @@ async def _execute_single_agent_turn(
         history_messages=history_messages,
         ancestor_agent_uids=ancestor_agent_uids,
         subagent_semaphore=subagent_semaphore,
+        effective_max_depth=effective_max_depth,
+        owner_id=owner_id,
     )
     return summary, art_uids
 
@@ -2511,71 +2619,80 @@ async def execute_root_run(
         thinking_mode = run_row.thinking_mode
         user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
         att_uids = list((run_row.input_payload_json or {}).get("attachment_uids") or [])
-        turn_attachments: list[Attachment] = []
-        if att_uids:
-            att_rows = (
-                await db.execute(
-                    select(Attachment).where(
-                        Attachment.attachment_uid.in_(att_uids),
-                        Attachment.is_deleted == 0,
-                    )
-                )
-            ).scalars().all()
-            by_uid = {a.attachment_uid: a for a in att_rows}
-            turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
-        session_file_attachments = await load_session_file_attachments(db, session_uid)
+        sess_owner_row = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+        owner_id: int | None = int(sess_owner_row.user_id) if sess_owner_row and sess_owner_row.user_id is not None else None
+        if run_row.state in {RunState.CANCELLED, RunState.TIMED_OUT}:
+            if sess_owner_row and sess_owner_row.active_run_uid == root_run_uid:
+                sess_owner_row.active_run_uid = None
+                await db.commit()
+            return
         run_row.state = RunState.RUNNING
         if not run_row.started_at:
             run_row.started_at = shanghai_now(naive=True)
         await db.commit()
 
-        history = await repair_session_history(db, session_uid)
-
-        # 长会话自动上下文压缩（仅非 resume 轮次检查，失败绝不阻塞主流程）
-        if not resume_entries:
-            try:
-                await compact_session_context(
-                    db,
-                    session_uid=session_uid,
-                    snapshot=snapshot,
-                    history_messages=history,
-                    force=False,
-                    exclude_latest_user=True,
-                )
-            except Exception as exc:
-                logger.warning(f"自动上下文压缩异常已忽略: session_uid={session_uid}, err={type(exc).__name__}: {exc}")
-
-        sess_for_ctx = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
-        active_context_summary = sess_for_ctx.context_summary if sess_for_ctx else None
-        compacted_up_to_seq = int(((sess_for_ctx.metadata_json or {}).get("compaction") or {}).get("compacted_up_to_seq") or 0) if sess_for_ctx else 0
-        if compacted_up_to_seq > 0 and history:
-            latest_seq = history[-1].seq
-            effective_history = [m for m in history if m.seq > compacted_up_to_seq or m.seq == latest_seq]
-        else:
-            effective_history = history
-
-    if not resume_entries:
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=root_run_uid,
-            payload=ag_ui_mapper.run_started(session_uid, root_run_uid),
-        )
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=root_run_uid,
-            payload=ag_ui_mapper.state_snapshot(
-                {
-                    "plans": {},
-                    "artifacts": [],
-                    "interrupts": [],
-                }
-            ),
-        )
-
     root_usage: dict[str, Any] = {}
     try:
+        async with AsyncSessionLocal() as db:
+            turn_attachments: list[Attachment] = []
+            if att_uids:
+                att_rows = (
+                    await db.execute(
+                        select(Attachment).where(
+                            Attachment.attachment_uid.in_(att_uids),
+                            Attachment.is_deleted == 0,
+                        )
+                    )
+                ).scalars().all()
+                by_uid = {a.attachment_uid: a for a in att_rows}
+                turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
+            session_file_attachments = await load_session_file_attachments(db, session_uid)
+
+            history = await repair_session_history(db, session_uid)
+
+            # 长会话自动上下文压缩（仅非 resume 轮次检查，失败绝不阻塞主流程）
+            if not resume_entries:
+                try:
+                    await compact_session_context(
+                        db,
+                        session_uid=session_uid,
+                        snapshot=snapshot,
+                        history_messages=history,
+                        force=False,
+                        exclude_latest_user=True,
+                    )
+                except Exception as exc:
+                    logger.warning(f"自动上下文压缩异常已忽略: session_uid={session_uid}, err={type(exc).__name__}: {exc}")
+
+            sess_for_ctx = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+            active_context_summary = sess_for_ctx.context_summary if sess_for_ctx else None
+            compacted_up_to_seq = int(((sess_for_ctx.metadata_json or {}).get("compaction") or {}).get("compacted_up_to_seq") or 0) if sess_for_ctx else 0
+            if compacted_up_to_seq > 0 and history:
+                latest_seq = history[-1].seq
+                effective_history = [m for m in history if m.seq > compacted_up_to_seq or m.seq == latest_seq]
+            else:
+                effective_history = history
+
+        if not resume_entries:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.run_started(session_uid, root_run_uid),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.state_snapshot(
+                    {
+                        "plans": {},
+                        "artifacts": [],
+                        "interrupts": [],
+                    }
+                ),
+            )
+
         model_cfg = snapshot.get("model") or {}
         is_demo = model_cfg.get("provider_code") == "local_demo" or model_cfg.get("model_code") == "yp-demo-multi-agent"
         if is_demo:
@@ -2610,29 +2727,41 @@ async def execute_root_run(
                 session_file_attachments=session_file_attachments,
                 resume_entries=resume_entries,
                 context_summary=active_context_summary,
+                owner_id=owner_id,
             )
 
         if waiting_resume:
+            cancelled_while_waiting = False
             async with AsyncSessionLocal() as db:
                 row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
-                if row:
+                if row and row.state in {RunState.CANCELLED, RunState.TIMED_OUT}:
+                    cancelled_while_waiting = True
+                    sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+                    if sess and sess.active_run_uid == root_run_uid:
+                        sess.active_run_uid = None
+                    await db.commit()
+                elif row:
                     row.state = RunState.WAITING_RESUME
                     await db.commit()
-            await run_event_bus.publish(
-                session_uid=session_uid,
-                root_run_uid=root_run_uid,
-                run_uid=root_run_uid,
-                payload=ag_ui_mapper.run_finished(
-                    session_uid,
-                    root_run_uid,
-                    result={"outcome": "waiting_resume"},
-                ),
-            )
+            if not cancelled_while_waiting:
+                await run_event_bus.publish(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=root_run_uid,
+                    payload=ag_ui_mapper.run_finished(
+                        session_uid,
+                        root_run_uid,
+                        result={"outcome": "waiting_resume"},
+                    ),
+                )
             return
 
+        already_cancelled = False
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
-            if row:
+            if row and row.state in {RunState.CANCELLED, RunState.TIMED_OUT}:
+                already_cancelled = True
+            elif row:
                 row.state = RunState.COMPLETED
                 row.output_summary = summary
                 row.step_count += 1
@@ -2644,12 +2773,13 @@ async def execute_root_run(
                 sess.active_run_uid = None
             await db.commit()
 
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=root_run_uid,
-            payload=ag_ui_mapper.run_finished(session_uid, root_run_uid, result={"outcome": "completed"}),
-        )
+        if not already_cancelled:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.run_finished(session_uid, root_run_uid, result={"outcome": "completed"}),
+            )
     except asyncio.CancelledError:
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
@@ -2662,12 +2792,15 @@ async def execute_root_run(
             if sess and sess.active_run_uid == root_run_uid:
                 sess.active_run_uid = None
             await db.commit()
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=root_run_uid,
-            payload=ag_ui_mapper.run_error("运行已被用户取消", code=RunFailureCode.CANCELLED_BY_USER),
-        )
+        try:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.run_error("运行已被用户取消", code=RunFailureCode.CANCELLED_BY_USER),
+            )
+        except Exception as pub_exc:
+            logger.warning(f"发布取消终态事件失败（已更新 DB 状态）: root_run_uid={root_run_uid}, err={pub_exc}")
     except Exception as exc:
         logger.exception(f"根 Run 执行失败: root_run_uid={root_run_uid}")
         safe_msg, error_detail = _extract_error_details(exc, snapshot)
@@ -2684,9 +2817,12 @@ async def execute_root_run(
             if sess and sess.active_run_uid == root_run_uid:
                 sess.active_run_uid = None
             await db.commit()
-        await run_event_bus.publish(
-            session_uid=session_uid,
-            root_run_uid=root_run_uid,
-            run_uid=root_run_uid,
-            payload=ag_ui_mapper.run_error(safe_msg, code=failure_code),
-        )
+        try:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.run_error(safe_msg, code=failure_code),
+            )
+        except Exception as pub_exc:
+            logger.warning(f"发布失败终态事件失败（已更新 DB 状态）: root_run_uid={root_run_uid}, err={pub_exc}")

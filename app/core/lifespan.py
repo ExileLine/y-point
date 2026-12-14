@@ -47,6 +47,10 @@ async def _init_db() -> None:
     async with AsyncSessionLocal() as db:
         try:
             if project_config.DEV_SEED_ENABLED:
+                if project_config.IS_PROD or project_config.IS_STAGING:
+                    logger.warning(
+                        "警告：生产/预发布环境已开启 DEV_SEED_ENABLED=True，首次初始化后请立即修改默认管理员密码并将 DEV_SEED_ENABLED 设为 False！"
+                    )
                 await seed_dev_defaults(db)
             await ensure_default_coordinator_agent(db)
         except IntegrityError:
@@ -130,6 +134,10 @@ async def shutdown_event(app: FastAPI) -> None:
     """应用关闭事件"""
 
     logger.info(">>> shutdown")
+    try:
+        await run_executor.shutdown_all()
+    except Exception:
+        logger.exception(">>> 后台 Run 协程优雅停机失败")
     await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()

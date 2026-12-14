@@ -5,10 +5,12 @@
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import SubagentExecutionMode
+from app.core.permissions import is_platform_admin
+from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
 from app.models.knowledge.knowledge_base import KnowledgeBase
@@ -78,8 +80,9 @@ async def load_available_subagents(
     db: AsyncSession,
     *,
     exclude_agent_uids: set[str] | None = None,
+    actor: Admin | None = None,
 ) -> list[dict[str, Any]]:
-    """查询全平台所有已启用的非默认业务 Agent，并汇总其能力画像（标签、简介、工具、技能、知识库）。"""
+    """查询当前用户可见的所有已启用非默认业务 Agent，并汇总其能力画像（标签、简介、工具、技能、知识库）。"""
     excluded = exclude_agent_uids or set()
     stmt = (
         select(AgentProfile)
@@ -90,6 +93,13 @@ async def load_available_subagents(
         )
         .order_by(AgentProfile.id.asc())
     )
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(
+            or_(
+                AgentProfile.owner_id == actor.id,
+                AgentProfile.visibility.in_(["workspace", "public"]),
+            )
+        )
     rows = (await db.execute(stmt)).scalars().all()
     candidates: list[dict[str, Any]] = []
 

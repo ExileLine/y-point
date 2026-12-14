@@ -1,6 +1,6 @@
 import { App as AntdApp, Button, Input, Select, Space, Table, Tag } from "antd";
 import { Flame, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
@@ -28,15 +28,21 @@ export default function SandboxPage() {
   const [searchText, setSearchText] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(searchText, 300);
+  const prevDebouncedRef = useRef(debouncedSearch.trim());
   const [loadingAudits, setLoadingAudits] = useState(true);
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
-    if (trimmed !== appliedQuery) {
-      setAppliedQuery(trimmed);
-      setPage(1);
+    if (trimmed === prevDebouncedRef.current) {
+      return;
     }
-  }, [appliedQuery, debouncedSearch]);
+    prevDebouncedRef.current = trimmed;
+    setAppliedQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setPage(1);
+      return trimmed;
+    });
+  }, [debouncedSearch]);
 
   const loadStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -61,6 +67,10 @@ export default function SandboxPage() {
         page,
         page_size: pageSize,
       });
+      if (res.items.length === 0 && res.total > 0 && page > 1) {
+        setPage(Math.max(1, Math.ceil(res.total / pageSize)));
+        return;
+      }
       setAudits(res.items);
       setAuditsTotal(res.total);
     } catch (err) {

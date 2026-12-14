@@ -1,9 +1,10 @@
-import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tabs, Tag } from "antd";
+import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip } from "antd";
 import { Pencil, Plus, RefreshCw, Search, Trash2, Wifi } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   ApiError,
+  getCachedUser,
   isEmbeddingModel,
   request,
   type DiscoveredModelItem,
@@ -39,6 +40,12 @@ export default function ModelsPage() {
   const [providerForm] = Form.useForm();
   const [modelForm] = Form.useForm();
   const watchedModelPurpose = Form.useWatch("model_purpose", modelForm) as "chat" | "embedding" | undefined;
+  const isAdmin = Boolean(getCachedUser()?.is_admin);
+
+  const manageableProviders = useMemo(
+    () => (allProviders.length ? allProviders : providers).filter((p) => p.can_manage !== false),
+    [allProviders, providers],
+  );
 
   const providerMap = useMemo(() => {
     const map = new Map<string, ModelProviderItem>();
@@ -60,6 +67,18 @@ export default function ModelsPage() {
         ),
         request<PaginatedResult<ModelProviderItem>>("/api/v1/llm/providers?page=1&page_size=100"),
       ]);
+      let clamped = false;
+      if (pPage.items.length === 0 && pPage.total > 0 && providersPage > 1) {
+        setProvidersPage(Math.max(1, Math.ceil(pPage.total / providersPageSize)));
+        clamped = true;
+      }
+      if (mPage.items.length === 0 && mPage.total > 0 && modelsPage > 1) {
+        setModelsPage(Math.max(1, Math.ceil(mPage.total / modelsPageSize)));
+        clamped = true;
+      }
+      if (clamped) {
+        return;
+      }
       setProviders(pPage.items);
       setProvidersTotal(pPage.total);
       setAllProviders(allPPage.items);
@@ -105,7 +124,11 @@ export default function ModelsPage() {
   );
 
   const openAddModelModal = (presetProviderUid?: string) => {
-    const targetProviderUid = presetProviderUid || providers[0]?.provider_uid;
+    const targetProviderUid = presetProviderUid || manageableProviders[0]?.provider_uid;
+    if (!targetProviderUid) {
+      message.warning("请先新增自己的模型供应商后再添加模型");
+      return;
+    }
     setEditingModel(null);
     modelForm.resetFields();
     modelForm.setFieldsValue({
@@ -175,6 +198,7 @@ export default function ModelsPage() {
       max_retries: 2,
       is_enabled: true,
       is_default: false,
+      is_shared: false,
     });
     setProviderModal(true);
   };
@@ -192,6 +216,7 @@ export default function ModelsPage() {
       max_retries: provider.max_retries ?? 2,
       is_enabled: provider.is_enabled,
       is_default: provider.is_default,
+      is_shared: Boolean(provider.is_shared),
       remark: provider.remark || "",
     });
     setProviderModal(true);
@@ -211,6 +236,9 @@ export default function ModelsPage() {
         is_default: Boolean(values.is_default),
         remark: String(values.remark || "").trim() || null,
       };
+      if (isAdmin && editingProvider?.code !== "local_demo") {
+        basePayload.is_shared = Boolean(values.is_shared);
+      }
       const rawKey = String(values.api_key || "").trim();
       if (rawKey) {
         basePayload.api_key = rawKey;
@@ -333,9 +361,16 @@ export default function ModelsPage() {
             <Button icon={<Plus size={14} />} onClick={openCreateProviderModal}>
               新增供应商
             </Button>
-            <Button type="primary" icon={<Plus size={14} />} onClick={() => openAddModelModal()}>
-              新增模型
-            </Button>
+            <Tooltip title={manageableProviders.length === 0 ? "请先新增自己的模型供应商" : undefined}>
+              <Button
+                type="primary"
+                icon={<Plus size={14} />}
+                disabled={manageableProviders.length === 0}
+                onClick={() => openAddModelModal()}
+              >
+                新增模型
+              </Button>
+            </Tooltip>
           </Space>
         </div>
 
@@ -372,9 +407,10 @@ export default function ModelsPage() {
                         dataIndex: "name",
                         render: (_v, r) => (
                           <div>
-                            <Space size={6}>
+                            <Space size={6} wrap>
                               <span style={{ fontWeight: 500 }}>{r.name}</span>
-                              {r.is_default ? <Tag color="blue">默认</Tag> : null}
+                              {r.is_default ? <Tag color="blue" style={{ marginInlineEnd: 0 }}>默认</Tag> : null}
+                              {r.is_shared ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>团队共享</Tag> : null}
                             </Space>
                             <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                               {r.code} · {r.provider_type}
@@ -391,7 +427,11 @@ export default function ModelsPage() {
                         title: "API Key",
                         key: "key",
                         render: (_v, r) => (
-                          <span className="yp-mono">{r.has_api_key ? r.api_key_masked || "已配置" : "未配置"}</span>
+                          <span className="yp-mono">
+                            {r.has_api_key
+                              ? r.api_key_masked || (r.can_manage === false ? "管理员共享凭据" : "已配置")
+                              : "未配置"}
+                          </span>
                         ),
                       },
                       {
@@ -404,37 +444,40 @@ export default function ModelsPage() {
                         title: "操作",
                         key: "actions",
                         width: 256,
-                        render: (_v, r) => (
-                          <div className="yp-table-actions">
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-primary"
-                              icon={<Wifi size={13} />}
-                              onClick={() => handleTestProvider(r.provider_uid)}
-                            >
-                              测试连通性
-                            </Button>
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-secondary"
-                              icon={<Search size={13} />}
-                              onClick={() => openAddModelModal(r.provider_uid)}
-                            >
-                              发现模型
-                            </Button>
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-secondary"
-                              icon={<Pencil size={13} />}
-                              onClick={() => openEditProviderModal(r)}
-                            >
-                              编辑
-                            </Button>
-                          </div>
-                        ),
+                        render: (_v, r) =>
+                          r.can_manage === false ? (
+                            <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
+                          ) : (
+                            <div className="yp-table-actions">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-primary"
+                                icon={<Wifi size={13} />}
+                                onClick={() => handleTestProvider(r.provider_uid)}
+                              >
+                                测试连通性
+                              </Button>
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-secondary"
+                                icon={<Search size={13} />}
+                                onClick={() => openAddModelModal(r.provider_uid)}
+                              >
+                                发现模型
+                              </Button>
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-secondary"
+                                icon={<Pencil size={13} />}
+                                onClick={() => openEditProviderModal(r)}
+                              >
+                                编辑
+                              </Button>
+                            </div>
+                          ),
                       },
                     ]}
                   />
@@ -469,9 +512,10 @@ export default function ModelsPage() {
                         dataIndex: "display_name",
                         render: (_v, r) => (
                           <div>
-                            <Space size={6}>
+                            <Space size={6} wrap>
                               <span style={{ fontWeight: 500 }}>{r.display_name}</span>
-                              {r.is_default ? <Tag color="blue">默认</Tag> : null}
+                              {r.is_default ? <Tag color="blue" style={{ marginInlineEnd: 0 }}>默认</Tag> : null}
+                              {r.is_shared ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>团队共享</Tag> : null}
                             </Space>
                             <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                               {r.model_code}
@@ -509,28 +553,31 @@ export default function ModelsPage() {
                         title: "操作",
                         key: "actions",
                         width: 152,
-                        render: (_v, r) => (
-                          <div className="yp-table-actions">
-                            <Button
-                              type="text"
-                              size="small"
-                              className="yp-action-primary"
-                              icon={<Pencil size={13} />}
-                              onClick={() => openEditModelModal(r)}
-                            >
-                              编辑
-                            </Button>
-                            <span className="yp-table-action-divider" aria-hidden="true" />
-                            <Popconfirm
-                              title={`确定删除模型「${r.display_name}」吗？`}
-                              onConfirm={() => handleDeleteModel(r.model_uid)}
-                            >
-                              <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
-                                删除
+                        render: (_v, r) =>
+                          r.can_manage === false ? (
+                            <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
+                          ) : (
+                            <div className="yp-table-actions">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-action-primary"
+                                icon={<Pencil size={13} />}
+                                onClick={() => openEditModelModal(r)}
+                              >
+                                编辑
                               </Button>
-                            </Popconfirm>
-                          </div>
-                        ),
+                              <span className="yp-table-action-divider" aria-hidden="true" />
+                              <Popconfirm
+                                title={`确定删除模型「${r.display_name}」吗？`}
+                                onConfirm={() => handleDeleteModel(r.model_uid)}
+                              >
+                                <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                                  删除
+                                </Button>
+                              </Popconfirm>
+                            </div>
+                          ),
                       },
                     ]}
                   />
@@ -607,6 +654,20 @@ export default function ModelsPage() {
               <Form.Item label="默认供应商" name="is_default" valuePropName="checked">
                 <Switch />
               </Form.Item>
+              {isAdmin ? (
+                <Form.Item
+                  label="团队共享"
+                  name="is_shared"
+                  valuePropName="checked"
+                  tooltip={
+                    editingProvider?.code === "local_demo"
+                      ? "系统预置演示供应商始终对全员只读共享"
+                      : "开启后全体团队成员可在对话和 Agent 中只读使用该供应商下的模型（API Key 对成员不可见）"
+                  }
+                >
+                  <Switch disabled={editingProvider?.code === "local_demo"} />
+                </Form.Item>
+              ) : null}
             </Space>
             <Form.Item label="备注（可选）" name="remark">
               <Input placeholder="例如：公司内网 vLLM / 主力生产渠道" maxLength={512} />
@@ -644,7 +705,10 @@ export default function ModelsPage() {
                   <Select
                     style={{ flex: 1 }}
                     disabled={Boolean(editingModel)}
-                    options={providers.map((p) => ({ value: p.provider_uid, label: p.name }))}
+                    options={(editingModel ? allProviders : manageableProviders).map((p) => ({
+                      value: p.provider_uid,
+                      label: p.name,
+                    }))}
                     onChange={(val: string) => {
                       setSelectedDiscoveredCode(undefined);
                       void handleDiscoverModels(val);

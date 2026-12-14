@@ -1,6 +1,6 @@
 import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
 import { Bot, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type PaginatedResult, type SessionItem } from "../api";
@@ -19,14 +19,20 @@ export default function AgentsPage() {
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
+  const prevDebouncedRef = useRef(debouncedSearch.trim());
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
-    if (trimmed !== appliedQuery) {
-      setAppliedQuery(trimmed);
-      setPage(1);
+    if (trimmed === prevDebouncedRef.current) {
+      return;
     }
-  }, [appliedQuery, debouncedSearch]);
+    prevDebouncedRef.current = trimmed;
+    setAppliedQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setPage(1);
+      return trimmed;
+    });
+  }, [debouncedSearch]);
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
   const [createOpen, setCreateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -45,6 +51,10 @@ export default function AgentsPage() {
         request<PaginatedResult<AgentItem>>(`/api/v1/agents?${params.toString()}`),
         request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100"),
       ]);
+      if (agentPage.items.length === 0 && agentPage.total > 0 && page > 1) {
+        setPage(Math.max(1, Math.ceil(agentPage.total / pageSize)));
+        return;
+      }
       setAgents(agentPage.items);
       setTotal(agentPage.total);
       setModels(modelPage.items);
@@ -58,6 +68,22 @@ export default function AgentsPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const openCreateModal = () => {
+    const defaultModelUid =
+      chatModels.find((m) => m.is_enabled && m.is_default)?.model_uid ||
+      chatModels.find((m) => m.is_enabled)?.model_uid ||
+      chatModels[0]?.model_uid ||
+      undefined;
+    form.resetFields();
+    form.setFieldsValue({
+      model_uid: defaultModelUid,
+      visibility: "workspace",
+      tags_json: [],
+      system_prompt: "你是一个专业、严谨的 AI 助手。",
+    });
+    setCreateOpen(true);
+  };
 
   const handleCreate = async () => {
     const values = await form.validateFields();
@@ -122,7 +148,7 @@ export default function AgentsPage() {
               全局唯一的默认主 Agent 由系统初始化自动生成，对话时按用户消息动态匹配并调度下方已启用的业务 Agent，无需手动绑定。
             </p>
           </div>
-          <Button type="primary" icon={<Plus size={15} />} onClick={() => setCreateOpen(true)}>
+          <Button type="primary" icon={<Plus size={15} />} onClick={openCreateModal}>
             新建 Agent
           </Button>
         </div>
@@ -396,7 +422,6 @@ export default function AgentsPage() {
             form={form}
             layout="vertical"
             initialValues={{
-              model_uid: chatModels[0]?.model_uid || "mdl_demo_multi_agent",
               visibility: "workspace",
               tags_json: [],
               system_prompt: "你是一个专业、严谨的 AI 助手。",

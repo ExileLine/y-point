@@ -3,6 +3,7 @@
 # @File    : external_toolsets.py
 
 from contextlib import AsyncExitStack
+import inspect
 import json
 import re
 from typing import Any
@@ -12,6 +13,7 @@ import httpx
 from loguru import logger
 from sqlalchemy import select, update
 
+from app.core.config import get_config
 from app.core.enums import (
     ApprovalPolicy,
     McpAuthType,
@@ -24,7 +26,7 @@ from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
-from app.runtime.harness.script_executor import execute_script_tool
+from app.runtime.harness.script_executor import _BLOCKED_ENV_KEYS, execute_script_tool
 from app.services.resources.skill_package_service import (
     load_skill_ypoint_config,
     read_skill_package_file,
@@ -32,8 +34,46 @@ from app.services.resources.skill_package_service import (
 )
 
 _DANGEROUS_STDIO_COMMANDS = {"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"}
+_UNSAFE_CMD_CHARS = set(";&|`$<>\r\n\x00 \t")
 _URL_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 _MAX_HTTP_TOOL_RESULT_CHARS = 8000
+
+
+def validate_stdio_mcp_command(cmd_cfg: Any) -> tuple[str, list[str], dict[str, str] | None, str | None]:
+    """校验 stdio MCP 开关与可执行命令白名单，阻止宿主机任意命令执行。"""
+    conf = get_config()
+    if not conf.MCP_STDIO_ENABLED:
+        raise ValueError(
+            "出于安全策略，服务端默认禁用 stdio 本地进程 MCP（请改用 Streamable HTTP / SSE，或由管理员显式配置 MCP_STDIO_ENABLED=True）"
+        )
+    if not isinstance(cmd_cfg, dict):
+        raise ValueError("stdio 模式下 command_json 必须为对象")
+    command = str(cmd_cfg.get("command") or "").strip()
+    if not command:
+        raise ValueError("stdio 模式缺少启动命令 command")
+    if any(ch in _UNSAFE_CMD_CHARS for ch in command) or ".." in command.replace("\\", "/").split("/"):
+        raise ValueError("stdio MCP 启动命令包含非法字符或路径穿越")
+    base_cmd = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base_cmd in _DANGEROUS_STDIO_COMMANDS:
+        raise ValueError(f"出于安全策略禁止直接以 shell ({base_cmd}) 启动 stdio MCP")
+    allowed = {str(x).strip().lower() for x in (conf.MCP_STDIO_ALLOWED_COMMANDS or []) if str(x).strip()}
+    if not allowed or base_cmd not in allowed:
+        raise ValueError(f"stdio MCP 命令「{base_cmd}」不在允许白名单内")
+    raw_args = cmd_cfg.get("args") or []
+    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+    raw_env = cmd_cfg.get("env")
+    env: dict[str, str] | None = None
+    if isinstance(raw_env, dict):
+        filtered_env = {
+            str(k).strip(): str(v)
+            for k, v in raw_env.items()
+            if str(k).strip()
+            and str(k).strip().upper() not in _BLOCKED_ENV_KEYS
+            and not str(k).strip().upper().startswith("YP_SECRET")
+        }
+        env = filtered_env or None
+    cwd = str(cmd_cfg["cwd"]).strip() if cmd_cfg.get("cwd") else None
+    return command, args, env, cwd
 
 
 def build_mcp_headers(auth_type: str, raw_secret: str) -> dict[str, str]:
@@ -80,20 +120,7 @@ def build_mcp_transport(server_cfg: dict[str, Any], headers: dict[str, str]) -> 
     timeout = float(max(int(server_cfg.get("timeout_seconds") or 30), 5))
 
     if transport_type == McpTransportType.STDIO:
-        cmd_cfg = server_cfg.get("command_json") or {}
-        if not isinstance(cmd_cfg, dict):
-            raise ValueError("stdio 模式下 command_json 必须为对象")
-        command = str(cmd_cfg.get("command") or "").strip()
-        if not command:
-            raise ValueError("stdio 模式缺少启动命令 command")
-        base_cmd = command.rsplit("/", 1)[-1].lower()
-        if base_cmd in _DANGEROUS_STDIO_COMMANDS:
-            raise ValueError(f"出于安全策略禁止直接以 shell ({base_cmd}) 启动 stdio MCP，请直接填写目标可执行程序")
-        raw_args = cmd_cfg.get("args") or []
-        args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
-        raw_env = cmd_cfg.get("env")
-        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else None
-        cwd = str(cmd_cfg["cwd"]).strip() if cmd_cfg.get("cwd") else None
+        command, args, env, cwd = validate_stdio_mcp_command(server_cfg.get("command_json"))
         return StdioTransport(command=command, args=args, env=env, cwd=cwd)
 
     endpoint_url = str(server_cfg.get("endpoint_url") or "").strip()
@@ -269,6 +296,8 @@ def build_custom_http_toolset(
     *,
     http_transport: httpx.AsyncBaseTransport | None = None,
     approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
+    owner_id: int | None = None,
+    exclude_approval_required: bool = False,
 ) -> tuple[Any | None, set[str]]:
     """将快照中启用的自定义工具（HTTP Webhook / Python 脚本 / Shell 脚本）装配为 PydanticAI FunctionToolset（高危工具自动包装审批拦截）。"""
     from pydantic_ai import FunctionToolset, Tool
@@ -282,6 +311,10 @@ def build_custom_http_toolset(
         exec_cfg = spec.get("execution_config_json") or {}
         tool_code = str(spec.get("code") or "").strip()
         if not tool_code:
+            continue
+
+        needs_approval = should_require_approval_for_http_tool(spec, approval_policy)
+        if exclude_approval_required and needs_approval:
             continue
 
         if exec_type in {ToolExecutionType.PYTHON_SCRIPT, ToolExecutionType.SHELL_SCRIPT}:
@@ -306,6 +339,7 @@ def build_custom_http_toolset(
                 _sandbox_mode: str | None,
                 _sandbox_image: str | None,
                 _tool_code: str,
+                _owner_id: int | None,
             ):
                 async def _invoke_script_tool(**kwargs: Any) -> str:
                     merged_args = {**_overrides, **kwargs}
@@ -317,6 +351,7 @@ def build_custom_http_toolset(
                         allowed_env=_allowed_env,
                         sandbox_mode=_sandbox_mode,
                         sandbox_image=_sandbox_image,
+                        owner_id=_owner_id,
                         source_type="custom_tool",
                         target_name=_tool_code,
                     )
@@ -353,6 +388,7 @@ def build_custom_http_toolset(
                 sandbox_mode,
                 sandbox_image,
                 tool_code,
+                owner_id,
             )
             tools_to_add.append(
                 Tool.from_schema(
@@ -364,7 +400,7 @@ def build_custom_http_toolset(
                 )
             )
             custom_tool_names.add(tool_code)
-            if should_require_approval_for_http_tool(spec, approval_policy):
+            if needs_approval:
                 approval_required_names.add(tool_code)
             continue
 
@@ -461,7 +497,7 @@ def build_custom_http_toolset(
             )
         )
         custom_tool_names.add(tool_code)
-        if should_require_approval_for_http_tool(spec, approval_policy):
+        if needs_approval:
             approval_required_names.add(tool_code)
 
     if not tools_to_add:
@@ -484,8 +520,17 @@ def build_skill_scripts_toolset(
     skill_specs: list[dict[str, Any]],
     *,
     approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
+    owner_id: int | None = None,
+    exclude_approval_required: bool = False,
 ) -> tuple[Any | None, bool]:
     """为本轮挂载的含 scripts/ 目录技能构建统一 run_skill_script 工具集（接入双引擎沙箱与人工审批）。"""
+    def _check_skill_requires_approval(scripts_require_approval: bool) -> bool:
+        if approval_policy == ApprovalPolicy.NEVER:
+            return False
+        if approval_policy == ApprovalPolicy.ALWAYS:
+            return True
+        return bool(scripts_require_approval)
+
     script_skills: dict[str, dict[str, Any]] = {}
     uid_to_code: dict[str, str] = {}
     for sk in skill_specs or []:
@@ -494,6 +539,9 @@ def build_skill_scripts_toolset(
         pkg_uri = sk.get("package_uri")
         manifest = sk.get("package_manifest") or []
         if not code or not pkg_uri or not manifest:
+            continue
+        scripts_req_approval = bool(sk.get("scripts_require_approval", True))
+        if exclude_approval_required and _check_skill_requires_approval(scripts_req_approval):
             continue
         scripts = [
             str(m.get("path") or "")
@@ -511,7 +559,7 @@ def build_skill_scripts_toolset(
                 "package_uri": str(pkg_uri),
                 "scripts": set(scripts),
                 "manifest": manifest,
-                "scripts_require_approval": bool(sk.get("scripts_require_approval", True)),
+                "scripts_require_approval": scripts_req_approval,
                 "ypoint_scripts": yp_scripts,
             }
             if skill_uid:
@@ -578,6 +626,7 @@ def build_skill_scripts_toolset(
             timeout_seconds=60,
             skill_dir=pkg_dir,
             script_rel_path=clean_path,
+            owner_id=owner_id,
             source_type="skill_script",
             target_name=spec["code"],
         )
@@ -641,7 +690,12 @@ def build_skill_scripts_toolset(
     return toolset, has_any_approval
 
 
-async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+async def assemble_runtime_external_toolsets(
+    snapshot: dict[str, Any],
+    *,
+    is_subagent: bool = False,
+    owner_id: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     """按运行快照现场解密凭据并装配外部 MCP Toolset 与自定义 HTTP Toolset 条目。"""
     toolset_entries: list[dict[str, Any]] = []
     tool_source_map: dict[str, str] = {}
@@ -681,17 +735,27 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
             try:
                 mcp_default_approval = bool(spec.get("default_requires_approval", row.default_requires_approval))
                 mcp_approval_names = list(spec.get("approval_tool_names") or [])
+                mcp_blocked_names = list(spec.get("blocked_tool_names") or [])
+                effective_mcp_approval_policy = approval_policy
                 has_mcp_approval = approval_policy != ApprovalPolicy.NEVER and (
                     approval_policy == ApprovalPolicy.ALWAYS or mcp_default_approval or bool(mcp_approval_names)
                 )
+                if is_subagent and has_mcp_approval:
+                    if approval_policy == ApprovalPolicy.ALWAYS or mcp_default_approval:
+                        warnings.append(f"子 Agent 跳过需全局人工审批的 MCP Server「{row.name}」")
+                        continue
+                    mcp_blocked_names = list(dict.fromkeys([*mcp_blocked_names, *mcp_approval_names]))
+                    mcp_approval_names = []
+                    effective_mcp_approval_policy = ApprovalPolicy.NEVER
+                    has_mcp_approval = False
                 ts = build_mcp_toolset(
                     server_cfg,
                     headers=headers,
                     allowed_tool_names=spec.get("allowed_tool_names"),
-                    blocked_tool_names=spec.get("blocked_tool_names"),
+                    blocked_tool_names=mcp_blocked_names,
                     approval_tool_names=mcp_approval_names,
-                    default_requires_approval=mcp_default_approval,
-                    approval_policy=approval_policy,
+                    default_requires_approval=False if is_subagent else mcp_default_approval,
+                    approval_policy=effective_mcp_approval_policy,
                     prefix=prefix,
                 )
                 toolset_entries.append(
@@ -711,12 +775,18 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
                 warnings.append(msg)
 
     http_specs = snapshot.get("tools") or []
+    build_http_params = inspect.signature(build_custom_http_toolset).parameters
+    http_kwargs: dict[str, Any] = {"approval_policy": approval_policy}
+    if "owner_id" in build_http_params:
+        http_kwargs["owner_id"] = owner_id
+    if "exclude_approval_required" in build_http_params:
+        http_kwargs["exclude_approval_required"] = is_subagent
     http_toolset, custom_names = build_custom_http_toolset(
         http_specs,
-        approval_policy=approval_policy,
+        **http_kwargs,
     )
     if http_toolset is not None:
-        has_http_approval = any(
+        has_http_approval = (not is_subagent) and any(
             str(s.get("code") or "").strip() in custom_names and should_require_approval_for_http_tool(s, approval_policy)
             for s in http_specs
         )
@@ -737,6 +807,8 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
     skill_script_toolset, has_skill_script_approval = build_skill_scripts_toolset(
         skill_specs,
         approval_policy=approval_policy,
+        owner_id=owner_id,
+        exclude_approval_required=is_subagent,
     )
     if skill_script_toolset is not None:
         toolset_entries.append(

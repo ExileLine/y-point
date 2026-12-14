@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : attachments.py
 
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
@@ -16,6 +17,17 @@ from app.models.admin import Admin
 from app.services.attachments import attachment_service, document_indexer
 
 router = APIRouter(prefix="/attachments", tags=["附件与多模态"])
+
+_ACTIVE_MIME_TYPES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/xml",
+    "text/xml",
+    "text/javascript",
+    "application/javascript",
+}
+_ACTIVE_EXTS = {".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs"}
 
 
 class AttachmentOcrIn(BaseModel):
@@ -49,12 +61,17 @@ async def get_attachment_content(
     clean_name = att.filename.replace("\r", "").replace("\n", "").replace('"', "").strip() or att.attachment_uid
     ascii_fallback = clean_name.encode("ascii", "ignore").decode("ascii").strip() or f"{att.attachment_uid}.bin"
     encoded_name = quote(clean_name, safe="")
+    media_type = att.mime_type or "application/octet-stream"
+    base_mime = media_type.split(";", 1)[0].strip().lower()
+    is_active = base_mime in _ACTIVE_MIME_TYPES or Path(clean_name).suffix.lower() in _ACTIVE_EXTS
+    disposition = "attachment" if is_active else "inline"
     return Response(
         content=raw_bytes,
-        media_type=att.mime_type or "application/octet-stream",
+        media_type=media_type,
         headers={
-            "Content-Disposition": f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+            "Content-Disposition": f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
             "Cache-Control": "private, max-age=3600",
         },
     )

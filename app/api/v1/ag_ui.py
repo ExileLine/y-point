@@ -52,6 +52,7 @@ async def ag_ui_run(
             db,
             admin.id,
             SessionCreateIn(default_agent_uid=forwarded.agent_uid, title=auto_title),
+            actor=admin,
         )
         session_uid = created_session["session_uid"]
 
@@ -73,16 +74,21 @@ async def ag_ui_run(
         extra_kb_uids=forwarded.extra_kb_uids,
         extra_tool_uids=forwarded.extra_tool_uids,
         attachment_uids=forwarded.attachment_uids,
+        actor=admin,
     )
 
+    resolved_session_uid = run_row.session_uid
+    resolved_root_run_uid = run_row.root_run_uid
+    await db.close()
+
     return StreamingResponse(
-        run_event_bus.stream_events(root_run_uid=run_row.root_run_uid, after_seq=start_after_seq),
+        run_event_bus.stream_events(root_run_uid=resolved_root_run_uid, after_seq=start_after_seq),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "X-Session-Uid": run_row.session_uid,
-            "X-Run-Uid": run_row.root_run_uid,
+            "X-Session-Uid": resolved_session_uid,
+            "X-Run-Uid": resolved_root_run_uid,
         },
     )

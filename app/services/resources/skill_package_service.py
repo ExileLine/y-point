@@ -21,6 +21,8 @@ import yaml
 
 from app.core.custom_exception import CustomException
 from app.core.enums import SkillState
+from app.core.permissions import assert_owner_or_admin, require_platform_admin, resolve_resource_owner_id
+from app.models.admin import Admin
 from app.models.skills.skill_definition import SkillDefinition
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -383,8 +385,11 @@ async def import_skill_package(
     name_override: str | None = None,
     allow_auto_match: bool = True,
     scripts_require_approval: bool = True,
+    is_shared: bool = False,
+    actor: Admin | None = None,
 ) -> SkillDefinition:
     """将标准技能包安全落盘并创建/覆盖 SkillDefinition 记录。"""
+    resolved_owner_id = resolve_resource_owner_id(actor, owner_id, is_shared)
     parsed = _parse_package_entries(entries, root_hint)
     meta = dict(parsed["metadata"])
     if code_override and code_override.strip():
@@ -406,6 +411,8 @@ async def import_skill_package(
             detail=f"技能编码 {code} 已存在，请选择「覆盖更新」或修改编码后再导入",
             custom_code=10003,
         )
+    if existing:
+        assert_owner_or_admin(actor, existing.owner_id, resource_name="技能")
 
     skill_uid = existing.skill_uid if existing else f"skl_{shortuuid.uuid()[:16]}"
     safe_ver = _safe_version_dir_name(meta["version"])
@@ -442,6 +449,9 @@ async def import_skill_package(
         existing.allow_auto_match = bool(allow_auto_match)
         existing.scripts_require_approval = bool(scripts_require_approval)
         existing.is_enabled = True
+        if is_shared:
+            require_platform_admin(actor, action_desc="设置技能为团队共享")
+            existing.owner_id = None
         item = existing
     else:
         item = SkillDefinition(
@@ -458,7 +468,7 @@ async def import_skill_package(
             package_manifest_json=parsed["manifest"],
             scripts_require_approval=bool(scripts_require_approval),
             tags_json=meta["tags_json"],
-            owner_id=owner_id,
+            owner_id=resolved_owner_id,
         )
         db.add(item)
 
@@ -545,13 +555,14 @@ def build_standard_skill_md(item: SkillDefinition) -> str:
     return f"---\n{yaml_text}\n---\n\n{body}\n"
 
 
-async def export_skill_package_zip(db: AsyncSession, skill_uid: str) -> tuple[str, bytes]:
+async def export_skill_package_zip(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> tuple[str, bytes]:
     """按业界标准目录结构导出技能为 .zip 压缩包（纯 Markdown 技能也会自动生成标准 SKILL.md）。"""
     item = (
         await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))
     ).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="技能", allow_shared_none=True)
 
     root_folder = _slugify_code(item.code)
     buf = BytesIO()
@@ -623,15 +634,23 @@ def render_skill_docx_template(
 
     try:
         from docxtpl import DocxTemplate
+        from jinja2.sandbox import ImmutableSandboxedEnvironment, SecurityError
     except ImportError as exc:
         raise CustomException(status_code=500, detail="服务端未安装 docxtpl，无法渲染 Word 模板", custom_code=10005) from exc
 
     try:
         tpl = DocxTemplate(str(target))
-        tpl.render(fields)
+        sandbox_env = ImmutableSandboxedEnvironment()
+        tpl.render(fields, jinja_env=sandbox_env)
         out_buf = BytesIO()
         tpl.save(out_buf)
         return out_buf.getvalue()
+    except SecurityError as exc:
+        raise CustomException(
+            status_code=400,
+            detail=f"Word 模板包含不安全表达式，已拦截渲染：{str(exc)[:180]}",
+            custom_code=10005,
+        ) from exc
     except Exception as exc:
         raise CustomException(status_code=500, detail=f"渲染 Word 模板失败（{type(exc).__name__}）：{str(exc)[:240]}", custom_code=10005) from exc
 

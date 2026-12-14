@@ -27,6 +27,7 @@ import {
   downloadSkillFile,
   downloadSkillPackageZip,
   fetchSkillFileBlob,
+  getCachedUser,
   request,
   type PaginatedResult,
   type SkillFileContentResult,
@@ -36,6 +37,7 @@ import {
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { sanitizeDocxContainer } from "../utils/sanitize";
 
 interface SkillRow {
   skill_uid: string;
@@ -54,6 +56,8 @@ interface SkillRow {
   package_summary?: SkillPackageSummary;
   package_manifest_json?: SkillPackageFileItem[];
   tags_json: string[];
+  is_shared?: boolean;
+  can_manage?: boolean;
 }
 
 interface PendingUploadPayload {
@@ -82,6 +86,7 @@ function formatBytes(size: number): string {
 
 export default function SkillsPage() {
   const { message } = AntdApp.useApp();
+  const isAdmin = Boolean(getCachedUser()?.is_admin);
   const [skills, setSkills] = useState<SkillRow[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -91,14 +96,20 @@ export default function SkillsPage() {
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
+  const prevDebouncedRef = useRef(debouncedSearch.trim());
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
-    if (trimmed !== appliedQuery) {
-      setAppliedQuery(trimmed);
-      setPage(1);
+    if (trimmed === prevDebouncedRef.current) {
+      return;
     }
-  }, [appliedQuery, debouncedSearch]);
+    prevDebouncedRef.current = trimmed;
+    setAppliedQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setPage(1);
+      return trimmed;
+    });
+  }, [debouncedSearch]);
 
   const [skillOpen, setSkillOpen] = useState(false);
   const [editingSkill, setEditingSkill] = useState<SkillRow | null>(null);
@@ -116,6 +127,7 @@ export default function SkillsPage() {
   const [importNameOverride, setImportNameOverride] = useState("");
   const [importAutoMatch, setImportAutoMatch] = useState(true);
   const [importScriptsApproval, setImportScriptsApproval] = useState(true);
+  const [importShared, setImportShared] = useState(false);
   const [importing, setImporting] = useState(false);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -145,7 +157,7 @@ export default function SkillsPage() {
     setDocxPreviewError(false);
     void (async () => {
       try {
-        const blob = await fetchSkillFileBlob(filesDrawerSkill.skill_uid, fileContent.path);
+        const { blob } = await fetchSkillFileBlob(filesDrawerSkill.skill_uid, fileContent.path);
         if (cancelled) return;
         const container = docxPreviewRef.current;
         if (!container) return;
@@ -158,7 +170,11 @@ export default function SkillsPage() {
           ignoreHeight: false,
           breakPages: true,
           useBase64URL: true,
+          renderAltChunks: false,
         });
+        if (!cancelled) {
+          sanitizeDocxContainer(container);
+        }
       } catch {
         if (!cancelled) {
           setDocxPreviewError(true);
@@ -184,6 +200,10 @@ export default function SkillsPage() {
         params.set("q", appliedQuery);
       }
       const res = await request<PaginatedResult<SkillRow>>(`/api/v1/skills?${params.toString()}`);
+      if (res.items.length === 0 && res.total > 0 && page > 1) {
+        setPage(Math.max(1, Math.ceil(res.total / pageSize)));
+        return;
+      }
       setSkills(res.items);
       setTotal(res.total);
     } catch (err) {
@@ -207,6 +227,7 @@ export default function SkillsPage() {
       allow_auto_match: true,
       scripts_require_approval: true,
       is_enabled: true,
+      is_shared: false,
     });
     setSkillOpen(true);
   };
@@ -224,6 +245,7 @@ export default function SkillsPage() {
       allow_auto_match: row.allow_auto_match ?? true,
       scripts_require_approval: row.scripts_require_approval ?? true,
       is_enabled: row.is_enabled,
+      is_shared: Boolean(row.is_shared),
     });
     setSkillOpen(true);
     setLoadingDetail(true);
@@ -244,7 +266,7 @@ export default function SkillsPage() {
     const values = await skillForm.validateFields();
     setSavingSkill(true);
     try {
-      const common = {
+      const common: Record<string, unknown> = {
         name: String(values.name || "").trim(),
         description: String(values.description || "").trim(),
         version: String(values.version || "1.0.0").trim(),
@@ -254,6 +276,9 @@ export default function SkillsPage() {
         scripts_require_approval: Boolean(values.scripts_require_approval),
         is_enabled: Boolean(values.is_enabled),
       };
+      if (isAdmin) {
+        common.is_shared = Boolean(values.is_shared);
+      }
       if (editingSkill) {
         await request(`/api/v1/skills/${editingSkill.skill_uid}`, {
           method: "PUT",
@@ -358,6 +383,7 @@ export default function SkillsPage() {
     setImportNameOverride("");
     setImportAutoMatch(true);
     setImportScriptsApproval(true);
+    setImportShared(false);
     setImportOpen(true);
   };
 
@@ -374,6 +400,9 @@ export default function SkillsPage() {
       if (importNameOverride.trim()) form.append("name_override", importNameOverride.trim());
       form.append("allow_auto_match", String(importAutoMatch));
       form.append("scripts_require_approval", String(importScriptsApproval));
+      if (isAdmin) {
+        form.append("is_shared", String(importShared));
+      }
 
       await request<SkillRow>("/api/v1/skills/import", {
         method: "POST",
@@ -551,7 +580,10 @@ export default function SkillsPage() {
                                 <div className="yp-kb-card-name">{r.name}</div>
                               </Tooltip>
                               <Tooltip title={r.code}>
-                                <div className="yp-kb-card-code yp-mono">{r.code}</div>
+                                <div className="yp-kb-card-code yp-mono">
+                                  {r.code}
+                                  {r.is_shared ? " · 团队共享" : ""}
+                                </div>
                               </Tooltip>
                             </div>
                           </div>
@@ -626,7 +658,7 @@ export default function SkillsPage() {
                             >
                               查看文件
                             </Button>
-                          ) : (
+                          ) : r.can_manage !== false ? (
                             <Button
                               size="small"
                               className="yp-card-primary-btn"
@@ -635,20 +667,32 @@ export default function SkillsPage() {
                             >
                               编辑技能
                             </Button>
+                          ) : (
+                            <Button
+                              size="small"
+                              className="yp-card-primary-btn"
+                              icon={<Download size={13} />}
+                              loading={exportingUid === r.skill_uid}
+                              onClick={() => void handleExportSkill(r)}
+                            >
+                              导出技能包
+                            </Button>
                           )}
                           <div className="yp-card-icon-actions">
-                            <Tooltip title="导出技能包">
-                              <Button
-                                type="text"
-                                size="small"
-                                className="yp-card-icon-btn"
-                                aria-label="导出技能包"
-                                icon={<Download size={14} />}
-                                loading={exportingUid === r.skill_uid}
-                                onClick={() => void handleExportSkill(r)}
-                              />
-                            </Tooltip>
-                            {r.has_package ? (
+                            {r.has_package || r.can_manage !== false ? (
+                              <Tooltip title="导出技能包">
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  className="yp-card-icon-btn"
+                                  aria-label="导出技能包"
+                                  icon={<Download size={14} />}
+                                  loading={exportingUid === r.skill_uid}
+                                  onClick={() => void handleExportSkill(r)}
+                                />
+                              </Tooltip>
+                            ) : null}
+                            {r.can_manage !== false && r.has_package ? (
                               <Tooltip title="编辑技能">
                                 <Button
                                   type="text"
@@ -660,18 +704,22 @@ export default function SkillsPage() {
                                 />
                               </Tooltip>
                             ) : null}
-                            <Tooltip title="删除技能">
-                              <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
-                                <Button
-                                  type="text"
-                                  danger
-                                  size="small"
-                                  className="yp-card-icon-btn"
-                                  aria-label="删除技能"
-                                  icon={<Trash2 size={14} />}
-                                />
-                              </Popconfirm>
-                            </Tooltip>
+                            {r.can_manage !== false ? (
+                              <Tooltip title="删除技能">
+                                <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
+                                  <Button
+                                    type="text"
+                                    danger
+                                    size="small"
+                                    className="yp-card-icon-btn"
+                                    aria-label="删除技能"
+                                    icon={<Trash2 size={14} />}
+                                  />
+                                </Popconfirm>
+                              </Tooltip>
+                            ) : (
+                              <Tag style={{ marginInlineEnd: 0 }}>只读</Tag>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -730,7 +778,7 @@ export default function SkillsPage() {
                           minWidth: 240,
                         }}
                       >
-                        <div>
+                        <Space size={6} wrap>
                           {r.allow_auto_match ? (
                             <Tag color="blue" style={{ marginInlineEnd: 0 }}>
                               自动匹配
@@ -738,7 +786,12 @@ export default function SkillsPage() {
                           ) : (
                             <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
                           )}
-                        </div>
+                          {r.is_shared ? (
+                            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                              团队共享
+                            </Tag>
+                          ) : null}
+                        </Space>
                         <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)", lineHeight: 1.4 }}>
                           {r.code}
                         </div>
@@ -820,21 +873,27 @@ export default function SkillsPage() {
                       >
                         导出
                       </Button>
-                      <Button
-                        type="text"
-                        size="small"
-                        className={r.has_package ? "yp-action-secondary" : "yp-action-primary"}
-                        icon={<Pencil size={13} />}
-                        onClick={() => void openEditSkillModal(r)}
-                      >
-                        编辑
-                      </Button>
-                      <span className="yp-table-action-divider" aria-hidden="true" />
-                      <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
-                        <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
-                          删除
-                        </Button>
-                      </Popconfirm>
+                      {r.can_manage !== false ? (
+                        <>
+                          <Button
+                            type="text"
+                            size="small"
+                            className={r.has_package ? "yp-action-secondary" : "yp-action-primary"}
+                            icon={<Pencil size={13} />}
+                            onClick={() => void openEditSkillModal(r)}
+                          >
+                            编辑
+                          </Button>
+                          <span className="yp-table-action-divider" aria-hidden="true" />
+                          <Popconfirm title={`确定删除技能「${r.name}」吗？`} onConfirm={() => void handleDeleteSkill(r.skill_uid)}>
+                            <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                              删除
+                            </Button>
+                          </Popconfirm>
+                        </>
+                      ) : (
+                        <Tag style={{ marginInlineEnd: 0 }}>只读</Tag>
+                      )}
                     </div>
                   ),
                 },
@@ -898,6 +957,16 @@ export default function SkillsPage() {
                 <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                   <Switch />
                 </Form.Item>
+                {isAdmin ? (
+                  <Form.Item
+                    label="团队共享"
+                    name="is_shared"
+                    valuePropName="checked"
+                    tooltip="开启后全体团队成员可在对话自动匹配、Agent 绑定与浏览导出中只读使用该技能"
+                  >
+                    <Switch />
+                  </Form.Item>
+                ) : null}
               </Space>
             </Form>
           </Spin>
@@ -1055,6 +1124,12 @@ export default function SkillsPage() {
                       <Space size={8}>
                         <Switch checked={importScriptsApproval} onChange={setImportScriptsApproval} />
                         <span style={{ fontSize: 13 }}>执行 scripts/ 脚本默认需人工审批</span>
+                      </Space>
+                    ) : null}
+                    {isAdmin ? (
+                      <Space size={8}>
+                        <Switch checked={importShared} onChange={setImportShared} />
+                        <span style={{ fontSize: 13 }}>设为团队共享</span>
                       </Space>
                     ) : null}
                   </Space>

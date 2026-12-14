@@ -12,6 +12,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import InterruptState, MessageRole, MessageVisibility, SessionState
 from app.core.telemetry import export_feedback_score_if_enabled
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.base import shanghai_now
 from app.models.runs.agent_run import AgentRun
@@ -23,7 +24,7 @@ from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionUpdateIn
-from app.services.agents.agent_service import build_agent_config_snapshot
+from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
 
 
 def _serialize_session(item: AgentSession, agent_map: dict[str, AgentProfile] | None = None) -> dict:
@@ -55,13 +56,19 @@ async def _load_agent_map(db: AsyncSession, agent_uids: set[str]) -> dict[str, A
     return {r.agent_uid: r for r in rows}
 
 
-async def _resolve_default_agent_uid(db: AsyncSession, explicit_uid: str | None) -> str:
-    """解析目标或系统默认主 Agent UID。"""
+async def _load_actor_by_id(db: AsyncSession, user_id: int) -> Admin | None:
+    """按用户主键加载操作者实体，供内部调用自动补全权限上下文。"""
+    return (await db.execute(select(Admin).where(Admin.id == user_id, Admin.is_deleted == 0))).scalars().first()
+
+
+async def _resolve_default_agent_uid(db: AsyncSession, explicit_uid: str | None, *, actor: Admin | None = None) -> str:
+    """解析目标或系统默认主 Agent UID，并校验非管理员无权绑定他人私有 Agent。"""
     if explicit_uid:
         row = (
             await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == explicit_uid, AgentProfile.is_deleted == 0))
         ).scalars().first()
         if row:
+            assert_can_use_agent(row, actor)
             return row.agent_uid
     default_row = (
         await db.execute(
@@ -122,9 +129,16 @@ async def list_sessions(
     )
 
 
-async def create_session(db: AsyncSession, user_id: int, payload: SessionCreateIn) -> dict:
+async def create_session(
+    db: AsyncSession,
+    user_id: int,
+    payload: SessionCreateIn,
+    *,
+    actor: Admin | None = None,
+) -> dict:
     """创建新对话会话。"""
-    agent_uid = await _resolve_default_agent_uid(db, payload.default_agent_uid)
+    effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
+    agent_uid = await _resolve_default_agent_uid(db, payload.default_agent_uid, actor=effective_actor)
     item = AgentSession(
         session_uid=f"sess_{shortuuid.uuid()[:16]}",
         user_id=user_id,
@@ -141,7 +155,14 @@ async def create_session(db: AsyncSession, user_id: int, payload: SessionCreateI
     return _serialize_session(item, agent_map)
 
 
-async def update_session(db: AsyncSession, user_id: int, session_uid: str, payload: SessionUpdateIn) -> dict:
+async def update_session(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+    payload: SessionUpdateIn,
+    *,
+    actor: Admin | None = None,
+) -> dict:
     """更新会话标题、状态或默认 Agent。"""
     item = (
         await db.execute(
@@ -155,7 +176,22 @@ async def update_session(db: AsyncSession, user_id: int, session_uid: str, paylo
     if not item:
         raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
 
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    if "default_agent_uid" in data and data["default_agent_uid"]:
+        target_agent = (
+            await db.execute(
+                select(AgentProfile).where(
+                    AgentProfile.agent_uid == data["default_agent_uid"],
+                    AgentProfile.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not target_agent:
+            raise CustomException(status_code=404, detail="目标 Agent 不存在", custom_code=10002)
+        effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
+        assert_can_use_agent(target_agent, effective_actor)
+
+    for key, value in data.items():
         setattr(item, key, value.value if hasattr(value, "value") else value)
 
     await db.commit()
@@ -500,7 +536,8 @@ async def compact_session(
 
     snapshot: dict | None = None
     try:
-        snapshot = await build_agent_config_snapshot(db, session_row.default_agent_uid)
+        effective_actor = await _load_actor_by_id(db, user_id)
+        snapshot = await build_agent_config_snapshot(db, session_row.default_agent_uid, actor=effective_actor)
     except Exception:
         snapshot = None
 

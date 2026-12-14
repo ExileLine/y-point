@@ -61,7 +61,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { type ComponentRef, Fragment, isValidElement, type ReactNode, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, Fragment, isValidElement, lazy, type ReactNode, Suspense, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { useSearchParams } from "react-router-dom";
 import remarkGfm from "remark-gfm";
@@ -109,8 +109,9 @@ import {
 } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
 import { StatusBadge } from "../components/StatusBadge";
-import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
+const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { isSafeHref } from "../utils/sanitize";
 
 function formatDurationMs(ms: number | undefined): string {
   const val = Math.max(0, Math.round(ms || 0));
@@ -465,7 +466,6 @@ function MarkdownWithCitations({
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
-      urlTransform={(url) => (url.startsWith("#yp-cite-") ? url : url)}
       components={{
         pre: ({ children }) => {
           if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
@@ -528,8 +528,11 @@ function MarkdownWithCitations({
               );
             }
           }
+          if (!isSafeHref(href)) {
+            return <span>{children}</span>;
+          }
           return (
-            <a href={href} target="_blank" rel="noreferrer" {...rest}>
+            <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
               {children}
             </a>
           );
@@ -1418,6 +1421,8 @@ export default function ChatPage() {
   const initializedRef = useRef<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const sessionDetailReqSeqRef = useRef<number>(0);
+  const submittingRef = useRef<boolean>(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastUserPromptRef = useRef<string>("");
   const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
@@ -1550,11 +1555,15 @@ export default function ChatPage() {
   }, []);
 
   const loadSessionDetail = useCallback(
-    async (uid: string) => {
+    async (uid: string): Promise<SessionDetail | null> => {
+      const reqSeq = ++sessionDetailReqSeqRef.current;
       sessionReadyForTopLoadRef.current = false;
       setLoadingSessionDetail(true);
       try {
         const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
+        if (reqSeq !== sessionDetailReqSeqRef.current || currentSessionUidRef.current !== uid) {
+          return null;
+        }
         setSessionDetail(detail);
         setSelectedAgentUid(detail.default_agent_uid);
         if (!sessionAgentFilterRef.current && !appliedSessionSearchRef.current) {
@@ -1562,10 +1571,57 @@ export default function ChatPage() {
         }
         return detail;
       } finally {
-        setLoadingSessionDetail(false);
+        if (reqSeq === sessionDetailReqSeqRef.current) {
+          setLoadingSessionDetail(false);
+        }
       }
     },
     [ensureSessionInList],
+  );
+
+  const attachRunReconnect = useCallback(
+    (sessionUid: string, runUid: string, afterSeq = 0) => {
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      setLive((prev) => ({
+        ...prev,
+        runUid,
+        status: "streaming",
+        errorMessage: null,
+      }));
+      reconnectRunEvents({
+        runUid,
+        afterSeq,
+        signal: ctrl.signal,
+        onEvent: (ev, evId) => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+        },
+      })
+        .then(async () => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          const refreshed = await loadSessionDetail(sessionUid);
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          if (!refreshed || !refreshed.active_run_uid) {
+            setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+            setPendingUserMsg(null);
+          }
+        })
+        .catch((err) => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          setLive((prev) =>
+            prev.status === "streaming"
+              ? {
+                  ...prev,
+                  status: "error",
+                  errorMessage: err instanceof Error ? err.message : "实时事件流连接中断",
+                }
+              : prev,
+          );
+        });
+    },
+    [loadSessionDetail],
   );
 
   useEffect(() => {
@@ -1716,29 +1772,8 @@ export default function ChatPage() {
               throw err;
             }
           }
-          if (detail?.active_run_uid && targetUid && active) {
-            const activeTargetUid = targetUid;
-            setLive((prev) => ({ ...prev, runUid: detail.active_run_uid, status: "streaming" }));
-            abortRef.current?.abort();
-            const ctrl = new AbortController();
-            abortRef.current = ctrl;
-            reconnectRunEvents({
-              runUid: detail.active_run_uid,
-              afterSeq: 0,
-              signal: ctrl.signal,
-              onEvent: (ev, evId) => {
-                setLive((prev) => reduceAgUiEvent(prev, ev, evId));
-              },
-            })
-              .then(() => {
-                if (!ctrl.signal.aborted) {
-                  return loadSessionDetail(activeTargetUid);
-                }
-                return undefined;
-              })
-              .catch(() => {
-                // 忽略主动中止
-              });
+          if (detail?.active_run_uid && targetUid && active && currentSessionUidRef.current === targetUid) {
+            attachRunReconnect(targetUid, detail.active_run_uid, 0);
           }
         }
         initializedRef.current = true;
@@ -1756,7 +1791,7 @@ export default function ChatPage() {
         window.speechSynthesis.cancel();
       }
     };
-  }, [loadSessionDetail, loadSessions, message, setActiveSessionUid]);
+  }, [attachRunReconnect, loadSessionDetail, loadSessions, message, setActiveSessionUid]);
 
   // 响应 URL ?session= / ?new=1 参数变化（例如浏览器前进/后退、⌘K 新建对话或站内跳转回到指定会话）
   const urlSessionUid = searchParams.get("session");
@@ -1782,6 +1817,7 @@ export default function ChatPage() {
     if (!urlSessionUid || urlSessionUid === currentSessionUidRef.current) {
       return;
     }
+    abortRef.current?.abort();
     if (sessionAgentFilterRef.current) {
       setSessionAgentFilter(undefined);
       sessionAgentFilterRef.current = undefined;
@@ -1791,10 +1827,22 @@ export default function ChatPage() {
       appliedSessionSearchRef.current = "";
     }
     setActiveSessionUid(urlSessionUid);
-    void loadSessionDetail(urlSessionUid).catch((err) => {
-      message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
-    });
-  }, [loadSessionDetail, message, setActiveSessionUid, urlNewFlag, urlSessionUid]);
+    setPendingUserMsg(null);
+    setLive(createInitialLiveRunState());
+    setShowScrollToBottom(false);
+    isNearBottomRef.current = true;
+    void loadSessionDetail(urlSessionUid)
+      .then((detail) => {
+        if (detail?.active_run_uid && currentSessionUidRef.current === urlSessionUid) {
+          attachRunReconnect(urlSessionUid, detail.active_run_uid, 0);
+        }
+      })
+      .catch((err) => {
+        if (currentSessionUidRef.current === urlSessionUid) {
+          message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
+        }
+      });
+  }, [attachRunReconnect, loadSessionDetail, message, setActiveSessionUid, urlNewFlag, urlSessionUid]);
 
   // 切换或定位会话时，仅在首次定位到该会话时将其滚入可视区，避免向下分页加载更多会话时把滚动条拉回顶部
   useEffect(() => {
@@ -2025,23 +2073,18 @@ export default function ChatPage() {
     setLive(createInitialLiveRunState());
     setShowScrollToBottom(false);
     isNearBottomRef.current = true;
-    const detail = await loadSessionDetail(uid);
-    if (detail.active_run_uid) {
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
-      reconnectRunEvents({
-        runUid: detail.active_run_uid,
-        afterSeq: 0,
-        signal: ctrl.signal,
-        onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
-      })
-        .then(() => {
-          if (!ctrl.signal.aborted) {
-            return loadSessionDetail(uid);
-          }
-          return undefined;
-        })
-        .catch(() => undefined);
+    try {
+      const detail = await loadSessionDetail(uid);
+      if (!detail || currentSessionUidRef.current !== uid) {
+        return;
+      }
+      if (detail.active_run_uid) {
+        attachRunReconnect(uid, detail.active_run_uid, 0);
+      }
+    } catch (err) {
+      if (currentSessionUidRef.current === uid) {
+        message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
+      }
     }
   };
 
@@ -2049,25 +2092,35 @@ export default function ChatPage() {
     text: string,
     opts?: { triggerType?: string; resumedFromRunUid?: string | null },
   ) => {
+    if (submittingRef.current || (live.status === "streaming" && opts?.triggerType !== "retry_continue")) {
+      return;
+    }
     const cleanText = text.trim();
     const attachedForTurn = opts?.triggerType === "retry_continue" ? [] : [...uploadedAttachments];
     if (!cleanText && attachedForTurn.length === 0) {
       return;
     }
     const clean = cleanText || "请分析我上传的图片或附件内容。";
-    let sessionUid = currentSessionUid;
-    if (!sessionUid) {
-      const created = await request<SessionItem>("/api/v1/sessions", {
-        method: "POST",
-        body: JSON.stringify({
-          default_agent_uid: selectedAgentUid || undefined,
-          title: clean.slice(0, 32),
-        }),
-      });
-      sessionUid = created.session_uid;
-      setActiveSessionUid(sessionUid);
-      setSearchParams({ session: sessionUid });
-      await loadSessions();
+    submittingRef.current = true;
+    let sessionUid = currentSessionUidRef.current;
+    try {
+      if (!sessionUid) {
+        const created = await request<SessionItem>("/api/v1/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            default_agent_uid: selectedAgentUid || undefined,
+            title: clean.slice(0, 32),
+          }),
+        });
+        sessionUid = created.session_uid;
+        setActiveSessionUid(sessionUid);
+        setSearchParams({ session: sessionUid });
+        await loadSessions();
+      }
+    } catch (err) {
+      submittingRef.current = false;
+      message.error(err instanceof ApiError ? err.message : "创建会话失败");
+      return;
     }
 
     lastUserPromptRef.current = clean;
@@ -2111,21 +2164,32 @@ export default function ChatPage() {
         },
         signal: ctrl.signal,
         onRunUid: (uid) => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
           trackedRunUid = uid;
           setPendingUserMsg((prev) => (prev ? { ...prev, runUid: uid } : prev));
           setLive((prev) => ({ ...prev, runUid: uid }));
         },
         onEvent: (ev, evId) => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
           if (evId) {
             lastEventId = Math.max(lastEventId, evId);
           }
           setLive((prev) => reduceAgUiEvent(prev, ev, evId));
         },
       });
-      await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+        return;
+      }
+      const [detail] = await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+        return;
+      }
       setPendingUserMsg(null);
+      if (!detail || !detail.active_run_uid) {
+        setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+      }
     } catch (err) {
-      if (ctrl.signal.aborted) {
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
       }
       if (trackedRunUid) {
@@ -2133,12 +2197,28 @@ export default function ChatPage() {
           await reconnectRunEvents({
             runUid: trackedRunUid,
             afterSeq: lastEventId,
-            onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
+            signal: ctrl.signal,
+            onEvent: (ev, evId) => {
+              if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+              setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+            },
           });
-          await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+            return;
+          }
+          const [detail] = await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+            return;
+          }
           setPendingUserMsg(null);
+          if (!detail || !detail.active_run_uid) {
+            setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+          }
           return;
         } catch {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+            return;
+          }
           // 回退到错误提示
         }
       }
@@ -2147,19 +2227,25 @@ export default function ChatPage() {
         status: "error",
         errorMessage: err instanceof Error ? err.message : "流式连接中断，请点击恢复或继续对话",
       }));
+    } finally {
+      submittingRef.current = false;
     }
   };
 
   const handleApproveInterrupt = async (interruptUid: string, toolCallId: string | null, approved: boolean) => {
-    if (!currentSessionUid) {
+    const sessionUid = currentSessionUidRef.current;
+    if (!sessionUid) {
       return;
     }
     const targetRunUid = live.runUid || sessionDetail?.active_run_uid || sessionDetail?.last_run_uid;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setLive((prev) => ({ ...prev, status: "streaming", errorMessage: null }));
     try {
       await streamAgUiRun({
         payload: {
-          threadId: currentSessionUid,
+          threadId: sessionUid,
           runId: targetRunUid,
           messages: [],
           resume: [
@@ -2174,11 +2260,33 @@ export default function ChatPage() {
             idempotency_key: createClientId("resume"),
           },
         },
-        onEvent: (ev, evId) => setLive((prev) => reduceAgUiEvent(prev, ev, evId)),
+        signal: ctrl.signal,
+        onEvent: (ev, evId) => {
+          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+        },
       });
-      await Promise.all([loadSessionDetail(currentSessionUid), loadSessions()]);
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+        return;
+      }
+      const [detail] = await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+        return;
+      }
+      if (!detail || !detail.active_run_uid) {
+        setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+      }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : "提交审批恢复失败");
+      if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : "提交审批恢复失败";
+      message.error(errMsg);
+      setLive((prev) => ({
+        ...prev,
+        status: "error",
+        errorMessage: errMsg,
+      }));
     }
   };
 
@@ -2228,21 +2336,26 @@ export default function ChatPage() {
 
   const handleCancelRun = async () => {
     const uid = live.runUid || sessionDetail?.active_run_uid;
+    const sessionUid = currentSessionUidRef.current;
     abortRef.current?.abort();
+    setPendingUserMsg(null);
+    setLive((prev) => ({ ...prev, status: "idle" }));
     if (!uid) {
       return;
     }
     try {
       await request(`/api/v1/runs/${uid}/cancel`, { method: "POST" });
       message.info("已取消当前运行");
-      if (currentSessionUid) {
-        await loadSessionDetail(currentSessionUid);
+      if (sessionUid && currentSessionUidRef.current === sessionUid) {
+        await loadSessionDetail(sessionUid);
       }
-      setLive((prev) => ({ ...prev, status: "idle" }));
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "取消失败");
     }
   };
+
+  const handleCancelRunRef = useRef(handleCancelRun);
+  handleCancelRunRef.current = handleCancelRun;
 
   const handleOpenArtifact = (meta: ArtifactMeta) => {
     setPreviewArt(meta);
@@ -2261,7 +2374,7 @@ export default function ChatPage() {
       } else if (inspectorOpen) {
         setInspectorOpen(false);
       } else if (live.status === "streaming") {
-        void handleCancelRun();
+        void handleCancelRunRef.current();
       }
     };
     window.addEventListener("keydown", onEsc);
@@ -3215,9 +3328,13 @@ export default function ChatPage() {
                                   <a
                                     key={part.attachment_uid}
                                     href={part.content_url}
-                                    target="_blank"
-                                    rel="noreferrer"
                                     className="yp-msg-file-pill"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      void downloadAuthenticatedUrl(part.content_url, part.filename).catch((err) => {
+                                        message.error(err instanceof ApiError ? err.message : "下载附件失败");
+                                      });
+                                    }}
                                   >
                                     <Paperclip size={12} />
                                     <span>{part.filename}</span>
@@ -3775,7 +3892,10 @@ export default function ChatPage() {
               onPressEnter={(ev) => {
                 if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
                   ev.preventDefault();
-                  runAgUiSubmit(draft);
+                  if (live.status === "streaming" || uploadingFiles) {
+                    return;
+                  }
+                  void runAgUiSubmit(draft);
                 }
               }}
             />
@@ -3878,11 +3998,15 @@ export default function ChatPage() {
         ) : null}
       </Modal>
 
-      <ArtifactPreviewDrawer
-        artifact={previewArt}
-        mode={isWideDesktop ? "split" : "drawer"}
-        onClose={() => setPreviewArt(null)}
-      />
+      {previewArt ? (
+        <Suspense fallback={null}>
+          <ArtifactPreviewDrawer
+            artifact={previewArt}
+            mode={isWideDesktop ? "split" : "drawer"}
+            onClose={() => setPreviewArt(null)}
+          />
+        </Suspense>
+      ) : null}
 
       <Drawer
         title={outlineData ? `文档目录 · ${outlineData.filename}` : "文档目录与解析状态"}

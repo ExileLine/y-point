@@ -23,8 +23,13 @@ COPY migrations ./migrations
 COPY alembic.ini ./alembic.ini
 COPY scripts/docker_entrypoint.sh ./scripts/docker_entrypoint.sh
 
-RUN chmod +x /app/scripts/docker_entrypoint.sh \
-    && mkdir -p /app/storage/uploads /app/storage/artifacts /app/logs
+RUN groupadd --system ypoint \
+    && useradd --system --gid ypoint --home-dir /app --shell /usr/sbin/nologin ypoint \
+    && chmod +x /app/scripts/docker_entrypoint.sh \
+    && mkdir -p /app/storage/uploads /app/storage/artifacts /app/logs \
+    && chown -R ypoint:ypoint /app
+
+USER ypoint
 
 EXPOSE 8000
 

@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 import pytz
+import shortuuid
 from sqlalchemy import BigInteger, DateTime, Integer, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -27,6 +28,13 @@ def camel_to_snake(name: str) -> str:
     """将驼峰名称转换为下划线分隔的小写名称。"""
     s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+
+
+def build_deleted_code(original: str | None, row_id: int | None, *, max_len: int = 64) -> str:
+    """逻辑删除时为唯一编码追加删除后缀，释放原 code 以便重新创建同名资源。"""
+    suffix = f"__del_{row_id or 0}_{shortuuid.uuid()[:6]}"
+    prefix_max = max(1, max_len - len(suffix))
+    return f"{(original or '')[:prefix_max]}{suffix}"
 
 
 def shanghai_now(*, naive: bool = False) -> datetime:

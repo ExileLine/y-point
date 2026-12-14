@@ -29,17 +29,60 @@ SENSITIVE_FIELDS = {
     "accesstoken",
     "refreshtoken",
     "apikey",
+    "apikeyraw",
+    "apikeyencrypted",
+    "xapikey",
+    "authconfig",
+    "authconfigraw",
+    "authconfigencrypted",
     "authorization",
     "cookie",
     "sessionid",
     "credential",
+    "credentialencryptionkey",
+    "extraheaders",
+    "extraheadersjson",
+    "privatekey",
+    "accesskey",
+    "secretaccesskey",
+    "langfusesecretkey",
+    "opensandboxapikey",
+    "otlpheaders",
 }
+
+_SENSITIVE_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "secret",
+    "apikey",
+    "authconfig",
+    "credential",
+)
+
+_SAFE_TOKEN_COUNTER_HINTS = (
+    "maxoutputtoken",
+    "inputtoken",
+    "outputtoken",
+    "totaltoken",
+    "tokenusage",
+    "tokencount",
+    "tokenestimate",
+    "savedtoken",
+)
 
 
 def _is_sensitive_field(key: str, sensitive_headers: set) -> bool:
     """根据字段名判断是否需要隐藏密码或凭据信息。"""
     normalized = "".join(char for char in key.lower() if char.isalnum())
-    return normalized in SENSITIVE_FIELDS or normalized in {"".join(char for char in header if char.isalnum()) for header in sensitive_headers}
+    if normalized in SENSITIVE_FIELDS:
+        return True
+    if normalized in {"".join(char for char in header if char.isalnum()) for header in sensitive_headers}:
+        return True
+    if any(sub in normalized for sub in _SENSITIVE_SUBSTRINGS):
+        return True
+    if "token" in normalized and not any(safe in normalized for safe in _SAFE_TOKEN_COUNTER_HINTS):
+        return True
+    return False
 
 
 def _mask_fields(value, sensitive_headers: set):
