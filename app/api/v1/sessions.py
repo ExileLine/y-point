@@ -2,14 +2,24 @@
 # @Author  : yangyuexiong
 # @File    : sessions.py
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.schemas.sessions.session import MessageFeedbackIn, SessionCompactIn, SessionCreateIn, SessionRunCreateIn, SessionUpdateIn
+from app.schemas.sessions.session import (
+    MessageFeedbackIn,
+    SessionCompactIn,
+    SessionCreateIn,
+    SessionForkIn,
+    SessionRunCreateIn,
+    SessionUpdateIn,
+)
 from app.services.runs import run_service
 from app.services.sessions import session_service
 
@@ -167,3 +177,47 @@ async def clear_session_compaction(
     """清除已生成的上下文压缩摘要与锚点，恢复向模型发送完整历史消息。"""
     await session_service.clear_compaction(db, admin.id, session_uid)
     return api_response(message="已恢复完整上下文")
+
+
+@router.post("/{session_uid}/fork", summary="从指定消息节点分叉新会话")
+async def fork_session(
+    session_uid: str,
+    payload: SessionForkIn | None = None,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """无损复制截至目标消息节点的历史消息至新分支会话（支持编辑重发与平行探索）。"""
+    data = await session_service.fork_session(
+        db,
+        admin.id,
+        session_uid,
+        payload or SessionForkIn(),
+        actor=admin,
+    )
+    return api_response(http_code=201, code=201, data=data, message="已创建分支会话")
+
+
+@router.get("/{session_uid}/export", summary="导出整段会话为 Markdown 文件")
+async def export_session_markdown(
+    session_uid: str,
+    include_reasoning: bool = Query(default=True, description="是否包含助手思考过程"),
+    include_tools: bool = Query(default=False, description="是否附带工具调用摘要清单"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将整段会话全部公开消息、可选思考/工具摘要与产物汇总导出为 Markdown 文件。"""
+    filename, md_text = await session_service.export_session_markdown(
+        db,
+        admin.id,
+        session_uid,
+        include_reasoning=include_reasoning,
+        include_tools=include_tools,
+    )
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
+    )

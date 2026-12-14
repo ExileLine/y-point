@@ -3317,6 +3317,66 @@ body,
   color: var(--yp-color-text-muted);
 }
 
+.yp-fork-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background-color: var(--yp-color-surface-subtle);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  font-size: 12px;
+  color: var(--yp-color-text-secondary);
+}
+
+.yp-fork-banner-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--yp-color-brand);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.yp-fork-banner-link:hover {
+  text-decoration: underline;
+}
+
+.yp-user-edit-box {
+  width: min(560px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--yp-radius-lg);
+  background-color: var(--yp-color-surface);
+  border: var(--yp-border-width) solid var(--yp-color-brand);
+  box-shadow: var(--yp-shadow-sm);
+}
+
+.yp-user-edit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.yp-export-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 240px;
+}
+
+.yp-export-popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--yp-color-text);
+}
+
 @media (max-width: 1024px) {
   .yp-hide-narrow {
     display: none;

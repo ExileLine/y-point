@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.models.base import shanghai_now
+from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.attachment import Attachment
 from app.services.attachments.document_indexer import (
     cleanup_attachment_sidecars,
@@ -290,10 +291,11 @@ async def load_session_file_attachments(
     *,
     limit: int = 20,
 ) -> list[Attachment]:
-    """加载指定会话下最近上传的文档类附件（供多轮持续分段阅读与全文检索）。"""
+    """加载指定会话下最近上传及从父分支继承的文档类附件（供多轮持续分段阅读与全文检索）。"""
     clean_sess = (session_uid or "").strip()
     if not clean_sess:
         return []
+    safe_limit = max(1, min(limit, 50))
     rows = (
         await db.execute(
             select(Attachment)
@@ -303,10 +305,42 @@ async def load_session_file_attachments(
                 Attachment.is_deleted == 0,
             )
             .order_by(Attachment.id.desc())
-            .limit(max(1, min(limit, 50)))
+            .limit(safe_limit)
         )
     ).scalars().all()
-    return list(rows)
+    result = list(rows)
+    seen_uids = {a.attachment_uid for a in result}
+
+    sess_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == clean_sess,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    forked_uids = [
+        str(u).strip()
+        for u in ((sess_row.metadata_json or {}).get("forked_attachment_uids") or [])
+        if str(u).strip() and str(u).strip() not in seen_uids
+    ] if sess_row else []
+    if forked_uids and len(result) < safe_limit:
+        extra_rows = (
+            await db.execute(
+                select(Attachment).where(
+                    Attachment.attachment_uid.in_(forked_uids),
+                    Attachment.owner_id == sess_row.user_id,
+                    Attachment.kind == "file",
+                    Attachment.is_deleted == 0,
+                )
+            )
+        ).scalars().all()
+        by_uid = {a.attachment_uid: a for a in extra_rows}
+        for uid in forked_uids:
+            if uid in by_uid and len(result) < safe_limit:
+                result.append(by_uid[uid])
+                seen_uids.add(uid)
+    return result
 
 
 async def load_attachments_for_user(

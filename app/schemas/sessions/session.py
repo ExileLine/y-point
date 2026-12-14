@@ -65,6 +65,23 @@ class SessionCompactIn(BaseModel):
     keep_recent_turns: int = Field(default=2, ge=0, le=20, description="保留最近完整轮次数", examples=[2])
 
 
+class SessionForkIn(BaseModel):
+    """分叉或编辑重发会话请求入参。"""
+
+    up_to_message_uid: str | None = Field(
+        default=None,
+        max_length=64,
+        description="分叉锚点消息 UID（留空则克隆整段会话）",
+        examples=["msg_xxx"],
+    )
+    include_target: bool = Field(
+        default=True,
+        description="是否包含锚点消息本身；节点分叉传 True，编辑重发传 False",
+        examples=[True],
+    )
+    title: str | None = Field(default=None, max_length=255, description="自定义新分支会话标题", examples=[None])
+
+
 class RunContextSupplementIn(BaseModel):
     """运行中动态补充上下文入参。"""
 

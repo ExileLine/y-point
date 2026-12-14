@@ -353,6 +353,14 @@ export interface AgentItem {
   };
 }
 
+export interface SessionForkMeta {
+  session_uid: string;
+  session_title?: string | null;
+  message_uid?: string | null;
+  include_target?: boolean;
+  forked_at?: string | null;
+}
+
 export interface SessionItem {
   session_uid: string;
   default_agent_uid: string;
@@ -364,7 +372,16 @@ export interface SessionItem {
   active_run_uid: string | null;
   last_run_uid: string | null;
   last_message_seq: number;
+  metadata_json?: {
+    forked_from?: SessionForkMeta | null;
+    [key: string]: unknown;
+  } | null;
   update_time: string | null;
+}
+
+export interface SessionForkResult extends SessionItem {
+  copied_message_count: number;
+  target_attachment_uids?: string[];
 }
 
 export interface PlanTaskItem {
@@ -905,6 +922,43 @@ export async function downloadSkillFile(skillUid: string, relPath: string): Prom
 
 export async function downloadArtifactFile(artifactUid: string, fallbackFilename: string): Promise<void> {
   await triggerAuthenticatedDownload(`/api/v1/artifacts/${artifactUid}/download`, fallbackFilename);
+}
+
+export async function forkSession(
+  sessionUid: string,
+  payload: {
+    up_to_message_uid?: string | null;
+    include_target?: boolean;
+    title?: string | null;
+  },
+): Promise<SessionForkResult> {
+  return request<SessionForkResult>(`/api/v1/sessions/${sessionUid}/fork`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchSessionExportMarkdown(
+  sessionUid: string,
+  opts: { includeReasoning: boolean; includeTools: boolean },
+): Promise<string> {
+  const qs = new URLSearchParams({
+    include_reasoning: String(opts.includeReasoning),
+    include_tools: String(opts.includeTools),
+  });
+  const resp = await fetch(`/api/v1/sessions/${sessionUid}/export?${qs.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (resp.status === 401) {
+    handleUnauthorized();
+    throw new ApiError("登录已失效，请重新登录", 401);
+  }
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new ApiError(text || `导出会话失败（HTTP ${resp.status}）`, resp.status);
+  }
+  return resp.text();
 }
 
 export interface ArtifactDocxBlock {

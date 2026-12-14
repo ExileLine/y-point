@@ -97,6 +97,8 @@ import {
   createClientId,
   downloadAuthenticatedUrl,
   fetchAttachmentOutline,
+  fetchSessionExportMarkdown,
+  forkSession,
   isEmbeddingModel,
   request,
   triggerAttachmentOcr,
@@ -318,7 +320,21 @@ function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRo
   );
 }
 
-function UserMessageFooter({ text, createTime }: { text: string; createTime?: string | null }) {
+function UserMessageFooter({
+  text,
+  createTime,
+  canBranch = false,
+  disabled = false,
+  onEdit,
+  onFork,
+}: {
+  text: string;
+  createTime?: string | null;
+  canBranch?: boolean;
+  disabled?: boolean;
+  onEdit?: () => void;
+  onFork?: () => void;
+}) {
   const { message } = AntdApp.useApp();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -365,6 +381,34 @@ function UserMessageFooter({ text, createTime }: { text: string; createTime?: st
           {copied ? <Check size={12} /> : <Copy size={12} />}
         </button>
       </Tooltip>
+      {canBranch && onEdit ? (
+        <Tooltip title="编辑并在新分支重发（不覆盖原对话）">
+          <button
+            type="button"
+            className="yp-msg-action-btn"
+            style={{ height: 22, minWidth: 22, padding: "0 4px" }}
+            aria-label="编辑并重发"
+            disabled={disabled}
+            onClick={onEdit}
+          >
+            <Pencil size={12} />
+          </button>
+        </Tooltip>
+      ) : null}
+      {canBranch && onFork ? (
+        <Tooltip title="从此处分叉新会话">
+          <button
+            type="button"
+            className="yp-msg-action-btn"
+            style={{ height: 22, minWidth: 22, padding: "0 4px" }}
+            aria-label="从此处分叉新会话"
+            disabled={disabled}
+            onClick={onFork}
+          >
+            <GitBranch size={12} />
+          </button>
+        </Tooltip>
+      ) : null}
     </div>
   );
 }
@@ -1064,6 +1108,7 @@ function MessageActionBar({
   onToggleSpeak,
   onQuote,
   onInspectRun,
+  onFork,
 }: {
   msg: SessionMessageItem;
   sessionUid: string | null;
@@ -1076,6 +1121,7 @@ function MessageActionBar({
   onToggleSpeak: (msg: SessionMessageItem) => void;
   onQuote: (msg: SessionMessageItem) => void;
   onInspectRun: (runUid: string) => void;
+  onFork: (messageUid: string) => void;
 }) {
   const { message } = AntdApp.useApp();
   const [copied, setCopied] = useState(false);
@@ -1242,7 +1288,19 @@ function MessageActionBar({
       ) : null}
       <button type="button" className="yp-more-menu-item" onClick={handleExportMarkdown}>
         <Download size={14} />
-        <span>导出为 Markdown</span>
+        <span>导出本条回复 (.md)</span>
+      </button>
+      <button
+        type="button"
+        className="yp-more-menu-item"
+        disabled={isStreaming}
+        onClick={() => {
+          setMoreOpen(false);
+          onFork(msg.message_uid);
+        }}
+      >
+        <GitBranch size={14} />
+        <span>从此处分叉新会话</span>
       </button>
       {msg.run_uid ? (
         <button
@@ -1253,7 +1311,7 @@ function MessageActionBar({
             onInspectRun(msg.run_uid!);
           }}
         >
-          <GitBranch size={14} />
+          <Activity size={14} />
           <span>查看运行轨迹</span>
         </button>
       ) : null}
@@ -1452,6 +1510,13 @@ export default function ChatPage() {
   const [speakingMessageUid, setSpeakingMessageUid] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [compactionExpanded, setCompactionExpanded] = useState(false);
+  const [editingUserMsgUid, setEditingUserMsgUid] = useState<string | null>(null);
+  const [editingUserDraft, setEditingUserDraft] = useState("");
+  const [forking, setForking] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportIncludeReasoning, setExportIncludeReasoning] = useState(true);
+  const [exportIncludeTools, setExportIncludeTools] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   // 智能滚动回到底部状态
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -2241,7 +2306,12 @@ export default function ChatPage() {
 
   const runAgUiSubmit = async (
     text: string,
-    opts?: { triggerType?: string; resumedFromRunUid?: string | null; attachmentsOverride?: UploadedAttachment[] },
+    opts?: {
+      triggerType?: string;
+      resumedFromRunUid?: string | null;
+      attachmentsOverride?: UploadedAttachment[];
+      sessionUidOverride?: string;
+    },
   ) => {
     if (submittingRef.current || (live.status === "streaming" && opts?.triggerType !== "retry_continue")) {
       return;
@@ -2260,7 +2330,7 @@ export default function ChatPage() {
     submittingRef.current = true;
     restoredErrorRunUidRef.current = null;
     pendingEarlySteersRef.current = [];
-    let sessionUid = currentSessionUidRef.current;
+    let sessionUid = opts?.sessionUidOverride || currentSessionUidRef.current;
     try {
       if (!sessionUid) {
         const created = await request<SessionItem>("/api/v1/sessions", {
@@ -2674,6 +2744,137 @@ export default function ChatPage() {
       await loadSessionDetail(currentSessionUid);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "清除压缩失败");
+    }
+  };
+
+  const handleForkFromMessage = async (messageUid: string) => {
+    const sourceSessionUid = currentSessionUidRef.current;
+    if (!sourceSessionUid || forking || live.status === "streaming") {
+      return;
+    }
+    setForking(true);
+    try {
+      const forked = await forkSession(sourceSessionUid, {
+        up_to_message_uid: messageUid,
+        include_target: true,
+      });
+      setEditingUserMsgUid(null);
+      setEditingUserDraft("");
+      abortRef.current?.abort();
+      setActiveSessionUid(forked.session_uid);
+      setSearchParams({ session: forked.session_uid });
+      setPendingUserMsg(null);
+      setLive(createInitialLiveRunState());
+      await Promise.all([loadSessionDetail(forked.session_uid), loadSessions()]);
+      message.success("已创建分支会话，原对话已完整保留");
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "创建分支会话失败");
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const handleStartEditUserMessage = (msg: SessionMessageItem) => {
+    if (live.status === "streaming" || forking) {
+      return;
+    }
+    setEditingUserMsgUid(msg.message_uid);
+    setEditingUserDraft(msg.content_text || "");
+  };
+
+  const handleSubmitEditResend = async (msg: SessionMessageItem) => {
+    const sourceSessionUid = currentSessionUidRef.current;
+    const nextText = editingUserDraft.trim();
+    if (!sourceSessionUid || !nextText || forking || live.status === "streaming") {
+      return;
+    }
+    const carriedAttachments: UploadedAttachment[] = (msg.parts_json || [])
+      .filter(
+        (p): p is MessagePartItem & { attachment_uid: string; content_url: string; filename: string } =>
+          p.type === "attachment" && Boolean(p.attachment_uid && p.content_url && p.filename),
+      )
+      .map((p) => ({
+        attachment_uid: p.attachment_uid,
+        session_uid: null,
+        message_uid: null,
+        kind: p.kind === "image" ? "image" : "file",
+        filename: p.filename,
+        mime_type: p.mime_type || "application/octet-stream",
+        size_bytes: p.size_bytes || 0,
+        extracted_chars: 0,
+        parse_status: p.parse_status || "parsed",
+        content_url: p.content_url,
+        create_time: null,
+      }));
+    setForking(true);
+    try {
+      const forked = await forkSession(sourceSessionUid, {
+        up_to_message_uid: msg.message_uid,
+        include_target: false,
+      });
+      setEditingUserMsgUid(null);
+      setEditingUserDraft("");
+      abortRef.current?.abort();
+      setActiveSessionUid(forked.session_uid);
+      setSearchParams({ session: forked.session_uid }, { replace: true });
+      await Promise.all([loadSessionDetail(forked.session_uid), loadSessions()]);
+      message.success("已在新分支重新发送，原对话完整保留");
+      void runAgUiSubmit(nextText, {
+        sessionUidOverride: forked.session_uid,
+        attachmentsOverride: carriedAttachments,
+      });
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "编辑重发失败");
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const handleDownloadSessionMarkdown = async () => {
+    const uid = currentSessionUidRef.current;
+    if (!uid || exporting) {
+      return;
+    }
+    setExporting(true);
+    try {
+      const safeTitle = (sessionDetail?.title || "y-point-chat").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 48);
+      const qs = new URLSearchParams({
+        include_reasoning: String(exportIncludeReasoning),
+        include_tools: String(exportIncludeTools),
+      });
+      await downloadAuthenticatedUrl(`/api/v1/sessions/${uid}/export?${qs.toString()}`, `${safeTitle}_${uid.slice(-6)}.md`);
+      setExportOpen(false);
+      message.success("已开始下载完整对话 Markdown");
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "导出对话失败");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCopySessionMarkdown = async () => {
+    const uid = currentSessionUidRef.current;
+    if (!uid || exporting) {
+      return;
+    }
+    setExporting(true);
+    try {
+      const md = await fetchSessionExportMarkdown(uid, {
+        includeReasoning: exportIncludeReasoning,
+        includeTools: exportIncludeTools,
+      });
+      const ok = await copyToClipboard(md);
+      if (ok) {
+        setExportOpen(false);
+        message.success("已复制完整对话 Markdown");
+      } else {
+        message.warning("复制失败，请尝试下载 .md 文件");
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "获取导出内容失败");
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -3595,6 +3796,59 @@ export default function ChatPage() {
                 <span className="yp-hide-narrow">压缩上下文</span>
               </Button>
             </Tooltip>
+            <Popover
+              trigger="click"
+              placement="bottomRight"
+              open={exportOpen}
+              onOpenChange={setExportOpen}
+              content={
+                <div className="yp-export-popover">
+                  <div className="yp-export-popover-title">导出整段对话为 Markdown</div>
+                  <Checkbox
+                    checked={exportIncludeReasoning}
+                    onChange={(e) => setExportIncludeReasoning(e.target.checked)}
+                  >
+                    包含助手思考过程
+                  </Checkbox>
+                  <Checkbox
+                    checked={exportIncludeTools}
+                    onChange={(e) => setExportIncludeTools(e.target.checked)}
+                  >
+                    包含工具调用摘要
+                  </Checkbox>
+                  <Space size={6} style={{ marginTop: 2 }}>
+                    <Button
+                      type="primary"
+                      size="small"
+                      icon={<Download size={13} />}
+                      loading={exporting}
+                      onClick={() => void handleDownloadSessionMarkdown()}
+                    >
+                      下载 .md
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<Copy size={13} />}
+                      loading={exporting}
+                      onClick={() => void handleCopySessionMarkdown()}
+                    >
+                      复制全文
+                    </Button>
+                  </Space>
+                </div>
+              }
+            >
+              <Tooltip title="导出整段对话为 Markdown">
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<Download size={14} />}
+                  disabled={!currentSessionUid || !(sessionDetail?.messages.length)}
+                >
+                  <span className="yp-hide-narrow">导出</span>
+                </Button>
+              </Tooltip>
+            </Popover>
             <Tooltip title={live.runUid ? `查看运行树与路由 (${live.runUid})` : "查看运行树与路由"}>
               <Button
                 type="text"
@@ -3618,6 +3872,26 @@ export default function ChatPage() {
             onTouchMove={handleMessagesTouchMove}
           >
             <div className="yp-chat-column" ref={chatColumnRef}>
+              {sessionDetail?.metadata_json?.forked_from?.session_uid ? (
+                <div className="yp-fork-banner">
+                  <GitBranch size={13} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                  <span>
+                    分支自「{sessionDetail.metadata_json.forked_from.session_title || "原对话"}」
+                  </span>
+                  <button
+                    type="button"
+                    className="yp-fork-banner-link"
+                    onClick={() => {
+                      const parentUid = sessionDetail.metadata_json?.forked_from?.session_uid;
+                      if (parentUid) {
+                        void handleSelectSession(parentUid);
+                      }
+                    }}
+                  >
+                    回到原会话
+                  </button>
+                </div>
+              ) : null}
               {loadingOlderMessages ? (
                 <div style={{ textAlign: "center", padding: "6px 0 12px", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                   <Space size={6}>
@@ -3783,8 +4057,63 @@ export default function ChatPage() {
                               )}
                             </div>
                           ) : null}
-                          <div className="yp-msg-user">{msg.content_text}</div>
-                          <UserMessageFooter text={msg.content_text || ""} createTime={msg.create_time} />
+                          {editingUserMsgUid === msg.message_uid ? (
+                            <div className="yp-user-edit-box">
+                              <Input.TextArea
+                                value={editingUserDraft}
+                                onChange={(e) => setEditingUserDraft(e.target.value)}
+                                autoSize={{ minRows: 2, maxRows: 8 }}
+                                autoFocus
+                                onKeyDown={(ev) => {
+                                  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && !ev.nativeEvent.isComposing) {
+                                    ev.preventDefault();
+                                    void handleSubmitEditResend(msg);
+                                  } else if (ev.key === "Escape") {
+                                    setEditingUserMsgUid(null);
+                                    setEditingUserDraft("");
+                                  }
+                                }}
+                              />
+                              <div className="yp-user-edit-footer">
+                                <span style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>
+                                  将在新分支重新发送，原会话完整保留
+                                </span>
+                                <Space size={6}>
+                                  <Button
+                                    size="small"
+                                    disabled={forking}
+                                    onClick={() => {
+                                      setEditingUserMsgUid(null);
+                                      setEditingUserDraft("");
+                                    }}
+                                  >
+                                    取消
+                                  </Button>
+                                  <Button
+                                    type="primary"
+                                    size="small"
+                                    loading={forking}
+                                    disabled={!editingUserDraft.trim()}
+                                    onClick={() => void handleSubmitEditResend(msg)}
+                                  >
+                                    在新分支重发
+                                  </Button>
+                                </Space>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="yp-msg-user">{msg.content_text}</div>
+                              <UserMessageFooter
+                                text={msg.content_text || ""}
+                                createTime={msg.create_time}
+                                canBranch={!suppPart && Boolean(currentSessionUid)}
+                                disabled={live.status === "streaming" || forking}
+                                onEdit={() => handleStartEditUserMessage(msg)}
+                                onFork={() => void handleForkFromMessage(msg.message_uid)}
+                              />
+                            </>
+                          )}
                         </div>
                         {compactionAnchor}
                       </Fragment>
@@ -3853,6 +4182,7 @@ export default function ChatPage() {
                           onToggleSpeak={handleToggleSpeak}
                           onQuote={handleQuoteReply}
                           onInspectRun={(uid) => openRunInspector(uid)}
+                          onFork={(uid) => void handleForkFromMessage(uid)}
                         />
                         <TurnMetricsPanel usage={msg.token_usage} createTime={msg.create_time} />
                       </div>

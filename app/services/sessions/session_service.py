@@ -2,6 +2,8 @@
 # @Author  : yangyuexiong
 # @File    : session_service.py
 
+from copy import deepcopy
+import re
 from typing import Any
 
 import shortuuid
@@ -9,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import InterruptState, MessageRole, MessageVisibility, SessionState
+from app.core.enums import InterruptState, MessageRole, MessageState, MessageVisibility, SessionState
 from app.core.telemetry import export_feedback_score_if_enabled
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
@@ -23,7 +25,7 @@ from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
-from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionUpdateIn
+from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionForkIn, SessionUpdateIn
 from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
 
 
@@ -565,3 +567,381 @@ async def clear_compaction(db: AsyncSession, user_id: int, session_uid: str) -> 
     if not session_row:
         raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
     await clear_session_compaction(db, session_uid)
+
+
+def _is_cancelled_supplement(parts_json: list[dict[str, Any]] | None) -> bool:
+    """判断消息是否为已撤回/取消的运行中补充上下文。"""
+    for p in parts_json or []:
+        if isinstance(p, dict) and p.get("type") == "context_supplement" and p.get("status") == "cancelled":
+            return True
+    return False
+
+
+def _build_fork_title(source_title: str | None, explicit_title: str | None) -> str:
+    """生成清晰且不重复叠加后缀的分支会话标题。"""
+    if explicit_title and explicit_title.strip():
+        return explicit_title.strip()[:255]
+    base = (source_title or "新对话").strip()
+    if base.endswith(" · 分支"):
+        base = base[: -len(" · 分支")].strip()
+    base = base[:42] or "新对话"
+    return f"{base} · 分支"
+
+
+async def fork_session(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+    payload: SessionForkIn,
+    *,
+    actor: Admin | None = None,
+) -> dict[str, Any]:
+    """从指定消息节点无损分叉新建分支会话（不修改原会话，支持截断至锚点前以配合编辑重发）。"""
+    source = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not source:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    target_msg: SessionMessage | None = None
+    target_attachment_uids: list[str] = []
+    if payload.up_to_message_uid:
+        target_msg = (
+            await db.execute(
+                select(SessionMessage).where(
+                    SessionMessage.session_uid == session_uid,
+                    SessionMessage.message_uid == payload.up_to_message_uid,
+                    SessionMessage.visibility == MessageVisibility.PUBLIC,
+                    SessionMessage.is_deleted == 0,
+                )
+            )
+        ).scalars().first()
+        if not target_msg:
+            raise CustomException(status_code=404, detail="分叉锚点消息不存在", custom_code=10002)
+        cutoff_seq = target_msg.seq if payload.include_target else (target_msg.seq - 1)
+        if not payload.include_target:
+            for part in target_msg.parts_json or []:
+                if isinstance(part, dict) and part.get("type") == "attachment" and part.get("attachment_uid"):
+                    uid = str(part["attachment_uid"]).strip()
+                    if uid and uid not in target_attachment_uids:
+                        target_attachment_uids.append(uid)
+    else:
+        max_seq = (
+            await db.execute(
+                select(func.max(SessionMessage.seq)).where(
+                    SessionMessage.session_uid == session_uid,
+                    SessionMessage.visibility == MessageVisibility.PUBLIC,
+                    SessionMessage.is_deleted == 0,
+                )
+            )
+        ).scalar()
+        cutoff_seq = int(max_seq or 0)
+
+    source_msgs: list[SessionMessage] = []
+    if cutoff_seq > 0:
+        raw_msgs = (
+            await db.execute(
+                select(SessionMessage)
+                .where(
+                    SessionMessage.session_uid == session_uid,
+                    SessionMessage.visibility == MessageVisibility.PUBLIC,
+                    SessionMessage.is_deleted == 0,
+                    SessionMessage.seq <= cutoff_seq,
+                )
+                .order_by(SessionMessage.seq.asc(), SessionMessage.id.asc())
+            )
+        ).scalars().all()
+        source_msgs = [m for m in raw_msgs if not _is_cancelled_supplement(m.parts_json)]
+
+    effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
+    agent_uid = await _resolve_default_agent_uid(db, source.default_agent_uid, actor=effective_actor)
+
+    new_session_uid = f"sess_{shortuuid.uuid()[:16]}"
+    now_str = shanghai_now(naive=True).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 收集被复制历史中引用的文档类附件 UID（叠加源会话已有继承列表），供分支内文档检索工具复用
+    inherited_file_uids: list[str] = []
+    source_meta = source.metadata_json or {}
+    for prev_uid in source_meta.get("forked_attachment_uids") or []:
+        u = str(prev_uid).strip()
+        if u and u not in inherited_file_uids:
+            inherited_file_uids.append(u)
+    for m in source_msgs:
+        for p in m.parts_json or []:
+            if isinstance(p, dict) and p.get("type") == "attachment" and p.get("kind") == "file" and p.get("attachment_uid"):
+                u = str(p["attachment_uid"]).strip()
+                if u and u not in inherited_file_uids:
+                    inherited_file_uids.append(u)
+
+    old_to_new_seq: dict[int, int] = {}
+    new_msg_rows: list[SessionMessage] = []
+    for idx, src_msg in enumerate(source_msgs, start=1):
+        old_to_new_seq[src_msg.seq] = idx
+        new_msg_rows.append(
+            SessionMessage(
+                message_uid=f"msg_{shortuuid.uuid()[:16]}",
+                session_uid=new_session_uid,
+                root_run_uid=None,
+                run_uid=None,
+                parent_message_uid=None,
+                seq=idx,
+                role=src_msg.role,
+                state=MessageState.COMPLETED,
+                visibility=MessageVisibility.PUBLIC,
+                content_text=src_msg.content_text,
+                reasoning_text=src_msg.reasoning_text,
+                parts_json=deepcopy(src_msg.parts_json) if src_msg.parts_json else None,
+                token_usage_json=deepcopy(src_msg.token_usage_json) if src_msg.token_usage_json else None,
+                feedback_json=None,
+                repair_action=None,
+            )
+        )
+
+    new_meta: dict[str, Any] = {
+        "forked_from": {
+            "session_uid": source.session_uid,
+            "session_title": source.title or "原对话",
+            "message_uid": target_msg.message_uid if target_msg else None,
+            "include_target": bool(payload.include_target),
+            "forked_at": now_str,
+        }
+    }
+    if inherited_file_uids:
+        new_meta["forked_attachment_uids"] = inherited_file_uids[:50]
+
+    new_context_summary: str | None = None
+    src_compaction = source_meta.get("compaction")
+    if (
+        source.context_summary
+        and isinstance(src_compaction, dict)
+        and int(src_compaction.get("compacted_up_to_seq") or 0) > 0
+        and int(src_compaction.get("compacted_up_to_seq") or 0) <= cutoff_seq
+    ):
+        old_anchor = int(src_compaction["compacted_up_to_seq"])
+        mapped_anchor = old_to_new_seq.get(old_anchor)
+        if mapped_anchor is None:
+            lower_seqs = [old_to_new_seq[s] for s in old_to_new_seq if s <= old_anchor]
+            mapped_anchor = max(lower_seqs) if lower_seqs else None
+        if mapped_anchor:
+            new_context_summary = source.context_summary
+            new_meta["compaction"] = {**deepcopy(src_compaction), "compacted_up_to_seq": mapped_anchor}
+
+    new_session = AgentSession(
+        session_uid=new_session_uid,
+        user_id=user_id,
+        default_agent_uid=agent_uid,
+        title=_build_fork_title(source.title, payload.title),
+        state=SessionState.ACTIVE,
+        last_message_seq=len(new_msg_rows),
+        context_summary=new_context_summary,
+        metadata_json=new_meta,
+    )
+    db.add(new_session)
+    for row in new_msg_rows:
+        db.add(row)
+    await db.commit()
+    await db.refresh(new_session)
+
+    agent_map = await _load_agent_map(db, {new_session.default_agent_uid})
+    result = _serialize_session(new_session, agent_map)
+    result["copied_message_count"] = len(new_msg_rows)
+    result["target_attachment_uids"] = target_attachment_uids
+    return result
+
+
+async def export_session_markdown(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+    *,
+    include_reasoning: bool = True,
+    include_tools: bool = False,
+) -> tuple[str, str]:
+    """将整段会话（全部公开消息、可选思考过程/工具摘要与关联产物）导出为结构化 Markdown。"""
+    session_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not session_row:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    all_msgs = (
+        await db.execute(
+            select(SessionMessage)
+            .where(
+                SessionMessage.session_uid == session_uid,
+                SessionMessage.visibility == MessageVisibility.PUBLIC,
+                SessionMessage.is_deleted == 0,
+            )
+            .order_by(SessionMessage.seq.asc(), SessionMessage.id.asc())
+        )
+    ).scalars().all()
+    visible_msgs = [m for m in all_msgs if not _is_cancelled_supplement(m.parts_json)]
+
+    agent_map = await _load_agent_map(db, {session_row.default_agent_uid})
+    owner_agent = agent_map.get(session_row.default_agent_uid)
+    agent_name = owner_agent.name if owner_agent else session_row.default_agent_uid
+
+    root_runs = (
+        await db.execute(
+            select(AgentRun)
+            .where(AgentRun.session_uid == session_uid, AgentRun.run_kind == "root", AgentRun.is_deleted == 0)
+            .order_by(AgentRun.id.asc())
+        )
+    ).scalars().all()
+    run_usage_map = {r.run_uid: (r.usage_json or {}) for r in root_runs if r.usage_json}
+    total_tokens = sum(int((r.usage_json or {}).get("total_tokens") or 0) for r in root_runs)
+
+    tools_by_run: dict[str, list[RunToolInvocation]] = {}
+    if include_tools:
+        tool_rows = (
+            await db.execute(
+                select(RunToolInvocation)
+                .where(RunToolInvocation.session_uid == session_uid, RunToolInvocation.is_deleted == 0)
+                .order_by(RunToolInvocation.id.asc())
+            )
+        ).scalars().all()
+        for t in tool_rows:
+            tools_by_run.setdefault(t.run_uid, []).append(t)
+
+    artifacts = (
+        await db.execute(
+            select(RunArtifact)
+            .where(RunArtifact.session_uid == session_uid, RunArtifact.is_deleted == 0)
+            .order_by(RunArtifact.id.asc())
+        )
+    ).scalars().all()
+
+    title = (session_row.title or "Y-Point 对话记录").strip()
+    exported_at = shanghai_now(naive=True).strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = [f"# {title}", ""]
+
+    meta_lines = [
+        f"> **Agent**：{agent_name}",
+        f"> **导出时间**：{exported_at}",
+        f"> **消息数**：{len(visible_msgs)} 条" + (f" · **累计 Token**：{total_tokens:,}" if total_tokens > 0 else ""),
+    ]
+    forked_from = (session_row.metadata_json or {}).get("forked_from")
+    if isinstance(forked_from, dict) and forked_from.get("session_title"):
+        meta_lines.append(f"> **分支来源**：{forked_from['session_title']} (`{forked_from.get('session_uid', '')}`)")
+    lines.extend(meta_lines)
+    lines.append("")
+
+    if session_row.context_summary and session_row.context_summary.strip():
+        lines.extend(
+            [
+                "<details>",
+                "<summary>历史上下文压缩摘要</summary>",
+                "",
+                session_row.context_summary.strip(),
+                "",
+                "</details>",
+                "",
+            ]
+        )
+
+    lines.append("---")
+    lines.append("")
+
+    for msg in visible_msgs:
+        ts_str = msg.create_time.strftime("%Y-%m-%d %H:%M:%S") if msg.create_time else ""
+        parts = msg.parts_json or []
+
+        if msg.role == MessageRole.USER:
+            is_supp = any(isinstance(p, dict) and p.get("type") == "context_supplement" for p in parts)
+            role_label = "用户（补充上下文）" if is_supp else "用户"
+            header = f"## {role_label}" + (f" · `{ts_str}`" if ts_str else "")
+            lines.append(header)
+            lines.append("")
+            att_names = [
+                str(p.get("filename") or p.get("attachment_uid") or "附件")
+                for p in parts
+                if isinstance(p, dict) and p.get("type") == "attachment"
+            ]
+            if att_names:
+                lines.append(f"*附件：{'、'.join(att_names)}*")
+                lines.append("")
+            lines.append((msg.content_text or "").strip())
+            lines.append("")
+        elif msg.role == MessageRole.ASSISTANT:
+            usage = (msg.token_usage_json or None) or (run_usage_map.get(msg.run_uid) if msg.run_uid else None) or {}
+            model_name = usage.get("model_display_name") or usage.get("model_code") or ""
+            dur_ms = usage.get("duration_ms")
+            tok = usage.get("total_tokens")
+            meta_bits = [b for b in [model_name, f"{dur_ms} ms" if dur_ms else "", f"{int(tok):,} tok" if tok else ""] if b]
+            header = "## 助手" + (f" · `{ts_str}`" if ts_str else "")
+            lines.append(header)
+            if meta_bits:
+                lines.append("")
+                lines.append(f"> {' · '.join(meta_bits)}")
+            lines.append("")
+
+            if include_reasoning and msg.reasoning_text and msg.reasoning_text.strip():
+                lines.extend(
+                    [
+                        "<details>",
+                        "<summary>思考过程</summary>",
+                        "",
+                        msg.reasoning_text.strip(),
+                        "",
+                        "</details>",
+                        "",
+                    ]
+                )
+
+            if include_tools and msg.run_uid and tools_by_run.get(msg.run_uid):
+                lines.append("**工具调用记录**：")
+                lines.append("")
+                for inv in tools_by_run[msg.run_uid]:
+                    preview = (inv.result_preview or inv.error_message or "").replace("\n", " ").strip()[:160]
+                    dur_txt = f" ({inv.duration_ms} ms)" if inv.duration_ms is not None else ""
+                    lines.append(f"- `{inv.tool_name}` [{inv.state}]{dur_txt}" + (f"：{preview}" if preview else ""))
+                lines.append("")
+
+            lines.append((msg.content_text or "").strip())
+            lines.append("")
+
+            citations: list[dict[str, Any]] = []
+            for p in parts:
+                if isinstance(p, dict) and p.get("type") == "kb_citations" and isinstance(p.get("items"), list):
+                    citations.extend(item for item in p["items"] if isinstance(item, dict))
+            if citations:
+                lines.append("**参考文档**：")
+                for c in citations:
+                    idx_n = c.get("citation_index", "")
+                    doc_t = c.get("doc_title") or c.get("filename") or "文档"
+                    sec_t = f" · {c['section_title']}" if c.get("section_title") else ""
+                    lines.append(f"- [{idx_n}] 《{doc_t}》{sec_t}")
+                lines.append("")
+
+        lines.append("---")
+        lines.append("")
+
+    if artifacts:
+        lines.extend(
+            [
+                "## 关联产物",
+                "",
+                "| 名称 | 类型 | 大小 | 状态 |",
+                "| :--- | :--- | :---: | :---: |",
+            ]
+        )
+        for art in artifacts:
+            size_label = f"{art.size_bytes / 1024:.1f} KB" if art.size_bytes >= 1024 else f"{art.size_bytes} B"
+            lines.append(f"| `{art.name}` | {art.kind} | {size_label} | {art.state} |")
+        lines.append("")
+
+    safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip("._ ")[:48] or "y-point-chat"
+    filename = f"{safe_title}_{session_uid[-6:]}.md"
+    return filename, "\n".join(lines).strip() + "\n"
