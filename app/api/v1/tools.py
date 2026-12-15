@@ -13,6 +13,7 @@ from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.runtime.harness import sandbox_governance
 from app.runtime.harness.script_executor import execute_script_tool
+from app.runtime.harness.web_toolset import get_web_capabilities_status
 from app.schemas.tools.tool import (
     McpServerCreateIn,
     McpServerUpdateIn,
@@ -36,6 +37,14 @@ async def get_tools(
 ):
     """分页返回平台内置及自定义工具列表。"""
     return api_response(data=await tool_service.list_tools(db, q=q, page=page, page_size=page_size, actor=admin))
+
+
+@router.get("/tools/web-status", summary="查询内置联网搜索与网页抓取能力状态")
+async def get_web_tools_status(
+    _admin: Admin = Depends(check_admin_existence),
+):
+    """返回服务端内置联网搜索与网页抓取开关及引擎路由状态（不含任何密钥）。"""
+    return api_response(data=get_web_capabilities_status())
 
 
 @router.post("/tools", summary="新增自定义工具")

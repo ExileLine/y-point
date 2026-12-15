@@ -93,6 +93,7 @@ async def submit_or_resume_run(
     extra_tool_uids: list[str] | None = None,
     extra_subagent_uids: list[str] | None = None,
     attachment_uids: list[str] | None = None,
+    enable_web_search: bool | None = None,
     actor: Admin | None = None,
 ) -> tuple[AgentRun, int]:
     """提交新 Run 或按 AG-UI resume 契约唤醒等待审批的 Run，返回 (root_run, start_after_seq)。"""
@@ -270,6 +271,7 @@ async def submit_or_resume_run(
         extra_kb_uids=extra_kb_uids,
         extra_tool_uids=extra_tool_uids,
         extra_subagent_uids=extra_subagent_uids,
+        enable_web_search_override=enable_web_search,
         actor=effective_actor,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
@@ -314,6 +316,7 @@ async def submit_or_resume_run(
             "message": clean_message,
             "attachment_uids": [a.attachment_uid for a in bound_attachments],
             "extra_subagent_uids": list(extra_subagent_uids or []),
+            "enable_web_search": enable_web_search,
         },
         agent_config_snapshot_json=snapshot,
         resumed_from_run_uid=resumed_from_run_uid,

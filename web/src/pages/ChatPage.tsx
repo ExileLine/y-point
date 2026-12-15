@@ -37,6 +37,7 @@ import {
   FileText,
   Filter,
   GitBranch,
+  Globe,
   Image as ImageIcon,
   ListChecks,
   Maximize2,
@@ -103,6 +104,7 @@ import {
   fetchMentionableAgents,
   fetchPromptTemplates,
   fetchSessionExportMarkdown,
+  fetchWebSearchStatus,
   forkSession,
   isEmbeddingModel,
   request,
@@ -133,6 +135,7 @@ import {
   type ToolSummaryItem,
   type TurnUsageMetrics,
   type UploadedAttachment,
+  type WebSearchStatus,
 } from "../api";
 import { AskUserInterruptCard } from "../components/AskUserInterruptCard";
 import { BrandLogo } from "../components/BrandLogo";
@@ -447,6 +450,12 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   }
   if (toolName === "ask_user") {
     return { badge: "提问确认", badgeColor: "geekblue", label: toolName };
+  }
+  if (toolName === "web_search") {
+    return { badge: "联网搜索", badgeColor: "cyan", label: toolName };
+  }
+  if (toolName === "fetch_webpage") {
+    return { badge: "网页抓取", badgeColor: "geekblue", label: toolName };
   }
   return { badge: null, label: toolName };
 }
@@ -1559,6 +1568,8 @@ export default function ChatPage() {
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [composerExpanded, setComposerExpanded] = useState(false);
+  const [webStatus, setWebStatus] = useState<WebSearchStatus | null>(null);
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
   const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
   const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
   const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
@@ -1620,6 +1631,9 @@ export default function ChatPage() {
 
   useEffect(() => {
     void loadPromptTemplates();
+    fetchWebSearchStatus()
+      .then((st) => setWebStatus(st))
+      .catch(() => setWebStatus(null));
   }, [loadPromptTemplates]);
 
   useEffect(() => {
@@ -1879,7 +1893,7 @@ export default function ChatPage() {
     }
   }, [currentSessionUid, message, sessionDetail?.earliest_message_seq, sessionDetail?.has_more_messages]);
 
-  // 切换主 Agent 时，默认同步该 Agent 绑定的模型
+  // 切换主 Agent 时，默认同步该 Agent 绑定的模型与联网默认开关
   useEffect(() => {
     if (!selectedAgentUid || !agents.length) {
       return;
@@ -1887,6 +1901,9 @@ export default function ChatPage() {
     const ag = agents.find((a) => a.agent_uid === selectedAgentUid);
     if (ag?.model_uid) {
       setSelectedModelUid(ag.model_uid);
+    }
+    if (ag) {
+      setWebSearchEnabled(ag.runtime_settings_json?.enable_web_search !== false);
     }
   }, [agents, selectedAgentUid]);
 
@@ -2459,6 +2476,7 @@ export default function ChatPage() {
             extra_tool_uids: selectedToolUids,
             extra_subagent_uids: pinnedSubagentsForTurn,
             attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
+            enable_web_search: webSearchEnabled,
           },
         },
         signal: ctrl.signal,
@@ -5126,6 +5144,33 @@ export default function ChatPage() {
                       { value: "disabled", label: "思考：关闭" },
                     ]}
                   />
+                  {(() => {
+                    const serverAllowsWeb = !webStatus || webStatus.search_enabled || webStatus.fetch_enabled;
+                    const active = serverAllowsWeb && webSearchEnabled;
+                    const providersHint =
+                      webStatus && webStatus.active_providers?.length
+                        ? `引擎：${webStatus.active_providers.join(" → ")}`
+                        : "支持联网搜索与网页正文抓取";
+                    const tip = !serverAllowsWeb
+                      ? "服务端已关闭内置联网搜索与网页抓取"
+                      : active
+                        ? `本轮已开启联网搜索与网页抓取（${providersHint}），点击关闭`
+                        : "本轮已关闭联网搜索与网页抓取，点击开启";
+                    return (
+                      <Tooltip title={tip}>
+                        <button
+                          type="button"
+                          disabled={!serverAllowsWeb}
+                          className={`yp-composer-web-toggle${active ? " is-active" : ""}`}
+                          aria-pressed={active}
+                          onClick={() => setWebSearchEnabled((v) => !v)}
+                        >
+                          <Globe size={13} />
+                          <span>联网</span>
+                        </button>
+                      </Tooltip>
+                    );
+                  })()}
                 </div>
               </Space>
 

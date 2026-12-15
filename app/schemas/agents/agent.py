@@ -56,6 +56,7 @@ class AgentRuntimeSettings(BaseModel):
     keep_recent_turns: int = Field(default=6, ge=1, le=50, description="触发压缩时保留的最近完整对话轮数", examples=[6])
     enable_planning: bool = Field(default=True, description="是否挂载任务拆解与进度追踪工具", examples=[True])
     enable_subagent_delegation: bool = Field(default=True, description="是否允许挂载子 Agent 委派工具", examples=[True])
+    enable_web_search: bool = Field(default=True, description="是否挂载内置联网搜索与网页正文抓取工具", examples=[True])
 
 
 class ToolBindingItemIn(BaseModel):

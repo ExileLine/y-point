@@ -47,6 +47,11 @@ class AgUiForwardedPropsIn(BaseModel):
     extra_tool_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的自定义工具 UID 列表", examples=[[]])
     extra_subagent_uids: list[str] = Field(default_factory=list, description="本轮通过 @ 显式点名协同的子 Agent UID 列表", examples=[[]])
     attachment_uids: list[str] = Field(default_factory=list, description="本轮附带的附件或图片 UID 列表", examples=[[]])
+    enable_web_search: bool | None = Field(
+        default=None,
+        description="本轮是否启用内置联网搜索与网页正文抓取（留空则沿用 Agent 默认配置）",
+        examples=[True],
+    )
 
 
 class RunAgentInput(BaseModel):

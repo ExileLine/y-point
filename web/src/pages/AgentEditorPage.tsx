@@ -455,6 +455,13 @@ export default function AgentEditorPage() {
                       >
                         <Switch />
                       </Form.Item>
+                      <Form.Item
+                        label="启用内置联网搜索与网页正文抓取"
+                        name={["runtime_settings", "enable_web_search"]}
+                        valuePropName="checked"
+                      >
+                        <Switch />
+                      </Form.Item>
                     </Space>
                   ),
                 },

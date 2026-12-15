@@ -2510,6 +2510,38 @@ body,
   flex-wrap: wrap;
 }
 
+.yp-composer-web-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--yp-radius-pill);
+  border: var(--yp-border-width) solid var(--yp-color-border-strong);
+  background-color: var(--yp-color-surface);
+  color: var(--yp-color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.yp-composer-web-toggle:hover:not(:disabled) {
+  border-color: var(--yp-color-brand);
+  color: var(--yp-color-brand);
+}
+
+.yp-composer-web-toggle.is-active {
+  background-color: var(--yp-color-brand-soft);
+  border-color: rgba(47, 91, 255, 0.35);
+  color: var(--yp-color-brand);
+  font-weight: 500;
+}
+
+.yp-composer-web-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .yp-plus-menu {
   display: flex;
   align-items: stretch;

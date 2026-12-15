@@ -182,6 +182,21 @@ class BaseConfig(BaseSettings):
     ATTACHMENT_MAX_FULL_CHARS: int = 500_000
     ATTACHMENT_OCR_ENABLED: bool = True
 
+    # 内置联网搜索与网页正文抓取配置（零数据库迁移，支持多搜索引擎与 SSRF 防护）
+    WEB_SEARCH_ENABLED: bool = True
+    WEB_SEARCH_PROVIDER: str = "auto"
+    WEB_SEARCH_TAVILY_API_KEY: Optional[str] = None
+    WEB_SEARCH_BRAVE_API_KEY: Optional[str] = None
+    WEB_SEARCH_SERPER_API_KEY: Optional[str] = None
+    WEB_SEARCH_SEARXNG_URL: Optional[str] = None
+    WEB_SEARCH_TIMEOUT_SECONDS: int = 15
+    WEB_SEARCH_MAX_RESULTS: int = 8
+    WEB_FETCH_ENABLED: bool = True
+    WEB_FETCH_TIMEOUT_SECONDS: int = 15
+    WEB_FETCH_MAX_BYTES: int = 2_000_000
+    WEB_FETCH_MAX_CHARS: int = 16_000
+    WEB_FETCH_ALLOW_PRIVATE_NETWORKS: bool = False
+
     # 可选 OpenTelemetry / Langfuse 全链路观测导出（默认关闭，零额外开销）
     OTEL_ENABLED: bool = False
     OTEL_SERVICE_NAME: str = "y-point"

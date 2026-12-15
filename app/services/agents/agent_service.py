@@ -470,6 +470,7 @@ async def build_agent_config_snapshot(
     extra_kb_uids: list[str] | None = None,
     extra_tool_uids: list[str] | None = None,
     extra_subagent_uids: list[str] | None = None,
+    enable_web_search_override: bool | None = None,
     actor: Admin | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户权限与消息动态匹配候选子 Agent 与能力池。"""
@@ -553,6 +554,8 @@ async def build_agent_config_snapshot(
                     }
 
     runtime_settings = AgentRuntimeSettings.model_validate(agent.runtime_settings_json or {}).model_dump()
+    if enable_web_search_override is not None:
+        runtime_settings["enable_web_search"] = bool(enable_web_search_override)
     approval_policy = runtime_settings["approval_policy"]
 
     # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）

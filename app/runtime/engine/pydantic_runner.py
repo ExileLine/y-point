@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import get_config
 from app.core.enums import (
     ArtifactKind,
     InterruptKind,
@@ -71,6 +72,7 @@ from app.runtime.harness.external_toolsets import (
     resolve_tool_source,
 )
 from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_task
+from app.runtime.harness.web_toolset import execute_fetch_webpage, execute_web_search
 from app.runtime.recovery.context_compactor import compact_session_context
 from app.runtime.recovery.history_repair import repair_session_history
 from app.services.agents.agent_service import build_agent_config_snapshot
@@ -533,6 +535,25 @@ def _build_context_breakdown(
                 "parameters": {"query": "string", "kb_code": "string", "top_k": "integer"},
             }
         )
+    snap_runtime = snapshot.get("runtime_settings") or {}
+    if snap_runtime.get("enable_web_search", True):
+        conf = get_config()
+        if conf.WEB_SEARCH_ENABLED:
+            builtin_schemas.append(
+                {
+                    "name": "web_search",
+                    "description": "联网检索最新公开资料、文档与资讯，返回带来源 URL 的结构化摘要",
+                    "parameters": {"query": "string", "max_results": "integer", "time_range": "string"},
+                }
+            )
+        if conf.WEB_FETCH_ENABLED:
+            builtin_schemas.append(
+                {
+                    "name": "fetch_webpage",
+                    "description": "抓取指定公开网页 URL 并转换为干净 Markdown 正文（支持分页阅读）",
+                    "parameters": {"url": "string", "max_chars": "integer", "start_char": "integer"},
+                }
+            )
     bound_tools = snapshot.get("tools") or []
     all_tool_schemas = builtin_schemas + [
         {
@@ -669,6 +690,7 @@ async def _spawn_and_run_subagent(
     ancestor_agent_uids: set[str] | None = None,
     subagent_semaphore: asyncio.Semaphore | None = None,
     owner_id: int | None = None,
+    enable_web_search_override: bool | None = None,
 ) -> dict[str, Any]:
     """创建子 Agent Run 并递归执行同构流程（拆解任务、思考、调工具、产产物），将事件透传至主 SSE 流。"""
     if parent_depth + 1 > max_depth:
@@ -694,6 +716,7 @@ async def _spawn_and_run_subagent(
             child_agent_uid,
             user_message=task_prompt,
             exclude_agent_uids=next_ancestors,
+            enable_web_search_override=enable_web_search_override,
             actor=actor,
         )
         child_name = child_snapshot["agent"]["name"]
@@ -1531,7 +1554,34 @@ async def _execute_demo_pipeline(
         return "等待人工审批后继续执行", artifact_uids, True
 
     # 6. 调用工具（主或子 Agent 均执行）
-    tool_name = "web_search" if not is_subagent or "research" in snapshot["agent"]["code"] else "data_query"
+    demo_web_enabled = bool(runtime_settings.get("enable_web_search", True))
+    url_match = re.search(r"https?://[^\s<>\"'）】》]+", user_prompt or "")
+    if demo_web_enabled and url_match:
+        demo_url = url_match.group(0).rstrip(".,;:!?)")
+        tool_name = "fetch_webpage"
+        tool_args: dict[str, Any] = {"url": demo_url, "max_chars": 12000}
+        tool_res_data: dict[str, Any] = {
+            "ok": True,
+            "url": demo_url,
+            "title": "网页正文示例（local_demo）",
+            "total_chars": 1280,
+            "has_more": False,
+            "content_markdown": f"# {demo_url}\n\n已完成网页正文提取与 Markdown 转换（演示模式）。",
+        }
+    else:
+        tool_name = (
+            "web_search"
+            if demo_web_enabled and (not is_subagent or "research" in snapshot["agent"]["code"])
+            else "data_query"
+        )
+        tool_args = {"query": user_prompt[:120]}
+        tool_res_data = {
+            "hits": 3,
+            "highlights": [
+                f"{agent_name} 已完成与「{user_prompt[:24]}」相关的关键资料检索",
+                "已验证核心方案可行性与实施路径",
+            ],
+        }
     tool_call_id, _ = await _record_tool_call_and_emit(
         session_uid=session_uid,
         root_run_uid=root_run_uid,
@@ -1539,14 +1589,8 @@ async def _execute_demo_pipeline(
         message_uid=assistant_msg_uid,
         tool_name=tool_name,
         tool_source=ToolSourceType.BUILTIN_HARNESS,
-        arguments={"query": user_prompt[:120]},
-        result_data={
-            "hits": 3,
-            "highlights": [
-                f"{agent_name} 已完成与「{user_prompt[:24]}」相关的关键资料检索",
-                "已验证核心方案可行性与实施路径",
-            ],
-        },
+        arguments=tool_args,
+        result_data=tool_res_data,
         subagent_run_id=subagent_run_id,
     )
 
@@ -2596,6 +2640,55 @@ async def _execute_real_pydantic_ai(
                 }
                 raise CallDeferred(metadata=meta, kind="question")
 
+        web_tools_enabled = bool(runtime_settings.get("enable_web_search", True))
+        web_conf = get_config()
+        if web_tools_enabled and web_conf.WEB_SEARCH_ENABLED and "web_search" not in tool_source_map:
+
+            @ag.tool_plain
+            async def web_search(
+                query: str,
+                max_results: int = 5,
+                time_range: str | None = None,
+                include_domains: list[str] | None = None,
+            ) -> str:
+                """联网搜索公开互联网资料、最新技术文档与实时资讯，返回带标题、摘要与可点击 URL 的结构化列表。
+
+                Args:
+                    query: 搜索关键词或问句（中英文均可）。
+                    max_results: 期望返回条数（1-8，默认 5）。
+                    time_range: 可选时效过滤：day / week / month / year。
+                    include_domains: 可选限定检索域名列表（如 ["docs.python.org", "github.com"]）。
+                """
+                res = await execute_web_search(
+                    query=query,
+                    max_results=max_results,
+                    time_range=time_range,
+                    include_domains=include_domains,
+                )
+                return json.dumps(res, ensure_ascii=False)
+
+        if web_tools_enabled and web_conf.WEB_FETCH_ENABLED and "fetch_webpage" not in tool_source_map:
+
+            @ag.tool_plain
+            async def fetch_webpage(
+                url: str,
+                max_chars: int = 12000,
+                start_char: int = 0,
+            ) -> str:
+                """安全抓取指定公开 http/https 网页并提取干净 Markdown 正文（支持超长网页按 start_char 分页阅读）。
+
+                Args:
+                    url: 完整公开网页链接（必须以 http:// 或 https:// 开头）。
+                    max_chars: 本次最多返回的正文字符数（默认 12000）。
+                    start_char: 起始字符偏移量（当上一次返回 has_more=true 时传入 next_start_char 继续读取）。
+                """
+                res = await execute_fetch_webpage(
+                    url=url,
+                    max_chars=max_chars,
+                    start_char=start_char,
+                )
+                return json.dumps(res, ensure_ascii=False)
+
         if on_demand_skills_map:
 
             @ag.tool_plain
@@ -3071,6 +3164,7 @@ async def _execute_real_pydantic_ai(
                     ancestor_agent_uids=chain_uids,
                     subagent_semaphore=sem,
                     owner_id=owner_id,
+                    enable_web_search_override=bool(runtime_settings.get("enable_web_search", True)),
                 )
                 return json.dumps(res, ensure_ascii=False)
 

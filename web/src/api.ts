@@ -299,6 +299,7 @@ export interface AgentRuntimeSettings {
   keep_recent_turns: number;
   enable_planning: boolean;
   enable_subagent_delegation: boolean;
+  enable_web_search?: boolean;
 }
 
 export interface AgentItem {
@@ -1452,4 +1453,16 @@ export async function trackPromptTemplateUse(templateUid: string): Promise<{ tem
   return request<{ template_uid: string; usage_count: number }>(`/api/v1/prompt-templates/${templateUid}/use`, {
     method: "POST",
   });
+}
+
+export interface WebSearchStatus {
+  search_enabled: boolean;
+  fetch_enabled: boolean;
+  configured_provider: string;
+  active_providers: string[];
+  configured_api_providers: string[];
+}
+
+export async function fetchWebSearchStatus(): Promise<WebSearchStatus> {
+  return request<WebSearchStatus>("/api/v1/tools/web-status");
 }
