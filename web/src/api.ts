@@ -1067,10 +1067,21 @@ export async function fetchSkillFileBlob(skillUid: string, relPath: string): Pro
   return fetchAuthenticatedBlob(`/api/v1/skills/${skillUid}/files/download?path=${encodeURIComponent(relPath)}`);
 }
 
+export interface SandboxImagePreset {
+  image: string;
+  name: string;
+  description: string;
+  packages: string[];
+  dockerfile_path: string | null;
+  build_command: string | null;
+  recommended: boolean;
+}
+
 export interface SandboxGovernanceStatus {
   sandbox_mode: string;
   default_image: string;
   allowed_images: string[];
+  image_presets?: SandboxImagePreset[];
   active_concurrency: number;
   max_concurrency: number;
   acquire_timeout_seconds: number;
@@ -1465,4 +1476,154 @@ export interface WebSearchStatus {
 
 export async function fetchWebSearchStatus(): Promise<WebSearchStatus> {
   return request<WebSearchStatus>("/api/v1/tools/web-status");
+}
+
+export type ScheduledTriggerType = "cron" | "interval" | "date";
+export type ScheduledSessionMode = "new_session" | "fixed_session";
+export type WebhookChannelType = "none" | "feishu" | "wecom" | "dingtalk" | "slack" | "custom";
+export type WebhookNotifyPolicy = "always" | "on_error" | "on_keyword";
+
+export interface AutomationStatus {
+  scheduler_enabled: boolean;
+  scheduler_running: boolean;
+  active_jobs_count: number;
+  timezone: string;
+}
+
+export interface ScheduledTaskItem {
+  task_uid: string;
+  owner_id: number;
+  name: string;
+  description: string;
+  agent_uid: string;
+  agent_name: string;
+  model_uid: string | null;
+  prompt: string;
+  thinking_mode: "disabled" | "auto" | "enabled" | string;
+  enable_web_search: boolean;
+  extra_subagent_uids: string[];
+  trigger_type: ScheduledTriggerType | string;
+  cron_expression: string | null;
+  interval_minutes: number | null;
+  run_at: string | null;
+  timezone: string;
+  session_mode: ScheduledSessionMode | string;
+  fixed_session_uid: string | null;
+  webhook_type: WebhookChannelType | string;
+  webhook_url_masked: string | null;
+  has_webhook_url: boolean;
+  has_webhook_secret: boolean;
+  notify_policy: WebhookNotifyPolicy | string;
+  notify_keywords: string[];
+  is_enabled: boolean;
+  is_running_now: boolean;
+  next_run_at: string | null;
+  run_count: number;
+  last_run_uid: string | null;
+  last_session_uid: string | null;
+  last_run_state: string | null;
+  last_run_at: string | null;
+  last_run_summary: string | null;
+  last_notify_status: string | null;
+  last_notify_error: string | null;
+  can_manage: boolean;
+  update_time: string | null;
+}
+
+export interface ScheduledTaskPayload {
+  name: string;
+  description?: string;
+  agent_uid: string;
+  model_uid?: string | null;
+  prompt: string;
+  thinking_mode?: "disabled" | "auto" | "enabled";
+  enable_web_search?: boolean;
+  extra_subagent_uids?: string[];
+  trigger_type: ScheduledTriggerType;
+  cron_expression?: string | null;
+  interval_minutes?: number | null;
+  run_at?: string | null;
+  timezone?: string;
+  session_mode?: ScheduledSessionMode;
+  webhook_type?: WebhookChannelType;
+  webhook_url?: string | null;
+  webhook_secret?: string | null;
+  clear_webhook_secret?: boolean;
+  notify_policy?: WebhookNotifyPolicy;
+  notify_keywords?: string[];
+  is_enabled?: boolean;
+}
+
+export interface ScheduledTaskTriggerResult {
+  task_uid: string;
+  run_uid: string;
+  session_uid: string;
+  state: string;
+  summary?: string | null;
+  notify_status?: string | null;
+  notify_error?: string | null;
+}
+
+export interface WebhookTestResult {
+  ok: boolean;
+  status_code: number | null;
+  error: string | null;
+  channel: string;
+}
+
+export async function fetchAutomationStatus(): Promise<AutomationStatus> {
+  return request<AutomationStatus>("/api/v1/automations/status");
+}
+
+export async function fetchScheduledTasks(q?: string): Promise<ScheduledTaskItem[]> {
+  const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+  const data = await request<{ items: ScheduledTaskItem[]; total: number }>(`/api/v1/automations${qs}`);
+  return data.items || [];
+}
+
+export async function createScheduledTask(payload: ScheduledTaskPayload): Promise<ScheduledTaskItem> {
+  return request<ScheduledTaskItem>("/api/v1/automations", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateScheduledTask(
+  taskUid: string,
+  payload: Partial<ScheduledTaskPayload>,
+): Promise<ScheduledTaskItem> {
+  return request<ScheduledTaskItem>(`/api/v1/automations/${taskUid}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteScheduledTask(taskUid: string): Promise<void> {
+  await request<void>(`/api/v1/automations/${taskUid}`, {
+    method: "DELETE",
+  });
+}
+
+export async function triggerScheduledTask(taskUid: string, wait = false): Promise<ScheduledTaskTriggerResult> {
+  return request<ScheduledTaskTriggerResult>(
+    `/api/v1/automations/${taskUid}/trigger?wait=${wait ? "true" : "false"}`,
+    { method: "POST" },
+  );
+}
+
+export async function testScheduledTaskWebhook(
+  taskUid: string,
+  payload?: { webhook_type?: string | null; webhook_url?: string | null; webhook_secret?: string | null },
+): Promise<WebhookTestResult> {
+  return request<WebhookTestResult>(`/api/v1/automations/${taskUid}/test-webhook`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function fetchScheduledTaskRuns(taskUid: string, limit = 20): Promise<RunSummaryItem[]> {
+  const data = await request<{ items: RunSummaryItem[]; total: number }>(
+    `/api/v1/automations/${taskUid}/runs?limit=${limit}`,
+  );
+  return data.items || [];
 }

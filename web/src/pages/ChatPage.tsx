@@ -29,11 +29,13 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
   Copy,
   CornerDownRight,
   Cpu,
   Database,
   Download,
+  ExternalLink,
   FileText,
   Filter,
   GitBranch,
@@ -46,7 +48,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
+  Pause,
   Pencil,
+  Play,
   Plug,
   Plus,
   RefreshCw,
@@ -82,7 +86,7 @@ import {
   useState,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import remarkGfm from "remark-gfm";
 
 import {
@@ -110,6 +114,8 @@ import {
   request,
   trackPromptTemplateUse,
   triggerAttachmentOcr,
+  triggerScheduledTask,
+  updateScheduledTask,
   uploadAttachment,
   type AgentItem,
   type ArtifactMeta,
@@ -457,6 +463,21 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   if (toolName === "fetch_webpage") {
     return { badge: "网页抓取", badgeColor: "geekblue", label: toolName };
   }
+  if (toolName === "create_scheduled_task") {
+    return { badge: "定时任务", badgeColor: "purple", label: "创建定时任务" };
+  }
+  if (toolName === "list_scheduled_tasks") {
+    return { badge: "定时任务", badgeColor: "purple", label: "查询定时任务" };
+  }
+  if (toolName === "update_scheduled_task") {
+    return { badge: "定时任务", badgeColor: "purple", label: "更新定时任务" };
+  }
+  if (toolName === "delete_scheduled_task") {
+    return { badge: "定时任务", badgeColor: "purple", label: "删除定时任务" };
+  }
+  if (toolName === "trigger_scheduled_task") {
+    return { badge: "定时任务", badgeColor: "purple", label: "试跑定时任务" };
+  }
   return { badge: null, label: toolName };
 }
 
@@ -554,11 +575,13 @@ function MarkdownWithCitations({
   citations,
   onOpenCitation,
   onInternalApiLinkClick,
+  onInternalRouteClick,
 }: {
   content: string;
   citations: KbCitationItem[];
   onOpenCitation: (cite: KbCitationItem) => void;
   onInternalApiLinkClick?: (href: string) => void;
+  onInternalRouteClick?: (path: string) => void;
 }) {
   const citeMap = useMemo(() => {
     const map = new Map<number, KbCitationItem>();
@@ -638,6 +661,28 @@ function MarkdownWithCitations({
               );
             }
           }
+          if (
+            href &&
+            onInternalRouteClick &&
+            /^\/(automations|runs|sandbox|agents|chat|models|tools|skills|knowledge-bases|api-keys|users)(\/|\?|$)/i.test(
+              href,
+            )
+          ) {
+            const targetRoute = href;
+            return (
+              <a
+                href={targetRoute}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onInternalRouteClick(targetRoute);
+                }}
+                {...rest}
+              >
+                {children}
+              </a>
+            );
+          }
           if (!isSafeHref(href)) {
             return <span>{children}</span>;
           }
@@ -692,6 +737,233 @@ function CitationsFooter({
           <ChevronRight size={14} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0, marginTop: 3 }} />
         </button>
       ))}
+    </div>
+  );
+}
+
+interface ParsedAutomationCardItem {
+  key: string;
+  action: "created" | "updated" | "deleted" | "triggered";
+  taskUid: string;
+  name: string;
+  agentName?: string;
+  scheduleText?: string;
+  nextRunAt?: string | null;
+  isEnabled?: boolean;
+  webhookType?: string;
+  sessionUid?: string;
+  manageUrl: string;
+}
+
+const AUTOMATION_CARD_TOOL_NAMES = new Set([
+  "create_scheduled_task",
+  "update_scheduled_task",
+  "delete_scheduled_task",
+  "trigger_scheduled_task",
+]);
+
+function parseAutomationCardPayload(key: string, rawText: string | null | undefined): ParsedAutomationCardItem | null {
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (obj.ok !== true) return null;
+    const action = String(obj.action || "");
+    if (action !== "created" && action !== "updated" && action !== "deleted" && action !== "triggered") {
+      return null;
+    }
+    const task = (obj.task && typeof obj.task === "object" ? obj.task : null) as Record<string, unknown> | null;
+    if (!task || !task.task_uid) return null;
+    return {
+      key,
+      action,
+      taskUid: String(task.task_uid),
+      name: String(task.name || task.task_uid),
+      agentName: task.agent_name ? String(task.agent_name) : undefined,
+      scheduleText: task.schedule_text ? String(task.schedule_text) : undefined,
+      nextRunAt: task.next_run_at ? String(task.next_run_at) : null,
+      isEnabled: typeof task.is_enabled === "boolean" ? task.is_enabled : undefined,
+      webhookType: task.webhook_type ? String(task.webhook_type) : undefined,
+      sessionUid: task.session_uid ? String(task.session_uid) : undefined,
+      manageUrl: String(obj.manage_url || "/automations"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractAutomationCards(
+  liveCalls?: LiveToolCall[],
+  persistedInvocations?: RunToolInvocationItem[],
+): ParsedAutomationCardItem[] {
+  const result: ParsedAutomationCardItem[] = [];
+  const seen = new Set<string>();
+  const pushCard = (card: ParsedAutomationCardItem | null) => {
+    if (!card) return;
+    const dedupKey = `${card.action}:${card.taskUid}:${card.sessionUid || ""}`;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    result.push(card);
+  };
+  if (liveCalls?.length) {
+    for (const tc of liveCalls) {
+      if (AUTOMATION_CARD_TOOL_NAMES.has(tc.toolCallName) && tc.resultText) {
+        pushCard(parseAutomationCardPayload(tc.toolCallId, tc.resultText));
+      }
+    }
+  }
+  if (persistedInvocations?.length) {
+    for (const inv of persistedInvocations) {
+      if (AUTOMATION_CARD_TOOL_NAMES.has(inv.tool_name) && inv.result_preview) {
+        pushCard(parseAutomationCardPayload(inv.invocation_uid, inv.result_preview));
+      }
+    }
+  }
+  return result;
+}
+
+const AUTOMATION_ACTION_META: Record<ParsedAutomationCardItem["action"], { label: string; color: string }> = {
+  created: { label: "已创建定时任务", color: "purple" },
+  updated: { label: "已更新定时任务", color: "blue" },
+  deleted: { label: "已删除定时任务", color: "default" },
+  triggered: { label: "已触发立即试跑", color: "cyan" },
+};
+
+function AutomationActionCards({
+  cards,
+  onNavigate,
+}: {
+  cards: ParsedAutomationCardItem[];
+  onNavigate: (path: string) => void;
+}) {
+  const { message } = AntdApp.useApp();
+  const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({});
+  const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
+
+  if (!cards.length) {
+    return null;
+  }
+
+  const handleToggle = async (card: ParsedAutomationCardItem, currentEnabled: boolean) => {
+    const busyKey = `toggle:${card.taskUid}`;
+    setBusyMap((prev) => ({ ...prev, [busyKey]: true }));
+    try {
+      const next = !currentEnabled;
+      await updateScheduledTask(card.taskUid, { is_enabled: next });
+      setEnabledOverrides((prev) => ({ ...prev, [card.taskUid]: next }));
+      message.success(next ? `已恢复「${card.name}」调度` : `已暂停「${card.name}」调度`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "更新定时任务状态失败");
+    } finally {
+      setBusyMap((prev) => ({ ...prev, [busyKey]: false }));
+    }
+  };
+
+  const handleTrigger = async (card: ParsedAutomationCardItem) => {
+    const busyKey = `trigger:${card.taskUid}`;
+    setBusyMap((prev) => ({ ...prev, [busyKey]: true }));
+    try {
+      const res = await triggerScheduledTask(card.taskUid, false);
+      message.success(`已触发「${card.name}」试跑（Run ${res.run_uid.slice(0, 12)}）`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "触发定时任务失败");
+    } finally {
+      setBusyMap((prev) => ({ ...prev, [busyKey]: false }));
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+      {cards.map((card) => {
+        const meta = AUTOMATION_ACTION_META[card.action];
+        const effectiveEnabled =
+          card.taskUid in enabledOverrides ? enabledOverrides[card.taskUid] : card.isEnabled ?? true;
+        return (
+          <div
+            key={card.key}
+            style={{
+              border: "1px solid var(--yp-color-border)",
+              borderRadius: "var(--yp-radius-lg)",
+              background: "var(--yp-color-surface-subtle)",
+              padding: "10px 12px",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 200, flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <Clock size={14} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                <Tag color={meta.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                  {meta.label}
+                </Tag>
+                <span style={{ fontWeight: 600, fontSize: 13, color: "var(--yp-color-text)" }}>{card.name}</span>
+                {card.scheduleText ? (
+                  <Tag className="yp-mono" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                    {card.scheduleText}
+                  </Tag>
+                ) : null}
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  fontSize: 11.5,
+                  color: "var(--yp-color-text-muted)",
+                }}
+              >
+                {card.agentName ? <span>Agent：{card.agentName}</span> : null}
+                {card.action === "created" || card.action === "updated" ? (
+                  <span className="yp-mono">
+                    {effectiveEnabled ? `下次执行：${card.nextRunAt || "已加入调度"}` : "调度状态：已暂停"}
+                  </span>
+                ) : null}
+                {card.webhookType && card.webhookType !== "none" ? <span>推送：{card.webhookType}</span> : null}
+              </div>
+            </div>
+            <Space size={6} wrap>
+              {card.action === "created" || card.action === "updated" ? (
+                <>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<Play size={12} />}
+                    loading={Boolean(busyMap[`trigger:${card.taskUid}`])}
+                    onClick={() => void handleTrigger(card)}
+                  >
+                    立即试跑
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={effectiveEnabled ? <Pause size={12} /> : <Play size={12} />}
+                    loading={Boolean(busyMap[`toggle:${card.taskUid}`])}
+                    onClick={() => void handleToggle(card, effectiveEnabled)}
+                  >
+                    {effectiveEnabled ? "暂停" : "恢复"}
+                  </Button>
+                </>
+              ) : null}
+              {card.action === "triggered" && card.sessionUid ? (
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<ExternalLink size={12} />}
+                  onClick={() => onNavigate(`/chat?session=${card.sessionUid}`)}
+                >
+                  查看执行对话
+                </Button>
+              ) : null}
+              <Button size="small" icon={<ExternalLink size={12} />} onClick={() => onNavigate(card.manageUrl)}>
+                管理任务
+              </Button>
+            </Space>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1451,6 +1723,7 @@ function MessageActionBar({
 
 export default function ChatPage() {
   const { message, modal } = AntdApp.useApp();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const setSearchParamsRef = useRef(setSearchParams);
   setSearchParamsRef.current = setSearchParams;
@@ -4387,8 +4660,16 @@ export default function ChatPage() {
                             citations={msgCitations}
                             onOpenCitation={openCitationPreview}
                             onInternalApiLinkClick={handleInternalApiLinkClick}
+                            onInternalRouteClick={(path) => navigate(path)}
                           />
                         </div>
+                        <AutomationActionCards
+                          cards={extractAutomationCards(
+                            isLiveRunMsg ? live.toolCalls : undefined,
+                            msg.run_uid ? sessionDetail?.tool_invocations?.[msg.run_uid] : undefined,
+                          )}
+                          onNavigate={(path) => navigate(path)}
+                        />
                         <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
                         <MessageActionBar
                           msg={msg}
@@ -4464,9 +4745,14 @@ export default function ChatPage() {
                         citations={live.citations}
                         onOpenCitation={openCitationPreview}
                         onInternalApiLinkClick={handleInternalApiLinkClick}
+                        onInternalRouteClick={(path) => navigate(path)}
                       />
                     </div>
                   ) : null}
+                  <AutomationActionCards
+                    cards={extractAutomationCards(live.toolCalls)}
+                    onNavigate={(path) => navigate(path)}
+                  />
                   <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
                   {live.status === "streaming" ? (
                     <LiveRunningIndicator live={live} hasRootPlan={Boolean(rootPlan)} />

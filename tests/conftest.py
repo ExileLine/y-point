@@ -8,6 +8,7 @@ import os
 
 # 在首次导入 app.core.config / app.main 前注入默认测试环境变量，使直接执行 pytest 即可零依赖通过
 os.environ.setdefault("REDIS_ENABLED", "False")
+os.environ.setdefault("SCHEDULER_ENABLED", "False")
 
 import pytest  # noqa: E402
 

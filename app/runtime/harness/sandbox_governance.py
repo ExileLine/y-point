@@ -104,6 +104,42 @@ class SandboxSlotManager:
 
 sandbox_slot_manager = SandboxSlotManager()
 
+SANDBOX_IMAGE_PRESETS: list[dict[str, Any]] = [
+    {
+        "image": "python:3.12-slim",
+        "name": "Python 3.12 标准极简镜像",
+        "description": "官方轻量镜像，仅含 Python 标准库，适合零依赖脚本与最快冷启动。",
+        "packages": ["stdlib"],
+        "dockerfile_path": None,
+        "build_command": None,
+        "recommended": False,
+    },
+    {
+        "image": "yp-sandbox-py:3.12",
+        "name": "Y-Point 业务分析预制镜像（方案 1）",
+        "description": "基于 python:3.12-slim 预装数据分析、Office 文档、HTTP 与绘图常用库，免去容器内现装包耗时与外网依赖。",
+        "packages": [
+            "pandas",
+            "numpy",
+            "openpyxl",
+            "tabulate",
+            "python-docx",
+            "pypdf",
+            "markdown",
+            "httpx",
+            "beautifulsoup4",
+            "lxml",
+            "pydantic",
+            "matplotlib",
+            "pillow",
+            "pyyaml",
+        ],
+        "dockerfile_path": "docker/sandbox-python/Dockerfile",
+        "build_command": "bash scripts/build_sandbox_image.sh --mirror",
+        "recommended": True,
+    },
+]
+
 
 def reset_governance_state_for_tests() -> None:
     """仅供自动化测试重置内存配额窗口与并发槽位计数。"""
@@ -356,6 +392,7 @@ async def get_sandbox_governance_status(db: AsyncSession, *, owner_id: int | Non
         "sandbox_mode": (conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower(),
         "default_image": (conf.OPENSANDBOX_DEFAULT_IMAGE or "python:3.12-slim").strip(),
         "allowed_images": get_allowed_sandbox_images(),
+        "image_presets": SANDBOX_IMAGE_PRESETS,
         "active_concurrency": sandbox_slot_manager.active_count,
         "max_concurrency": sandbox_slot_manager.max_concurrency,
         "acquire_timeout_seconds": int(conf.SANDBOX_ACQUIRE_TIMEOUT_SECONDS or 15),

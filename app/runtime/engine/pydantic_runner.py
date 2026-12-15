@@ -66,6 +66,15 @@ from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
 from app.runtime.harness.artifact_toolset import create_binary_run_artifact, create_run_artifact
+from app.runtime.harness.automation_toolset import (
+    AUTOMATION_TOOL_NAMES,
+    execute_create_scheduled_task_tool,
+    execute_delete_scheduled_task_tool,
+    execute_list_scheduled_tasks_tool,
+    execute_trigger_scheduled_task_tool,
+    execute_update_scheduled_task_tool,
+    sanitize_automation_tool_args,
+)
 from app.runtime.harness.external_toolsets import (
     assemble_runtime_external_toolsets,
     enter_external_toolsets,
@@ -102,16 +111,20 @@ async def _load_queued_supplements_from_db(root_run_uid: str) -> list[ContextSup
     """加载数据库中属于指定根 Run 且状态仍为 queued 的补充上下文条目（支持审批恢复与早到达缓冲）。"""
     async with AsyncSessionLocal() as db:
         rows = (
-            await db.execute(
-                select(SessionMessage)
-                .where(
-                    SessionMessage.root_run_uid == root_run_uid,
-                    SessionMessage.role == MessageRole.USER,
-                    SessionMessage.is_deleted == 0,
+            (
+                await db.execute(
+                    select(SessionMessage)
+                    .where(
+                        SessionMessage.root_run_uid == root_run_uid,
+                        SessionMessage.role == MessageRole.USER,
+                        SessionMessage.is_deleted == 0,
+                    )
+                    .order_by(SessionMessage.seq.asc(), SessionMessage.id.asc())
                 )
-                .order_by(SessionMessage.seq.asc(), SessionMessage.id.asc())
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
     items: list[ContextSupplementItem] = []
     for row in rows:
@@ -119,9 +132,7 @@ async def _load_queued_supplements_from_db(root_run_uid: str) -> list[ContextSup
         if not supp or supp.get("status") != "queued":
             continue
         att_uids = [
-            str(p["attachment_uid"])
-            for p in (row.parts_json or [])
-            if isinstance(p, dict) and p.get("type") == "attachment" and p.get("attachment_uid")
+            str(p["attachment_uid"]) for p in (row.parts_json or []) if isinstance(p, dict) and p.get("type") == "attachment" and p.get("attachment_uid")
         ]
         items.append(
             ContextSupplementItem(
@@ -145,9 +156,7 @@ async def _mark_supplement_status(
     """持久化更新补充消息的状态与 enqueue_id（创建新列表确保 SQLAlchemy 捕获 JSON 变更）。"""
     try:
         async with AsyncSessionLocal() as db:
-            row = (
-                await db.execute(select(SessionMessage).where(SessionMessage.message_uid == message_uid))
-            ).scalars().first()
+            row = (await db.execute(select(SessionMessage).where(SessionMessage.message_uid == message_uid))).scalars().first()
             if not row:
                 return
             next_parts: list[dict[str, Any]] = []
@@ -423,7 +432,7 @@ def _prepare_multimodal_turn_input(
                     f"--- 参考附件：{att.filename} (attachment_uid={att.attachment_uid}, {att.size_bytes} bytes, "
                     f"共 {page_count} 页, parse_status={att.parse_status}) ---\n"
                     f"[扫描件提示：检测到 {len(scanned_pages)} 页扫描图像页（页码：{scanned_preview}）。"
-                    f"如需读取扫描页文字/表格，请调用 ocr_attachment_pages(attachment_uid=\"{att.attachment_uid}\", "
+                    f'如需读取扫描页文字/表格，请调用 ocr_attachment_pages(attachment_uid="{att.attachment_uid}", '
                     "start_page=..., end_page=...) 执行视觉 OCR；"
                     "已有文本页可调用 get_attachment_outline / read_attachment_section / search_attachment 查阅。]"
                 )
@@ -645,9 +654,7 @@ async def _append_message(
                     if dialect_name == "postgresql":
                         sess_stmt = sess_stmt.with_for_update()
                     sess = (await db.execute(sess_stmt)).scalars().first()
-                    max_seq = (
-                        await db.execute(select(func.max(SessionMessage.seq)).where(SessionMessage.session_uid == session_uid))
-                    ).scalar()
+                    max_seq = (await db.execute(select(func.max(SessionMessage.seq)).where(SessionMessage.session_uid == session_uid))).scalar()
                     next_seq = max(int(sess.last_message_seq or 0) if sess else 0, int(max_seq or 0)) + 1
                     if sess:
                         sess.last_message_seq = next_seq
@@ -896,16 +903,20 @@ async def _execute_demo_pipeline(
         await _consume_demo_supplements()
         async with AsyncSessionLocal() as db:
             resolved_demo_ints = (
-                await db.execute(
-                    select(RunInterrupt)
-                    .where(
-                        RunInterrupt.root_run_uid == root_run_uid,
-                        RunInterrupt.state != InterruptState.PENDING,
-                        RunInterrupt.is_deleted == 0,
+                (
+                    await db.execute(
+                        select(RunInterrupt)
+                        .where(
+                            RunInterrupt.root_run_uid == root_run_uid,
+                            RunInterrupt.state != InterruptState.PENDING,
+                            RunInterrupt.is_deleted == 0,
+                        )
+                        .order_by(RunInterrupt.id.desc())
                     )
-                    .order_by(RunInterrupt.id.desc())
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         user_input_intr = next((i for i in resolved_demo_ints if i.kind == InterruptKind.USER_INPUT), None)
         if user_input_intr is not None:
             res_payload = user_input_intr.resolution_payload_json or {}
@@ -915,14 +926,18 @@ async def _execute_demo_pipeline(
             if tc_id:
                 async with AsyncSessionLocal() as db:
                     inv_row = (
-                        await db.execute(
-                            select(RunToolInvocation).where(
-                                RunToolInvocation.run_uid == run_uid,
-                                RunToolInvocation.tool_call_id == tc_id,
-                                RunToolInvocation.is_deleted == 0,
+                        (
+                            await db.execute(
+                                select(RunToolInvocation).where(
+                                    RunToolInvocation.run_uid == run_uid,
+                                    RunToolInvocation.tool_call_id == tc_id,
+                                    RunToolInvocation.is_deleted == 0,
+                                )
                             )
                         )
-                    ).scalars().first()
+                        .scalars()
+                        .first()
+                    )
                     if inv_row:
                         inv_row.state = ToolInvocationState.COMPLETED
                         inv_row.result_preview = human_preview
@@ -959,11 +974,7 @@ async def _execute_demo_pipeline(
                     is_reasoning=True,
                     subagent_run_id=subagent_run_id,
                 )
-            supp_section = (
-                "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
-                if consumed_demo_supplements
-                else ""
-            )
+            supp_section = "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements) if consumed_demo_supplements else ""
             if is_skipped:
                 final_text = (
                     "### 已按推荐默认路线继续生成方案\n\n"
@@ -1026,11 +1037,7 @@ async def _execute_demo_pipeline(
                 is_reasoning=True,
                 subagent_run_id=subagent_run_id,
             )
-        supp_section = (
-            "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
-            if consumed_demo_supplements
-            else ""
-        )
+        supp_section = "\n\n#### 已吸收的补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements) if consumed_demo_supplements else ""
         final_text = (
             f"### 审批已通过，操作执行完成\n\n已按审批结果完成报告写入，并同步归档了本次协同产物。你可以继续提出下一步指令。{supp_section}"
             if approved
@@ -1117,18 +1124,14 @@ async def _execute_demo_pipeline(
     match_hint = ""
     if not is_subagent and selected_subs:
         desc_parts = [
-            f"「{s.get('name', s['alias_name'])}」"
-            + (f"（{'；'.join(s['match_reasons'])}）" if s.get("match_reasons") else "（语义候选）")
+            f"「{s.get('name', s['alias_name'])}」" + (f"（{'；'.join(s['match_reasons'])}）" if s.get("match_reasons") else "（语义候选）")
             for s in selected_subs
         ]
         if pinned_subs:
             match_hint = f" 已优先响应用户 @ 点名的协同子 Agent：{'、'.join(desc_parts)}。"
         else:
             match_hint = f" 根据用户消息动态匹配到子 Agent：{'、'.join(desc_parts)}。"
-    reasoning_text = (
-        f"[{agent_name}] 收到目标「{user_prompt[:60]}」。"
-        f"先将目标拆解为可追踪的步骤清单，随后通过工具验证依据。{match_hint}"
-    )
+    reasoning_text = f"[{agent_name}] 收到目标「{user_prompt[:60]}」。先将目标拆解为可追踪的步骤清单，随后通过工具验证依据。{match_hint}"
     if show_thinking:
         await _emit_text_chunks(
             session_uid=session_uid,
@@ -1569,11 +1572,7 @@ async def _execute_demo_pipeline(
             "content_markdown": f"# {demo_url}\n\n已完成网页正文提取与 Markdown 转换（演示模式）。",
         }
     else:
-        tool_name = (
-            "web_search"
-            if demo_web_enabled and (not is_subagent or "research" in snapshot["agent"]["code"])
-            else "data_query"
-        )
+        tool_name = "web_search" if demo_web_enabled and (not is_subagent or "research" in snapshot["agent"]["code"]) else "data_query"
         tool_args = {"query": user_prompt[:120]}
         tool_res_data = {
             "hits": 3,
@@ -1707,14 +1706,9 @@ async def _execute_demo_pipeline(
                 subagent_run_id=subagent_run_id,
             )
         sub_lines = "\n".join(
-            f"- **{r.get('agent_name', '子 Agent')}**（`{r.get('subagent_run_uid', '-')}`）：{r.get('summary') or r.get('error')}"
-            for r in subagent_results
+            f"- **{r.get('agent_name', '子 Agent')}**（`{r.get('subagent_run_uid', '-')}`）：{r.get('summary') or r.get('error')}" for r in subagent_results
         )
-        supp_block = (
-            "\n\n#### 已吸收的运行中补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements)
-            if consumed_demo_supplements
-            else ""
-        )
+        supp_block = "\n\n#### 已吸收的运行中补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements) if consumed_demo_supplements else ""
         final_text = (
             f"### 协同结论\n\n"
             f"已围绕你的请求 **「{user_prompt[:80]}」** 完成任务拆解、工具核验与多 Agent 协同分析：\n\n"
@@ -1979,28 +1973,36 @@ async def _load_fallback_model_cfg_from_db(
         actor = await _load_actor(db, owner_id)
         non_admin_actor = actor if (actor is not None and not is_platform_admin(actor)) else None
         fb_model = (
-            await db.execute(
-                select(ModelConfig).where(
-                    ModelConfig.model_uid == clean_uid,
-                    ModelConfig.is_enabled.is_(True),
-                    ModelConfig.is_deleted == 0,
+            (
+                await db.execute(
+                    select(ModelConfig).where(
+                        ModelConfig.model_uid == clean_uid,
+                        ModelConfig.is_enabled.is_(True),
+                        ModelConfig.is_deleted == 0,
+                    )
                 )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if not fb_model:
             return None
         caps = list(fb_model.capabilities_json or [])
         if "embedding" in caps and "chat" not in caps:
             return None
         fb_provider = (
-            await db.execute(
-                select(ModelProvider).where(
-                    ModelProvider.provider_uid == fb_model.provider_uid,
-                    ModelProvider.is_enabled.is_(True),
-                    ModelProvider.is_deleted == 0,
+            (
+                await db.execute(
+                    select(ModelProvider).where(
+                        ModelProvider.provider_uid == fb_model.provider_uid,
+                        ModelProvider.is_enabled.is_(True),
+                        ModelProvider.is_deleted == 0,
+                    )
                 )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if not fb_provider:
             return None
         if (
@@ -2076,11 +2078,7 @@ def _build_pydantic_history(
     from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
     if exclude_run_uid is not None:
-        source_messages = [
-            m
-            for m in history_messages
-            if not (m.role == MessageRole.USER and m.run_uid == exclude_run_uid)
-        ]
+        source_messages = [m for m in history_messages if not (m.role == MessageRole.USER and m.run_uid == exclude_run_uid)]
     else:
         skip_idx: int | None = None
         for idx in range(len(history_messages) - 1, -1, -1):
@@ -2120,9 +2118,7 @@ def _build_pydantic_history(
             pydantic_history.append(ModelResponse(parts=[TextPart(content=content)]))
 
     if pydantic_history and isinstance(pydantic_history[-1], ModelRequest):
-        pydantic_history.append(
-            ModelResponse(parts=[TextPart(content="（前次运行在生成回复时中断，请结合上下文继续处理用户的最新请求。）")])
-        )
+        pydantic_history.append(ModelResponse(parts=[TextPart(content="（前次运行在生成回复时中断，请结合上下文继续处理用户的最新请求。）")]))
     return pydantic_history
 
 
@@ -2143,9 +2139,7 @@ def _build_effective_model_settings(
     model_code_lower = str(model_cfg.get("model_code") or "").strip().lower()
     if thinking_mode == ThinkingMode.DISABLED:
         settings["thinking"] = False
-        if provider_type == ModelProviderType.OPENAI_COMPATIBLE and any(
-            marker in model_code_lower for marker in ("qwen3", "qwen-3", "qwq")
-        ):
+        if provider_type == ModelProviderType.OPENAI_COMPATIBLE and any(marker in model_code_lower for marker in ("qwen3", "qwen-3", "qwq")):
             extra_body = dict(settings.get("extra_body") or {})
             extra_body.setdefault("enable_thinking", False)
             settings["extra_body"] = extra_body
@@ -2368,6 +2362,7 @@ async def _execute_real_pydantic_ai(
     effective_max_depth: int | None = None,
     owner_id: int | None = None,
     stage_timings: dict[str, int] | None = None,
+    is_scheduled: bool = False,
 ) -> tuple[str, list[str], bool]:
     """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具、子 Agent 委派与高风险工具人工审批暂停/恢复。"""
     turn_t0 = time.perf_counter()
@@ -2462,6 +2457,11 @@ async def _execute_real_pydantic_ai(
             raise
 
     instructions = compose_system_instructions(snapshot, is_subagent=is_subagent, context_summary=context_summary)
+    if is_scheduled and not is_subagent:
+        instructions = (
+            instructions + "\n\n【后台定时自动化执行模式】当前为无人值守定时任务，无法向用户发起交互式确认；"
+            "请基于已挂载工具与上下文自主完成分析，直接输出精炼、结构化的最终结论。"
+        )
     agent_name = snapshot["agent"]["name"]
     current_agent_uid = snapshot["agent"]["agent_uid"]
     chain_uids = set(ancestor_agent_uids or set()) | {current_agent_uid}
@@ -2477,6 +2477,7 @@ async def _execute_real_pydantic_ai(
     max_concurrent = min(max(int(runtime_settings.get("max_concurrent_subagents", 3)), 1), 3)
     sem = subagent_semaphore or asyncio.Semaphore(max_concurrent)
     bound_subagents = {s["alias_name"]: s for s in (snapshot.get("subagents") or []) if s.get("agent_uid") not in chain_uids}
+    pinned_subagent_uids = [str(s["agent_uid"]) for s in (snapshot.get("subagents") or []) if s.get("match_source") == "pinned_user" and s.get("agent_uid")]
     pydantic_history = _build_pydantic_history(history_messages, exclude_run_uid=None if is_subagent else run_uid)
 
     assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
@@ -2493,26 +2494,15 @@ async def _execute_real_pydantic_ai(
     external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(
         snapshot,
         is_subagent=is_subagent,
+        exclude_approval_required=is_subagent or is_scheduled,
         owner_id=owner_id,
     )
     for warn in ext_warnings:
         logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
-    enable_deferred_requests = not is_subagent
-    all_skills_map = {
-        str(s["code"]): s
-        for s in (snapshot.get("skills") or [])
-        if s.get("code")
-    }
-    on_demand_skills_map = {
-        code: s
-        for code, s in all_skills_map.items()
-        if s.get("load_mode") != "always_inject"
-    }
-    package_skills_map = {
-        code: s
-        for code, s in all_skills_map.items()
-        if s.get("package_uri") and (s.get("package_manifest") or [])
-    }
+    enable_deferred_requests = (not is_subagent) and (not is_scheduled)
+    all_skills_map = {str(s["code"]): s for s in (snapshot.get("skills") or []) if s.get("code")}
+    on_demand_skills_map = {code: s for code, s in all_skills_map.items() if s.get("load_mode") != "always_inject"}
+    package_skills_map = {code: s for code, s in all_skills_map.items() if s.get("package_uri") and (s.get("package_manifest") or [])}
     bound_kbs = [kb for kb in (snapshot.get("knowledge_bases") or []) if kb.get("kb_uid")]
     file_attachments_map: dict[str, Attachment] = {}
     for att_item in [*(attachments or []), *(session_file_attachments or [])]:
@@ -2529,9 +2519,7 @@ async def _execute_real_pydantic_ai(
                     session_uid=session_uid,
                     root_run_uid=root_run_uid,
                     run_uid=run_uid,
-                    payload=ag_ui_mapper.reasoning_message_content(
-                        reasoning_msg_uid, rem, subagent_run_id=subagent_run_id
-                    ),
+                    payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, rem, subagent_run_id=subagent_run_id),
                 )
             reasoning_filter.reset()
             await run_event_bus.publish(
@@ -2587,7 +2575,7 @@ async def _execute_real_pydantic_ai(
             agent_kwargs["output_type"] = [str, DeferredToolRequests]
         ag = Agent(**agent_kwargs)
 
-        if not is_subagent:
+        if not is_subagent and not is_scheduled:
 
             @ag.tool_plain
             async def ask_user(
@@ -2689,6 +2677,160 @@ async def _execute_real_pydantic_ai(
                 )
                 return json.dumps(res, ensure_ascii=False)
 
+        if not is_subagent and not is_scheduled and owner_id is not None:
+            if "create_scheduled_task" not in tool_source_map:
+
+                @ag.tool_plain
+                async def create_scheduled_task(
+                    name: str,
+                    prompt: str,
+                    trigger_type: str = "cron",
+                    cron_expression: str | None = None,
+                    interval_minutes: int | None = None,
+                    run_at: str | None = None,
+                    delay_minutes: int | None = None,
+                    description: str = "",
+                    agent_code_or_uid: str | None = None,
+                    extra_subagent_codes: list[str] | None = None,
+                    session_mode: str = "new_session",
+                    enable_web_search: bool | None = None,
+                    thinking_mode: str | None = None,
+                    webhook_type: str = "none",
+                    webhook_url: str | None = None,
+                    webhook_secret: str | None = None,
+                    notify_policy: str = "always",
+                    notify_keywords: list[str] | None = None,
+                    timezone: str = "Asia/Shanghai",
+                    is_enabled: bool = True,
+                ) -> str:
+                    """在对话中直接创建定时自动化 Agent 任务并同步至后台调度器。
+
+                    Args:
+                        name: 简短清晰的任务名称（如「每日 AI 开源早报」）。
+                        prompt: 每次定时到点时发给 Agent 自动执行的完整指令。
+                        trigger_type: 触发类型：cron（周期表达式）/ interval（固定间隔分钟）/ date（单次执行）。
+                        cron_expression: trigger_type='cron' 时的 5 段标准 Cron（分 时 日 月 周），如 '30 8 * * *'（每天 08:30）。
+                        interval_minutes: trigger_type='interval' 时的间隔分钟数（1-10080）。
+                        run_at: trigger_type='date' 时的本地执行时间（格式 'YYYY-MM-DD HH:MM:SS'）。
+                        delay_minutes: trigger_type='date' 时可选：相对当前时间延迟多少分钟后执行（如 10 分钟后传 10，免自行推算日期）。
+                        description: 可选任务用途说明。
+                        agent_code_or_uid: 可选目标 Agent 编码/名称/UID，留空默认使用当前对话 Agent。
+                        extra_subagent_codes: 可选固定挂载的协同子 Agent 编码/名称列表，留空自动继承本轮 @ 点名的子 Agent。
+                        session_mode: 会话模式：new_session（每次新建独立会话，默认）或 fixed_session（复用同一会话保留历史上下文）。
+                        enable_web_search: 定时执行时是否开启内置联网搜索，留空默认跟随当前对话设置。
+                        thinking_mode: 思考模式：auto / enabled / disabled。
+                        webhook_type: 群机器人推送通道：none / feishu / wecom / dingtalk / slack / custom。
+                        webhook_url: 群机器人 Webhook 地址（webhook_type 非 none 时必填）。
+                        webhook_secret: 可选群机器人加签密钥（飞书/钉钉/自定义 HMAC）。
+                        notify_policy: 推送策略：always（每次）/ on_error（仅失败告警）/ on_keyword（命中关键词）。
+                        notify_keywords: notify_policy='on_keyword' 时的关键词列表。
+                        timezone: IANA 时区名，默认 Asia/Shanghai。
+                        is_enabled: 创建后是否立即启用调度，默认 True。
+                    """
+                    res = await execute_create_scheduled_task_tool(
+                        owner_id=owner_id,
+                        default_agent_uid=current_agent_uid,
+                        default_enable_web_search=web_tools_enabled,
+                        default_thinking_mode=thinking_mode or "auto",
+                        pinned_subagent_uids=pinned_subagent_uids,
+                        name=name,
+                        prompt=prompt,
+                        trigger_type=trigger_type,
+                        cron_expression=cron_expression,
+                        interval_minutes=interval_minutes,
+                        run_at=run_at,
+                        delay_minutes=delay_minutes,
+                        description=description,
+                        agent_code_or_uid=agent_code_or_uid,
+                        extra_subagent_codes=extra_subagent_codes,
+                        session_mode=session_mode,
+                        enable_web_search=enable_web_search,
+                        thinking_mode=thinking_mode,
+                        webhook_type=webhook_type,
+                        webhook_url=webhook_url,
+                        webhook_secret=webhook_secret,
+                        notify_policy=notify_policy,
+                        notify_keywords=notify_keywords,
+                        timezone=timezone,
+                        is_enabled=is_enabled,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "list_scheduled_tasks" not in tool_source_map:
+
+                @ag.tool_plain
+                async def list_scheduled_tasks(query: str | None = None) -> str:
+                    """查询当前用户的定时自动化 Agent 任务列表、下次执行时间与运行状态。"""
+                    res = await execute_list_scheduled_tasks_tool(owner_id=owner_id, query=query)
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "update_scheduled_task" not in tool_source_map:
+
+                @ag.tool_plain
+                async def update_scheduled_task(
+                    task_uid: str,
+                    name: str | None = None,
+                    prompt: str | None = None,
+                    description: str | None = None,
+                    trigger_type: str | None = None,
+                    cron_expression: str | None = None,
+                    interval_minutes: int | None = None,
+                    run_at: str | None = None,
+                    delay_minutes: int | None = None,
+                    timezone: str | None = None,
+                    session_mode: str | None = None,
+                    enable_web_search: bool | None = None,
+                    thinking_mode: str | None = None,
+                    is_enabled: bool | None = None,
+                    webhook_type: str | None = None,
+                    webhook_url: str | None = None,
+                    webhook_secret: str | None = None,
+                    clear_webhook_secret: bool = False,
+                    notify_policy: str | None = None,
+                    notify_keywords: list[str] | None = None,
+                ) -> str:
+                    """修改、暂停（is_enabled=False）或恢复（is_enabled=True）已有定时任务；task_uid 支持传精确 UID 或任务名称。"""
+                    res = await execute_update_scheduled_task_tool(
+                        owner_id=owner_id,
+                        task_uid=task_uid,
+                        name=name,
+                        prompt=prompt,
+                        description=description,
+                        trigger_type=trigger_type,
+                        cron_expression=cron_expression,
+                        interval_minutes=interval_minutes,
+                        run_at=run_at,
+                        delay_minutes=delay_minutes,
+                        timezone=timezone,
+                        session_mode=session_mode,
+                        enable_web_search=enable_web_search,
+                        thinking_mode=thinking_mode,
+                        is_enabled=is_enabled,
+                        webhook_type=webhook_type,
+                        webhook_url=webhook_url,
+                        webhook_secret=webhook_secret,
+                        clear_webhook_secret=clear_webhook_secret,
+                        notify_policy=notify_policy,
+                        notify_keywords=notify_keywords,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "delete_scheduled_task" not in tool_source_map:
+
+                @ag.tool_plain
+                async def delete_scheduled_task(task_uid: str) -> str:
+                    """删除指定定时自动化任务并立即停止调度；task_uid 支持传精确 UID 或任务名称。"""
+                    res = await execute_delete_scheduled_task_tool(owner_id=owner_id, task_uid=task_uid)
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "trigger_scheduled_task" not in tool_source_map:
+
+                @ag.tool_plain
+                async def trigger_scheduled_task(task_uid: str) -> str:
+                    """立即在后台异步试跑一次指定定时任务（不等待结束，适合调试或立即推送）；task_uid 支持传精确 UID 或任务名称。"""
+                    res = await execute_trigger_scheduled_task_tool(owner_id=owner_id, task_uid=task_uid)
+                    return json.dumps(res, ensure_ascii=False)
+
         if on_demand_skills_map:
 
             @ag.tool_plain
@@ -2785,9 +2927,7 @@ async def _execute_real_pydantic_ai(
                             {
                                 "ok": False,
                                 "error": f"未找到包含 .docx 模板的技能: {skill_id}",
-                                "available_skills": [
-                                    {"code": v["code"], "skill_uid": v.get("skill_uid")} for v in docx_template_skills.values()
-                                ],
+                                "available_skills": [{"code": v["code"], "skill_uid": v.get("skill_uid")} for v in docx_template_skills.values()],
                             },
                             ensure_ascii=False,
                         )
@@ -2852,10 +2992,7 @@ async def _execute_real_pydantic_ai(
                         {
                             "ok": False,
                             "error": f"未找到附件 {attachment_uid}",
-                            "available_attachments": [
-                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
-                                for a in file_attachments_map.values()
-                            ],
+                            "available_attachments": [{"attachment_uid": a.attachment_uid, "filename": a.filename} for a in file_attachments_map.values()],
                         },
                         ensure_ascii=False,
                     )
@@ -2877,10 +3014,7 @@ async def _execute_real_pydantic_ai(
                         {
                             "ok": False,
                             "error": f"未找到附件 {attachment_uid}",
-                            "available_attachments": [
-                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
-                                for a in file_attachments_map.values()
-                            ],
+                            "available_attachments": [{"attachment_uid": a.attachment_uid, "filename": a.filename} for a in file_attachments_map.values()],
                         },
                         ensure_ascii=False,
                     )
@@ -2903,10 +3037,7 @@ async def _execute_real_pydantic_ai(
                         {
                             "ok": False,
                             "error": f"未找到附件 {attachment_uid}",
-                            "available_attachments": [
-                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
-                                for a in file_attachments_map.values()
-                            ],
+                            "available_attachments": [{"attachment_uid": a.attachment_uid, "filename": a.filename} for a in file_attachments_map.values()],
                         },
                         ensure_ascii=False,
                     )
@@ -2922,23 +3053,24 @@ async def _execute_real_pydantic_ai(
                         {
                             "ok": False,
                             "error": f"未找到附件 {attachment_uid}",
-                            "available_attachments": [
-                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
-                                for a in file_attachments_map.values()
-                            ],
+                            "available_attachments": [{"attachment_uid": a.attachment_uid, "filename": a.filename} for a in file_attachments_map.values()],
                         },
                         ensure_ascii=False,
                     )
                 try:
                     async with AsyncSessionLocal() as db:
                         fresh_att = (
-                            await db.execute(
-                                select(Attachment).where(
-                                    Attachment.attachment_uid == att_obj.attachment_uid,
-                                    Attachment.is_deleted == 0,
+                            (
+                                await db.execute(
+                                    select(Attachment).where(
+                                        Attachment.attachment_uid == att_obj.attachment_uid,
+                                        Attachment.is_deleted == 0,
+                                    )
                                 )
                             )
-                        ).scalars().first()
+                            .scalars()
+                            .first()
+                        )
                         if not fresh_att:
                             return json.dumps({"ok": False, "error": "附件不存在或已被删除"}, ensure_ascii=False)
                         ocr_res = await document_indexer.ocr_pdf_attachment_pages(
@@ -3024,9 +3156,7 @@ async def _execute_real_pydantic_ai(
                             session_uid=session_uid,
                             root_run_uid=root_run_uid,
                             run_uid=run_uid,
-                            payload=ag_ui_mapper.state_delta(
-                                [{"op": "replace", "path": "/citations", "value": list(collected_citations)}]
-                            ),
+                            payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/citations", "value": list(collected_citations)}]),
                         )
                     return json.dumps(
                         {
@@ -3103,6 +3233,7 @@ async def _execute_real_pydantic_ai(
             return json.dumps(art, ensure_ascii=False)
 
         if runtime_settings.get("enable_subagent_delegation", True) and depth < max_depth:
+
             @ag.tool_plain
             async def discover_subagents(query: str) -> str:
                 """按任务关键词动态搜索全平台可用子 Agent 及其擅长领域。"""
@@ -3187,16 +3318,20 @@ async def _execute_real_pydantic_ai(
             deferred_raw = run_input_payload.get("deferred_messages_json")
             deferred_reasoning = str(run_input_payload.get("deferred_reasoning_text") or "")
             resolved_ints = (
-                await db.execute(
-                    select(RunInterrupt)
-                    .where(
-                        RunInterrupt.root_run_uid == root_run_uid,
-                        RunInterrupt.state != InterruptState.PENDING,
-                        RunInterrupt.is_deleted == 0,
+                (
+                    await db.execute(
+                        select(RunInterrupt)
+                        .where(
+                            RunInterrupt.root_run_uid == root_run_uid,
+                            RunInterrupt.state != InterruptState.PENDING,
+                            RunInterrupt.is_deleted == 0,
+                        )
+                        .order_by(RunInterrupt.id.asc())
                     )
-                    .order_by(RunInterrupt.id.asc())
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
 
         if deferred_raw:
             if deferred_reasoning:
@@ -3229,9 +3364,7 @@ async def _execute_real_pydantic_ai(
                 else:
                     denied_tool_call_ids.add(tc_id)
                     reason = str(res_payload.get("reason") or "").strip()
-                    approvals_map[tc_id] = ToolDenied(
-                        message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。"
-                    )
+                    approvals_map[tc_id] = ToolDenied(message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。")
             for entry in resume_entries:
                 tc_id = str(entry.get("toolCallId") or "").strip()
                 if not tc_id or tc_id in approvals_map or tc_id in calls_map:
@@ -3241,12 +3374,8 @@ async def _execute_real_pydantic_ai(
                 resumed_tool_call_ids.add(tc_id)
                 p_obj = entry.get("payload") or {}
                 matched_intr = intr_by_uid.get(str(entry.get("interruptId") or ""))
-                is_user_input_entry = (
-                    (matched_intr is not None and matched_intr.kind == InterruptKind.USER_INPUT)
-                    or (
-                        "approved" not in p_obj
-                        and any(k in p_obj for k in ("selected_options", "custom_text", "answer_text", "skipped"))
-                    )
+                is_user_input_entry = (matched_intr is not None and matched_intr.kind == InterruptKind.USER_INPUT) or (
+                    "approved" not in p_obj and any(k in p_obj for k in ("selected_options", "custom_text", "answer_text", "skipped"))
                 )
                 if is_user_input_entry:
                     entry_state = InterruptState.CANCELLED if entry.get("status") == "cancelled" else InterruptState.RESOLVED
@@ -3257,15 +3386,9 @@ async def _execute_real_pydantic_ai(
                 else:
                     denied_tool_call_ids.add(tc_id)
                     reason = str(p_obj.get("reason") or "").strip()
-                    approvals_map[tc_id] = ToolDenied(
-                        message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。"
-                    )
+                    approvals_map[tc_id] = ToolDenied(message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。")
             if reasoning_buf:
-                pending_reasoning_divider = (
-                    "\n\n--- 收到用户回答后继续思考 ---\n\n"
-                    if calls_map
-                    else "\n\n--- 收到审批结果后继续思考 ---\n\n"
-                )
+                pending_reasoning_divider = "\n\n--- 收到用户回答后继续思考 ---\n\n" if calls_map else "\n\n--- 收到审批结果后继续思考 ---\n\n"
             deferred_results_obj = DeferredToolResults(approvals=approvals_map, calls=calls_map)
 
     pending_deferred_req: Any = None
@@ -3277,12 +3400,8 @@ async def _execute_real_pydantic_ai(
     mcp_connect_ms = 0
 
     def _build_checkpoint_recovery_prompt(reason_notice: str) -> str:
-        tool_lines = "\n".join(
-            f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:]
-        )
-        art_lines = "\n".join(
-            f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta
-        )
+        tool_lines = "\n".join(f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:])
+        art_lines = "\n".join(f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta)
         supp_lines = "\n".join(f"- 用户补充要求：{s}" for s in injected_supplement_texts)
         return (
             f"用户原始请求：{user_prompt}\n\n"
@@ -3312,10 +3431,7 @@ async def _execute_real_pydantic_ai(
         try:
             fb_provider_cfg, fb_api_key, fb_base_url, fb_provider_type = await _resolve_candidate_runtime(fb_candidate)
         except Exception as fb_cred_exc:
-            logger.warning(
-                f"备用模型凭据校验失败，放弃降级: root_run_uid={root_run_uid}, "
-                f"fallback_model={fb_candidate.get('model_code')}, err={fb_cred_exc}"
-            )
+            logger.warning(f"备用模型凭据校验失败，放弃降级: root_run_uid={root_run_uid}, fallback_model={fb_candidate.get('model_code')}, err={fb_cred_exc}")
             return False
 
         active_model_cfg = fb_candidate
@@ -3439,9 +3555,7 @@ async def _execute_real_pydantic_ai(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.text_message_content(
-                                            assistant_msg_uid, sep, subagent_run_id=subagent_run_id
-                                        ),
+                                        payload=ag_ui_mapper.text_message_content(assistant_msg_uid, sep, subagent_run_id=subagent_run_id),
                                     )
                             return
 
@@ -3471,9 +3585,7 @@ async def _execute_real_pydantic_ai(
                                             session_uid=session_uid,
                                             root_run_uid=root_run_uid,
                                             run_uid=run_uid,
-                                            payload=ag_ui_mapper.reasoning_message_content(
-                                                reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
-                                            ),
+                                            payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id),
                                         )
                                 elif pending_reasoning_divider:
                                     prefix = pending_reasoning_divider
@@ -3483,9 +3595,7 @@ async def _execute_real_pydantic_ai(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.reasoning_message_content(
-                                            reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id
-                                        ),
+                                        payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, prefix, subagent_run_id=subagent_run_id),
                                     )
                                 if event.part.content:
                                     cleaned_rsn = reasoning_filter.feed(event.part.content)
@@ -3495,9 +3605,7 @@ async def _execute_real_pydantic_ai(
                                             session_uid=session_uid,
                                             root_run_uid=root_run_uid,
                                             run_uid=run_uid,
-                                            payload=ag_ui_mapper.reasoning_message_content(
-                                                reasoning_msg_uid, cleaned_rsn, subagent_run_id=subagent_run_id
-                                            ),
+                                            payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, cleaned_rsn, subagent_run_id=subagent_run_id),
                                         )
                             elif isinstance(event.part, TextPart):
                                 if event.part.content:
@@ -3513,9 +3621,7 @@ async def _execute_real_pydantic_ai(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.reasoning_message_content(
-                                            reasoning_msg_uid, rsn_boundary_tail, subagent_run_id=subagent_run_id
-                                        ),
+                                        payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, rsn_boundary_tail, subagent_run_id=subagent_run_id),
                                     )
                                 if first_token_t is None:
                                     first_token_t = time.perf_counter()
@@ -3529,9 +3635,7 @@ async def _execute_real_pydantic_ai(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.tool_call_start(
-                                            tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id
-                                        ),
+                                        payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
                                     )
                         elif isinstance(event, PartDeltaEvent):
                             if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta and reasoning_started:
@@ -3544,9 +3648,7 @@ async def _execute_real_pydantic_ai(
                                         session_uid=session_uid,
                                         root_run_uid=root_run_uid,
                                         run_uid=run_uid,
-                                        payload=ag_ui_mapper.reasoning_message_content(
-                                            reasoning_msg_uid, cleaned_rsn_delta, subagent_run_id=subagent_run_id
-                                        ),
+                                        payload=ag_ui_mapper.reasoning_message_content(reasoning_msg_uid, cleaned_rsn_delta, subagent_run_id=subagent_run_id),
                                     )
                             elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
                                 await _publish_text_chunk(event.delta.content_delta)
@@ -3593,7 +3695,11 @@ async def _execute_real_pydantic_ai(
                                 except json.JSONDecodeError:
                                     parsed_args = {"raw": raw_args_str[:500]}
                             duration_ms = int((time.perf_counter() - t0) * 1000)
-                            preview_text = res_str[:500]
+                            if tc_name in AUTOMATION_TOOL_NAMES:
+                                parsed_args = sanitize_automation_tool_args(tc_name, parsed_args)
+                                preview_text = res_str[:950]
+                            else:
+                                preview_text = res_str[:500]
                             if tc_name == "ask_user":
                                 try:
                                     parsed_ask = json.loads(res_str)
@@ -3608,14 +3714,18 @@ async def _execute_real_pydantic_ai(
                             final_inv_state = ToolInvocationState.REJECTED if tc_id in denied_tool_call_ids else ToolInvocationState.COMPLETED
                             async with AsyncSessionLocal() as db:
                                 existing_inv = (
-                                    await db.execute(
-                                        select(RunToolInvocation).where(
-                                            RunToolInvocation.run_uid == run_uid,
-                                            RunToolInvocation.tool_call_id == tc_id,
-                                            RunToolInvocation.is_deleted == 0,
+                                    (
+                                        await db.execute(
+                                            select(RunToolInvocation).where(
+                                                RunToolInvocation.run_uid == run_uid,
+                                                RunToolInvocation.tool_call_id == tc_id,
+                                                RunToolInvocation.is_deleted == 0,
+                                            )
                                         )
                                     )
-                                ).scalars().first()
+                                    .scalars()
+                                    .first()
+                                )
                                 if existing_inv:
                                     existing_inv.state = final_inv_state
                                     existing_inv.result_preview = preview_text
@@ -3656,9 +3766,7 @@ async def _execute_real_pydantic_ai(
                                 ),
                             )
                         elif isinstance(event, AgentRunResultEvent):
-                            if isinstance(event.result.output, DeferredToolRequests) and (
-                                event.result.output.approvals or event.result.output.calls
-                            ):
+                            if isinstance(event.result.output, DeferredToolRequests) and (event.result.output.approvals or event.result.output.calls):
                                 pending_deferred_req = event.result.output
                                 deferred_all_messages = list(event.result.all_messages())
                             else:
@@ -3678,18 +3786,23 @@ async def _execute_real_pydantic_ai(
 
                     if hasattr(agent, "iter"):
                         async with agent.iter(current_prompt, **stream_kwargs) as agent_run:
+
                             async def _enqueue_supplement(item: ContextSupplementItem) -> str | None:
                                 item_atts: list[Attachment] = []
                                 if item.attachment_uids:
                                     async with AsyncSessionLocal() as att_db:
                                         rows = (
-                                            await att_db.execute(
-                                                select(Attachment).where(
-                                                    Attachment.attachment_uid.in_(item.attachment_uids),
-                                                    Attachment.is_deleted == 0,
+                                            (
+                                                await att_db.execute(
+                                                    select(Attachment).where(
+                                                        Attachment.attachment_uid.in_(item.attachment_uids),
+                                                        Attachment.is_deleted == 0,
+                                                    )
                                                 )
                                             )
-                                        ).scalars().all()
+                                            .scalars()
+                                            .all()
+                                        )
                                         by_uid = {a.attachment_uid: a for a in rows}
                                         item_atts = [by_uid[u] for u in item.attachment_uids if u in by_uid]
                                     for att_obj in item_atts:
@@ -4046,19 +4159,16 @@ async def _execute_real_pydantic_ai(
             run_uid=run_uid,
             payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": interrupt_items_for_ui}]),
         )
-        wait_summary = (
-            "等待用户回答确认后继续执行"
-            if pending_deferred_req.calls and not pending_deferred_req.approvals
-            else "等待人工审批后继续执行"
-        )
+        wait_summary = "等待用户回答确认后继续执行" if pending_deferred_req.calls and not pending_deferred_req.approvals else "等待人工审批后继续执行"
         return wait_summary, artifact_uids, True
 
     if resume_entries and not is_subagent:
         async with AsyncSessionLocal() as db:
             run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
-            if run_obj and run_obj.input_payload_json and (
-                "deferred_messages_json" in run_obj.input_payload_json
-                or "deferred_reasoning_text" in run_obj.input_payload_json
+            if (
+                run_obj
+                and run_obj.input_payload_json
+                and ("deferred_messages_json" in run_obj.input_payload_json or "deferred_reasoning_text" in run_obj.input_payload_json)
             ):
                 cleaned_payload = dict(run_obj.input_payload_json)
                 cleaned_payload.pop("deferred_messages_json", None)
@@ -4221,6 +4331,7 @@ async def execute_root_run(
         session_uid = run_row.session_uid
         snapshot = run_row.agent_config_snapshot_json or {}
         thinking_mode = run_row.thinking_mode
+        is_scheduled_run = run_row.trigger_type == RunTriggerType.SCHEDULED
         user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
         att_uids = list((run_row.input_payload_json or {}).get("attachment_uids") or [])
         sess_owner_row = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
@@ -4269,13 +4380,17 @@ async def execute_root_run(
             turn_attachments: list[Attachment] = []
             if att_uids:
                 att_rows = (
-                    await db.execute(
-                        select(Attachment).where(
-                            Attachment.attachment_uid.in_(att_uids),
-                            Attachment.is_deleted == 0,
+                    (
+                        await db.execute(
+                            select(Attachment).where(
+                                Attachment.attachment_uid.in_(att_uids),
+                                Attachment.is_deleted == 0,
+                            )
                         )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 by_uid = {a.attachment_uid: a for a in att_rows}
                 turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
             session_file_attachments = await load_session_file_attachments(db, session_uid)
@@ -4351,6 +4466,7 @@ async def execute_root_run(
                 context_summary=active_context_summary,
                 owner_id=owner_id,
                 stage_timings=stage_timings,
+                is_scheduled=is_scheduled_run,
             )
 
         if waiting_resume:

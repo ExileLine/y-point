@@ -158,6 +158,7 @@ class BaseConfig(BaseSettings):
         "python:3.12-alpine",
         "python:3.11-slim",
         "alpine:3.20",
+        "yp-sandbox-py:3.12",
     ]
     SANDBOX_RATE_LIMIT_PER_MINUTE: int = 30
     SANDBOX_DAILY_QUOTA_PER_USER: int = 500

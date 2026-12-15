@@ -31,6 +31,7 @@ class RunTriggerType(StrEnum):
     RESUME = "resume"
     RETRY_CONTINUE = "retry_continue"
     SUBAGENT_DELEGATION = "subagent_delegation"
+    SCHEDULED = "scheduled"
 
 
 class PlanTaskState(StrEnum):

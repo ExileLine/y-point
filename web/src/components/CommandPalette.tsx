@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   Bot,
+  Clock,
   Cpu,
   KeyRound,
   MessageSquare,
@@ -82,6 +83,15 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         keywords: "chat 对话 聊天",
         icon: MessageSquare,
         action: () => navigate("/chat"),
+      },
+      {
+        id: "nav-automations",
+        label: "定时任务",
+        hint: "/automations",
+        group: "页面导航",
+        keywords: "automations cron schedule webhook 定时 自动化 调度 飞书 企微 钉钉",
+        icon: Clock,
+        action: () => navigate("/automations"),
       },
       {
         id: "nav-runs",

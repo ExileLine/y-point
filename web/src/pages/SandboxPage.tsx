@@ -1,5 +1,5 @@
 import { App as AntdApp, Button, Input, Select, Space, Table, Tag } from "antd";
-import { Flame, RefreshCw } from "lucide-react";
+import { Copy, Flame, PackageCheck, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -88,10 +88,14 @@ export default function SandboxPage() {
     void loadAudits();
   }, [loadAudits]);
 
-  const handleWarmup = async () => {
+  const handleWarmup = async (targetImage?: string) => {
+    const imgToWarm = targetImage || warmupImage || undefined;
+    if (targetImage) {
+      setWarmupImage(targetImage);
+    }
     setWarmingUp(true);
     try {
-      const res = await warmupSandboxImage(warmupImage || undefined);
+      const res = await warmupSandboxImage(imgToWarm);
       if (res.ok) {
         message.success(`镜像 ${res.image} 预热成功（${res.duration_ms} ms · ${res.stdout || "ready"}）`);
       } else {
@@ -103,6 +107,15 @@ export default function SandboxPage() {
       message.error(err instanceof ApiError ? err.message : "预热镜像失败");
     } finally {
       setWarmingUp(false);
+    }
+  };
+
+  const handleCopyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      message.success("构建命令已复制到剪贴板");
+    } catch {
+      message.info(cmd);
     }
   };
 
@@ -243,6 +256,126 @@ export default function SandboxPage() {
               </Button>
             </Space>
           </div>
+
+          {(status?.image_presets || []).length > 0 ? (
+            <div className="yp-section-card">
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <PackageCheck size={16} style={{ color: "var(--yp-color-brand)" }} />
+                  <span style={{ fontWeight: 500, fontSize: 14 }}>预制业务沙箱镜像模板（方案 1）</span>
+                </div>
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  预装数据分析 / Office / HTTP 常用库，脚本工具与定时任务可直接选用，无需运行时联网装包
+                </span>
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {(status?.image_presets || []).map((preset) => (
+                  <div
+                    key={preset.image}
+                    style={{
+                      padding: 14,
+                      borderRadius: "var(--yp-radius-lg)",
+                      border: `1px solid ${preset.recommended ? "var(--yp-color-brand)" : "var(--yp-color-border)"}`,
+                      background: preset.recommended ? "var(--yp-color-brand-soft)" : "var(--yp-color-surface-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--yp-color-text)" }}>
+                          {preset.name}
+                        </span>
+                        {preset.recommended ? (
+                          <Tag color="blue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                            推荐
+                          </Tag>
+                        ) : null}
+                      </div>
+                      <Tag className="yp-mono" style={{ marginInlineEnd: 0 }}>
+                        {preset.image}
+                      </Tag>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--yp-color-text-secondary)", lineHeight: 1.55 }}>
+                      {preset.description}
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                      {preset.packages.map((pkg) => (
+                        <Tag key={pkg} className="yp-mono" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                          {pkg}
+                        </Tag>
+                      ))}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        marginTop: "auto",
+                        paddingTop: 4,
+                      }}
+                    >
+                      {preset.build_command ? (
+                        <span
+                          className="yp-mono"
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--yp-color-text-muted)",
+                            background: "var(--yp-color-surface)",
+                            border: "1px solid var(--yp-color-border)",
+                            borderRadius: "var(--yp-radius-md)",
+                            padding: "3px 8px",
+                          }}
+                        >
+                          {preset.build_command}
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>官方镜像，无需本地构建</span>
+                      )}
+                      <Space size={6}>
+                        {preset.build_command ? (
+                          <Button
+                            size="small"
+                            icon={<Copy size={13} />}
+                            onClick={() => void handleCopyCommand(preset.build_command!)}
+                          >
+                            复制构建命令
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="small"
+                          type={preset.recommended ? "primary" : "default"}
+                          icon={<Flame size={13} />}
+                          loading={warmingUp && warmupImage === preset.image}
+                          onClick={() => void handleWarmup(preset.image)}
+                        >
+                          预热此镜像
+                        </Button>
+                      </Space>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <div className="yp-section-card">
             <div

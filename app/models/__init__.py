@@ -7,6 +7,7 @@ from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.aps_task import ApsTask
 from app.models.auth.api_key import ApiKey
+from app.models.automations.scheduled_task import ScheduledTask
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
 from app.models.knowledge.kb_chunk import KbChunk
 from app.models.knowledge.kb_document import KbDocument
@@ -56,6 +57,7 @@ __all__ = [
     "RunPlanTask",
     "RunToolInvocation",
     "SandboxAudit",
+    "ScheduledTask",
     "SessionMessage",
     "SkillDefinition",
     "ToolDefinition",

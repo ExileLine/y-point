@@ -695,12 +695,14 @@ async def assemble_runtime_external_toolsets(
     snapshot: dict[str, Any],
     *,
     is_subagent: bool = False,
+    exclude_approval_required: bool | None = None,
     owner_id: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     """按运行快照现场解密凭据并装配外部 MCP Toolset 与自定义 HTTP Toolset 条目。"""
     toolset_entries: list[dict[str, Any]] = []
     tool_source_map: dict[str, str] = {}
     warnings: list[str] = []
+    skip_approval_tools = is_subagent if exclude_approval_required is None else bool(exclude_approval_required)
     approval_policy = str((snapshot.get("runtime_settings") or {}).get("approval_policy") or ApprovalPolicy.ON_RISKY_TOOLS)
 
     mcp_specs = snapshot.get("mcp_servers") or []
@@ -741,9 +743,9 @@ async def assemble_runtime_external_toolsets(
                 has_mcp_approval = approval_policy != ApprovalPolicy.NEVER and (
                     approval_policy == ApprovalPolicy.ALWAYS or mcp_default_approval or bool(mcp_approval_names)
                 )
-                if is_subagent and has_mcp_approval:
+                if skip_approval_tools and has_mcp_approval:
                     if approval_policy == ApprovalPolicy.ALWAYS or mcp_default_approval:
-                        warnings.append(f"子 Agent 跳过需全局人工审批的 MCP Server「{row.name}」")
+                        warnings.append(f"非交互模式跳过需全局人工审批的 MCP Server「{row.name}」")
                         continue
                     mcp_blocked_names = list(dict.fromkeys([*mcp_blocked_names, *mcp_approval_names]))
                     mcp_approval_names = []
@@ -755,7 +757,7 @@ async def assemble_runtime_external_toolsets(
                     allowed_tool_names=spec.get("allowed_tool_names"),
                     blocked_tool_names=mcp_blocked_names,
                     approval_tool_names=mcp_approval_names,
-                    default_requires_approval=False if is_subagent else mcp_default_approval,
+                    default_requires_approval=False if skip_approval_tools else mcp_default_approval,
                     approval_policy=effective_mcp_approval_policy,
                     prefix=prefix,
                 )
@@ -784,13 +786,13 @@ async def assemble_runtime_external_toolsets(
     if "owner_id" in build_http_params:
         http_kwargs["owner_id"] = owner_id
     if "exclude_approval_required" in build_http_params:
-        http_kwargs["exclude_approval_required"] = is_subagent
+        http_kwargs["exclude_approval_required"] = skip_approval_tools
     http_toolset, custom_names = build_custom_http_toolset(
         http_specs,
         **http_kwargs,
     )
     if http_toolset is not None:
-        has_http_approval = (not is_subagent) and any(
+        has_http_approval = (not skip_approval_tools) and any(
             str(s.get("code") or "").strip() in custom_names and should_require_approval_for_http_tool(s, approval_policy)
             for s in http_specs
         )
@@ -812,7 +814,7 @@ async def assemble_runtime_external_toolsets(
         skill_specs,
         approval_policy=approval_policy,
         owner_id=owner_id,
-        exclude_approval_required=is_subagent,
+        exclude_approval_required=skip_approval_tools,
     )
     if skill_script_toolset is not None:
         toolset_entries.append(

@@ -11,8 +11,11 @@ from sqlalchemy import select
 from app.core.enums import ModelProviderType, PromptMergeStrategy, SkillLoadMode
 from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
+from app.models.base import shanghai_now
 from app.models.llm.model_provider import ModelProvider
 from app.services.resources.skill_package_service import load_skill_ypoint_config
+
+_WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 
 HARNESS_SYSTEM_RULES = (
@@ -31,7 +34,15 @@ HARNESS_SYSTEM_RULES = (
     "若用户意图已经明确，请直接执行作答，切勿过度提问。\n"
     "5. 涉及最新资讯、实时版本/文档或外部事实核验时，若已挂载 web_search 可先联网检索；"
     "当用户直接提供公开 http/https 链接需要阅读内容时，若已挂载 fetch_webpage 应直接抓取网页正文；"
-    "引用联网来源时请使用可点击 Markdown 链接 [来源标题](https://...) 标注出处。"
+    "引用联网来源时请使用可点击 Markdown 链接 [来源标题](https://...) 标注出处。\n"
+    "6. 当用户在对话中用自然语言要求创建、查看、修改、暂停/恢复、立即试跑或删除定时自动化任务时"
+    "（例如「每天早上 8:30 帮我…」「每隔 30 分钟巡检…」「10 分钟后提醒我…」「看看我有哪些定时任务」「暂停/删掉早报任务」），"
+    "请直接调用内置定时任务工具（create_scheduled_task / list_scheduled_tasks / update_scheduled_task / delete_scheduled_task / trigger_scheduled_task）：\n"
+    "   - 若执行时间/周期与任务内容已明确，直接调用 create_scheduled_task 创建，无需反复确认"
+    "（相对延迟如「10 分钟后 / 半小时后」优先传 trigger_type='date' 与 delay_minutes）；\n"
+    "   - 仅当缺少关键调度时间或用户要求推送至飞书/企微/钉钉但未提供 Webhook 地址时，通过 ask_user 简明确认"
+    "（如提供「填写 Webhook 地址」或「先不配推送，稍后在定时任务页补充」选项）；\n"
+    "   - 创建或修改完成后，清晰汇报任务名称、触发规则、下次执行时间，并附上可点击入口 [定时任务控制台](/automations)。"
 )
 
 SUBAGENT_HARNESS_SYSTEM_RULES = (
@@ -66,6 +77,11 @@ def compose_system_instructions(
         if user_prompt:
             sections.append(user_prompt)
         sections.append(harness_rules)
+
+    now_local = shanghai_now(naive=True)
+    sections.append(
+        f"【当前系统时间】{now_local.strftime('%Y-%m-%d %H:%M:%S')}（{_WEEKDAY_CN[now_local.weekday()]}，时区 Asia/Shanghai）"
+    )
 
     skills = snapshot.get("skills") or []
     skill_source_labels = {

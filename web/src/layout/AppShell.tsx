@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
+  Clock,
   Cpu,
   KeyRound,
   Lock,
@@ -53,6 +54,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "工作区",
     items: [
       { to: "/chat", label: "对话", icon: MessageSquare },
+      { to: "/automations", label: "定时任务", icon: Clock },
       { to: "/runs", label: "运行记录", icon: Activity },
     ],
   },

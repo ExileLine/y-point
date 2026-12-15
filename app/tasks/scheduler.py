@@ -33,6 +33,7 @@ from app.core.enums import TriggerType
 from app.db.redis_client import get_redis_pool
 from app.db.session import AsyncSessionLocal
 from app.models.aps_task import ApsTask
+from app.models.automations.scheduled_task import ScheduledTask
 from app.tasks import tasks as TaskDict
 
 scheduler = AsyncIOScheduler()
@@ -307,6 +308,133 @@ class TaskHandler(TriggerHandler):
         return task_states
 
 
+def _scheduled_job_id(task_uid: str) -> str:
+    return f"sched:{task_uid}"
+
+
+def is_scheduler_running() -> bool:
+    """判断当前进程内 APScheduler 调度器是否处于运行状态。"""
+    return bool(getattr(scheduler, "running", False))
+
+
+def count_scheduled_jobs() -> int:
+    """返回当前调度器中已挂载的定时自动化 Agent 任务数量。"""
+    if not is_scheduler_running():
+        return 0
+    return sum(1 for j in scheduler.get_jobs() if str(j.id).startswith("sched:"))
+
+
+def build_scheduled_trigger(
+    trigger_type: str,
+    *,
+    cron_expression: str | None = None,
+    interval_minutes: int | None = None,
+    run_at: datetime | str | None = None,
+    timezone_name: str = "Asia/Shanghai",
+):
+    """按调度配置构造并校验 APScheduler Trigger 对象。"""
+    try:
+        tz = pytz.timezone((timezone_name or "Asia/Shanghai").strip() or "Asia/Shanghai")
+    except Exception as exc:
+        raise ValueError(f"无效的调度时区：{timezone_name}") from exc
+
+    ttype = (trigger_type or "cron").strip().lower()
+    if ttype == "cron":
+        expr = (cron_expression or "").strip()
+        if not expr:
+            raise ValueError("Cron 模式必须提供 5 段表达式（例如 30 8 * * *）")
+        try:
+            return CronTrigger.from_crontab(expr=expr, timezone=tz)
+        except Exception as exc:
+            raise ValueError(f"Cron 表达式格式非法（需标准 5 段，如 30 8 * * *）：{exc}") from exc
+
+    if ttype == "interval":
+        mins = int(interval_minutes or 0)
+        if mins < 1 or mins > 10080:
+            raise ValueError("固定间隔分钟数须在 1 到 10080 之间")
+        return IntervalTrigger(minutes=mins, timezone=tz)
+
+    if ttype == "date":
+        if run_at is None:
+            raise ValueError("一次性定时模式必须提供执行时间 run_at")
+        if isinstance(run_at, str):
+            dt = datetime.strptime(run_at.strip(), "%Y-%m-%d %H:%M:%S")
+        else:
+            dt = run_at
+        if dt.tzinfo is None:
+            dt = tz.localize(dt)
+        return DateTrigger(run_date=dt, timezone=tz)
+
+    raise ValueError(f"不支持的调度类型：{trigger_type}")
+
+
+def compute_next_run_time(
+    trigger_type: str,
+    *,
+    cron_expression: str | None = None,
+    interval_minutes: int | None = None,
+    run_at: datetime | str | None = None,
+    timezone_name: str = "Asia/Shanghai",
+) -> datetime | None:
+    """预估下一次触发时间（即使调度器暂未启动也可向前端展示）。"""
+    trigger = build_scheduled_trigger(
+        trigger_type,
+        cron_expression=cron_expression,
+        interval_minutes=interval_minutes,
+        run_at=run_at,
+        timezone_name=timezone_name,
+    )
+    tz = pytz.timezone((timezone_name or "Asia/Shanghai").strip() or "Asia/Shanghai")
+    now = datetime.now(tz)
+    return trigger.get_next_fire_time(None, now)
+
+
+def get_scheduled_job_next_run(task_uid: str) -> datetime | None:
+    """查询运行中调度器记录的精确下次触发时间。"""
+    if not is_scheduler_running():
+        return None
+    job = scheduler.get_job(_scheduled_job_id(task_uid))
+    return job.next_run_time if job else None
+
+
+def remove_scheduled_task_job(task_uid: str) -> None:
+    """从运行中的调度器移除指定自动化 Agent 任务。"""
+    job_id = _scheduled_job_id(task_uid)
+    if scheduler.get_job(job_id):
+        scheduler.remove_job(job_id)
+
+
+def sync_scheduled_task_job(task: ScheduledTask) -> datetime | None:
+    """将数据库中的 ScheduledTask 同步到运行中的 APScheduler（停用/删除时自动移除）。"""
+    job_id = _scheduled_job_id(task.task_uid)
+    if not is_scheduler_running():
+        return None
+    if task.is_deleted or not task.is_enabled:
+        remove_scheduled_task_job(task.task_uid)
+        return None
+
+    from app.services.automations.automation_service import execute_scheduled_task_job
+
+    trigger = build_scheduled_trigger(
+        task.trigger_type,
+        cron_expression=task.cron_expression,
+        interval_minutes=task.interval_minutes,
+        run_at=task.run_at,
+        timezone_name=task.timezone or "Asia/Shanghai",
+    )
+    job = scheduler.add_job(
+        execute_scheduled_task_job,
+        trigger=trigger,
+        id=job_id,
+        args=[task.task_uid],
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=300,
+    )
+    return job.next_run_time
+
+
 async def scheduler_init(config=None) -> bool:
     """抢占多 Worker 调度锁后加载数据库任务并启动调度器。"""
     if getattr(scheduler, "running", False):
@@ -327,6 +455,14 @@ async def scheduler_init(config=None) -> bool:
         async with AsyncSessionLocal() as db:
             stmt = select(ApsTask).where(ApsTask.is_deleted == 0)
             tasks = (await db.execute(stmt)).scalars().all()
+            sched_tasks = (
+                await db.execute(
+                    select(ScheduledTask).where(
+                        ScheduledTask.is_deleted == 0,
+                        ScheduledTask.is_enabled.is_(True),
+                    )
+                )
+            ).scalars().all()
 
         for task in tasks:
             task_id = task.task_id
@@ -351,6 +487,15 @@ async def scheduler_init(config=None) -> bool:
                 task_handler.add_task()
 
         scheduler.start()
+        loaded_auto = 0
+        for st in sched_tasks:
+            try:
+                sync_scheduled_task_job(st)
+                loaded_auto += 1
+            except Exception as exc:
+                logger.warning(f"加载定时自动化 Agent 任务失败已跳过: task_uid={st.task_uid}, err={exc}")
+        if loaded_auto:
+            logger.info(f">>> 已加载 {loaded_auto} 条定时自动化 Agent 任务")
         return True
     except Exception:
         await scheduler_shutdown()
