@@ -34,7 +34,7 @@ class SkillDefinition(CustomBaseModel):
         Boolean,
         nullable=False,
         default=True,
-        server_default=text("1"),
+        server_default=true(),
         comment="是否允许对话按用户消息自动匹配挂载",
     )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")

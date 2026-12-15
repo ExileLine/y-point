@@ -4,7 +4,7 @@
 
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import ToolCallability, ToolExecutionType, ToolRiskLevel, ToolSourceType
@@ -35,7 +35,7 @@ class ToolDefinition(CustomBaseModel):
     input_schema_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict, comment="参数 JSON Schema")
     execution_config_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict, comment="执行配置")
     default_requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="默认是否需要人工审批")
-    allow_auto_match: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", comment="是否允许对话按消息自动匹配挂载")
+    allow_auto_match: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true(), comment="是否允许对话按消息自动匹配挂载")
     tags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, comment="工具领域标签列表")
     timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30, comment="单次工具调用超时秒数")
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")

@@ -4,7 +4,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel, ShanghaiDateTime
@@ -41,7 +41,7 @@ class ScheduledTask(CustomBaseModel):
         Boolean,
         nullable=False,
         default=True,
-        server_default=text("1"),
+        server_default=true(),
         comment="是否允许本次任务使用内置联网搜索与网页抓取",
     )
     extra_subagent_uids_json: Mapped[list[str]] = mapped_column(
@@ -103,7 +103,7 @@ class ScheduledTask(CustomBaseModel):
         Boolean,
         nullable=False,
         default=True,
-        server_default=text("1"),
+        server_default=true(),
         comment="是否启用定时调度",
     )
     run_count: Mapped[int] = mapped_column(

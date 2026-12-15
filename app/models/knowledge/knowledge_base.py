@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : knowledge_base.py
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, String, text
+from sqlalchemy import BigInteger, Boolean, Index, Integer, String, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode
@@ -31,7 +31,7 @@ class KnowledgeBase(CustomBaseModel):
         Boolean,
         nullable=False,
         default=True,
-        server_default=text("1"),
+        server_default=true(),
         comment="是否允许对话按用户消息自动匹配挂载",
     )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")

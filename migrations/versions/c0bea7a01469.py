@@ -29,7 +29,7 @@ def upgrade() -> None:
     sa.Column('default_subagent_uids_json', sa.JSON(), server_default=sa.text("'[]'"), nullable=False, comment='选用模板时默认附带的协同子 Agent UID 列表'),
     sa.Column('default_thinking_mode', sa.String(length=16), nullable=True, comment='选用模板时默认思考模式（enabled / auto / disabled）'),
     sa.Column('usage_count', sa.Integer(), server_default=sa.text('0'), nullable=False, comment='累计使用次数'),
-    sa.Column('is_enabled', sa.Boolean(), server_default=sa.text('1'), nullable=False, comment='是否启用'),
+    sa.Column('is_enabled', sa.Boolean(), server_default=sa.true(), nullable=False, comment='是否启用'),
     sa.Column('owner_id', sa.BigInteger(), nullable=True, comment='归属用户 ID（NULL 表示团队共享）'),
     sa.Column('create_time', sa.DateTime(timezone=True), nullable=False, comment='创建时间'),
     sa.Column('update_time', sa.DateTime(timezone=True), nullable=False, comment='更新时间'),

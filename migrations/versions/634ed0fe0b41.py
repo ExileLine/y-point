@@ -28,7 +28,7 @@ def upgrade() -> None:
     sa.Column('model_uid', sa.String(length=64), nullable=True, comment='可选：临时覆盖使用的模型 UID'),
     sa.Column('prompt', sa.Text(), nullable=False, comment='每次触发时下发给 Agent 的自然语言任务指令'),
     sa.Column('thinking_mode', sa.String(length=16), server_default=sa.text("'auto'"), nullable=False, comment='思考模式（enabled / auto / disabled）'),
-    sa.Column('enable_web_search', sa.Boolean(), server_default=sa.text('1'), nullable=False, comment='是否允许本次任务使用内置联网搜索与网页抓取'),
+    sa.Column('enable_web_search', sa.Boolean(), server_default=sa.true(), nullable=False, comment='是否允许本次任务使用内置联网搜索与网页抓取'),
     sa.Column(
         'extra_subagent_uids_json',
         sa.JSON(),
@@ -60,7 +60,7 @@ def upgrade() -> None:
     sa.Column('webhook_secret_encrypted', sa.Text(), nullable=True, comment='加密存储的加签密钥'),
     sa.Column('notify_policy', sa.String(length=32), server_default=sa.text("'always'"), nullable=False, comment='推送策略（always / on_error / on_keyword）'),
     sa.Column('notify_keywords_json', sa.JSON(), server_default=sa.text("'[]'"), nullable=False, comment='命中关键词推送列表'),
-    sa.Column('is_enabled', sa.Boolean(), server_default=sa.text('1'), nullable=False, comment='是否启用定时调度'),
+    sa.Column('is_enabled', sa.Boolean(), server_default=sa.true(), nullable=False, comment='是否启用定时调度'),
     sa.Column('run_count', sa.Integer(), server_default=sa.text('0'), nullable=False, comment='累计触发运行次数'),
     sa.Column('last_run_uid', sa.String(length=64), nullable=True, comment='最近一次执行生成的 Run UID'),
     sa.Column('last_session_uid', sa.String(length=64), nullable=True, comment='最近一次执行所属会话 UID'),

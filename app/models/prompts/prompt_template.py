@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : prompt_template.py
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
@@ -50,7 +50,7 @@ class PromptTemplate(CustomBaseModel):
         Boolean,
         nullable=False,
         default=True,
-        server_default=text("1"),
+        server_default=true(),
         comment="是否启用",
     )
     owner_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="归属用户 ID（NULL 表示团队共享）")

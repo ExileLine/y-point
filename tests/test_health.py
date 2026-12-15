@@ -4,6 +4,7 @@
 # @File    : test_health.py
 
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +15,9 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 from loguru import logger
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.schema import CreateTable
 
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -129,3 +132,20 @@ def test_request_log(app, media, body):
         logger.remove(sink)
     output = log.getvalue()
     assert "***" in output and all(secret not in output for secret in ("body-value", "header-value", "query-value"))
+
+
+def test_boolean_server_defaults_are_postgresql_compatible():
+    """确保所有模型与 Alembic 迁移中的 Boolean 列默认值均使用跨方言 true()/false()，避免 PostgreSQL 报 integer default 异常。"""
+    pg_dialect = postgresql.dialect()
+    bad_ddl_re = re.compile(r"\bBOOLEAN\s+DEFAULT\s+[01]\b", re.IGNORECASE)
+    for table in Base.metadata.sorted_tables:
+        ddl = str(CreateTable(table).compile(dialect=pg_dialect))
+        assert not bad_ddl_re.search(ddl), f"模型表 {table.name} 生成了不兼容 PostgreSQL 的布尔整型默认值:\n{ddl}"
+
+    bad_mig_re = re.compile(
+        r"sa\.Boolean\(\)[^)\n]*server_default\s*=\s*(?:sa\.text\(\s*['\"][01]['\"]\s*\)|['\"][01]['\"])",
+        re.DOTALL,
+    )
+    for mig_file in sorted((ROOT / "migrations" / "versions").glob("*.py")):
+        content = mig_file.read_text(encoding="utf-8")
+        assert not bad_mig_re.search(content), f"迁移文件 {mig_file.name} 包含不兼容 PostgreSQL 的 Boolean 整型 server_default，请改用 sa.true()/sa.false()"
