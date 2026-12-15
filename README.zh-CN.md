@@ -57,13 +57,38 @@
 
 ## 界面预览
 
+### 输入框 `@Agent` 精确点名协同（`/chat`）
+*在对话输入框键入 `@` 即时呼出带能力画像（领域标签、绑定工具 / 技能 / 知识库计数）的协同子 Agent 列表，支持单轮同时点名多位专家，按策略 B 自动评估适配度与诚实拒单补位。*
+
+![输入框 @Agent 精确点名协同](docs/images/chat-mention-at.png)
+
+### 输入框 `/` 快捷 Prompt 模板（`/chat`）
+*行首键入 `/` 呼出按高频排序的个人与团队共享 Prompt 模板（内置 `/review`、`/prd`、`/summary`、`/sql`、`/translate` 及自定义业务模板），支持 `{{占位符}}` 自动高亮选中与默认 `@Agent` / 深度思考联动。*
+
+![输入框 / 快捷 Prompt 模板](docs/images/chat-slash-prompts.png)
+
+### 结构化交互式提问澄清 —— Ask User 多问题表单（`/chat`）
+*基于 PydanticAI 原生 `CallDeferred(kind="question")`，需求存在关键歧义时安全暂停并弹出 Aether 交互卡片，支持单次抛出多题编号表单（单选 / 多选 / 自定义补充 / 文本回答 / 一键跳过）。*
+
+![Ask User 多问题结构化澄清表单](docs/images/chat-ask-user-form.png)
+
+### 对话内语义创建定时任务与快捷动作卡片（`/chat`）
+*无需切换页面，直接在对话中用自然语言创建、查看、修改、暂停或删除定时自动化任务，并在聊天气泡下方自动呈现「立即试跑 / 暂停 / 管理任务」内联快捷卡片。*
+
+![对话内语义创建定时任务](docs/images/chat-semantic-automation.png)
+
+### 定时自动化任务与群机器人推送控制台（`/automations`）
+*统一管理内置 APScheduler 异步调度作业（`Cron` / 固定间隔 / 单次触发），实时展示调度器运行状态、单任务防重入保护，以及飞书、企微、钉钉、Slack 与自定义 Webhook 推送记录。*
+
+![定时自动化任务管理台](docs/images/automations-console.png)
+
 ### 运行检查（Run Inspector）—— 多 Agent 协同、Layer 1 路由与工具审计（`/chat`）
-*在对话工作台右侧一键展开本轮全链路透视：主 / 子 Agent 3 层执行树、MCP / 知识库 / 技能 / 自定义工具 Layer 1 路由决策、分 Agent 任务拆解、工具调用耗时与摘要审计及关联产物。*
+*在对话工作台右侧一键展开本轮全链路透视：主 / 子 Agent 3 层执行树、`@点名` 子 Agent 与 MCP / 知识库 / 技能 / 自定义工具 Layer 1 路由决策、分 Agent 任务拆解、工具调用耗时与摘要审计及关联产物。*
 
 ![运行检查 Run Inspector 多 Agent 路由与审计](docs/images/run-inspector.png)
 
 ### 运行记录（Execution Trace）查看树（`/runs`）
-*随时回溯任意历史多 Agent 运行实例，直观查看主/子 Agent 嵌套深度（`深度 0 → 1 → 2`）、Layer 1 路由命中与跳过明细、任务拆解清单、工具调用审计及关联产物在线预览。*
+*随时回溯任意历史多 Agent 运行实例，直观查看主/子 Agent 嵌套深度（`深度 0 → 1 → 2`）、`@点名` 与 Layer 1 路由命中明细、任务拆解清单、工具调用审计及关联产物在线预览。*
 
 ![运行记录 Execution Trace 查看树](docs/images/execution-trace-tree.png)
 
@@ -72,8 +97,8 @@
 
 ![内置分析与评测看板](docs/images/runs-analytics.png)
 
-### 沙箱治理与审计控制台（`/sandbox`）
-*实时并发槽位监控、容器镜像白名单强校验、一键镜像预热，以及全链路执行与违规拦截审计日志。*
+### 沙箱治理、预制业务 Python 镜像与审计控制台（`/sandbox`）
+*实时并发槽位监控、容器镜像白名单强校验、预制业务分析镜像模板（`yp-sandbox-py:3.12`，预装 `pandas`/`openpyxl`/`python-docx`/`pypdf`/`matplotlib` 等常用库，支持一键复制构建命令与预热），以及全链路执行与拦截审计日志。*
 
 ![沙箱治理与审计控制台](docs/images/sandbox-governance.png)
 

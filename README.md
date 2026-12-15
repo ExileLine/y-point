@@ -57,13 +57,38 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ## Screenshots
 
+### Composer `@Agent` Mention — Multi-Specialist Collaboration (`/chat`)
+*Type `@` in the chat composer to pin one or more specialist sub-agents with inline capability profiles (tags, tools, skills, knowledge bases) — backed by Strategy B fit evaluation, automatic fallback, and Run Inspector audit.*
+
+![Composer @Agent Mention](docs/images/chat-mention-at.png)
+
+### Composer `/` Slash Prompt Templates (`/chat`)
+*Type `/` at the start of input to insert personal or team-shared prompt templates (`/sla-review`, `/review`, `/prd`, `/summary`, `/sql`, `/translate`) with `{{placeholder}}` auto-selection and optional preset `@Agent` / thinking-mode linkage.*
+
+![Composer / Slash Prompt Templates](docs/images/chat-slash-prompts.png)
+
+### Structured Clarification — Ask User Multi-Question Form (`/chat`)
+*Pause cleanly into an interactive Aether card supporting batched multi-question forms (single-select, multi-select, free text, custom notes, and skip-to-default) powered by PydanticAI native `CallDeferred(kind="question")`.*
+
+![Ask User Multi-Question Form](docs/images/chat-ask-user-form.png)
+
+### Conversational Scheduled Tasks & Inline Quick-Action Card (`/chat`)
+*Create, query, modify, pause/resume, or trigger automated agent tasks directly via natural language in chat — complete with an inline action card for one-click dry-run, pause, and console jump-back.*
+
+![Conversational Scheduled Tasks in Chat](docs/images/chat-semantic-automation.png)
+
+### Scheduled Automations & Group Bot Webhooks Console (`/automations`)
+*Manage APScheduler `Cron` / `Interval` / `Date` jobs with real-time scheduler status, single-flight protection, fresh or fixed session modes, and Feishu / WeCom / DingTalk / Slack / Custom webhook delivery.*
+
+![Scheduled Automations Console](docs/images/automations-console.png)
+
 ### Run Inspector — Multi-Agent Delegation, Layer 1 Routing & Tool Audit (`/chat`)
-*Inspect every turn end-to-end inside the chat workspace: 3-level coordinator/subagent execution tree, Layer 1 routing decisions (MCP, Knowledge Base, Skill, Custom Tool), per-agent task breakdown, tool call audit with latency previews, and linked deliverables.*
+*Inspect every turn end-to-end inside the chat workspace: 3-level coordinator/subagent execution tree, `@Agent` & Layer 1 routing decisions (Subagent, MCP, Knowledge Base, Skill, Custom Tool), per-agent task breakdown, tool call audit with latency previews, and linked deliverables.*
 
 ![Run Inspector Multi-Agent Routing & Audit](docs/images/run-inspector.png)
 
 ### Execution Trace Tree (`/runs`)
-*Drill down into any historical multi-agent run to inspect nested agent depth (`depth 0 → 1 → 2`), Layer 1 routing hit/skip decisions, grouped plan tasks, tool invocation timings, and one-click artifact previews.*
+*Drill down into any historical multi-agent run to inspect nested agent depth (`depth 0 → 1 → 2`), `@Agent` & Layer 1 routing hit/skip decisions, grouped plan tasks, tool invocation timings, and one-click artifact previews.*
 
 ![Execution Trace Tree](docs/images/execution-trace-tree.png)
 
@@ -72,8 +97,8 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ![Built-in Analytics & Eval Dashboard](docs/images/runs-analytics.png)
 
-### OpenSandbox Governance & Audit Console (`/sandbox`)
-*Real-time concurrency slots, container image allowlists, one-click image warm-up, and persistent execution/rejection audit trails.*
+### OpenSandbox Governance, Pre-Built Python Image & Audit Console (`/sandbox`)
+*Real-time concurrency slots, container image allowlists, curated pre-built business Python image presets (`yp-sandbox-py:3.12` with `pandas`/`openpyxl`/`python-docx`/`pypdf`/`matplotlib`), one-click warm-up, and persistent execution/rejection audit trails.*
 
 ![OpenSandbox Governance & Audit Console](docs/images/sandbox-governance.png)
 
