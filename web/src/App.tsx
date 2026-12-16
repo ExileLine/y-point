@@ -14,6 +14,7 @@ const ToolsResourcesPage = lazy(() => import("./pages/ToolsResourcesPage"));
 const SkillsPage = lazy(() => import("./pages/SkillsPage"));
 const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
 const RunsPage = lazy(() => import("./pages/RunsPage"));
+const TeamsPage = lazy(() => import("./pages/TeamsPage"));
 const AutomationsPage = lazy(() => import("./pages/AutomationsPage"));
 const SandboxPage = lazy(() => import("./pages/SandboxPage"));
 const ApiKeysPage = lazy(() => import("./pages/ApiKeysPage"));
@@ -69,6 +70,7 @@ export default function App() {
           >
             <Route index element={<Navigate to="/chat" replace />} />
             <Route path="chat" element={<ChatPage />} />
+            <Route path="teams" element={<TeamsPage />} />
             <Route path="agents" element={<AgentsPage />} />
             <Route path="agents/:agentUid" element={<AgentEditorPage />} />
             <Route path="models" element={<ModelsPage />} />

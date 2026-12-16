@@ -51,7 +51,7 @@ async def ag_ui_run(
         created_session = await session_service.create_session(
             db,
             admin.id,
-            SessionCreateIn(default_agent_uid=forwarded.agent_uid, title=auto_title),
+            SessionCreateIn(default_agent_uid=forwarded.agent_uid, team_uid=forwarded.team_uid, title=auto_title),
             actor=admin,
         )
         session_uid = created_session["session_uid"]
@@ -62,6 +62,7 @@ async def ag_ui_run(
         session_uid=session_uid,
         user_message=user_message,
         agent_uid=forwarded.agent_uid,
+        team_uid=forwarded.team_uid,
         model_uid=forwarded.model_uid,
         thinking_mode=forwarded.thinking_mode.value,
         idempotency_key=forwarded.idempotency_key,

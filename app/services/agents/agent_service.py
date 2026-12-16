@@ -471,6 +471,8 @@ async def build_agent_config_snapshot(
     extra_tool_uids: list[str] | None = None,
     extra_subagent_uids: list[str] | None = None,
     enable_web_search_override: bool | None = None,
+    team_context: dict[str, Any] | None = None,
+    team_shared_instructions: str | None = None,
     actor: Admin | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户权限与消息动态匹配候选子 Agent 与能力池。"""
@@ -558,11 +560,46 @@ async def build_agent_config_snapshot(
         runtime_settings["enable_web_search"] = bool(enable_web_search_override)
     approval_policy = runtime_settings["approval_policy"]
 
+    # 合并智能体团队成员与共享资产（确保团队成员永不被 Top-K 截断，团队知识库与技能自动共享）
+    effective_extra_subagents: list[str] = list(extra_subagent_uids or [])
+    effective_extra_kbs: list[str] = list(extra_kb_uids or [])
+    effective_extra_skills: list[str] = list(extra_skill_uids or [])
+    team_member_meta_by_uid: dict[str, dict[str, Any]] = {}
+    if team_context:
+        for tm in team_context.get("members") or []:
+            t_uid = str(tm.get("agent_uid") or "")
+            if t_uid:
+                team_member_meta_by_uid[t_uid] = tm
+                if t_uid not in effective_extra_subagents:
+                    effective_extra_subagents.append(t_uid)
+        for m_uid in team_context.get("member_agent_uids") or []:
+            if m_uid and m_uid not in effective_extra_subagents:
+                effective_extra_subagents.append(m_uid)
+        for kb_uid in team_context.get("shared_kb_uids") or []:
+            if kb_uid and kb_uid not in effective_extra_kbs:
+                effective_extra_kbs.append(kb_uid)
+        for sk_uid in team_context.get("shared_skill_uids") or []:
+            if sk_uid and sk_uid not in effective_extra_skills:
+                effective_extra_skills.append(sk_uid)
+
     # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）
     excluded = {agent_uid} | set(exclude_agent_uids or set())
     available = await load_available_subagents(db, exclude_agent_uids=excluded, actor=actor)
-    routing = match_subagents_for_message(user_message, available, pinned_agent_uids=extra_subagent_uids)
+    routing = match_subagents_for_message(user_message, available, pinned_agent_uids=effective_extra_subagents)
     subagents = routing["matched_candidates"]
+    if team_member_meta_by_uid:
+        for sub in subagents:
+            tm = team_member_meta_by_uid.get(sub.get("agent_uid") or "")
+            if tm:
+                sub["team_member"] = True
+                sub["team_role_title"] = tm.get("role_title") or sub.get("name")
+                sub["team_role_kind"] = tm.get("role_kind") or "specialist"
+                sub["team_responsibility"] = tm.get("responsibility") or ""
+                if sub.get("agent_uid") not in set(extra_subagent_uids or []):
+                    sub["match_source"] = "team_member"
+                    reasons = [r for r in (sub.get("match_reasons") or []) if r != "用户 @ 点名"]
+                    reasons.insert(0, f"团队成员 · {sub['team_role_title']}")
+                    sub["match_reasons"] = reasons
     subagent_routing = {
         "strategy": routing["strategy"],
         "total_available": routing["total_available"],
@@ -738,7 +775,7 @@ async def build_agent_config_snapshot(
     skill_route_result = resolve_skill_candidates_for_turn(
         user_message=user_message,
         agent_bound_specs=agent_bound_skills,
-        pinned_user_uids=extra_skill_uids,
+        pinned_user_uids=effective_extra_skills,
         all_enabled_skills=list(all_enabled_skills),
     )
     skills = skill_route_result["selected_skills"]
@@ -800,7 +837,7 @@ async def build_agent_config_snapshot(
     kb_route_result = resolve_kb_candidates_for_turn(
         user_message=user_message,
         agent_bound_specs=agent_bound_kbs,
-        pinned_user_uids=extra_kb_uids,
+        pinned_user_uids=effective_extra_kbs,
         all_enabled_kbs=list(all_enabled_kbs),
         doc_filenames_by_kb=doc_filenames_by_kb,
     )
@@ -853,4 +890,6 @@ async def build_agent_config_snapshot(
         "skills": skills,
         "kb_routing": kb_routing,
         "knowledge_bases": knowledge_bases,
+        "team": team_context,
+        "team_shared_instructions": team_shared_instructions,
     }

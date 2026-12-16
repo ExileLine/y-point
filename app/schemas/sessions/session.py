@@ -13,6 +13,7 @@ class SessionCreateIn(BaseModel):
     """创建会话请求契约。"""
 
     default_agent_uid: str | None = Field(default=None, max_length=64, description="默认主 Agent UID（留空取系统默认）", examples=["agt_default_coordinator"])
+    team_uid: str | None = Field(default=None, max_length=64, description="可选：会话绑定的智能体团队 UID", examples=["team_builtin_data_report"])
     title: str | None = Field(default=None, max_length=255, description="会话标题", examples=["新对话"])
 
 
@@ -22,6 +23,7 @@ class SessionUpdateIn(BaseModel):
     title: str | None = Field(default=None, max_length=255, description="会话标题", examples=["多 Agent 方案调研"])
     state: SessionState | None = Field(default=None, description="会话状态", examples=[SessionState.ACTIVE])
     default_agent_uid: str | None = Field(default=None, max_length=64, description="切换默认主 Agent UID", examples=["agt_default_coordinator"])
+    team_uid: str | None = Field(default=None, max_length=64, description="切换或清空（传 null）绑定的智能体团队 UID", examples=[None])
 
 
 class SessionRunCreateIn(BaseModel):
@@ -29,6 +31,7 @@ class SessionRunCreateIn(BaseModel):
 
     message: str = Field(min_length=1, description="用户输入内容", examples=["请调研竞品定价策略"])
     agent_uid: str | None = Field(default=None, max_length=64, description="本次运行指定 Agent UID", examples=["agt_default_coordinator"])
+    team_uid: str | None = Field(default=None, max_length=64, description="可选：本次运行指定智能体团队 UID", examples=[None])
     thinking_mode: ThinkingMode = Field(default=ThinkingMode.AUTO, description="思考模式", examples=[ThinkingMode.AUTO])
     idempotency_key: str | None = Field(default=None, max_length=128, description="提交幂等键", examples=["req_001"])
     trigger_type: RunTriggerType = Field(default=RunTriggerType.USER_MESSAGE, description="触发来源", examples=[RunTriggerType.USER_MESSAGE])
@@ -42,6 +45,7 @@ class SessionOut(BaseModel):
 
     session_uid: str = Field(description="会话 UID", examples=["sess_xxx"])
     default_agent_uid: str = Field(description="默认主 Agent UID", examples=["agt_default_coordinator"])
+    team_uid: str | None = Field(default=None, description="绑定的智能体团队 UID", examples=[None])
     title: str | None = Field(default=None, description="会话标题", examples=["新对话"])
     state: str = Field(description="会话状态", examples=["active"])
     active_run_uid: str | None = Field(default=None, description="当前活跃 Run UID", examples=[None])

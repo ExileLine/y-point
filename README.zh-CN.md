@@ -4,7 +4,7 @@
 
 # Y-Point
 
-**轻量、可自托管的生产级多 Agent 协作与脚本沙箱运行平台 —— 基于 PydanticAI、AG-UI、OpenSandbox 与 pgvector 构建。**
+**轻量、可自托管的生产级多 Agent 团队协作平台 —— 无需手动配置，通过对话一键「招兵买马」组建智能体团队，按 SOP 协同与质检交付。**
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -45,7 +45,7 @@
 | 维度 | Y-Point | 轻量聊天壳 *(如 OpenWebUI 风格)* | 重型编排套件 *(如 Dify 风格)* |
 | :--- | :--- | :--- | :--- |
 | **部署体量** | 本地 SQLite 60 秒启动；生产单份 Compose（`PostgreSQL + pgvector` + `Redis` + 可选 `OpenSandbox`） | 轻量单容器或少量容器 | 多容器集群（通常 8–12+ 服务，含独立向量库 / 对象存储 / Worker / 观测组件） |
-| **编排与流式协议** | 原生 **PydanticAI** 协调者/专家委派 + **AG-UI SSE** + Redis 断线续传 + HITL 人工审批 + **Ask User 结构化提问澄清** + **运行中热注入补充上下文（Mid-Run Steering）** | 对话优先 UI + 插件/函数扩展 | 可视化拖拽 DAG / 低代码工作流编排 |
+| **编排与流式协议** | 原生 **PydanticAI** **智能体团队（Agent Team：对话一键招兵买马 / 顺序接力 SOP / 并行+门下省质检）** + **AG-UI SSE** + Redis 断线续传 + HITL 人工审批 + **Ask User 结构化提问澄清** + **运行中热注入补充上下文（Mid-Run Steering）** | 对话优先 UI + 插件/函数扩展 | 可视化拖拽 DAG / 低代码工作流编排 |
 | **代码与脚本沙箱** | 可治理的 **OpenSandbox** 临时隔离容器（镜像白名单、并发背压、单用户配额、`/sandbox` 审计） | 基础代码解释器或宿主机执行 | 独立沙箱 / 代码执行服务 |
 | **长文档与视觉 OCR** | 50 MB / 50 万字符多格式解析、按章节索引读取、视觉大模型 OCR 与 `pgvector` 混合检索 | 基础文件上传与切片 RAG | 内置知识库流水线（常配独立向量库） |
 | **Skill 与产物预览** | **Anthropic 标准 Skill ZIP** 导入 + 桌面端非阻塞分屏 Canvas 预览（`.docx`/`.pdf`/`.pptx`/`.xlsx`/`.html`/`.md`） | Markdown 对话与轻量网页产物 | 插件市场与工作流文本/JSON 输出 |
@@ -56,6 +56,21 @@
 ---
 
 ## 界面预览
+
+### 智能体团队控制台 —— 三大协作模式、岗位分工与开箱模板（`/teams`）
+*将多位专家编组为有明确 `specialist`（执行专家）与 `reviewer`（门下省质检审核官）分工的专属 AI 团队：开箱内置 3 套即用模板，原生支持 `coordinator` 自由协调、`pipeline` 顺序接力 SOP（支持橙色「人工确认」断点）与 `parallel_review` 并行+质检审核（可配返工轮次），并统一挂载团队共享知识库与技能。*
+
+![智能体团队控制台](docs/images/teams-console.png)
+
+### 对话一键「招兵买马」建团队与内联快捷卡片（`/chat`）
+*无需手动填表单，在对话中用自然语言说出岗位分工、协作模式与质检规则，主 Agent 自动调用 `create_agent_team` 批量招募新专家与门下省审校官、自动绑定当前会话，在顶部常驻团队横幅并在气泡下方渲染内联快捷卡片一键激活或跳转控制台。*
+
+![对话一键招兵买马建团队](docs/images/chat-team-recruit.png)
+
+### 团队顺序接力 SOP、门下省质检复核与 Run Inspector 审计（`/chat`）
+*顶部固定团队横幅完整展示活跃团队成员、金色盾牌质检官与多阶段 SOP 流转条；各专家在隔离上下文中接力产出并经门下省质检审核官签发 `VERDICT: PASS`（不通过可自动打回返工），右侧 Run Inspector 完整透视主/子执行树、激活团队协议与路由明细。*
+
+![团队 SOP 协作与 Run Inspector 审计](docs/images/chat-team-sop-collaboration.png)
 
 ### 输入框 `@Agent` 精确点名协同（`/chat`）
 *在对话输入框键入 `@` 即时呼出带能力画像（领域标签、绑定工具 / 技能 / 知识库计数）的协同子 Agent 列表，支持单轮同时点名多位专家，按策略 B 自动评估适配度与诚实拒单补位。*
@@ -126,7 +141,8 @@
 
 ## 核心能力
 
-### 1. 多 Agent 协作与 Run Inspector 透明观测
+### 1. 多 Agent 协作、智能体团队（Agent Team）与 Run Inspector 透明观测
+- **智能体团队（Agent Team：对话一键招兵买马 + 轻量 SOP + 门下省质检，`/teams` + `/chat`）**：支持按业务场景将多位专业 Agent 编组为专属 AI 团队，内置 3 套开箱模板（数据分析与汇报团队、长文档研报与方案评审团队、全天候情报调研与简报团队），提供 **3 大轻量协作模式** —— **`coordinator` 自由协调**、**`pipeline` 顺序接力 SOP**（支持任意阶段通过 `ask_user` 插入人工确认断点）与 **`parallel_review` 并行 + 门下省质检封驳**（显式区分 `specialist` 专家与 `reviewer` 质检审核官，支持 `PASS / REJECT` 审核闭环与可配置返工上限）。内置 5 个语义建队工具，支持在对话中一句话「招兵买马」批量创建新专家并编组（自动渲染内联 `TeamActionCards` 快捷卡片、顶部常驻团队横幅与 Run Inspector 团队审计）；团队统一共享知识库、Skill 与工作章程，同时严格保持各成员上下文隔离。
 - **协调者 + 专家 Agent 委派**：按业务角色配置专属 Prompt、模型、工具、Skill 与知识库，支持动态委派协同或直接指定成员执行。
 - **AG-UI SSE 流式与断线恢复**：实时展示思考过程、委派调用树、工具入参/出参与阶段进度，基于 Redis Streams / PubSub 支持刷新与断线续传。
 - **高危工具人工审批（HITL）**：敏感操作可配置人工审批，执行到安全节点自动暂停，确认放行或驳回后从断点继续。
@@ -280,7 +296,7 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 ```text
 .
 ├── app/
-│   ├── api/v1/          # FastAPI 路由（AG-UI、会话、Agent、工具、Skill、知识库、运行、沙箱治理、用户管理）
+│   ├── api/v1/          # FastAPI 路由（AG-UI、会话、智能体团队、Agent、工具、Skill、知识库、运行、沙箱治理、用户管理）
 │   ├── core/            # 配置、鉴权、凭据加密、OTel 遥测、中间件与生命周期
 │   ├── models/          # SQLAlchemy 2.0 异步数据模型
 │   ├── runtime/         # 多 Agent 执行引擎、Layer 1/2 路由、OpenSandbox 与沙箱治理

@@ -26,6 +26,7 @@ from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
 from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
+from app.models.teams.agent_team import AgentTeam
 from app.models.tools.agent_mcp_binding import AgentMcpBinding
 from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.mcp_server import McpServer
@@ -40,6 +41,7 @@ __all__ = [
     "AgentRun",
     "AgentSession",
     "AgentSkillBinding",
+    "AgentTeam",
     "AgentToolBinding",
     "ApiKey",
     "ApsTask",

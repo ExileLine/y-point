@@ -57,6 +57,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Slash,
   Sparkles,
   Square,
@@ -64,8 +65,10 @@ import {
   ThumbsUp,
   Trash2,
   Upload,
+  UsersRound,
   Volume2,
   VolumeX,
+  Workflow,
   Wrench,
   X,
 } from "lucide-react";
@@ -104,6 +107,7 @@ import {
   cancelRunContext,
   createClientId,
   downloadAuthenticatedUrl,
+  fetchAgentTeams,
   fetchAttachmentOutline,
   fetchMentionableAgents,
   fetchPromptTemplates,
@@ -118,6 +122,7 @@ import {
   updateScheduledTask,
   uploadAttachment,
   type AgentItem,
+  type AgentTeamItem,
   type ArtifactMeta,
   type AttachmentOutlineResult,
   type KbChunkItem,
@@ -478,6 +483,21 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   if (toolName === "trigger_scheduled_task") {
     return { badge: "定时任务", badgeColor: "purple", label: "试跑定时任务" };
   }
+  if (toolName === "create_agent_team") {
+    return { badge: "智能体团队", badgeColor: "blue", label: "组建智能体团队" };
+  }
+  if (toolName === "list_agent_teams") {
+    return { badge: "智能体团队", badgeColor: "blue", label: "查询智能体团队" };
+  }
+  if (toolName === "update_agent_team") {
+    return { badge: "智能体团队", badgeColor: "blue", label: "更新智能体团队" };
+  }
+  if (toolName === "delete_agent_team") {
+    return { badge: "智能体团队", badgeColor: "blue", label: "删除智能体团队" };
+  }
+  if (toolName === "activate_team_template") {
+    return { badge: "智能体团队", badgeColor: "blue", label: "激活团队模板" };
+  }
   return { badge: null, label: toolName };
 }
 
@@ -550,6 +570,12 @@ function MarkdownCodeBlock({ language, codeText }: { language: string; codeText:
 }
 
 const WELCOME_STARTERS = [
+  {
+    title: "对话一键组建 AI 团队",
+    desc: "一句话「招兵买马」自动创建岗位专家、SOP 与质检分工",
+    prompt: "帮我组建一个「电商经营分析团队」，包含数据清洗分析官、竞品调研员、质检审核官和周报撰写官，采用并行+质检审核模式。",
+    icon: UsersRound,
+  },
   {
     title: "多 Agent 协同分析",
     desc: "拆解复杂目标并调度专家子 Agent 协同输出方案",
@@ -959,6 +985,201 @@ function AutomationActionCards({
               ) : null}
               <Button size="small" icon={<ExternalLink size={12} />} onClick={() => onNavigate(card.manageUrl)}>
                 管理任务
+              </Button>
+            </Space>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface ParsedTeamCardItem {
+  key: string;
+  action: "created" | "updated" | "activated" | "deleted";
+  teamUid: string;
+  name: string;
+  collaborationMode: string;
+  boundToCurrentSession?: boolean;
+  members: Array<{ name: string; roleTitle: string; roleKind: string }>;
+  recruitedCount: number;
+  manageUrl: string;
+}
+
+const TEAM_CARD_TOOL_NAMES = new Set([
+  "create_agent_team",
+  "update_agent_team",
+  "activate_team_template",
+  "delete_agent_team",
+]);
+
+const TEAM_MODE_LABELS: Record<string, { label: string; color: string }> = {
+  coordinator: { label: "自由协调", color: "blue" },
+  pipeline: { label: "顺序接力 SOP", color: "purple" },
+  parallel_review: { label: "并行 + 质检审核", color: "gold" },
+};
+
+const TEAM_ACTION_META: Record<ParsedTeamCardItem["action"], { label: string; color: string }> = {
+  created: { label: "已组建智能体团队", color: "blue" },
+  updated: { label: "已更新团队配置", color: "cyan" },
+  activated: { label: "已激活团队模板", color: "geekblue" },
+  deleted: { label: "已删除智能体团队", color: "default" },
+};
+
+function parseTeamCardPayload(key: string, rawText: string | null | undefined): ParsedTeamCardItem | null {
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (obj.ok !== true) return null;
+    const action = String(obj.action || "");
+    if (action !== "created" && action !== "updated" && action !== "activated" && action !== "deleted") {
+      return null;
+    }
+    const team = (obj.team && typeof obj.team === "object" ? obj.team : null) as Record<string, unknown> | null;
+    if (!team || !team.team_uid) return null;
+    const rawMembers = Array.isArray(team.members) ? team.members : [];
+    const members = rawMembers
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+      .map((m) => ({
+        name: String(m.name || m.role_title || ""),
+        roleTitle: String(m.role_title || m.name || ""),
+        roleKind: String(m.role_kind || "specialist"),
+      }));
+    const recruited =
+      typeof obj.recruited_count === "number"
+        ? obj.recruited_count
+        : Array.isArray(obj.recruited_agents)
+          ? obj.recruited_agents.length
+          : 0;
+    return {
+      key,
+      action,
+      teamUid: String(team.team_uid),
+      name: String(team.name || team.team_uid),
+      collaborationMode: String(team.collaboration_mode || "coordinator"),
+      boundToCurrentSession: Boolean(obj.bound_to_current_session),
+      members,
+      recruitedCount: recruited,
+      manageUrl: String(obj.manage_url || "/teams"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractTeamCards(
+  liveCalls?: LiveToolCall[],
+  persistedInvocations?: RunToolInvocationItem[],
+): ParsedTeamCardItem[] {
+  const result: ParsedTeamCardItem[] = [];
+  const seen = new Set<string>();
+  const pushCard = (card: ParsedTeamCardItem | null) => {
+    if (!card) return;
+    const dedupKey = `${card.action}:${card.teamUid}`;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    result.push(card);
+  };
+  if (liveCalls?.length) {
+    for (const tc of liveCalls) {
+      if (TEAM_CARD_TOOL_NAMES.has(tc.toolCallName) && tc.resultText) {
+        pushCard(parseTeamCardPayload(tc.toolCallId, tc.resultText));
+      }
+    }
+  }
+  if (persistedInvocations?.length) {
+    for (const inv of persistedInvocations) {
+      if (TEAM_CARD_TOOL_NAMES.has(inv.tool_name) && inv.result_preview) {
+        pushCard(parseTeamCardPayload(inv.invocation_uid, inv.result_preview));
+      }
+    }
+  }
+  return result;
+}
+
+function TeamActionCards({
+  cards,
+  activeTeamUid,
+  onActivateTeam,
+  onNavigate,
+}: {
+  cards: ParsedTeamCardItem[];
+  activeTeamUid: string | null;
+  onActivateTeam: (teamUid: string) => void;
+  onNavigate: (path: string) => void;
+}) {
+  if (!cards.length) {
+    return null;
+  }
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+      {cards.map((card) => {
+        const meta = TEAM_ACTION_META[card.action];
+        const modeMeta = TEAM_MODE_LABELS[card.collaborationMode] || TEAM_MODE_LABELS.coordinator;
+        const isCurrentlyActive = activeTeamUid === card.teamUid;
+        return (
+          <div
+            key={card.key}
+            style={{
+              border: "1px solid var(--yp-color-border)",
+              borderRadius: "var(--yp-radius-lg)",
+              background: "var(--yp-color-surface-subtle)",
+              padding: "10px 12px",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 220, flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <UsersRound size={14} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                <Tag color={meta.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                  {meta.label}
+                </Tag>
+                <span style={{ fontWeight: 600, fontSize: 13, color: "var(--yp-color-text)" }}>{card.name}</span>
+                {card.action !== "deleted" ? (
+                  <Tag color={modeMeta.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                    {modeMeta.label}
+                  </Tag>
+                ) : null}
+                {card.recruitedCount > 0 ? (
+                  <Tag color="purple" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                    新招募 {card.recruitedCount} 位专家
+                  </Tag>
+                ) : null}
+              </div>
+              {card.members.length > 0 ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {card.members.slice(0, 6).map((m, i) => (
+                    <Tag
+                      key={`${m.roleTitle}-${i}`}
+                      color={m.roleKind === "reviewer" ? "gold" : "default"}
+                      style={{ marginInlineEnd: 0, fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}
+                    >
+                      {m.roleKind === "reviewer" ? <ShieldCheck size={11} /> : <Bot size={11} />}
+                      <span>{m.roleTitle}</span>
+                    </Tag>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <Space size={6} wrap>
+              {card.action !== "deleted" ? (
+                <Button
+                  size="small"
+                  type={isCurrentlyActive ? "default" : "primary"}
+                  icon={<UsersRound size={12} />}
+                  onClick={() => onActivateTeam(card.teamUid)}
+                >
+                  {isCurrentlyActive ? "已激活当前团队" : "立即使用该团队"}
+                </Button>
+              ) : null}
+              <Button size="small" icon={<ExternalLink size={12} />} onClick={() => onNavigate(card.manageUrl)}>
+                团队控制台
               </Button>
             </Space>
           </div>
@@ -1877,6 +2098,11 @@ export default function ChatPage() {
   const lastUserPromptRef = useRef<string>("");
   const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
   const initialNewParamRef = useRef<boolean>(searchParams.get("new") === "1");
+  const initialTeamParamRef = useRef<string | null>(searchParams.get("team"));
+  const initialRecruitParamRef = useRef<boolean>(searchParams.get("recruit") === "1");
+  const [teams, setTeams] = useState<AgentTeamItem[]>([]);
+  const [selectedTeamUid, setSelectedTeamUid] = useState<string | null>(null);
+  const [teamBannerCollapsed, setTeamBannerCollapsed] = useState(false);
   const [agentFilterOpen, setAgentFilterOpen] = useState(false);
   const [stageDragOver, setStageDragOver] = useState(false);
   const stageDragDepthRef = useRef(0);
@@ -2020,6 +2246,10 @@ export default function ChatPage() {
       default_agent_name: detail.default_agent_name,
       default_agent_code: detail.default_agent_code,
       default_agent_is_default: detail.default_agent_is_default,
+      team_uid: detail.team_uid ?? null,
+      team_name: detail.team_name ?? null,
+      team_collaboration_mode: detail.team_collaboration_mode ?? null,
+      team_member_count: detail.team_member_count ?? 0,
       title: detail.title,
       state: detail.state,
       active_run_uid: detail.active_run_uid,
@@ -2050,6 +2280,7 @@ export default function ChatPage() {
         }
         setSessionDetail(detail);
         setSelectedAgentUid(detail.default_agent_uid);
+        setSelectedTeamUid(detail.team_uid ?? null);
         if (!sessionAgentFilterRef.current && !appliedSessionSearchRef.current) {
           ensureSessionInList(detail);
         }
@@ -2212,12 +2443,16 @@ export default function ChatPage() {
           return r.items;
         })
         .catch(() => [] as ToolSummaryItem[]),
+      fetchAgentTeams({ page_size: 100 })
+        .then((r) => (r.items || []).filter((t) => t.is_enabled))
+        .catch(() => [] as AgentTeamItem[]),
     ])
-      .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList, toolList]) => {
+      .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList, toolList, teamList]) => {
         if (!active) {
           return;
         }
         setAgents(agentList);
+        setTeams(teamList);
         setModels(modelList);
         setSkills(skillList.filter((s) => s.is_enabled));
         setMcpServers(mcpList.filter((m) => m.is_enabled));
@@ -2231,11 +2466,32 @@ export default function ChatPage() {
         }
         const startNewDraft = initialNewParamRef.current;
         initialNewParamRef.current = false;
+        const startRecruit = initialRecruitParamRef.current;
+        initialRecruitParamRef.current = false;
+        const fromTeamQuery = initialTeamParamRef.current;
+        initialTeamParamRef.current = null;
         const fromQuery = initialSessionParamRef.current;
         initialSessionParamRef.current = null;
+        if (fromTeamQuery) {
+          const targetTeam = teamList.find((t) => t.team_uid === fromTeamQuery);
+          if (targetTeam) {
+            setSelectedTeamUid(targetTeam.team_uid);
+            setSelectedAgentUid(targetTeam.coordinator_agent_uid);
+          }
+          setActiveSessionUid(null);
+          setSessionDetail(null);
+          setSearchParamsRef.current({}, { replace: true });
+          window.requestAnimationFrame(() => composerRef.current?.focus());
+          initializedRef.current = true;
+          return;
+        }
         if (startNewDraft) {
           setActiveSessionUid(null);
           setSessionDetail(null);
+          setSelectedTeamUid(null);
+          if (startRecruit) {
+            setDraft("帮我组建一个「」智能体团队，需要包含以下角色分工，并推荐合适的协作模式（自由协调 / 顺序接力 SOP / 并行+质检审核）：\n1. \n2. ");
+          }
           setSearchParamsRef.current({}, { replace: true });
           window.requestAnimationFrame(() => composerRef.current?.focus());
           initializedRef.current = true;
@@ -2285,11 +2541,32 @@ export default function ChatPage() {
     };
   }, [attachRunReconnect, loadSessionDetail, loadSessions, message, setActiveSessionUid]);
 
-  // 响应 URL ?session= / ?new=1 参数变化（例如浏览器前进/后退、⌘K 新建对话或站内跳转回到指定会话）
+  // 响应 URL ?session= / ?new=1 / ?team= / ?recruit=1 参数变化
   const urlSessionUid = searchParams.get("session");
   const urlNewFlag = searchParams.get("new");
+  const urlTeamUid = searchParams.get("team");
+  const urlRecruitFlag = searchParams.get("recruit");
   useEffect(() => {
     if (!initializedRef.current) {
+      return;
+    }
+    if (urlTeamUid) {
+      abortRef.current?.abort();
+      setMobileRailOpen(false);
+      setActiveSessionUid(null);
+      setSessionDetail(null);
+      setSelectedTeamUid(urlTeamUid);
+      const matched = teams.find((t) => t.team_uid === urlTeamUid);
+      if (matched) {
+        setSelectedAgentUid(matched.coordinator_agent_uid);
+      }
+      setPreviewArt(null);
+      setPendingUserMsg(null);
+      setLive(createInitialLiveRunState());
+      setShowScrollToBottom(false);
+      isNearBottomRef.current = true;
+      setSearchParamsRef.current({}, { replace: true });
+      window.requestAnimationFrame(() => composerRef.current?.focus());
       return;
     }
     if (urlNewFlag === "1") {
@@ -2297,6 +2574,10 @@ export default function ChatPage() {
       setMobileRailOpen(false);
       setActiveSessionUid(null);
       setSessionDetail(null);
+      setSelectedTeamUid(null);
+      if (urlRecruitFlag === "1") {
+        setDraft("帮我组建一个「」智能体团队，需要包含以下角色分工，并推荐合适的协作模式（自由协调 / 顺序接力 SOP / 并行+质检审核）：\n1. \n2. ");
+      }
       setPreviewArt(null);
       setPendingUserMsg(null);
       setLive(createInitialLiveRunState());
@@ -2688,6 +2969,7 @@ export default function ChatPage() {
           method: "POST",
           body: JSON.stringify({
             default_agent_uid: selectedAgentUid || undefined,
+            team_uid: selectedTeamUid || undefined,
             title: clean.slice(0, 32),
           }),
         });
@@ -2738,6 +3020,7 @@ export default function ChatPage() {
           messages: [{ id: createClientId("msg"), role: "user", content: clean }],
           forwardedProps: {
             agent_uid: selectedAgentUid || undefined,
+            team_uid: selectedTeamUid || undefined,
             model_uid: selectedModelUid || undefined,
             thinking_mode: thinkingMode,
             idempotency_key: createClientId("req"),
@@ -3574,6 +3857,49 @@ export default function ChatPage() {
     }
   };
 
+  const refreshTeamsList = useCallback(async () => {
+    try {
+      const res = await fetchAgentTeams({ page_size: 100 });
+      const enabled = (res.items || []).filter((t) => t.is_enabled);
+      setTeams(enabled);
+      return enabled;
+    } catch {
+      return teams;
+    }
+  }, [teams]);
+
+  const handleSwitchSessionTeam = async (newTeamUid: string | null) => {
+    const cleanUid = newTeamUid || null;
+    setSelectedTeamUid(cleanUid);
+    let targetTeam = cleanUid ? teams.find((t) => t.team_uid === cleanUid) : undefined;
+    if (cleanUid && !targetTeam) {
+      const refreshed = await refreshTeamsList();
+      targetTeam = refreshed.find((t) => t.team_uid === cleanUid);
+    }
+    if (targetTeam) {
+      setSelectedAgentUid(targetTeam.coordinator_agent_uid);
+    }
+    if (currentSessionUid) {
+      try {
+        await request(`/api/v1/sessions/${currentSessionUid}`, {
+          method: "PUT",
+          body: JSON.stringify({ team_uid: cleanUid }),
+        });
+        await Promise.all([loadSessions(), loadSessionDetail(currentSessionUid)]);
+        message.success(targetTeam ? `已切换至智能体团队「${targetTeam.name}」` : "已切换回单兵 Agent 模式");
+      } catch (err) {
+        message.error(err instanceof ApiError ? err.message : "切换智能体团队失败");
+      }
+    } else if (targetTeam) {
+      message.success(`已选定智能体团队「${targetTeam.name}」，发送消息即可协作`);
+    }
+  };
+
+  const activeTeam = useMemo(
+    () => (selectedTeamUid ? teams.find((t) => t.team_uid === selectedTeamUid) || null : null),
+    [selectedTeamUid, teams],
+  );
+
   const hasComposerChips =
     uploadedAttachments.length > 0 ||
     uploadingFiles ||
@@ -4082,10 +4408,14 @@ export default function ChatPage() {
                   }}
                 >
                   <div className="yp-session-item-head">
-                    <Tooltip title={s.default_agent_name} placement="topLeft" mouseEnterDelay={0.25}>
-                      <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
-                        <Bot size={11} />
-                        <span className="yp-session-agent-badge-text">{s.default_agent_name}</span>
+                    <Tooltip
+                      title={s.team_name ? `智能体团队：${s.team_name}` : s.default_agent_name}
+                      placement="topLeft"
+                      mouseEnterDelay={0.25}
+                    >
+                      <span className={`yp-session-agent-badge${s.default_agent_is_default && !s.team_name ? " is-default" : ""}`}>
+                        {s.team_name ? <UsersRound size={11} /> : <Bot size={11} />}
+                        <span className="yp-session-agent-badge-text">{s.team_name || s.default_agent_name}</span>
                       </span>
                     </Tooltip>
                     <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
@@ -4262,7 +4592,7 @@ export default function ChatPage() {
               />
             </Tooltip>
             <Select
-              style={{ width: 196 }}
+              style={{ width: 184 }}
               value={selectedAgentUid || undefined}
               placeholder="选择主 Agent"
               onChange={handleSwitchSessionAgent}
@@ -4270,6 +4600,20 @@ export default function ChatPage() {
                 value: a.agent_uid,
                 label: a.is_default ? `${a.name}（默认）` : a.name,
               }))}
+            />
+            <Select
+              allowClear
+              style={{ width: 204 }}
+              value={selectedTeamUid || undefined}
+              placeholder="单兵模式（可选团队）"
+              onChange={(val) => void handleSwitchSessionTeam(val ?? null)}
+              options={teams.map((t) => {
+                const modeLabel = (TEAM_MODE_LABELS[t.collaboration_mode] || TEAM_MODE_LABELS.coordinator).label;
+                return {
+                  value: t.team_uid,
+                  label: `${t.name} · ${modeLabel}`,
+                };
+              })}
             />
             {sessionMetrics.turn_count > 0 ? (
               <Tooltip
@@ -4361,6 +4705,101 @@ export default function ChatPage() {
             </Tooltip>
           </Space>
         </header>
+
+        {activeTeam ? (
+          <div className="yp-team-dock-bar" aria-label="当前激活智能体团队">
+            <div className="yp-team-dock-row">
+              <div className="yp-team-dock-title">
+                <UsersRound size={15} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--yp-color-text)" }}>
+                  {activeTeam.name}
+                </span>
+                <Tag
+                  color={(TEAM_MODE_LABELS[activeTeam.collaboration_mode] || TEAM_MODE_LABELS.coordinator).color}
+                  style={{ marginInlineEnd: 0, fontSize: 11 }}
+                >
+                  {(TEAM_MODE_LABELS[activeTeam.collaboration_mode] || TEAM_MODE_LABELS.coordinator).label}
+                </Tag>
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {activeTeam.members.length} 位成员
+                </span>
+              </div>
+              <Space size={4} wrap>
+                <Button
+                  size="small"
+                  type="text"
+                  icon={teamBannerCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                  onClick={() => setTeamBannerCollapsed((prev) => !prev)}
+                >
+                  {teamBannerCollapsed ? "展开详情" : "收起"}
+                </Button>
+                <Button size="small" type="text" onClick={() => navigate("/teams")}>
+                  配置团队
+                </Button>
+                <Button size="small" type="text" onClick={() => void handleSwitchSessionTeam(null)}>
+                  切回单兵
+                </Button>
+              </Space>
+            </div>
+
+            {!teamBannerCollapsed ? (
+              <div className="yp-team-dock-meta">
+                {activeTeam.members.length > 0 ? (
+                  <div className="yp-team-dock-members">
+                    {activeTeam.members.map((m) => {
+                      const isRev = m.role_kind === "reviewer" || m.agent_uid === activeTeam.reviewer_agent_uid;
+                      return (
+                        <Tooltip key={m.agent_uid} title={m.responsibility || m.name}>
+                          <Tag
+                            color={isRev ? "gold" : "default"}
+                            style={{
+                              marginInlineEnd: 0,
+                              fontSize: 11.5,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            {isRev ? <ShieldCheck size={11} /> : <Bot size={11} />}
+                            <span>{m.role_title || m.name}</span>
+                          </Tag>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {activeTeam.collaboration_mode === "pipeline" && activeTeam.sop_steps.length > 0 ? (
+                  <div className="yp-team-dock-sop">
+                    <Workflow size={13} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                    {activeTeam.sop_steps.map((s, idx) => (
+                      <Fragment key={s.step_id || idx}>
+                        <Tag
+                          color={s.require_confirmation ? "orange" : "purple"}
+                          style={{ marginInlineEnd: 0, fontSize: 11 }}
+                        >
+                          {idx + 1}. {s.title}
+                          {s.require_confirmation ? " · 人工确认" : ""}
+                        </Tag>
+                        {idx < activeTeam.sop_steps.length - 1 ? (
+                          <span style={{ color: "var(--yp-color-text-muted)" }}>→</span>
+                        ) : null}
+                      </Fragment>
+                    ))}
+                  </div>
+                ) : activeTeam.collaboration_mode === "parallel_review" ? (
+                  <div className="yp-team-dock-sop">
+                    <ShieldCheck size={13} style={{ color: "var(--yp-color-brand)", flexShrink: 0 }} />
+                    <span>
+                      专家并行产出 → 质检审核：{activeTeam.reviewer_agent_name || "质检审核官"}（最多返工{" "}
+                      {activeTeam.max_review_rounds ?? 1} 轮）
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="yp-chat-body-wrap">
           <div
@@ -4670,6 +5109,15 @@ export default function ChatPage() {
                           )}
                           onNavigate={(path) => navigate(path)}
                         />
+                        <TeamActionCards
+                          cards={extractTeamCards(
+                            isLiveRunMsg ? live.toolCalls : undefined,
+                            msg.run_uid ? sessionDetail?.tool_invocations?.[msg.run_uid] : undefined,
+                          )}
+                          activeTeamUid={selectedTeamUid}
+                          onActivateTeam={(uid) => void handleSwitchSessionTeam(uid)}
+                          onNavigate={(path) => navigate(path)}
+                        />
                         <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
                         <MessageActionBar
                           msg={msg}
@@ -4751,6 +5199,12 @@ export default function ChatPage() {
                   ) : null}
                   <AutomationActionCards
                     cards={extractAutomationCards(live.toolCalls)}
+                    onNavigate={(path) => navigate(path)}
+                  />
+                  <TeamActionCards
+                    cards={extractTeamCards(live.toolCalls)}
+                    activeTeamUid={selectedTeamUid}
+                    onActivateTeam={(uid) => void handleSwitchSessionTeam(uid)}
                     onNavigate={(path) => navigate(path)}
                   />
                   <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
@@ -4963,15 +5417,18 @@ export default function ChatPage() {
               ) : null}
 
               {!loadingSessionDetail && !sessionDetail?.messages.length && live.status === "idle" && !showPendingUserMsg ? (
-                <div className="yp-welcome-canvas">
+                <div className="yp-welcome-canvas" style={activeTeam ? { paddingTop: 28 } : undefined}>
                   <div className="yp-welcome-logo">
                     <BrandLogo size={42} showWordmark={false} />
                   </div>
                   <h2 className="yp-welcome-title">
-                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.name || "开始一次多 Agent 协同对话"}
+                    {activeTeam?.name ||
+                      agents.find((a) => a.agent_uid === selectedAgentUid)?.name ||
+                      "开始一次多 Agent 协同对话"}
                   </h2>
                   <p className="yp-welcome-subtitle">
-                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.description ||
+                    {activeTeam?.description ||
+                      agents.find((a) => a.agent_uid === selectedAgentUid)?.description ||
                       "主 Agent 将按目标拆解任务并透明呈现思考与进度，按需动态调度专家子 Agent、知识库与工具协同完成。"}
                   </p>
                   <div className="yp-runtime-pills" aria-label="平台运行时能力">
@@ -5716,6 +6173,49 @@ export default function ChatPage() {
                   </div>
                 ))}
               </div>
+
+              {inspectorTree.team && inspectorTree.team.name ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    激活智能体团队 · {inspectorTree.team.name}
+                  </div>
+                  <div className="yp-inspector-run-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                    <Space size={6} wrap>
+                      <Tag
+                        color={
+                          (TEAM_MODE_LABELS[inspectorTree.team.collaboration_mode || "coordinator"] || TEAM_MODE_LABELS.coordinator)
+                            .color
+                        }
+                        style={{ marginInlineEnd: 0 }}
+                      >
+                        {
+                          (TEAM_MODE_LABELS[inspectorTree.team.collaboration_mode || "coordinator"] || TEAM_MODE_LABELS.coordinator)
+                            .label
+                        }
+                      </Tag>
+                      {inspectorTree.team.reviewer_agent_name ? (
+                        <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                          质检审核官：{inspectorTree.team.reviewer_agent_name}（最多返工 {inspectorTree.team.max_review_rounds ?? 1} 轮）
+                        </Tag>
+                      ) : null}
+                    </Space>
+                    {inspectorTree.team.members?.length ? (
+                      <Space size={4} wrap>
+                        {inspectorTree.team.members.map((m) => (
+                          <Tag key={m.agent_uid} color={m.role_kind === "reviewer" ? "gold" : "default"} style={{ marginInlineEnd: 0 }}>
+                            {m.role_title || m.name}
+                          </Tag>
+                        ))}
+                      </Space>
+                    ) : null}
+                    {inspectorTree.team.sop_steps?.length ? (
+                      <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                        SOP 顺序：{inspectorTree.team.sop_steps.map((s) => s.title).join(" → ")}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
 
               {inspectorTree.subagent_routing && (inspectorTree.subagent_routing.items?.length || 0) > 0 ? (
                 <div className="yp-inspector-section">

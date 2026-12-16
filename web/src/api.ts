@@ -368,6 +368,10 @@ export interface SessionItem {
   default_agent_name: string;
   default_agent_code: string | null;
   default_agent_is_default: boolean;
+  team_uid?: string | null;
+  team_name?: string | null;
+  team_collaboration_mode?: TeamCollaborationMode | string | null;
+  team_member_count?: number;
   title: string | null;
   state: string;
   active_run_uid: string | null;
@@ -779,6 +783,16 @@ export interface SubagentRoutingInfo {
 export interface RunTreeDetail {
   root_run_uid: string;
   session_uid: string;
+  team?: {
+    team_uid?: string;
+    code?: string;
+    name?: string;
+    collaboration_mode?: string;
+    reviewer_agent_name?: string | null;
+    max_review_rounds?: number;
+    members?: Array<{ agent_uid: string; name: string; role_title?: string; role_kind?: string }>;
+    sop_steps?: Array<{ step_id?: string; title: string; agent_name?: string; require_confirmation?: boolean }>;
+  } | null;
   subagent_routing?: SubagentRoutingInfo | null;
   mcp_routing?: McpRoutingInfo | null;
   kb_routing?: KbRoutingInfo | null;
@@ -1626,4 +1640,186 @@ export async function fetchScheduledTaskRuns(taskUid: string, limit = 20): Promi
     `/api/v1/automations/${taskUid}/runs?limit=${limit}`,
   );
   return data.items || [];
+}
+
+// ============================================================================
+// Agent Team（智能体团队 + 招兵买马 + 轻量 SOP 协作模式）
+// ============================================================================
+
+export type TeamCollaborationMode = "coordinator" | "pipeline" | "parallel_review";
+export type TeamMemberRoleKind = "specialist" | "reviewer";
+
+export interface TeamMemberItem {
+  agent_uid: string;
+  code: string;
+  name: string;
+  is_available?: boolean;
+  tags?: string[];
+  role_title: string;
+  role_kind: TeamMemberRoleKind | string;
+  responsibility: string;
+  sort_order: number;
+}
+
+export interface TeamSopStepItem {
+  step_id: string;
+  title: string;
+  agent_uid: string;
+  agent_code?: string;
+  agent_name?: string;
+  instruction: string;
+  require_confirmation: boolean;
+}
+
+export interface TeamSharedRefItem {
+  kb_uid?: string;
+  skill_uid?: string;
+  code: string;
+  name: string;
+}
+
+export interface AgentTeamItem {
+  team_uid: string;
+  code: string;
+  name: string;
+  description: string;
+  avatar_icon?: string | null;
+  tags: string[];
+  visibility: "private" | "workspace" | "public" | string;
+  is_builtin: boolean;
+  is_enabled: boolean;
+  coordinator_agent_uid: string;
+  coordinator_agent_name: string;
+  coordinator_agent_code: string;
+  collaboration_mode: TeamCollaborationMode | string;
+  members: TeamMemberItem[];
+  member_count: number;
+  sop_steps: TeamSopStepItem[];
+  reviewer_agent_uid: string | null;
+  reviewer_agent_name: string | null;
+  reviewer_agent_code: string | null;
+  max_review_rounds: number;
+  shared_kb_uids: string[];
+  shared_kbs: TeamSharedRefItem[];
+  shared_skill_uids: string[];
+  shared_skills: TeamSharedRefItem[];
+  shared_instructions: string;
+  owner_id: number | null;
+  can_edit: boolean;
+  create_time: string | null;
+  update_time: string | null;
+  recruited_agents?: Array<{
+    agent_uid: string;
+    code: string;
+    name: string;
+    role_title: string;
+    role_kind: string;
+  }>;
+}
+
+export interface RecruitMemberPayload {
+  name: string;
+  code?: string;
+  role_title?: string;
+  role_kind?: TeamMemberRoleKind;
+  description?: string;
+  responsibility?: string;
+  system_prompt?: string;
+  tags?: string[];
+  model_uid?: string | null;
+  kb_uids?: string[];
+  skill_uids?: string[];
+  tool_uids?: string[];
+}
+
+export interface AgentTeamCreatePayload {
+  name: string;
+  code?: string;
+  description?: string;
+  avatar_icon?: string | null;
+  tags?: string[];
+  visibility?: "private" | "workspace" | "public";
+  is_enabled?: boolean;
+  coordinator_agent_uid?: string | null;
+  collaboration_mode: TeamCollaborationMode;
+  members?: Array<{
+    agent_uid: string;
+    role_title?: string;
+    role_kind?: TeamMemberRoleKind;
+    responsibility?: string;
+    sort_order?: number;
+  }>;
+  recruit_members?: RecruitMemberPayload[];
+  sop_steps?: Array<{
+    step_id?: string;
+    title: string;
+    agent_uid?: string | null;
+    member_ref?: string | null;
+    instruction?: string;
+    require_confirmation?: boolean;
+  }>;
+  reviewer_agent_uid?: string | null;
+  reviewer_member_ref?: string | null;
+  max_review_rounds?: number;
+  shared_kb_uids?: string[];
+  shared_skill_uids?: string[];
+  shared_instructions?: string;
+}
+
+export async function fetchAgentTeams(params?: {
+  q?: string;
+  collaboration_mode?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<PaginatedResult<AgentTeamItem>> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  if (params?.collaboration_mode?.trim()) qs.set("collaboration_mode", params.collaboration_mode.trim());
+  if (params?.page) qs.set("page", String(params.page));
+  qs.set("page_size", String(Math.min(100, params?.page_size ?? 100)));
+  return request<PaginatedResult<AgentTeamItem>>(`/api/v1/teams?${qs.toString()}`);
+}
+
+export async function fetchAgentTeamDetail(teamUid: string): Promise<AgentTeamItem> {
+  return request<AgentTeamItem>(`/api/v1/teams/${teamUid}`);
+}
+
+export async function createAgentTeam(payload: AgentTeamCreatePayload): Promise<AgentTeamItem> {
+  return request<AgentTeamItem>("/api/v1/teams", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAgentTeam(
+  teamUid: string,
+  payload: Partial<AgentTeamCreatePayload>,
+): Promise<AgentTeamItem> {
+  return request<AgentTeamItem>(`/api/v1/teams/${teamUid}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function cloneAgentTeam(
+  teamUid: string,
+  payload?: { name?: string; description?: string },
+): Promise<AgentTeamItem> {
+  return request<AgentTeamItem>(`/api/v1/teams/${teamUid}/clone`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function deleteAgentTeam(teamUid: string): Promise<void> {
+  await request<void>(`/api/v1/teams/${teamUid}`, {
+    method: "DELETE",
+  });
+}
+
+export async function createTeamSession(teamUid: string, title?: string): Promise<SessionItem> {
+  const qs = title && title.trim() ? `?title=${encodeURIComponent(title.trim())}` : "";
+  return request<SessionItem>(`/api/v1/teams/${teamUid}/sessions${qs}`, {
+    method: "POST",
+  });
 }

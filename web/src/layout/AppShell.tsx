@@ -19,6 +19,7 @@ import {
   Sparkles,
   Sun,
   Users,
+  UsersRound,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -54,6 +55,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "工作区",
     items: [
       { to: "/chat", label: "对话", icon: MessageSquare },
+      { to: "/teams", label: "智能体团队", icon: UsersRound },
       { to: "/automations", label: "定时任务", icon: Clock },
       { to: "/runs", label: "运行记录", icon: Activity },
     ],

@@ -34,6 +34,7 @@ from app.core.enums.session import (
     SessionState,
 )
 from app.core.enums.system import Environment, LoginType, TriggerType, UserStatus
+from app.core.enums.team import TeamCollaborationMode, TeamMemberRoleKind
 from app.core.enums.tool import (
     McpAuthType,
     McpHealthState,
@@ -77,6 +78,8 @@ __all__ = [
     "SkillLoadMode",
     "SkillState",
     "SubagentExecutionMode",
+    "TeamCollaborationMode",
+    "TeamMemberRoleKind",
     "ThinkingMode",
     "ToolCallability",
     "ToolExecutionType",

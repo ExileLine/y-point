@@ -24,21 +24,32 @@ from app.models.runs.run_plan_task import RunPlanTask
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
+from app.models.teams.agent_team import AgentTeam
 from app.runtime.engine.text_sanitizer import sanitize_llm_output_text
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionForkIn, SessionUpdateIn
 from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
+from app.services.teams.team_service import assert_can_use_team
 
 
-def _serialize_session(item: AgentSession, agent_map: dict[str, AgentProfile] | None = None) -> dict:
-    """序列化会话摘要并附带归属 Agent 名称与标识。"""
+def _serialize_session(
+    item: AgentSession,
+    agent_map: dict[str, AgentProfile] | None = None,
+    team_map: dict[str, AgentTeam] | None = None,
+) -> dict:
+    """序列化会话摘要并附带归属 Agent 与绑定智能体团队摘要。"""
     owner_agent = (agent_map or {}).get(item.default_agent_uid)
+    bound_team = (team_map or {}).get(item.team_uid) if item.team_uid else None
     return {
         "session_uid": item.session_uid,
         "default_agent_uid": item.default_agent_uid,
         "default_agent_name": owner_agent.name if owner_agent else item.default_agent_uid,
         "default_agent_code": owner_agent.code if owner_agent else None,
         "default_agent_is_default": bool(owner_agent.is_default) if owner_agent else False,
+        "team_uid": item.team_uid if (item.team_uid and (bound_team is None or bound_team.is_deleted == 0)) else None,
+        "team_name": bound_team.name if bound_team and bound_team.is_deleted == 0 else None,
+        "team_collaboration_mode": bound_team.collaboration_mode if bound_team and bound_team.is_deleted == 0 else None,
+        "team_member_count": len(bound_team.members_json or []) if bound_team and bound_team.is_deleted == 0 else 0,
         "title": item.title,
         "state": item.state,
         "active_run_uid": item.active_run_uid,
@@ -57,6 +68,15 @@ async def _load_agent_map(db: AsyncSession, agent_uids: set[str]) -> dict[str, A
         return {}
     rows = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid.in_(agent_uids)))).scalars().all()
     return {r.agent_uid: r for r in rows}
+
+
+async def _load_team_map(db: AsyncSession, team_uids: set[str]) -> dict[str, AgentTeam]:
+    """批量加载会话绑定的智能体团队摘要。"""
+    clean = {u for u in team_uids if u}
+    if not clean:
+        return {}
+    rows = (await db.execute(select(AgentTeam).where(AgentTeam.team_uid.in_(clean), AgentTeam.is_deleted == 0))).scalars().all()
+    return {r.team_uid: r for r in rows}
 
 
 async def _load_actor_by_id(db: AsyncSession, user_id: int) -> Admin | None:
@@ -110,22 +130,26 @@ async def list_sessions(
     user_id: int,
     *,
     agent_uid: str | None = None,
+    team_uid: str | None = None,
     q: str | None = None,
     page: int = DEFAULT_PAGE,
     page_size: int = DEFAULT_PAGE_SIZE,
 ) -> dict[str, Any]:
-    """分页查询当前用户的会话列表，支持按归属 Agent 筛选与标题关键词搜索。"""
+    """分页查询当前用户的会话列表，支持按归属 Agent、绑定团队与标题关键词筛选。"""
     stmt = select(AgentSession).where(AgentSession.user_id == user_id, AgentSession.is_deleted == 0)
     if agent_uid:
         stmt = stmt.where(AgentSession.default_agent_uid == agent_uid)
+    if team_uid:
+        stmt = stmt.where(AgentSession.team_uid == team_uid)
     keyword = (q or "").strip()
     if keyword:
         stmt = stmt.where(AgentSession.title.ilike(f"%{keyword}%"))
     stmt = stmt.order_by(AgentSession.update_time.desc(), AgentSession.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     agent_map = await _load_agent_map(db, {r.default_agent_uid for r in rows})
+    team_map = await _load_team_map(db, {r.team_uid for r in rows if r.team_uid})
     return build_page_result(
-        [_serialize_session(r, agent_map) for r in rows],
+        [_serialize_session(r, agent_map, team_map) for r in rows],
         total=total,
         page=safe_page,
         page_size=safe_size,
@@ -139,13 +163,33 @@ async def create_session(
     *,
     actor: Admin | None = None,
 ) -> dict:
-    """创建新对话会话。"""
+    """创建新对话会话（支持绑定智能体团队）。"""
     effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
-    agent_uid = await _resolve_default_agent_uid(db, payload.default_agent_uid, actor=effective_actor)
+    resolved_team_uid: str | None = None
+    explicit_agent_uid = payload.default_agent_uid
+    if payload.team_uid and payload.team_uid.strip():
+        team_row = (
+            await db.execute(
+                select(AgentTeam).where(
+                    AgentTeam.team_uid == payload.team_uid.strip(),
+                    AgentTeam.is_deleted == 0,
+                    AgentTeam.is_enabled.is_(True),
+                )
+            )
+        ).scalars().first()
+        if not team_row:
+            raise CustomException(status_code=404, detail="目标智能体团队不存在或已停用", custom_code=10002)
+        assert_can_use_team(team_row, effective_actor)
+        resolved_team_uid = team_row.team_uid
+        if not explicit_agent_uid:
+            explicit_agent_uid = team_row.coordinator_agent_uid
+
+    agent_uid = await _resolve_default_agent_uid(db, explicit_agent_uid, actor=effective_actor)
     item = AgentSession(
         session_uid=f"sess_{shortuuid.uuid()[:16]}",
         user_id=user_id,
         default_agent_uid=agent_uid,
+        team_uid=resolved_team_uid,
         title=(payload.title or "新对话").strip(),
         state=SessionState.ACTIVE,
         last_message_seq=0,
@@ -155,7 +199,8 @@ async def create_session(
     await db.commit()
     await db.refresh(item)
     agent_map = await _load_agent_map(db, {item.default_agent_uid})
-    return _serialize_session(item, agent_map)
+    team_map = await _load_team_map(db, {item.team_uid} if item.team_uid else set())
+    return _serialize_session(item, agent_map, team_map)
 
 
 async def update_session(
@@ -166,7 +211,7 @@ async def update_session(
     *,
     actor: Admin | None = None,
 ) -> dict:
-    """更新会话标题、状态或默认 Agent。"""
+    """更新会话标题、状态、默认 Agent 或绑定的智能体团队。"""
     item = (
         await db.execute(
             select(AgentSession).where(
@@ -180,6 +225,29 @@ async def update_session(
         raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
 
     data = payload.model_dump(exclude_unset=True)
+    effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
+
+    if "team_uid" in data:
+        raw_team_uid = data["team_uid"]
+        if raw_team_uid and str(raw_team_uid).strip():
+            team_row = (
+                await db.execute(
+                    select(AgentTeam).where(
+                        AgentTeam.team_uid == str(raw_team_uid).strip(),
+                        AgentTeam.is_deleted == 0,
+                        AgentTeam.is_enabled.is_(True),
+                    )
+                )
+            ).scalars().first()
+            if not team_row:
+                raise CustomException(status_code=404, detail="目标智能体团队不存在或已停用", custom_code=10002)
+            assert_can_use_team(team_row, effective_actor)
+            data["team_uid"] = team_row.team_uid
+            if "default_agent_uid" not in data:
+                data["default_agent_uid"] = team_row.coordinator_agent_uid
+        else:
+            data["team_uid"] = None
+
     if "default_agent_uid" in data and data["default_agent_uid"]:
         target_agent = (
             await db.execute(
@@ -191,7 +259,6 @@ async def update_session(
         ).scalars().first()
         if not target_agent:
             raise CustomException(status_code=404, detail="目标 Agent 不存在", custom_code=10002)
-        effective_actor = actor if actor is not None else await _load_actor_by_id(db, user_id)
         assert_can_use_agent(target_agent, effective_actor)
 
     for key, value in data.items():
@@ -200,7 +267,8 @@ async def update_session(
     await db.commit()
     await db.refresh(item)
     agent_map = await _load_agent_map(db, {item.default_agent_uid})
-    return _serialize_session(item, agent_map)
+    team_map = await _load_team_map(db, {item.team_uid} if item.team_uid else set())
+    return _serialize_session(item, agent_map, team_map)
 
 
 async def delete_session(db: AsyncSession, user_id: int, session_uid: str) -> None:
@@ -361,7 +429,8 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str, *
         total_tokens += tot_tok
 
     agent_map = await _load_agent_map(db, {item.default_agent_uid})
-    data = _serialize_session(item, agent_map)
+    team_map = await _load_team_map(db, {item.team_uid} if item.team_uid else set())
+    data = _serialize_session(item, agent_map, team_map)
     data["metrics"] = {
         "turn_count": len(root_runs),
         "total_duration_ms": total_duration_ms,
@@ -737,6 +806,7 @@ async def fork_session(
         session_uid=new_session_uid,
         user_id=user_id,
         default_agent_uid=agent_uid,
+        team_uid=source.team_uid,
         title=_build_fork_title(source.title, payload.title),
         state=SessionState.ACTIVE,
         last_message_seq=len(new_msg_rows),
@@ -750,7 +820,8 @@ async def fork_session(
     await db.refresh(new_session)
 
     agent_map = await _load_agent_map(db, {new_session.default_agent_uid})
-    result = _serialize_session(new_session, agent_map)
+    team_map = await _load_team_map(db, {new_session.team_uid} if new_session.team_uid else set())
+    result = _serialize_session(new_session, agent_map, team_map)
     result["copied_message_count"] = len(new_msg_rows)
     result["target_attachment_uids"] = target_attachment_uids
     return result

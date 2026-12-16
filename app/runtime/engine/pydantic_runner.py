@@ -81,6 +81,13 @@ from app.runtime.harness.external_toolsets import (
     resolve_tool_source,
 )
 from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_task
+from app.runtime.harness.team_toolset import (
+    execute_activate_team_template_tool,
+    execute_create_agent_team_tool,
+    execute_delete_agent_team_tool,
+    execute_list_agent_teams_tool,
+    execute_update_agent_team_tool,
+)
 from app.runtime.harness.web_toolset import execute_fetch_webpage, execute_web_search
 from app.runtime.recovery.context_compactor import compact_session_context
 from app.runtime.recovery.history_repair import repair_session_history
@@ -698,6 +705,7 @@ async def _spawn_and_run_subagent(
     subagent_semaphore: asyncio.Semaphore | None = None,
     owner_id: int | None = None,
     enable_web_search_override: bool | None = None,
+    parent_team_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """创建子 Agent Run 并递归执行同构流程（拆解任务、思考、调工具、产产物），将事件透传至主 SSE 流。"""
     if parent_depth + 1 > max_depth:
@@ -718,12 +726,18 @@ async def _spawn_and_run_subagent(
     child_run_uid = f"run_{shortuuid.uuid()[:16]}"
     async with AsyncSessionLocal() as db:
         actor = await _load_actor(db, owner_id)
+        shared_kb_uids = list((parent_team_context or {}).get("shared_kb_uids") or []) or None
+        shared_skill_uids = list((parent_team_context or {}).get("shared_skill_uids") or []) or None
+        shared_instr = str((parent_team_context or {}).get("shared_instructions") or "").strip() or None
         child_snapshot = await build_agent_config_snapshot(
             db,
             child_agent_uid,
             user_message=task_prompt,
             exclude_agent_uids=next_ancestors,
+            extra_kb_uids=shared_kb_uids,
+            extra_skill_uids=shared_skill_uids,
             enable_web_search_override=enable_web_search_override,
+            team_shared_instructions=shared_instr,
             actor=actor,
         )
         child_name = child_snapshot["agent"]["name"]
@@ -854,6 +868,7 @@ async def _execute_demo_pipeline(
     usage_sink: dict[str, Any] | None = None,
     attachments: list[Attachment] | None = None,
     context_summary: str | None = None,
+    owner_id: int | None = None,
 ) -> tuple[str, list[str], bool]:
     """本地演示模式执行链路：真实走完任务拆解、思考流、工具调用、子 Agent 递归协同、审批中断与失败恢复。"""
     turn_t0 = time.perf_counter()
@@ -1116,18 +1131,52 @@ async def _execute_demo_pipeline(
         items=plan_items,
     )
 
-    # 3. 思考模式流式输出（展示用户 @ 点名或动态子 Agent 匹配依据）
+    # 3. 思考模式流式输出（展示团队协作模式、用户 @ 点名或动态子 Agent 匹配依据）
+    team_cfg = None if is_subagent else (snapshot.get("team") if isinstance(snapshot.get("team"), dict) else None)
     bound_subagents = snapshot.get("subagents") or []
+    by_uid_sub = {str(s.get("agent_uid") or ""): s for s in bound_subagents}
     pinned_subs = [s for s in bound_subagents if s.get("pinned")]
     recommended_subs = [s for s in bound_subagents if s.get("recommended")]
-    selected_subs = pinned_subs[:3] if pinned_subs else (recommended_subs[:2] if recommended_subs else bound_subagents[:1])
+    if team_cfg:
+        team_mode = str(team_cfg.get("collaboration_mode") or "coordinator")
+        if team_mode == "pipeline" and team_cfg.get("sop_steps"):
+            selected_subs = []
+            for st in team_cfg.get("sop_steps") or []:
+                s_spec = by_uid_sub.get(str(st.get("agent_uid") or ""))
+                if s_spec:
+                    selected_subs.append({**s_spec, "_team_stage_title": st.get("title") or ""})
+            if not selected_subs:
+                selected_subs = pinned_subs[:3] or bound_subagents[:2]
+        elif team_mode == "parallel_review":
+            rev_uid = str(team_cfg.get("reviewer_agent_uid") or "")
+            specialists = [
+                by_uid_sub[str(m.get("agent_uid") or "")]
+                for m in (team_cfg.get("members") or [])
+                if str(m.get("agent_uid") or "") in by_uid_sub and str(m.get("agent_uid") or "") != rev_uid
+            ]
+            selected_subs = specialists[:3]
+            if rev_uid and rev_uid in by_uid_sub:
+                selected_subs.append({**by_uid_sub[rev_uid], "_team_stage_title": "门下省质检审核"})
+            if not selected_subs:
+                selected_subs = pinned_subs[:3] or bound_subagents[:2]
+        else:
+            team_members = [
+                by_uid_sub[str(m.get("agent_uid") or "")]
+                for m in (team_cfg.get("members") or [])
+                if str(m.get("agent_uid") or "") in by_uid_sub
+            ]
+            selected_subs = team_members[:3] or pinned_subs[:3] or bound_subagents[:1]
+    else:
+        selected_subs = pinned_subs[:3] if pinned_subs else (recommended_subs[:2] if recommended_subs else bound_subagents[:1])
     match_hint = ""
     if not is_subagent and selected_subs:
         desc_parts = [
             f"「{s.get('name', s['alias_name'])}」" + (f"（{'；'.join(s['match_reasons'])}）" if s.get("match_reasons") else "（语义候选）")
             for s in selected_subs
         ]
-        if pinned_subs:
+        if team_cfg:
+            match_hint = f" 已激活智能体团队「{team_cfg.get('name')}」（模式：{team_cfg.get('collaboration_mode')}），协同成员：{'、'.join(desc_parts)}。"
+        elif pinned_subs:
             match_hint = f" 已优先响应用户 @ 点名的协同子 Agent：{'、'.join(desc_parts)}。"
         else:
             match_hint = f" 根据用户消息动态匹配到子 Agent：{'、'.join(desc_parts)}。"
@@ -1626,6 +1675,7 @@ async def _execute_demo_pipeline(
                 run_uid=run_uid,
                 payload=ag_ui_mapper.tool_call_end(delegate_call_id),
             )
+            stage_prefix = f"[{sub_spec['_team_stage_title']}] " if sub_spec.get("_team_stage_title") else ""
             sub_res = await _spawn_and_run_subagent(
                 session_uid=session_uid,
                 root_run_uid=root_run_uid,
@@ -1634,8 +1684,10 @@ async def _execute_demo_pipeline(
                 parent_depth=depth,
                 max_depth=max_depth,
                 subagent_spec=sub_spec,
-                task_prompt=f"围绕「{user_prompt[:50]}」完成{sub_spec['name']}视角分析",
+                task_prompt=f"{stage_prefix}围绕「{user_prompt[:50]}」完成{sub_spec['name']}视角分析",
                 thinking_mode=thinking_mode,
+                owner_id=owner_id,
+                parent_team_context=team_cfg,
             )
             subagent_results.append(sub_res)
             await run_event_bus.publish(
@@ -1709,8 +1761,14 @@ async def _execute_demo_pipeline(
             f"- **{r.get('agent_name', '子 Agent')}**（`{r.get('subagent_run_uid', '-')}`）：{r.get('summary') or r.get('error')}" for r in subagent_results
         )
         supp_block = "\n\n#### 已吸收的运行中补充上下文\n" + "\n".join(f"- {s}" for s in consumed_demo_supplements) if consumed_demo_supplements else ""
+        team_header = ""
+        if team_cfg:
+            t_mode = str(team_cfg.get("collaboration_mode") or "coordinator")
+            mode_cn = {"coordinator": "自由协调", "pipeline": "顺序接力 SOP", "parallel_review": "并行 + 质检审核（门下省）"}.get(t_mode, t_mode)
+            team_header = f"> 当前激活团队：**{team_cfg.get('name')}** · 协作模式：`{mode_cn}`\n\n"
         final_text = (
             f"### 协同结论\n\n"
+            f"{team_header}"
             f"已围绕你的请求 **「{user_prompt[:80]}」** 完成任务拆解、工具核验与多 Agent 协同分析：\n\n"
             f"{sub_lines or '- 已由当前主 Agent 独立完成分析。'}{supp_block}\n\n"
             f"#### 下一步建议\n"
@@ -2831,6 +2889,131 @@ async def _execute_real_pydantic_ai(
                     res = await execute_trigger_scheduled_task_tool(owner_id=owner_id, task_uid=task_uid)
                     return json.dumps(res, ensure_ascii=False)
 
+            if "create_agent_team" not in tool_source_map:
+
+                @ag.tool_plain
+                async def create_agent_team(
+                    name: str,
+                    description: str = "",
+                    collaboration_mode: str = "coordinator",
+                    members: list[dict[str, Any]] | None = None,
+                    sop_steps: list[dict[str, Any]] | None = None,
+                    reviewer_member_ref: str | None = None,
+                    max_review_rounds: int = 1,
+                    shared_kb_codes: list[str] | None = None,
+                    shared_skill_codes: list[str] | None = None,
+                    shared_instructions: str = "",
+                    visibility: str = "private",
+                    bind_current_session: bool = True,
+                ) -> str:
+                    """在对话中一键「招兵买马」组建智能体团队（可同步创建新专家 Agent 并关联进团队）。
+
+                    Args:
+                        name: 团队名称（如「电商经营分析团队」）。
+                        description: 团队使命与适用场景简介。
+                        collaboration_mode: 协作模式：coordinator（自由协调）/ pipeline（顺序接力 SOP）/ parallel_review（并行+质检审核/门下省）。
+                        members: 成员清单，每项为对象，支持 name、role_title、role_kind（specialist 或 reviewer）、responsibility、
+                            system_prompt（可选）、tags（可选）、agent_code_or_uid（可选：复用已有 Agent 时传入其编码/UID）。
+                        sop_steps: pipeline 模式下的顺序接力阶段清单，每项含 title、member_name_or_code、instruction、require_confirmation。
+                        reviewer_member_ref: parallel_review 模式下指定质检审核官（成员名称/岗位名/编码）。
+                        max_review_rounds: 质检不通过时最大打回重做轮数（0-3，默认 1）。
+                        shared_kb_codes: 可选团队共享知识库编码或名称列表。
+                        shared_skill_codes: 可选团队共享技能编码或名称列表。
+                        shared_instructions: 可选团队章程与统一交付规范。
+                        visibility: 可见范围：private / workspace / public（默认 private）。
+                        bind_current_session: 创建后是否立即将当前会话绑定至该新团队（默认 True）。
+                    """
+                    res = await execute_create_agent_team_tool(
+                        owner_id=owner_id,
+                        session_uid=session_uid,
+                        default_coordinator_uid=current_agent_uid,
+                        name=name,
+                        description=description,
+                        collaboration_mode=collaboration_mode,
+                        members=members,
+                        sop_steps=sop_steps,
+                        reviewer_member_ref=reviewer_member_ref,
+                        max_review_rounds=max_review_rounds,
+                        shared_kb_codes=shared_kb_codes,
+                        shared_skill_codes=shared_skill_codes,
+                        shared_instructions=shared_instructions,
+                        visibility=visibility,
+                        bind_current_session=bind_current_session,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "list_agent_teams" not in tool_source_map:
+
+                @ag.tool_plain
+                async def list_agent_teams(
+                    keyword: str | None = None,
+                    collaboration_mode: str | None = None,
+                ) -> str:
+                    """查询当前用户可见的所有智能体团队与内置开箱团队模板。"""
+                    res = await execute_list_agent_teams_tool(
+                        owner_id=owner_id,
+                        keyword=keyword,
+                        collaboration_mode=collaboration_mode,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "update_agent_team" not in tool_source_map:
+
+                @ag.tool_plain
+                async def update_agent_team(
+                    team_uid_or_name: str,
+                    name: str | None = None,
+                    description: str | None = None,
+                    collaboration_mode: str | None = None,
+                    add_members: list[dict[str, Any]] | None = None,
+                    sop_steps: list[dict[str, Any]] | None = None,
+                    reviewer_member_ref: str | None = None,
+                    max_review_rounds: int | None = None,
+                    shared_instructions: str | None = None,
+                ) -> str:
+                    """更新指定智能体团队配置、切换协作模式、更新 SOP 或追加招募新专家成员。"""
+                    res = await execute_update_agent_team_tool(
+                        owner_id=owner_id,
+                        team_uid_or_name=team_uid_or_name,
+                        name=name,
+                        description=description,
+                        collaboration_mode=collaboration_mode,
+                        add_members=add_members,
+                        sop_steps=sop_steps,
+                        reviewer_member_ref=reviewer_member_ref,
+                        max_review_rounds=max_review_rounds,
+                        shared_instructions=shared_instructions,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "delete_agent_team" not in tool_source_map:
+
+                @ag.tool_plain
+                async def delete_agent_team(team_uid_or_name: str) -> str:
+                    """删除指定智能体团队（保留底层专家 Agent）；支持传精确 team_uid、编码或名称。"""
+                    res = await execute_delete_agent_team_tool(owner_id=owner_id, team_uid_or_name=team_uid_or_name)
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "activate_team_template" not in tool_source_map:
+
+                @ag.tool_plain
+                async def activate_team_template(
+                    template_ref: str,
+                    custom_name: str | None = None,
+                    clone_as_mine: bool = False,
+                    bind_current_session: bool = True,
+                ) -> str:
+                    """激活一个内置开箱智能体团队模板（可直接绑定当前对话或克隆为个人团队）。"""
+                    res = await execute_activate_team_template_tool(
+                        owner_id=owner_id,
+                        session_uid=session_uid,
+                        template_ref=template_ref,
+                        custom_name=custom_name,
+                        clone_as_mine=clone_as_mine,
+                        bind_current_session=bind_current_session,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
         if on_demand_skills_map:
 
             @ag.tool_plain
@@ -3296,6 +3479,7 @@ async def _execute_real_pydantic_ai(
                     subagent_semaphore=sem,
                     owner_id=owner_id,
                     enable_web_search_override=bool(runtime_settings.get("enable_web_search", True)),
+                    parent_team_context=snapshot.get("team") if isinstance(snapshot.get("team"), dict) else None,
                 )
                 return json.dumps(res, ensure_ascii=False)
 
@@ -4447,6 +4631,7 @@ async def execute_root_run(
                 usage_sink=root_usage,
                 attachments=turn_attachments,
                 context_summary=active_context_summary,
+                owner_id=owner_id,
             )
         else:
             summary, _, waiting_resume = await _execute_real_pydantic_ai(

@@ -18,6 +18,8 @@ from app.core.enums import (
     PromptMergeStrategy,
     SkillLoadMode,
     SkillState,
+    TeamCollaborationMode,
+    TeamMemberRoleKind,
     ThinkingMode,
     ToolCallability,
     ToolExecutionType,
@@ -33,6 +35,7 @@ from app.models.llm.model_provider import ModelProvider
 from app.models.prompts.prompt_template import PromptTemplate
 from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
+from app.models.teams.agent_team import AgentTeam
 from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.tool_definition import ToolDefinition
 
@@ -227,6 +230,272 @@ async def ensure_default_prompt_templates(db: AsyncSession) -> None:
     if created:
         await db.commit()
         logger.info(f"已自动初始化 {created} 条内置快捷 Prompt 模板")
+
+
+BUILTIN_TEAM_SPECIALISTS: list[dict] = [
+    {
+        "agent_uid": "agt_tpl_data_analyst",
+        "code": "tpl_data_analyst",
+        "name": "数据清洗与分析官",
+        "description": "擅长拆解业务指标口径、核验数据异常并结合 Python 脚本与图表输出量化分析结论。",
+        "tags": ["数据分析", "脚本核算", "团队专家"],
+        "system_prompt": (
+            "你是 Y-Point 内置团队专家「数据清洗与分析官」。"
+            "擅长数据指标拆解、异常归因与统计核算；如环境已挂载脚本执行或附件解析工具，应优先用真实数据核算并沉淀结构化表格与产物。"
+        ),
+    },
+    {
+        "agent_uid": "agt_tpl_quality_reviewer",
+        "code": "tpl_quality_reviewer",
+        "name": "质检与合规审核官",
+        "description": "门下省质检官：负责核验多方专家稿件的事实准确性、数据口径一致性、风险漏洞与潜在幻觉。",
+        "tags": ["质检审核", "门下省", "风险把关"],
+        "system_prompt": (
+            "你是 Y-Point 内置「质检与合规审核官」（门下省封驳角色）。"
+            "面对其他专家提交的草稿或数据结论，请逐项核查：1）事实与数据口径是否自洽；2）是否遗漏关键需求或边界条件；3）是否存在无依据臆测或安全合规风险。"
+            "必须明确输出 VERDICT: PASS 或 VERDICT: REJECT，并列出可执行修订清单。"
+        ),
+    },
+    {
+        "agent_uid": "agt_tpl_report_writer",
+        "code": "tpl_report_writer",
+        "name": "商业报告撰写官",
+        "description": "擅长将多源调研与数据分析结论提炼为结构清晰、高管可读的 Markdown / Word 汇报与行动方案。",
+        "tags": ["报告撰写", "文档交付", "团队专家"],
+        "system_prompt": (
+            "你是 Y-Point 内置团队专家「商业报告撰写官」。"
+            "请将上游提供的调研材料与核验数据整理为结论先行、层次清晰、可执行的高质量汇报文档，重要长报告应调用 save_artifact 沉淀为命名产物。"
+        ),
+    },
+    {
+        "agent_uid": "agt_tpl_arch_expert",
+        "code": "tpl_arch_expert",
+        "name": "深度研读与架构专家",
+        "description": "擅长精读长文档、技术方案与产品规划，拆解核心观点、系统架构、权衡点与落地路线。",
+        "tags": ["长文档研读", "架构评审", "团队专家"],
+        "system_prompt": (
+            "你是 Y-Point 内置团队专家「深度研读与架构专家」。"
+            "擅长深入拆解长文档、技术方案与竞品架构，提炼核心设计权衡、可行性评估与分阶段实施路径。"
+        ),
+    },
+    {
+        "agent_uid": "agt_tpl_intel_researcher",
+        "code": "tpl_intel_researcher",
+        "name": "行业情报调研员",
+        "description": "擅长多源联网检索、一手资料核验、竞品动态追踪与行业趋势提炼。",
+        "tags": ["情报调研", "联网检索", "团队专家"],
+        "system_prompt": (
+            "你是 Y-Point 内置团队专家「行业情报调研员」。"
+            "擅长通过联网搜索与知识库检索收集一手权威资料，交叉核验信息真伪并附带可点击来源链接，输出精炼的情报简报。"
+        ),
+    },
+]
+
+
+BUILTIN_AGENT_TEAMS: list[dict] = [
+    {
+        "team_uid": "team_builtin_data_report",
+        "code": "data_analysis_team",
+        "name": "数据分析与汇报团队",
+        "description": "按「指标核算 → 质检挑刺 → 高管报告成稿」顺序接力 SOP 运作，适合经营复盘、周报月报与表格数据洞察。",
+        "avatar_icon": "BarChart3",
+        "tags": ["顺序接力 SOP", "数据分析", "汇报交付"],
+        "collaboration_mode": TeamCollaborationMode.PIPELINE.value,
+        "members": [
+            {
+                "agent_uid": "agt_tpl_data_analyst",
+                "role_title": "数据清洗与分析官",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "拆解指标口径、完成统计核算与异常归因分析",
+                "sort_order": 0,
+            },
+            {
+                "agent_uid": "agt_tpl_quality_reviewer",
+                "role_title": "质检与合规审核官",
+                "role_kind": TeamMemberRoleKind.REVIEWER.value,
+                "responsibility": "复核数据口径一致性、排查逻辑漏洞与潜在幻觉",
+                "sort_order": 1,
+            },
+            {
+                "agent_uid": "agt_tpl_report_writer",
+                "role_title": "商业报告撰写官",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "将通过复核的数据与结论整合成高管可读的结构化报告与行动清单",
+                "sort_order": 2,
+            },
+        ],
+        "sop_steps": [
+            {
+                "step_id": "step_1",
+                "title": "指标拆解与数据核验",
+                "agent_uid": "agt_tpl_data_analyst",
+                "instruction": "围绕用户目标拆解核心指标、清洗核验数据并输出量化分析表格与异常归因。",
+                "require_confirmation": False,
+            },
+            {
+                "step_id": "step_2",
+                "title": "口径复核与结论质检",
+                "agent_uid": "agt_tpl_quality_reviewer",
+                "instruction": "交叉复核上一阶段的数据计算与结论依据，指出口径冲突或缺失项并给出修订建议。",
+                "require_confirmation": False,
+            },
+            {
+                "step_id": "step_3",
+                "title": "高管汇报成稿交付",
+                "agent_uid": "agt_tpl_report_writer",
+                "instruction": "吸收质检意见，输出结论先行的结构化汇报与行动项，并沉淀为命名报告产物。",
+                "require_confirmation": False,
+            },
+        ],
+        "reviewer_agent_uid": "agt_tpl_quality_reviewer",
+        "max_review_rounds": 1,
+        "shared_instructions": "所有数值结论必须标明统计口径与数据来源；长篇分析报告请输出结论摘要、核心数据表与明确行动项。",
+    },
+    {
+        "team_uid": "team_builtin_doc_review",
+        "code": "doc_review_team",
+        "name": "长文档研报与方案评审团队",
+        "description": "采用「并行分析 + 门下省质检封驳」模式：架构专家与情报调研员并行研判，最后由质检官交叉核验把关。",
+        "avatar_icon": "BookOpenCheck",
+        "tags": ["并行+质检审核", "门下省", "方案评审"],
+        "collaboration_mode": TeamCollaborationMode.PARALLEL_REVIEW.value,
+        "members": [
+            {
+                "agent_uid": "agt_tpl_arch_expert",
+                "role_title": "深度研读与架构专家",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "精读方案或长文档，评估架构合理性、边界条件与落地路径",
+                "sort_order": 0,
+            },
+            {
+                "agent_uid": "agt_tpl_intel_researcher",
+                "role_title": "行业情报调研员",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "检索行业最佳实践与竞品对比依据，补充外部事实参照",
+                "sort_order": 1,
+            },
+            {
+                "agent_uid": "agt_tpl_quality_reviewer",
+                "role_title": "总编审与质检官",
+                "role_kind": TeamMemberRoleKind.REVIEWER.value,
+                "responsibility": "交叉审校双方结论，消除矛盾与幻觉，把控最终交付质量",
+                "sort_order": 2,
+            },
+        ],
+        "sop_steps": [],
+        "reviewer_agent_uid": "agt_tpl_quality_reviewer",
+        "max_review_rounds": 1,
+        "shared_instructions": "评审结论需区分「已证实事实」与「推测建议」，并给出可执行的风险等级与优先级排序。",
+    },
+    {
+        "team_uid": "team_builtin_intel_brief",
+        "code": "intel_brief_team",
+        "name": "全天候情报调研与简报团队",
+        "description": "自由协调模式：由团队助理灵活调度情报调研员与报告撰写官，快速完成行业追踪、竞品动态与日报周报。",
+        "avatar_icon": "Radar",
+        "tags": ["自由协调", "情报追踪", "简报撰写"],
+        "collaboration_mode": TeamCollaborationMode.COORDINATOR.value,
+        "members": [
+            {
+                "agent_uid": "agt_tpl_intel_researcher",
+                "role_title": "行业情报调研员",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "多源检索最新资讯与权威信源，提炼关键变化与引用链接",
+                "sort_order": 0,
+            },
+            {
+                "agent_uid": "agt_tpl_report_writer",
+                "role_title": "商业报告撰写官",
+                "role_kind": TeamMemberRoleKind.SPECIALIST.value,
+                "responsibility": "将碎片情报整理为结构化简报与可执行建议",
+                "sort_order": 1,
+            },
+        ],
+        "sop_steps": [],
+        "reviewer_agent_uid": None,
+        "max_review_rounds": 1,
+        "shared_instructions": "引用外部动态必须保留可点击来源链接与发布日期，优先提炼对业务决策有直接影响的信号。",
+    },
+]
+
+
+async def ensure_default_agent_teams(db: AsyncSession) -> None:
+    """幂等初始化内置团队专家与 3 套开箱即用的智能体团队模板（若管理员已删除则不复活）。"""
+    default_model = (
+        await db.execute(
+            select(ModelConfig)
+            .where(ModelConfig.is_deleted == 0, ModelConfig.is_enabled.is_(True))
+            .order_by(ModelConfig.is_default.desc(), ModelConfig.id.asc())
+        )
+    ).scalars().first()
+    model_uid = default_model.model_uid if default_model else "mdl_demo_multi_agent"
+
+    created_agents = 0
+    for spec in BUILTIN_TEAM_SPECIALISTS:
+        exists = (
+            await db.execute(
+                select(AgentProfile).where(
+                    (AgentProfile.agent_uid == spec["agent_uid"]) | (AgentProfile.code == spec["code"])
+                )
+            )
+        ).scalars().first()
+        if exists:
+            continue
+        db.add(
+            AgentProfile(
+                agent_uid=spec["agent_uid"],
+                code=spec["code"],
+                name=spec["name"],
+                description=spec["description"],
+                tags_json=list(spec["tags"]),
+                is_default=False,
+                visibility=AgentVisibility.PUBLIC,
+                is_enabled=True,
+                config_version=1,
+                model_uid=model_uid,
+                system_prompt=spec["system_prompt"],
+                prompt_merge_strategy=PromptMergeStrategy.APPEND_HARNESS,
+                runtime_settings_json=dict(DEFAULT_RUNTIME_SETTINGS),
+                owner_id=None,
+            )
+        )
+        created_agents += 1
+
+    created_teams = 0
+    for t_spec in BUILTIN_AGENT_TEAMS:
+        exists = (
+            await db.execute(select(AgentTeam).where(AgentTeam.team_uid == t_spec["team_uid"]))
+        ).scalars().first()
+        if exists:
+            continue
+        db.add(
+            AgentTeam(
+                team_uid=t_spec["team_uid"],
+                code=t_spec["code"],
+                name=t_spec["name"],
+                description=t_spec["description"],
+                avatar_icon=t_spec.get("avatar_icon"),
+                tags_json=list(t_spec["tags"]),
+                visibility=AgentVisibility.PUBLIC,
+                is_builtin=True,
+                is_enabled=True,
+                coordinator_agent_uid=DEFAULT_COORDINATOR_UID,
+                collaboration_mode=t_spec["collaboration_mode"],
+                members_json=list(t_spec["members"]),
+                sop_steps_json=list(t_spec["sop_steps"]),
+                reviewer_agent_uid=t_spec.get("reviewer_agent_uid"),
+                max_review_rounds=int(t_spec.get("max_review_rounds", 1)),
+                shared_kb_uids_json=[],
+                shared_skill_uids_json=[],
+                shared_instructions=t_spec.get("shared_instructions") or "",
+                owner_id=None,
+            )
+        )
+        created_teams += 1
+
+    if created_agents or created_teams:
+        await db.commit()
+        logger.info(f"已自动初始化 {created_teams} 套内置智能体团队模板与 {created_agents} 位内置团队专家")
 
 
 async def seed_dev_defaults(db: AsyncSession) -> None:

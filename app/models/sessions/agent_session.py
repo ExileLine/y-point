@@ -19,6 +19,7 @@ class AgentSession(CustomBaseModel):
         Index("uq_yp_agent_session_uid", "session_uid", unique=True),
         Index("idx_yp_agent_session_user_state", "user_id", "state", "update_time"),
         Index("idx_yp_agent_session_user_updated", "user_id", "is_deleted", "update_time", "id"),
+        Index("idx_yp_agent_session_team", "team_uid", "is_deleted"),
         {
             "comment": "多 Agent 会话表",
         },
@@ -27,6 +28,7 @@ class AgentSession(CustomBaseModel):
     session_uid: Mapped[str] = mapped_column(String(64), nullable=False, comment="会话业务唯一标识")
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="归属用户 ID")
     default_agent_uid: Mapped[str] = mapped_column(String(64), nullable=False, comment="会话绑定的默认主 Agent UID")
+    team_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="可选：会话绑定的智能体团队 UID")
     title: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="会话标题")
     state: Mapped[str] = mapped_column(String(32), nullable=False, default=SessionState.ACTIVE, comment="会话状态")
     active_run_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="当前活跃根 Run UID")

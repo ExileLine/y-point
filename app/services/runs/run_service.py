@@ -39,6 +39,7 @@ from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
 from app.services.agents.agent_service import build_agent_config_snapshot
 from app.services.attachments.attachment_service import load_attachments_for_user, serialize_attachment
+from app.services.teams.team_service import resolve_team_runtime_context
 
 
 def _serialize_run(row: AgentRun) -> dict[str, Any]:
@@ -80,6 +81,7 @@ async def submit_or_resume_run(
     session_uid: str,
     user_message: str | None,
     agent_uid: str | None = None,
+    team_uid: str | None = None,
     model_uid: str | None = None,
     thinking_mode: str = ThinkingMode.AUTO,
     idempotency_key: str | None = None,
@@ -262,7 +264,18 @@ async def submit_or_resume_run(
         if actor is not None
         else (await db.execute(select(Admin).where(Admin.id == user_id, Admin.is_deleted == 0))).scalars().first()
     )
-    target_agent_uid = agent_uid or session_row.default_agent_uid
+    resolved_team_uid = (team_uid.strip() if isinstance(team_uid, str) and team_uid.strip() else None) or session_row.team_uid
+    team_context = (
+        await resolve_team_runtime_context(
+            db,
+            resolved_team_uid,
+            actor=effective_actor,
+            tolerate_missing=(team_uid is None),
+        )
+        if resolved_team_uid
+        else None
+    )
+    target_agent_uid = agent_uid or (team_context["coordinator_agent_uid"] if team_context else session_row.default_agent_uid)
     snapshot = await build_agent_config_snapshot(
         db,
         target_agent_uid,
@@ -274,6 +287,7 @@ async def submit_or_resume_run(
         extra_tool_uids=extra_tool_uids,
         extra_subagent_uids=extra_subagent_uids,
         enable_web_search_override=enable_web_search,
+        team_context=team_context,
         actor=effective_actor,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
@@ -318,6 +332,7 @@ async def submit_or_resume_run(
             "message": clean_message,
             "attachment_uids": [a.attachment_uid for a in bound_attachments],
             "extra_subagent_uids": list(extra_subagent_uids or []),
+            "team_uid": team_context["team_uid"] if team_context else None,
             "enable_web_search": enable_web_search,
             **({"scheduled_task_uid": scheduled_task_uid} if scheduled_task_uid else {}),
         },
@@ -417,6 +432,7 @@ async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str
     return {
         "root_run_uid": root_uid,
         "session_uid": target.session_uid,
+        "team": root_snapshot.get("team"),
         "subagent_routing": root_snapshot.get("subagent_routing"),
         "mcp_routing": root_snapshot.get("mcp_routing"),
         "kb_routing": root_snapshot.get("kb_routing"),

@@ -4,7 +4,7 @@
 
 # Y-Point
 
-**A lightweight, self-hosted multi-agent collaborative runtime platform — built with PydanticAI, AG-UI, OpenSandbox, and pgvector.**
+**A lightweight, self-hosted multi-agent team platform — skip manual setup, recruit a full Agent Team in one chat turn, and deliver with built-in SOP & quality review.**
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -45,7 +45,7 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 | Dimension | Y-Point | Thin Chat Wrappers *(e.g. OpenWebUI-style)* | Heavy Workflow Suites *(e.g. Dify-style)* |
 | :--- | :--- | :--- | :--- |
 | **Deployment footprint** | SQLite (60s local) or single Compose (`PostgreSQL + pgvector` + `Redis` + optional `OpenSandbox`) | Lightweight single or few containers | Multi-container stack (often 8–12+ services incl. separate vector/object/worker/tracing infra) |
-| **Orchestration & streaming** | Native **PydanticAI** Coordinator/Specialist delegation + **AG-UI SSE** + Redis reconnect + HITL approvals + **Ask User** + **Mid-Run Steering** | Chat-first UI with plugins/functions | Visual drag-and-drop DAG / low-code workflow builder |
+| **Orchestration & streaming** | Native **PydanticAI** **Agent Team** (conversational recruiting + `coordinator` / `pipeline` SOP / `parallel_review` quality gate) + **AG-UI SSE** + Redis reconnect + HITL approvals + **Ask User** + **Mid-Run Steering** | Chat-first UI with plugins/functions | Visual drag-and-drop DAG / low-code workflow builder |
 | **Code & script sandbox** | Governed **OpenSandbox** ephemeral containers (image allowlist, concurrency backpressure, per-user quotas, `/sandbox` audit) | Basic code interpreter or host-bound execution | Separate sandbox / code-runner service |
 | **Long docs & Vision OCR** | 50 MB / 500K-char multi-format parsing, section-indexed reading tools, Vision LLM OCR & `pgvector` hybrid retrieval | Basic file upload & chunked RAG | Built-in KB pipeline (often separate vector DB) |
 | **Skills & deliverable preview** | **Anthropic-standard Skill ZIP** import + non-blocking split-pane Canvas preview (`.docx`/`.pdf`/`.pptx`/`.xlsx`/`.html`/`.md`) | Markdown chat & lightweight web artifacts | Plugin marketplace & workflow text/JSON outputs |
@@ -56,6 +56,21 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 ---
 
 ## Screenshots
+
+### Agent Team Console — 3 Collaboration Modes, Specialist/Reviewer Roles & Starter Templates (`/teams`)
+*Group specialized agents into dedicated AI teams with explicit `specialist` / `reviewer` role divisions, team-shared knowledge bases & skills, 3 built-in starter templates, and 3 lightweight collaboration protocols: `coordinator` (free delegation), `pipeline` (ordered SOP handoff with optional human-confirmation breakpoints), and `parallel_review` (parallel production + Reviewer quality gate with rework rounds).*
+
+![Agent Team Console](docs/images/teams-console.png)
+
+### Conversational Team Recruiting ("对话一键招兵买马") & Inline Quick-Action Card (`/chat`)
+*Describe roles, collaboration protocol, review rounds, and shared knowledge bases in natural language — the root agent invokes `create_agent_team` to recruit brand-new specialists & reviewers, bind the team to the current chat, display a docked team bar at the top, and render an inline quick-action card right below the reply.*
+
+![Conversational Team Recruiting](docs/images/chat-team-recruit.png)
+
+### Team SOP Handoff, Parallel Quality Review ("门下省") & Run Inspector Audit (`/chat`)
+*Track active team members and ordered SOP stages directly in the fixed top team bar while specialists hand off deliverables through Reviewer quality checks (`VERDICT: PASS` / `REJECT` rework loop) — with full multi-agent tree, active team protocol, and routing audit inside the Run Inspector.*
+
+![Team SOP Collaboration and Run Inspector](docs/images/chat-team-sop-collaboration.png)
 
 ### Composer `@Agent` Mention — Multi-Specialist Collaboration (`/chat`)
 *Type `@` in the chat composer to pin one or more specialist sub-agents with inline capability profiles (tags, tools, skills, knowledge bases) — backed by Strategy B fit evaluation, automatic fallback, and Run Inspector audit.*
@@ -126,7 +141,8 @@ Most self-hosted AI agent platforms force an awkward trade-off: either a thin ch
 
 ## Key Features
 
-### 1. Multi-Agent Orchestration & Run Inspector
+### 1. Multi-Agent Orchestration, Agent Teams & Run Inspector
+- **Agent Teams ("对话一键招兵买马" + Lightweight SOP + Quality Review Gate, `/teams` + `/chat`)**: Assemble dedicated multi-agent teams with explicit `specialist` vs `reviewer` role division, 3 built-in starter templates (*Data Analysis & Reporting*, *Long-Doc Research & Proposal Review*, *24/7 Intel & Brief*), and 3 collaboration protocols — **`coordinator`** (dynamic free delegation), **`pipeline`** (ordered SOP handoff with optional human-confirmation checkpoints via `ask_user`), and **`parallel_review`** (parallel specialist drafting + Reviewer quality gate with `PASS / REJECT` rework rounds). Create, inspect, update, activate, or delete teams directly via natural language in chat (with inline `TeamActionCards` quick cards, fixed top team bar, and Run Inspector team audit); teams share knowledge bases, Skills, and working charter while keeping every member's execution context strictly isolated.
 - **Coordinator + Specialist delegation**: Configure domain agents with tailored prompts, models, tools, skills, and knowledge bases; delegate dynamically or address specialists directly.
 - **AG-UI SSE streaming**: Real-time streaming of reasoning, delegation trees, tool arguments/outputs, and session reconnect recovery backed by Redis Streams/PubSub.
 - **Human-in-the-loop approvals**: Mark sensitive tools as requiring confirmation; runs pause cleanly at safe checkpoints and resume upon approval or rejection.
@@ -280,7 +296,7 @@ LANGFUSE_SECRET_KEY=sk-lf-xxxx
 ```text
 .
 ├── app/
-│   ├── api/v1/          # FastAPI routers (AG-UI, sessions, agents, tools, skills, KB, runs, sandbox, users)
+│   ├── api/v1/          # FastAPI routers (AG-UI, sessions, teams, agents, tools, skills, KB, runs, sandbox, users)
 │   ├── core/            # Config, auth, encryption, telemetry, middleware, lifespan
 │   ├── models/          # SQLAlchemy 2.0 async models
 │   ├── runtime/         # Multi-agent engine, Layer 1/2 routing, OpenSandbox & governance

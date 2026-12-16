@@ -16,6 +16,7 @@ from app.api.v1.prompt_templates import router as prompt_templates_router
 from app.api.v1.resources import router as resources_router
 from app.api.v1.runs import router as runs_router
 from app.api.v1.sessions import router as sessions_router
+from app.api.v1.teams import router as teams_router
 from app.api.v1.tools import router as tools_router
 from app.api.v1.users import router as users_router
 
@@ -25,6 +26,7 @@ api_router.include_router(auth_router)
 api_router.include_router(users_router)
 api_router.include_router(llm_router)
 api_router.include_router(agents_router)
+api_router.include_router(teams_router)
 api_router.include_router(tools_router)
 api_router.include_router(resources_router)
 api_router.include_router(prompt_templates_router)

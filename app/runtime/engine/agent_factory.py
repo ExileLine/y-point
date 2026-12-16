@@ -42,7 +42,14 @@ HARNESS_SYSTEM_RULES = (
     "（相对延迟如「10 分钟后 / 半小时后」优先传 trigger_type='date' 与 delay_minutes）；\n"
     "   - 仅当缺少关键调度时间或用户要求推送至飞书/企微/钉钉但未提供 Webhook 地址时，通过 ask_user 简明确认"
     "（如提供「填写 Webhook 地址」或「先不配推送，稍后在定时任务页补充」选项）；\n"
-    "   - 创建或修改完成后，清晰汇报任务名称、触发规则、下次执行时间，并附上可点击入口 [定时任务控制台](/automations)。"
+    "   - 创建或修改完成后，清晰汇报任务名称、触发规则、下次执行时间，并附上可点击入口 [定时任务控制台](/automations)。\n"
+    "7. 当用户在对话中用自然语言要求组建、查看、调整或激活智能体团队（Agent Team / 招兵买马）时"
+    "（例如「帮我组一个电商经营分析团队：数据清洗、竞品调研、周报撰写」「给团队再招一个质检审核官」「看看我有哪些团队」「启用数据分析团队模板」），"
+    "请直接调用内置团队工具（create_agent_team / list_agent_teams / update_agent_team / delete_agent_team / activate_team_template）：\n"
+    "   - 若团队目标与角色分工已较明确，直接调用 create_agent_team 一次性招募新专家并创建团队"
+    "（可合理选择 coordinator 自由协调 / pipeline 顺序接力 / parallel_review 并行+质检审核），"
+    "无需反复确认；仅当团队领域或核心目标极度模糊时通过 ask_user 简明确认一次；\n"
+    "   - 创建或激活完成后，清晰列出招募的岗位成员、协作模式、SOP 或质检规则，并附上可点击入口 [智能体团队控制台](/teams)。"
 )
 
 SUBAGENT_HARNESS_SYSTEM_RULES = (
@@ -244,6 +251,65 @@ def compose_system_instructions(
         sections.append(
             "【历史会话压缩摘要（请结合以下已压缩的前序背景与下方近期完整对话继续回答）】\n"
             + context_summary.strip()
+        )
+
+    team_cfg = None if is_subagent else snapshot.get("team")
+    if isinstance(team_cfg, dict) and team_cfg.get("team_uid"):
+        mode = str(team_cfg.get("collaboration_mode") or "coordinator")
+        mode_labels = {
+            "coordinator": "自由协调（Team Assistant 动态委派）",
+            "pipeline": "顺序接力 SOP（按阶段流转交付）",
+            "parallel_review": "并行 + 质检审核（门下省封驳把关）",
+        }
+        team_lines = [
+            "【当前激活的智能体团队与协作协议】",
+            f"- 团队名称：{team_cfg.get('name')} (code={team_cfg.get('code')}, mode={mode} · {mode_labels.get(mode, mode)})",
+        ]
+        if team_cfg.get("description"):
+            team_lines.append(f"- 团队使命：{team_cfg['description']}")
+        if team_cfg.get("shared_instructions"):
+            team_lines.append(f"- 团队章程与交付规范：{team_cfg['shared_instructions']}")
+        team_members = team_cfg.get("members") or []
+        if team_members:
+            team_lines.append("- 团队成员编制：")
+            for tm in team_members:
+                role_badge = "【质检审核官/门下省】" if tm.get("role_kind") == "reviewer" else "【专业执行】"
+                team_lines.append(
+                    f"  * {role_badge} {tm.get('role_title') or tm.get('name')} (code={tm.get('code')}): {tm.get('responsibility') or tm.get('name')}"
+                )
+        if mode == "pipeline":
+            sop_steps = team_cfg.get("sop_steps") or []
+            team_lines.append(
+                "- 【顺序接力 SOP 执行协议】请严格按下方阶段顺序调用规划工具并依次委派对应成员，将上一阶段的核心结论与产物名称清晰传递给下一阶段成员："
+            )
+            for idx, st in enumerate(sop_steps, start=1):
+                confirm_hint = "（本阶段完成后调用 ask_user 请人类确认再继续，无人值守定时模式下跳过）" if st.get("require_confirmation") else ""
+                team_lines.append(
+                    f"  {idx}. {st.get('title')} → 委派 {st.get('agent_name')} (code={st.get('agent_code')}): "
+                    f"{st.get('instruction') or '完成本阶段专项产出'}{confirm_hint}"
+                )
+        elif mode == "parallel_review":
+            rev_code = team_cfg.get("reviewer_agent_code") or ""
+            rev_name = team_cfg.get("reviewer_agent_name") or "质检审核官"
+            max_rounds = int(team_cfg.get("max_review_rounds") if team_cfg.get("max_review_rounds") is not None else 1)
+            team_lines.append(
+                "- 【并行 + 门下省质检审核协议】\n"
+                "  1) 先将任务拆解并尽可能并行调用 delegate_subagent 委派给各位【专业执行】成员独立产出草稿或产物；\n"
+                f"  2) 收集全部专业成员结论后，必须调用 delegate_subagent 委派给质检审核官 {rev_name} (code={rev_code})，"
+                "附上用户原始需求与全部成员产出，要求其逐项核查事实准确性、口径一致性与潜在幻觉并给出 PASS/REJECT 裁决；\n"
+                f"  3) 若质检官裁决 REJECT 且当前返工次数未超过 {max_rounds} 轮，将具体缺陷清单回派对应专家定向修订后再收口；\n"
+                "  4) 最终回复中请附带简明「质检审核摘要」与完整交付结论。"
+            )
+        else:
+            team_lines.append(
+                "- 【自由协调执行协议】你作为本团队助理（Super Agent），简单问题可直接回答；复杂任务请先拆解步骤，"
+                "按需选择 1 位或多位团队成员并行或协同委派，最终汇总精炼结论与命名产物。"
+            )
+        sections.append("\n".join(team_lines))
+
+    if is_subagent and snapshot.get("team_shared_instructions"):
+        sections.append(
+            "【所属团队章程与统一规范】\n" + str(snapshot["team_shared_instructions"]).strip()
         )
 
     subagents = [] if is_subagent else (snapshot.get("subagents") or [])

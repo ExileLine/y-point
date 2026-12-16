@@ -29,18 +29,20 @@ router = APIRouter(prefix="/sessions", tags=["会话"])
 @router.get("", summary="分页查询会话列表")
 async def get_sessions(
     agent_uid: str | None = Query(default=None, description="按归属 Agent UID 筛选"),
+    team_uid: str | None = Query(default=None, description="按绑定智能体团队 UID 筛选"),
     q: str | None = Query(default=None, description="按会话标题关键词搜索"),
     page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """分页返回当前登录用户的会话列表（附带归属 Agent 标识）。"""
+    """分页返回当前登录用户的会话列表（附带归属 Agent 与绑定团队标识）。"""
     return api_response(
         data=await session_service.list_sessions(
             db,
             admin.id,
             agent_uid=agent_uid,
+            team_uid=team_uid,
             q=q,
             page=page,
             page_size=page_size,
@@ -125,6 +127,7 @@ async def create_session_run(
         session_uid=session_uid,
         user_message=payload.message,
         agent_uid=payload.agent_uid,
+        team_uid=payload.team_uid,
         thinking_mode=payload.thinking_mode.value,
         idempotency_key=payload.idempotency_key,
         trigger_type=payload.trigger_type.value,

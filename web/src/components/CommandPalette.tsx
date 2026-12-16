@@ -14,6 +14,7 @@ import {
   Sparkles,
   Sun,
   Users,
+  UsersRound,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -83,6 +84,15 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         keywords: "chat 对话 聊天",
         icon: MessageSquare,
         action: () => navigate("/chat"),
+      },
+      {
+        id: "nav-teams",
+        label: "智能体团队",
+        hint: "/teams",
+        group: "页面导航",
+        keywords: "teams agent team sop pipeline review 智能体 团队 招兵买马 三省六部 质检",
+        icon: UsersRound,
+        action: () => navigate("/teams"),
       },
       {
         id: "nav-automations",
