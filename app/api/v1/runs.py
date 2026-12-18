@@ -2,24 +2,19 @@
 # @Author  : yangyuexiong
 # @File    : runs.py
 
-from urllib.parse import quote
-
 from fastapi import APIRouter, Depends, Header, Query
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactStorageType
 from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.runtime.harness.artifact_toolset import resolve_artifact_file_path
 from app.runtime.events.event_bus import run_event_bus
 from app.schemas.sessions.session import RunContextSupplementIn
 from app.services.artifacts.artifact_service import get_artifact_for_user
 from app.services.runs import observability_service, run_service
-from app.services.runs.artifact_preview_service import build_artifact_preview
+from app.services.runs.artifact_preview_service import build_artifact_download_response, build_artifact_preview
 
 router = APIRouter(tags=["运行与产物"])
 
@@ -163,47 +158,4 @@ async def download_artifact(
 ):
     """校验归属权限后返回产物原始内容（Content-Disposition 兼容中文文件名）。"""
     art = await get_artifact_for_user(db, admin.id, artifact_uid)
-    clean_name = (art.name or "").replace("\r", "").replace("\n", "").replace('"', "").strip() or f"{art.artifact_uid}.txt"
-    ascii_fallback = clean_name.encode("ascii", "ignore").decode("ascii").strip()
-    if not ascii_fallback or ascii_fallback.startswith("."):
-        ext = ascii_fallback if ascii_fallback.startswith(".") else ".txt"
-        ascii_fallback = f"{art.artifact_uid}{ext}"
-    encoded_name = quote(clean_name, safe="")
-
-    if art.storage_type == ArtifactStorageType.LOCAL_FS and art.storage_uri:
-        disk_path = resolve_artifact_file_path(art.storage_uri)
-        if not disk_path:
-            raise CustomException(status_code=404, detail="产物文件不存在或已被清理", custom_code=10002)
-        return Response(
-            content=disk_path.read_bytes(),
-            media_type=art.mime_type or "application/octet-stream",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox; default-src 'none'",
-            },
-        )
-
-    content = art.content_text or ""
-    media_type = art.mime_type or "text/plain; charset=utf-8"
-    base_mime = media_type.split(";", 1)[0].strip().lower()
-    lower_name = clean_name.lower()
-    is_active = base_mime in {
-        "text/html",
-        "application/xhtml+xml",
-        "image/svg+xml",
-        "application/xml",
-        "text/xml",
-        "text/javascript",
-        "application/javascript",
-    } or lower_name.endswith((".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs"))
-    disposition = "attachment" if is_active else "inline"
-    return Response(
-        content=content.encode("utf-8"),
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "sandbox; default-src 'none'",
-        },
-    )
+    return build_artifact_download_response(art)

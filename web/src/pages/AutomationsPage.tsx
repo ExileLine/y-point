@@ -22,14 +22,18 @@ import {
   Bell,
   Bot,
   Clock,
+  Copy,
   ExternalLink,
   History,
+  KeyRound,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Send,
   Trash2,
+  UsersRound,
+  Webhook,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -38,15 +42,18 @@ import {
   ApiError,
   createScheduledTask,
   deleteScheduledTask,
+  fetchAgentTeams,
   fetchAutomationStatus,
   fetchScheduledTaskRuns,
   fetchScheduledTasks,
   isEmbeddingModel,
   request,
+  rotateAutomationInboundToken,
   testScheduledTaskWebhook,
   triggerScheduledTask,
   updateScheduledTask,
   type AgentItem,
+  type AgentTeamItem,
   type AutomationStatus,
   type ModelConfigItem,
   type PaginatedResult,
@@ -87,6 +94,7 @@ interface AutomationFormValues {
   name: string;
   description?: string;
   agent_uid: string;
+  team_uid?: string | null;
   model_uid?: string | null;
   extra_subagent_uids?: string[];
   prompt: string;
@@ -98,6 +106,8 @@ interface AutomationFormValues {
   interval_minutes?: number;
   run_at?: string;
   timezone: string;
+  inbound_secret?: string;
+  clear_inbound_secret?: boolean;
   webhook_type: WebhookChannelType;
   webhook_url?: string;
   webhook_secret?: string;
@@ -108,6 +118,9 @@ interface AutomationFormValues {
 }
 
 function formatScheduleBadge(task: ScheduledTaskItem): string {
+  if (task.trigger_type === "webhook") {
+    return "外部事件 · Webhook";
+  }
   if (task.trigger_type === "cron") {
     return `Cron · ${task.cron_expression || "-"}`;
   }
@@ -194,7 +207,10 @@ export default function AutomationsPage() {
   const [tasks, setTasks] = useState<ScheduledTaskItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [agents, setAgents] = useState<AgentItem[]>([]);
+  const [teams, setTeams] = useState<AgentTeamItem[]>([]);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
+  const [hookModalTask, setHookModalTask] = useState<ScheduledTaskItem | null>(null);
+  const [rotatingHookUid, setRotatingHookUid] = useState<string | null>(null);
 
   const [searchText, setSearchText] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -248,9 +264,10 @@ export default function AutomationsPage() {
   );
 
   const loadMetaOptions = useCallback(async () => {
-    const [agResult, modResult] = await Promise.allSettled([
+    const [agResult, modResult, teamResult] = await Promise.allSettled([
       request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=100"),
       request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100"),
+      fetchAgentTeams({ page_size: 100 }),
     ]);
     if (agResult.status === "fulfilled") {
       setAgents((agResult.value.items || []).filter((a) => a.is_enabled));
@@ -263,6 +280,9 @@ export default function AutomationsPage() {
     } else {
       const err = modResult.reason;
       message.error(err instanceof ApiError ? err.message : "加载可用模型列表失败");
+    }
+    if (teamResult.status === "fulfilled") {
+      setTeams((teamResult.value.items || []).filter((t) => t.is_enabled));
     }
   }, [message]);
 
@@ -313,6 +333,7 @@ export default function AutomationsPage() {
       name: "",
       description: "",
       agent_uid: defaultAgent?.agent_uid,
+      team_uid: null,
       model_uid: null,
       extra_subagent_uids: [],
       prompt: "",
@@ -324,6 +345,8 @@ export default function AutomationsPage() {
       interval_minutes: 60,
       run_at: "",
       timezone: "Asia/Shanghai",
+      inbound_secret: "",
+      clear_inbound_secret: false,
       webhook_type: "none",
       webhook_url: "",
       webhook_secret: "",
@@ -345,6 +368,7 @@ export default function AutomationsPage() {
       name: task.name,
       description: task.description || "",
       agent_uid: task.agent_uid,
+      team_uid: task.team_uid || null,
       model_uid: task.model_uid || null,
       extra_subagent_uids: task.extra_subagent_uids || [],
       prompt: task.prompt,
@@ -356,6 +380,8 @@ export default function AutomationsPage() {
       interval_minutes: task.interval_minutes || 60,
       run_at: task.run_at || "",
       timezone: task.timezone || "Asia/Shanghai",
+      inbound_secret: "",
+      clear_inbound_secret: false,
       webhook_type: (task.webhook_type as WebhookChannelType) || "none",
       webhook_url: "",
       webhook_secret: "",
@@ -376,6 +402,7 @@ export default function AutomationsPage() {
         name: values.name.trim(),
         description: (values.description || "").trim(),
         agent_uid: values.agent_uid,
+        team_uid: values.team_uid || null,
         model_uid: values.model_uid || null,
         extra_subagent_uids: (values.extra_subagent_uids || []).filter((uid) => uid !== values.agent_uid),
         prompt: values.prompt.trim(),
@@ -392,6 +419,15 @@ export default function AutomationsPage() {
         notify_keywords: values.notify_policy === "on_keyword" ? values.notify_keywords || [] : [],
         is_enabled: Boolean(values.is_enabled),
       };
+
+      const cleanInboundSecret = (values.inbound_secret || "").trim();
+      if (values.trigger_type === "webhook") {
+        if (cleanInboundSecret) {
+          payload.inbound_secret = cleanInboundSecret;
+        } else if (editingTask && values.clear_inbound_secret) {
+          payload.clear_inbound_secret = true;
+        }
+      }
 
       const cleanUrl = (values.webhook_url || "").trim();
       const cleanSecret = (values.webhook_secret || "").trim();
@@ -410,11 +446,21 @@ export default function AutomationsPage() {
       }
 
       if (editingTask) {
-        await updateScheduledTask(editingTask.task_uid, payload);
-        message.success("定时任务已更新并同步至调度器");
+        const updated = await updateScheduledTask(editingTask.task_uid, payload);
+        message.success("自动化任务已更新并同步");
+        if (updated.trigger_type === "webhook" && updated.inbound_webhook_path && !editingTask.inbound_webhook_path) {
+          setHookModalTask(updated);
+        }
       } else {
-        await createScheduledTask(payload);
-        message.success("定时任务已创建并加入调度队列");
+        const created = await createScheduledTask(payload);
+        message.success(
+          created.trigger_type === "webhook"
+            ? "外部事件触发任务已创建，已生成专属回调地址"
+            : "定时任务已创建并加入调度队列",
+        );
+        if (created.trigger_type === "webhook" && created.inbound_webhook_path) {
+          setHookModalTask(created);
+        }
       }
 
       setModalOpen(false);
@@ -483,6 +529,29 @@ export default function AutomationsPage() {
     }
   };
 
+  const handleRotateInboundToken = async (task: ScheduledTaskItem) => {
+    setRotatingHookUid(task.task_uid);
+    try {
+      const updated = await rotateAutomationInboundToken(task.task_uid);
+      setHookModalTask(updated);
+      message.success("回调令牌已重置，旧回调地址已立即失效");
+      await loadData(true);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "重置回调令牌失败");
+    } finally {
+      setRotatingHookUid(null);
+    }
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      message.success(`已复制${label}`);
+    } catch {
+      message.warning(`复制${label}失败，请手动选中复制`);
+    }
+  };
+
   const openRunsDrawer = async (task: ScheduledTaskItem) => {
     setRunsDrawerTask(task);
     setTaskRuns([]);
@@ -504,7 +573,7 @@ export default function AutomationsPage() {
           <div>
             <h1 className="yp-page-title">定时自动化任务（Automations）</h1>
             <p className="yp-page-subtitle">
-              配置无人值守的定时 Agent 任务，支持 Cron / 固定间隔 / 单次调度，并自动将结果推送至飞书、企微、钉钉、Slack 或自定义 Webhook。
+              配置无人值守的自动化 Agent / 智能体团队任务，支持 Cron / 固定间隔 / 单次定时与外部事件（Inbound Webhook）触发，并自动推送至飞书、企微、钉钉、Slack 或自定义 Webhook。
             </p>
           </div>
           <Space size={8} wrap>
@@ -672,9 +741,21 @@ export default function AutomationsPage() {
                             </span>
                             {renderRunStatePill(task.last_run_state, task.is_running_now)}
                             {renderNotifyPill(task.last_notify_status, task.last_notify_error)}
-                            <Tag className="yp-mono" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                            <Tag
+                              color={task.trigger_type === "webhook" ? "purple" : "default"}
+                              className="yp-mono"
+                              style={{ marginInlineEnd: 0, fontSize: 11 }}
+                            >
                               {formatScheduleBadge(task)}
                             </Tag>
+                            {task.team_name ? (
+                              <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <UsersRound size={11} />
+                                  {task.team_name}
+                                </span>
+                              </Tag>
+                            ) : null}
                             <Tag color={whInfo.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                                 <Bell size={11} />
@@ -738,7 +819,9 @@ export default function AutomationsPage() {
                               联网：{task.enable_web_search ? "已开启" : "已关闭"}
                             </span>
                             <span className="yp-mono">
-                              下次执行：{task.is_enabled ? task.next_run_at || "待调度" : "已暂停"}
+                              {task.trigger_type === "webhook"
+                                ? `触发方式：外部 HTTP POST${task.has_inbound_secret ? "（HMAC 验签）" : ""}`
+                                : `下次执行：${task.is_enabled ? task.next_run_at || "待调度" : "已暂停"}`}
                             </span>
                             <span className="yp-mono">
                               已执行：{task.run_count} 次{task.last_run_at ? `（最近 ${task.last_run_at}）` : ""}
@@ -791,6 +874,15 @@ export default function AutomationsPage() {
                             >
                               立即运行
                             </Button>
+                            {task.trigger_type === "webhook" && task.inbound_webhook_path ? (
+                              <Button
+                                size="small"
+                                icon={<Webhook size={12} />}
+                                onClick={() => setHookModalTask(task)}
+                              >
+                                回调地址
+                              </Button>
+                            ) : null}
                             {task.webhook_type !== "none" && task.has_webhook_url ? (
                               <Button
                                 size="small"
@@ -912,6 +1004,31 @@ export default function AutomationsPage() {
             </Form.Item>
           </div>
 
+          <Form.Item
+            name="team_uid"
+            label="绑定智能体团队（可选，按团队 SOP / 门下省质检协作执行）"
+            extra="选择团队后，任务触发时将按该团队配置的协作模式（自由协调 / 顺序接力 SOP / 并行+门下省质检）运行。"
+          >
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder="留空则按下方单个 Agent 执行"
+              onChange={(val) => {
+                if (val) {
+                  const matched = teams.find((t) => t.team_uid === val);
+                  if (matched?.coordinator_agent_uid) {
+                    form.setFieldValue("agent_uid", matched.coordinator_agent_uid);
+                  }
+                }
+              }}
+              options={teams.map((t) => ({
+                value: t.team_uid,
+                label: `${t.name}（${t.members.length} 位成员）`,
+              }))}
+            />
+          </Form.Item>
+
           <Form.Item name="extra_subagent_uids" label="指定协同子 Agent（可选，相当于默认 @ 指定）">
             <Select
               mode="multiple"
@@ -979,6 +1096,7 @@ export default function AutomationsPage() {
                   { label: "Cron 表达式", value: "cron" },
                   { label: "固定间隔（分钟）", value: "interval" },
                   { label: "单次指定时间", value: "date" },
+                  { label: "外部事件（Webhook）", value: "webhook" },
                 ]}
               />
             </Form.Item>
@@ -1041,6 +1159,31 @@ export default function AutomationsPage() {
                 <Form.Item name="timezone" label="时区" style={{ marginBottom: 0 }}>
                   <Input placeholder="Asia/Shanghai" />
                 </Form.Item>
+              </div>
+            ) : null}
+
+            {watchedTriggerType === "webhook" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 12, color: "var(--yp-color-text-secondary)", lineHeight: 1.6 }}>
+                  保存后系统将生成专属高熵回调地址（<code>POST /api/v1/hooks/tasks/&lt;token&gt;</code>），外部 CI / GitHub /
+                  监控告警推送的 JSON 事件体将自动注入任务上下文（限 64 KB、单任务 20 次/分钟限流）。
+                </div>
+                <Form.Item
+                  name="inbound_secret"
+                  label="HMAC-SHA256 验签密钥（可选，兼容 X-YPoint-Signature 与 GitHub X-Hub-Signature-256）"
+                  style={{ marginBottom: editingTask?.has_inbound_secret ? 4 : 0 }}
+                >
+                  <Input.Password
+                    placeholder={
+                      editingTask?.has_inbound_secret ? "已保存验签密钥，留空保持不变" : "留空则仅凭高熵 URL Token 鉴权"
+                    }
+                  />
+                </Form.Item>
+                {editingTask?.has_inbound_secret ? (
+                  <Form.Item name="clear_inbound_secret" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>清除已保存的 HMAC 验签密钥</Checkbox>
+                  </Form.Item>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -1138,6 +1281,104 @@ export default function AutomationsPage() {
             <Switch checkedChildren="已启用" unCheckedChildren="已暂停" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        open={Boolean(hookModalTask)}
+        onCancel={() => setHookModalTask(null)}
+        footer={null}
+        width={680}
+        title={
+          <Space size={8}>
+            <Webhook size={16} style={{ color: "var(--yp-color-brand)" }} />
+            <span>外部事件回调地址 · {hookModalTask?.name}</span>
+          </Space>
+        }
+      >
+        {hookModalTask && hookModalTask.inbound_webhook_path ? (() => {
+          const fullHookUrl = `${window.location.origin}${hookModalTask.inbound_webhook_path}`;
+          const sampleBody = '{"event":"alert","service":"order-api","message":"P95 latency > 1200ms"}';
+          const curlExample = hookModalTask.has_inbound_secret
+            ? `BODY='${sampleBody}'\nSIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac '<YOUR_SECRET>' | awk '{print $2}')\ncurl -X POST '${fullHookUrl}' \\\n  -H 'Content-Type: application/json' \\\n  -H 'X-Event-Type: alert' \\\n  -H "X-YPoint-Signature: sha256=$SIG" \\\n  -d "$BODY"`
+            : `curl -X POST '${fullHookUrl}' \\\n  -H 'Content-Type: application/json' \\\n  -H 'X-Event-Type: alert' \\\n  -d '${sampleBody}'`;
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 10 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 6 }}>
+                  POST 回调 URL（默认后台异步执行并返回 HTTP 202，可加 <code>?wait=true</code> 同步等待结果）
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <Input readOnly className="yp-mono" value={fullHookUrl} />
+                  <Button icon={<Copy size={13} />} onClick={() => void copyText(fullHookUrl, "回调地址")}>
+                    复制
+                  </Button>
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 500 }}>快速测试 cURL 示例</span>
+                  <Button size="small" icon={<Copy size={12} />} onClick={() => void copyText(curlExample, "cURL 示例")}>
+                    复制命令
+                  </Button>
+                </div>
+                <pre
+                  className="yp-mono"
+                  style={{
+                    margin: 0,
+                    padding: 12,
+                    borderRadius: "var(--yp-radius-md)",
+                    background: "var(--yp-color-surface-subtle)",
+                    border: "1px solid var(--yp-color-border)",
+                    fontSize: 12,
+                    overflowX: "auto",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {curlExample}
+                </pre>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  paddingTop: 8,
+                  borderTop: "1px solid var(--yp-color-border)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {hookModalTask.has_inbound_secret
+                    ? "已启用 HMAC-SHA256 签名校验（支持 X-YPoint-Signature / X-Hub-Signature-256）"
+                    : "当前未配置 HMAC 密钥，请妥善保管回调 URL 令牌"}
+                </span>
+                {hookModalTask.can_manage ? (
+                  <Popconfirm
+                    title="确认重置回调令牌？"
+                    description="重置后将生成全新回调地址，旧地址将立即返回 404。"
+                    okText="重置"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void handleRotateInboundToken(hookModalTask)}
+                  >
+                    <Button
+                      size="small"
+                      danger
+                      icon={<KeyRound size={12} />}
+                      loading={rotatingHookUid === hookModalTask.task_uid}
+                    >
+                      重置回调令牌
+                    </Button>
+                  </Popconfirm>
+                ) : null}
+              </div>
+            </div>
+          );
+        })() : null}
       </Modal>
 
       <Drawer

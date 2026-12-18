@@ -20,8 +20,9 @@ from app.schemas.sessions.session import (
     SessionRunCreateIn,
     SessionUpdateIn,
 )
+from app.schemas.sessions.share import SessionShareCreateIn
 from app.services.runs import run_service
-from app.services.sessions import session_service
+from app.services.sessions import session_service, share_service
 
 router = APIRouter(prefix="/sessions", tags=["会话"])
 
@@ -224,3 +225,37 @@ async def export_session_markdown(
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.get("/{session_uid}/shares", summary="查询会话只读分享链接列表")
+async def get_session_shares(
+    session_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回该会话已生成的全部只读分享链接及访问统计。"""
+    return api_response(data=await share_service.list_session_shares(db, session_uid, admin))
+
+
+@router.post("/{session_uid}/shares", summary="创建会话只读分享链接")
+async def create_session_share(
+    session_uid: str,
+    payload: SessionShareCreateIn | None = None,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """为当前会话创建免登录只读分享链接（支持有效期、快照锁定与思考/工具脱敏开关）。"""
+    data = await share_service.create_session_share(db, session_uid, payload or SessionShareCreateIn(), admin)
+    return api_response(http_code=201, code=201, data=data, message="只读分享链接已生成")
+
+
+@router.delete("/{session_uid}/shares/{share_uid}", summary="撤销会话只读分享链接")
+async def revoke_session_share(
+    session_uid: str,
+    share_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """立即撤销指定分享链接，外部访问将返回 404。"""
+    data = await share_service.revoke_session_share(db, session_uid, share_uid, admin)
+    return api_response(data=data, message="分享链接已撤销")

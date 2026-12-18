@@ -18,6 +18,8 @@ class ScheduledTask(CustomBaseModel):
         Index("uq_yp_scheduled_task_uid", "task_uid", unique=True),
         Index("idx_yp_scheduled_task_owner_enabled", "owner_id", "is_enabled"),
         Index("idx_yp_scheduled_task_agent", "agent_uid"),
+        Index("idx_yp_scheduled_task_team", "team_uid"),
+        Index("uq_yp_scheduled_task_inbound_hash", "inbound_token_hash", unique=True),
         {
             "comment": "定时自动化 Agent 任务与 Webhook 推送配置表",
         },
@@ -28,6 +30,7 @@ class ScheduledTask(CustomBaseModel):
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="任务名称")
     description: Mapped[str] = mapped_column(String(512), nullable=False, default="", comment="任务用途说明")
     agent_uid: Mapped[str] = mapped_column(String(64), nullable=False, comment="执行该任务的目标 Agent UID")
+    team_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="可选：绑定执行该任务的智能体团队 UID")
     model_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="可选：临时覆盖使用的模型 UID")
     prompt: Mapped[str] = mapped_column(Text, nullable=False, comment="每次触发时下发给 Agent 的自然语言任务指令")
     thinking_mode: Mapped[str] = mapped_column(
@@ -56,7 +59,7 @@ class ScheduledTask(CustomBaseModel):
         nullable=False,
         default="cron",
         server_default=text("'cron'"),
-        comment="调度类型（cron / interval / date）",
+        comment="调度类型（cron / interval / date / webhook）",
     )
     cron_expression: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 5 段 Cron 表达式")
     interval_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="周期执行间隔（分钟）")
@@ -85,6 +88,21 @@ class ScheduledTask(CustomBaseModel):
     )
     webhook_url_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密存储的群机器人 Webhook URL")
     webhook_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密存储的加签密钥")
+    inbound_token_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="Inbound Webhook 触发令牌 SHA-256 哈希",
+    )
+    inbound_token_encrypted: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Fernet 加密存储的 Inbound Webhook 触发令牌",
+    )
+    inbound_secret_encrypted: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="可选：加密存储的 Inbound Webhook HMAC 验签密钥",
+    )
     notify_policy: Mapped[str] = mapped_column(
         String(32),
         nullable=False,

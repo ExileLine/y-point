@@ -81,6 +81,37 @@ export function createClientId(prefix = "req"): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
+export async function publicRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("Content-Type") && init.body && !(init.body instanceof FormData)) {
+    headers.set("Content-Type", "application/json");
+  }
+  const resp = await fetch(path, { ...init, headers, credentials: "omit" });
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!resp.ok) {
+        throw new ApiError(text || `请求失败（HTTP ${resp.status}）`, resp.status);
+      }
+      return text as unknown as T;
+    }
+  }
+  if (!resp.ok) {
+    const msg =
+      (typeof parsed.message === "string" && parsed.message) ||
+      (typeof parsed.detail === "string" && parsed.detail) ||
+      `请求失败（HTTP ${resp.status}）`;
+    throw new ApiError(msg, resp.status, parsed.code as number | string | undefined, parsed.data);
+  }
+  if (parsed && typeof parsed === "object" && "data" in parsed) {
+    return parsed.data as T;
+  }
+  return parsed as unknown as T;
+}
+
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (!headers.has("Content-Type") && init.body && !(init.body instanceof FormData)) {
@@ -1077,6 +1108,143 @@ export async function fetchArtifactBlob(artifactUid: string): Promise<{ blob: Bl
   return fetchAuthenticatedBlob(`/api/v1/artifacts/${artifactUid}/download`);
 }
 
+export interface SessionShareItem {
+  share_uid: string;
+  session_uid: string;
+  title: string;
+  share_token: string | null;
+  share_path: string | null;
+  status: "active" | "expired" | "revoked" | string;
+  max_message_seq: number | null;
+  is_locked_snapshot: boolean;
+  include_reasoning: boolean;
+  include_tools: boolean;
+  expires_at: string | null;
+  is_revoked: boolean;
+  revoked_at: string | null;
+  view_count: number;
+  last_viewed_at: string | null;
+  create_time: string | null;
+}
+
+export interface SessionShareCreatePayload {
+  title?: string | null;
+  expires_in_days?: number | null;
+  lock_to_current_messages?: boolean;
+  include_reasoning?: boolean;
+  include_tools?: boolean;
+}
+
+export interface PublicShareToolItem {
+  tool_name: string;
+  tool_source: string;
+  state: string;
+  duration_ms: number | null;
+  result_preview: string | null;
+}
+
+export interface PublicShareMessageItem {
+  message_uid: string;
+  seq: number;
+  role: "user" | "assistant" | string;
+  content_text: string;
+  reasoning_text: string | null;
+  run_uid: string | null;
+  create_time: string | null;
+  tool_invocations: PublicShareToolItem[];
+}
+
+export interface PublicShareDetail {
+  title: string;
+  agent_name: string;
+  team_name: string | null;
+  team_collaboration_mode: string | null;
+  is_locked_snapshot: boolean;
+  include_reasoning: boolean;
+  include_tools: boolean;
+  created_at: string | null;
+  expires_at: string | null;
+  view_count: number;
+  messages: PublicShareMessageItem[];
+  artifacts: ArtifactMeta[];
+}
+
+export async function fetchSessionShares(sessionUid: string): Promise<SessionShareItem[]> {
+  const data = await request<{ items: SessionShareItem[]; total: number }>(`/api/v1/sessions/${sessionUid}/shares`);
+  return data.items || [];
+}
+
+export async function createSessionShare(
+  sessionUid: string,
+  payload: SessionShareCreatePayload,
+): Promise<SessionShareItem> {
+  return request<SessionShareItem>(`/api/v1/sessions/${sessionUid}/shares`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function revokeSessionShare(sessionUid: string, shareUid: string): Promise<SessionShareItem> {
+  return request<SessionShareItem>(`/api/v1/sessions/${sessionUid}/shares/${shareUid}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchPublicShareDetail(shareToken: string): Promise<PublicShareDetail> {
+  return publicRequest<PublicShareDetail>(`/api/v1/public/shares/${encodeURIComponent(shareToken)}`);
+}
+
+export async function fetchPublicShareArtifactPreview(
+  shareToken: string,
+  artifactUid: string,
+): Promise<ArtifactPreviewResult> {
+  return publicRequest<ArtifactPreviewResult>(
+    `/api/v1/public/shares/${encodeURIComponent(shareToken)}/artifacts/${encodeURIComponent(artifactUid)}/preview`,
+  );
+}
+
+export async function fetchPublicShareArtifactBlob(
+  shareToken: string,
+  artifactUid: string,
+): Promise<{ blob: Blob; contentType: string }> {
+  const url = `/api/v1/public/shares/${encodeURIComponent(shareToken)}/artifacts/${encodeURIComponent(artifactUid)}/download`;
+  const resp = await fetch(url, { credentials: "omit" });
+  if (!resp.ok) {
+    throw new ApiError(`获取分享产物失败（HTTP ${resp.status}）`, resp.status);
+  }
+  const blob = await resp.blob();
+  return { blob, contentType: resp.headers.get("Content-Type") || blob.type || "application/octet-stream" };
+}
+
+export async function downloadPublicShareArtifactFile(
+  shareToken: string,
+  artifactUid: string,
+  fallbackFilename: string,
+): Promise<void> {
+  const url = `/api/v1/public/shares/${encodeURIComponent(shareToken)}/artifacts/${encodeURIComponent(artifactUid)}/download`;
+  const resp = await fetch(url, { credentials: "omit" });
+  if (!resp.ok) {
+    throw new ApiError(`下载分享产物失败（HTTP ${resp.status}）`, resp.status);
+  }
+  const blob = await resp.blob();
+  const disp = resp.headers.get("Content-Disposition") || "";
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  const asciiMatch = /filename="([^"]+)"/i.exec(disp);
+  const resolvedName = utf8Match
+    ? decodeURIComponent(utf8Match[1])
+    : asciiMatch
+      ? asciiMatch[1]
+      : fallbackFilename;
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = resolvedName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
 export async function fetchSkillFileBlob(skillUid: string, relPath: string): Promise<{ blob: Blob; contentType: string }> {
   return fetchAuthenticatedBlob(`/api/v1/skills/${skillUid}/files/download?path=${encodeURIComponent(relPath)}`);
 }
@@ -1492,7 +1660,7 @@ export async function fetchWebSearchStatus(): Promise<WebSearchStatus> {
   return request<WebSearchStatus>("/api/v1/tools/web-status");
 }
 
-export type ScheduledTriggerType = "cron" | "interval" | "date";
+export type ScheduledTriggerType = "cron" | "interval" | "date" | "webhook";
 export type ScheduledSessionMode = "new_session" | "fixed_session";
 export type WebhookChannelType = "none" | "feishu" | "wecom" | "dingtalk" | "slack" | "custom";
 export type WebhookNotifyPolicy = "always" | "on_error" | "on_keyword";
@@ -1511,6 +1679,8 @@ export interface ScheduledTaskItem {
   description: string;
   agent_uid: string;
   agent_name: string;
+  team_uid: string | null;
+  team_name: string | null;
   model_uid: string | null;
   prompt: string;
   thinking_mode: "disabled" | "auto" | "enabled" | string;
@@ -1521,6 +1691,8 @@ export interface ScheduledTaskItem {
   interval_minutes: number | null;
   run_at: string | null;
   timezone: string;
+  inbound_webhook_path: string | null;
+  has_inbound_secret: boolean;
   session_mode: ScheduledSessionMode | string;
   fixed_session_uid: string | null;
   webhook_type: WebhookChannelType | string;
@@ -1548,6 +1720,7 @@ export interface ScheduledTaskPayload {
   name: string;
   description?: string;
   agent_uid: string;
+  team_uid?: string | null;
   model_uid?: string | null;
   prompt: string;
   thinking_mode?: "disabled" | "auto" | "enabled";
@@ -1558,6 +1731,8 @@ export interface ScheduledTaskPayload {
   interval_minutes?: number | null;
   run_at?: string | null;
   timezone?: string;
+  inbound_secret?: string | null;
+  clear_inbound_secret?: boolean;
   session_mode?: ScheduledSessionMode;
   webhook_type?: WebhookChannelType;
   webhook_url?: string | null;
@@ -1632,6 +1807,12 @@ export async function testScheduledTaskWebhook(
   return request<WebhookTestResult>(`/api/v1/automations/${taskUid}/test-webhook`, {
     method: "POST",
     body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function rotateAutomationInboundToken(taskUid: string): Promise<ScheduledTaskItem> {
+  return request<ScheduledTaskItem>(`/api/v1/automations/${taskUid}/rotate-inbound-token`, {
+    method: "POST",
   });
 }
 

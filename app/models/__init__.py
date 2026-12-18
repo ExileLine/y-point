@@ -24,6 +24,7 @@ from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
+from app.models.sessions.session_share import SessionShare
 from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
 from app.models.teams.agent_team import AgentTeam
@@ -61,6 +62,7 @@ __all__ = [
     "SandboxAudit",
     "ScheduledTask",
     "SessionMessage",
+    "SessionShare",
     "SkillDefinition",
     "ToolDefinition",
 ]

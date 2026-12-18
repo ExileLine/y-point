@@ -32,6 +32,7 @@ class RunTriggerType(StrEnum):
     RETRY_CONTINUE = "retry_continue"
     SUBAGENT_DELEGATION = "subagent_delegation"
     SCHEDULED = "scheduled"
+    WEBHOOK = "webhook"
 
 
 class PlanTaskState(StrEnum):

@@ -377,6 +377,8 @@ def compute_next_run_time(
     timezone_name: str = "Asia/Shanghai",
 ) -> datetime | None:
     """预估下一次触发时间（即使调度器暂未启动也可向前端展示）。"""
+    if (trigger_type or "").strip().lower() == "webhook":
+        return None
     trigger = build_scheduled_trigger(
         trigger_type,
         cron_expression=cron_expression,
@@ -405,11 +407,11 @@ def remove_scheduled_task_job(task_uid: str) -> None:
 
 
 def sync_scheduled_task_job(task: ScheduledTask) -> datetime | None:
-    """将数据库中的 ScheduledTask 同步到运行中的 APScheduler（停用/删除时自动移除）。"""
+    """将数据库中的 ScheduledTask 同步到运行中的 APScheduler（停用/删除或事件触发模式时自动移除）。"""
     job_id = _scheduled_job_id(task.task_uid)
     if not is_scheduler_running():
         return None
-    if task.is_deleted or not task.is_enabled:
+    if task.is_deleted or not task.is_enabled or (task.trigger_type or "").strip().lower() == "webhook":
         remove_scheduled_task_job(task.task_uid)
         return None
 
@@ -489,6 +491,8 @@ async def scheduler_init(config=None) -> bool:
         scheduler.start()
         loaded_auto = 0
         for st in sched_tasks:
+            if (st.trigger_type or "").strip().lower() == "webhook":
+                continue
             try:
                 sync_scheduled_task_job(st)
                 loaded_auto += 1

@@ -19,6 +19,9 @@ interface ArtifactPreviewDrawerProps {
   artifact: ArtifactMeta | null;
   onClose: () => void;
   mode?: "drawer" | "split";
+  previewFetcher?: (artifactUid: string) => Promise<ArtifactPreviewResult>;
+  blobFetcher?: (artifactUid: string) => Promise<{ blob: Blob; contentType: string }>;
+  downloader?: (artifactUid: string, fallbackFilename: string) => Promise<void>;
 }
 
 function formatBytes(size: number): string {
@@ -65,7 +68,14 @@ function renderSheetTable(sheet: ArtifactPreviewSheet) {
   );
 }
 
-export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: ArtifactPreviewDrawerProps) {
+export function ArtifactPreviewDrawer({
+  artifact,
+  onClose,
+  mode = "drawer",
+  previewFetcher = fetchArtifactPreview,
+  blobFetcher = fetchArtifactBlob,
+  downloader = downloadArtifactFile,
+}: ArtifactPreviewDrawerProps) {
   const { message } = AntdApp.useApp();
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -119,12 +129,12 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
 
     const run = async () => {
       try {
-        const res = await fetchArtifactPreview(artifactUid);
+        const res = await previewFetcher(artifactUid);
         if (cancelled) return;
         setPreview(res);
 
         if (res.preview_type === "pdf" || res.preview_type === "image") {
-          const { blob, contentType } = await fetchArtifactBlob(artifactUid);
+          const { blob, contentType } = await blobFetcher(artifactUid);
           if (cancelled) return;
           const typedBlob =
             res.preview_type === "pdf" && blob.type !== "application/pdf"
@@ -134,7 +144,7 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
                 : new Blob([blob], { type: contentType });
           replaceBlobUrl(URL.createObjectURL(typedBlob));
         } else if (res.preview_type === "docx") {
-          const { blob } = await fetchArtifactBlob(artifactUid);
+          const { blob } = await blobFetcher(artifactUid);
           if (cancelled) return;
           try {
             const { renderAsync } = await import("docx-preview");
@@ -176,7 +186,7 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
     return () => {
       cancelled = true;
     };
-  }, [artifactUid, replaceBlobUrl]);
+  }, [artifactUid, blobFetcher, previewFetcher, replaceBlobUrl]);
 
   const formattedCode = useMemo(() => {
     if (!preview?.content) return "";
@@ -206,7 +216,7 @@ export function ArtifactPreviewDrawer({ artifact, onClose, mode = "drawer" }: Ar
     if (!artifact) return;
     setDownloading(true);
     try {
-      await downloadArtifactFile(artifact.artifact_uid, artifact.name);
+      await downloader(artifact.artifact_uid, artifact.name);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "下载产物失败");
     } finally {

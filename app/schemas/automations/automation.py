@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-TriggerTypeLiteral = Literal["cron", "interval", "date"]
+TriggerTypeLiteral = Literal["cron", "interval", "date", "webhook"]
 SessionModeLiteral = Literal["new_session", "fixed_session"]
 WebhookTypeLiteral = Literal["none", "feishu", "wecom", "dingtalk", "slack", "custom"]
 NotifyPolicyLiteral = Literal["always", "on_error", "on_keyword"]
@@ -33,17 +33,19 @@ class ScheduledTaskCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=128, description="任务名称", examples=["每日 AI 架构晨报"])
     description: str = Field(default="", max_length=512, description="任务用途说明")
     agent_uid: str = Field(min_length=1, max_length=64, description="执行该任务的目标 Agent UID")
+    team_uid: str | None = Field(default=None, max_length=64, description="可选：绑定执行该任务的智能体团队 UID")
     model_uid: str | None = Field(default=None, max_length=64, description="可选：临时覆盖使用的模型 UID")
     prompt: str = Field(min_length=1, max_length=20000, description="每次触发时下发给 Agent 的任务指令")
     thinking_mode: ThinkingModeLiteral = Field(default="auto", description="思考模式（enabled / auto / disabled）")
     enable_web_search: bool = Field(default=True, description="是否允许本次任务使用内置联网搜索与网页抓取")
     extra_subagent_uids: list[str] = Field(default_factory=list, description="可选：默认 @ 点名协同的子 Agent UID 列表")
 
-    trigger_type: TriggerTypeLiteral = Field(default="cron", description="调度类型（cron / interval / date）")
+    trigger_type: TriggerTypeLiteral = Field(default="cron", description="调度类型（cron / interval / date / webhook）")
     cron_expression: str | None = Field(default=None, max_length=128, description="5 段 Cron 表达式（如 30 8 * * *）")
     interval_minutes: int | None = Field(default=None, ge=1, le=10080, description="周期执行间隔（分钟，1-10080）")
     run_at: str | None = Field(default=None, max_length=32, description="一次性执行时间（YYYY-MM-DD HH:MM:SS）")
     timezone: str = Field(default="Asia/Shanghai", max_length=64, description="调度时区")
+    inbound_secret: str | None = Field(default=None, max_length=512, description="可选：Inbound Webhook HMAC-SHA256 验签密钥")
 
     session_mode: SessionModeLiteral = Field(default="new_session", description="会话模式（new_session / fixed_session）")
     webhook_type: WebhookTypeLiteral = Field(default="none", description="推送通道类型")
@@ -103,6 +105,7 @@ class ScheduledTaskUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = Field(default=None, max_length=512)
     agent_uid: str | None = Field(default=None, min_length=1, max_length=64)
+    team_uid: str | None = Field(default=None, max_length=64)
     model_uid: str | None = Field(default=None, max_length=64)
     prompt: str | None = Field(default=None, min_length=1, max_length=20000)
     thinking_mode: ThinkingModeLiteral | None = Field(default=None)
@@ -114,6 +117,8 @@ class ScheduledTaskUpdateIn(BaseModel):
     interval_minutes: int | None = Field(default=None, ge=1, le=10080)
     run_at: str | None = Field(default=None, max_length=32)
     timezone: str | None = Field(default=None, max_length=64)
+    inbound_secret: str | None = Field(default=None, max_length=512)
+    clear_inbound_secret: bool = Field(default=False, description="是否清空已保存的 Inbound Webhook 验签密钥")
 
     session_mode: SessionModeLiteral | None = Field(default=None)
     webhook_type: WebhookTypeLiteral | None = Field(default=None)

@@ -4515,7 +4515,7 @@ async def execute_root_run(
         session_uid = run_row.session_uid
         snapshot = run_row.agent_config_snapshot_json or {}
         thinking_mode = run_row.thinking_mode
-        is_scheduled_run = run_row.trigger_type == RunTriggerType.SCHEDULED
+        is_scheduled_run = run_row.trigger_type in {RunTriggerType.SCHEDULED, RunTriggerType.WEBHOOK}
         user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
         att_uids = list((run_row.input_payload_json or {}).get("attachment_uids") or [])
         sess_owner_row = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()

@@ -6,6 +6,7 @@ import { ensureAuthenticatedSession, getCachedUser } from "./api";
 import { AppShell } from "./layout/AppShell";
 
 const LoginPage = lazy(() => import("./pages/LoginPage"));
+const PublicSharePage = lazy(() => import("./pages/PublicSharePage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const AgentsPage = lazy(() => import("./pages/AgentsPage"));
 const AgentEditorPage = lazy(() => import("./pages/AgentEditorPage"));
@@ -60,6 +61,7 @@ export default function App() {
       <Suspense fallback={<PageLoading />}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/s/:shareToken" element={<PublicSharePage />} />
           <Route
             path="/"
             element={

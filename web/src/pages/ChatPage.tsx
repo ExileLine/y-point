@@ -56,6 +56,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Slash,
@@ -156,6 +157,7 @@ import {
   type ComposerTriggerState,
 } from "../components/ComposerTriggerPopover";
 import { PromptTemplateManagerModal } from "../components/PromptTemplateManagerModal";
+import { SessionShareModal } from "../components/SessionShareModal";
 import { StatusBadge } from "../components/StatusBadge";
 const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
@@ -2041,6 +2043,7 @@ export default function ChatPage() {
   const [exportIncludeReasoning, setExportIncludeReasoning] = useState(true);
   const [exportIncludeTools, setExportIncludeTools] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
 
   // 智能滚动回到底部状态
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -4693,6 +4696,17 @@ export default function ChatPage() {
                 </Button>
               </Tooltip>
             </Popover>
+            <Tooltip title="生成免登录只读分享链接（支持有效期、快照锁定与随时撤销）">
+              <Button
+                type="text"
+                size="small"
+                icon={<Share2 size={14} />}
+                disabled={!currentSessionUid || !(sessionDetail?.messages.length)}
+                onClick={() => setShareModalOpen(true)}
+              >
+                <span className="yp-hide-narrow">分享</span>
+              </Button>
+            </Tooltip>
             <Tooltip title={live.runUid ? `查看运行树与路由 (${live.runUid})` : "查看运行树与路由"}>
               <Button
                 type="text"
@@ -6635,6 +6649,13 @@ export default function ChatPage() {
         onClose={() => setTemplateModalOpen(false)}
         onApplyTemplate={handleApplyPromptTemplate}
         onChanged={() => void loadPromptTemplates()}
+      />
+
+      <SessionShareModal
+        open={shareModalOpen}
+        sessionUid={currentSessionUid}
+        sessionTitle={sessionDetail?.title || null}
+        onClose={() => setShareModalOpen(false)}
       />
     </div>
   );

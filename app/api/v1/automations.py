@@ -93,6 +93,19 @@ async def test_scheduled_task_webhook(
     )
 
 
+@router.post("/{task_uid}/rotate-inbound-token", summary="重置 Inbound Webhook 触发令牌")
+async def rotate_inbound_token(
+    task_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """重新生成事件触发任务的专属回调令牌（旧回调地址立即失效）。"""
+    return api_response(
+        data=await automation_service.rotate_inbound_webhook_token(db, task_uid, admin),
+        message="回调令牌已重置，旧地址已立即失效",
+    )
+
+
 @router.get("/{task_uid}/runs", summary="查询定时任务的最近执行记录")
 async def get_scheduled_task_runs(
     task_uid: str,

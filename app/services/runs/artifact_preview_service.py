@@ -7,8 +7,11 @@ from io import BytesIO, StringIO
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 import zipfile
+
+from fastapi.responses import Response
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ArtifactStorageType
@@ -365,3 +368,51 @@ def build_artifact_preview(art: RunArtifact) -> dict[str, Any]:
         "preview_type": "unsupported",
         "reason": f"当前文件格式（{ext or mime or 'binary'}）暂不支持在线渲染预览，请点击右上角下载到本地查看。",
     }
+
+
+def build_artifact_download_response(art: RunArtifact) -> Response:
+    """构建带完整安全响应头的产物下载/预览二进制响应（兼容中文文件名与活跃脚本强制下载）。"""
+    clean_name = (art.name or "").replace("\r", "").replace("\n", "").replace('"', "").strip() or f"{art.artifact_uid}.txt"
+    ascii_fallback = clean_name.encode("ascii", "ignore").decode("ascii").strip()
+    if not ascii_fallback or ascii_fallback.startswith("."):
+        ext = ascii_fallback if ascii_fallback.startswith(".") else ".txt"
+        ascii_fallback = f"{art.artifact_uid}{ext}"
+    encoded_name = quote(clean_name, safe="")
+
+    if art.storage_type == ArtifactStorageType.LOCAL_FS and art.storage_uri:
+        disk_path = resolve_artifact_file_path(art.storage_uri)
+        if not disk_path:
+            raise CustomException(status_code=404, detail="产物文件不存在或已被清理", custom_code=10002)
+        return Response(
+            content=disk_path.read_bytes(),
+            media_type=art.mime_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            },
+        )
+
+    content = art.content_text or ""
+    media_type = art.mime_type or "text/plain; charset=utf-8"
+    base_mime = media_type.split(";", 1)[0].strip().lower()
+    lower_name = clean_name.lower()
+    is_active = base_mime in {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/xml",
+        "text/xml",
+        "text/javascript",
+        "application/javascript",
+    } or lower_name.endswith((".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs"))
+    disposition = "attachment" if is_active else "inline"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
