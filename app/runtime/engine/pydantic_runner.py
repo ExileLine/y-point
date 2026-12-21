@@ -706,6 +706,7 @@ async def _spawn_and_run_subagent(
     owner_id: int | None = None,
     enable_web_search_override: bool | None = None,
     parent_team_context: dict[str, Any] | None = None,
+    model_uid_override: str | None = None,
 ) -> dict[str, Any]:
     """创建子 Agent Run 并递归执行同构流程（拆解任务、思考、调工具、产产物），将事件透传至主 SSE 流。"""
     if parent_depth + 1 > max_depth:
@@ -734,6 +735,7 @@ async def _spawn_and_run_subagent(
             child_agent_uid,
             user_message=task_prompt,
             exclude_agent_uids=next_ancestors,
+            model_uid_override=model_uid_override,
             extra_kb_uids=shared_kb_uids,
             extra_skill_uids=shared_skill_uids,
             enable_web_search_override=enable_web_search_override,
@@ -795,6 +797,7 @@ async def _spawn_and_run_subagent(
                 subagent_semaphore=None,
                 effective_max_depth=max_depth,
                 owner_id=owner_id,
+                subagent_model_uid_override=model_uid_override,
             )
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
@@ -869,6 +872,7 @@ async def _execute_demo_pipeline(
     attachments: list[Attachment] | None = None,
     context_summary: str | None = None,
     owner_id: int | None = None,
+    subagent_model_uid_override: str | None = None,
 ) -> tuple[str, list[str], bool]:
     """本地演示模式执行链路：真实走完任务拆解、思考流、工具调用、子 Agent 递归协同、审批中断与失败恢复。"""
     turn_t0 = time.perf_counter()
@@ -1688,6 +1692,7 @@ async def _execute_demo_pipeline(
                 thinking_mode=thinking_mode,
                 owner_id=owner_id,
                 parent_team_context=team_cfg,
+                model_uid_override=subagent_model_uid_override,
             )
             subagent_results.append(sub_res)
             await run_event_bus.publish(
@@ -2421,6 +2426,7 @@ async def _execute_real_pydantic_ai(
     owner_id: int | None = None,
     stage_timings: dict[str, int] | None = None,
     is_scheduled: bool = False,
+    subagent_model_uid_override: str | None = None,
 ) -> tuple[str, list[str], bool]:
     """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具、子 Agent 委派与高风险工具人工审批暂停/恢复。"""
     turn_t0 = time.perf_counter()
@@ -3480,6 +3486,7 @@ async def _execute_real_pydantic_ai(
                     owner_id=owner_id,
                     enable_web_search_override=bool(runtime_settings.get("enable_web_search", True)),
                     parent_team_context=snapshot.get("team") if isinstance(snapshot.get("team"), dict) else None,
+                    model_uid_override=subagent_model_uid_override,
                 )
                 return json.dumps(res, ensure_ascii=False)
 
@@ -4466,6 +4473,7 @@ async def _execute_single_agent_turn(
     subagent_semaphore: asyncio.Semaphore | None = None,
     effective_max_depth: int | None = None,
     owner_id: int | None = None,
+    subagent_model_uid_override: str | None = None,
 ) -> tuple[str, list[str]]:
     """根据模型配置自动路由至本地演示引擎或真实 PydanticAI 执行引擎。"""
     model_cfg = snapshot.get("model") or {}
@@ -4481,6 +4489,8 @@ async def _execute_single_agent_turn(
             depth=depth,
             is_subagent=is_subagent,
             resume_entries=resume_entries,
+            owner_id=owner_id,
+            subagent_model_uid_override=subagent_model_uid_override,
         )
         return summary, art_uids
 
@@ -4498,6 +4508,7 @@ async def _execute_single_agent_turn(
         subagent_semaphore=subagent_semaphore,
         effective_max_depth=effective_max_depth,
         owner_id=owner_id,
+        subagent_model_uid_override=subagent_model_uid_override,
     )
     return summary, art_uids
 
@@ -4516,8 +4527,15 @@ async def execute_root_run(
         snapshot = run_row.agent_config_snapshot_json or {}
         thinking_mode = run_row.thinking_mode
         is_scheduled_run = run_row.trigger_type in {RunTriggerType.SCHEDULED, RunTriggerType.WEBHOOK}
-        user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
-        att_uids = list((run_row.input_payload_json or {}).get("attachment_uids") or [])
+        input_payload = run_row.input_payload_json or {}
+        user_prompt = str(input_payload.get("message") or "")
+        att_uids = list(input_payload.get("attachment_uids") or [])
+        raw_subagent_model = input_payload.get("subagent_model_uid_override")
+        subagent_model_uid_override = (
+            str(raw_subagent_model).strip()
+            if isinstance(raw_subagent_model, str) and raw_subagent_model.strip()
+            else None
+        )
         sess_owner_row = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
         owner_id: int | None = int(sess_owner_row.user_id) if sess_owner_row and sess_owner_row.user_id is not None else None
         if run_row.state in {RunState.CANCELLED, RunState.TIMED_OUT}:
@@ -4632,6 +4650,7 @@ async def execute_root_run(
                 attachments=turn_attachments,
                 context_summary=active_context_summary,
                 owner_id=owner_id,
+                subagent_model_uid_override=subagent_model_uid_override,
             )
         else:
             summary, _, waiting_resume = await _execute_real_pydantic_ai(
@@ -4652,6 +4671,7 @@ async def execute_root_run(
                 owner_id=owner_id,
                 stage_timings=stage_timings,
                 is_scheduled=is_scheduled_run,
+                subagent_model_uid_override=subagent_model_uid_override,
             )
 
         if waiting_resume:

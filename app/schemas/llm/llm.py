@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : llm.py
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -148,3 +148,18 @@ class ProviderModelDiscoveryOut(BaseModel):
     provider_uid: str = Field(description="供应商 UID", examples=["prv_xxx"])
     message: str = Field(description="提示信息", examples=["成功发现 12 个可用模型"])
     models: list[DiscoveredModelOut] = Field(default_factory=list, description="发现的模型列表")
+
+
+class ModelApplyAgentsIn(BaseModel):
+    """将指定模型批量应用到 Agent 的请求契约。"""
+
+    scope: Literal["all", "demo_only", "selected"] = Field(
+        default="all",
+        description="批量应用范围：all（全部可管理 Agent）/ demo_only（仅仍使用演示模型的 Agent）/ selected（手动勾选指定）",
+        examples=["all"],
+    )
+    agent_uids: list[str] = Field(
+        default_factory=list,
+        max_length=200,
+        description="当 scope='selected' 时生效的目标 Agent UID 列表",
+    )

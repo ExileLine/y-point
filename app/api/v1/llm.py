@@ -10,6 +10,7 @@ from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.schemas.llm.llm import (
+    ModelApplyAgentsIn,
     ModelConfigCreateIn,
     ModelConfigUpdateIn,
     ModelProviderCreateIn,
@@ -127,3 +128,14 @@ async def delete_model(
     """逻辑删除指定模型目录配置。"""
     await llm_service.delete_model(db, model_uid, actor=admin)
     return api_response(code=204)
+
+
+@router.post("/models/{model_uid}/apply-to-agents", summary="批量将模型应用到可管理的 Agent")
+async def apply_model_to_agents(
+    model_uid: str,
+    payload: ModelApplyAgentsIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将指定对话模型批量设置为可管理 Agent（含主协调与子 Agent）的默认主模型。"""
+    return api_response(data=await llm_service.apply_model_to_agents(db, model_uid, payload, actor=admin))

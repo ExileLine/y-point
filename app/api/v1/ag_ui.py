@@ -64,6 +64,7 @@ async def ag_ui_run(
         agent_uid=forwarded.agent_uid,
         team_uid=forwarded.team_uid,
         model_uid=forwarded.model_uid,
+        apply_model_to_subagents=forwarded.apply_model_to_subagents,
         thinking_mode=forwarded.thinking_mode.value,
         idempotency_key=forwarded.idempotency_key,
         trigger_type=forwarded.trigger_type.value,

@@ -309,6 +309,30 @@ export function isEmbeddingModel(m: ModelConfigItem): boolean {
   return caps.includes("embedding") && !caps.includes("chat");
 }
 
+export interface ModelApplyAgentsPayload {
+  scope: "all" | "demo_only" | "selected";
+  agent_uids?: string[];
+}
+
+export interface ModelApplyAgentsResult {
+  model_uid: string;
+  model_name: string;
+  scope: string;
+  updated_count: number;
+  skipped_count: number;
+  updated_agents: Array<{ agent_uid: string; name: string }>;
+}
+
+export async function applyModelToAgents(
+  modelUid: string,
+  payload: ModelApplyAgentsPayload,
+): Promise<ModelApplyAgentsResult> {
+  return request<ModelApplyAgentsResult>(`/api/v1/llm/models/${modelUid}/apply-to-agents`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export interface ProviderModelDiscoveryResult {
   ok: boolean;
   provider_uid: string;

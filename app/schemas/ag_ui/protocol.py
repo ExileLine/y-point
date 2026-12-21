@@ -38,6 +38,7 @@ class AgUiForwardedPropsIn(BaseModel):
     agent_uid: str | None = Field(default=None, max_length=64, description="目标 Agent UID", examples=["agt_default_coordinator"])
     team_uid: str | None = Field(default=None, max_length=64, description="可选：本次运行激活的智能体团队 UID", examples=["team_builtin_data_report"])
     model_uid: str | None = Field(default=None, max_length=64, description="本轮覆盖使用的模型 UID", examples=["mdl_demo_multi_agent"])
+    apply_model_to_subagents: bool = Field(default=False, description="本轮是否同步将覆盖模型应用到协同子 Agent")
     thinking_mode: ThinkingMode = Field(default=ThinkingMode.AUTO, description="思考模式", examples=[ThinkingMode.AUTO])
     idempotency_key: str | None = Field(default=None, max_length=128, description="提交幂等键", examples=["req_001"])
     trigger_type: RunTriggerType = Field(default=RunTriggerType.USER_MESSAGE, description="触发来源", examples=[RunTriggerType.USER_MESSAGE])

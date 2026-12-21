@@ -1,12 +1,14 @@
-import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip } from "antd";
-import { Pencil, Plus, RefreshCw, Search, Trash2, Wifi } from "lucide-react";
+import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip } from "antd";
+import { Pencil, Plus, RefreshCw, Search, Trash2, Wand2, Wifi } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   ApiError,
+  applyModelToAgents,
   getCachedUser,
   isEmbeddingModel,
   request,
+  type AgentItem,
   type DiscoveredModelItem,
   type ModelConfigItem,
   type ModelProviderItem,
@@ -37,6 +39,12 @@ export default function ModelsPage() {
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModelItem[]>([]);
   const [discoveryNote, setDiscoveryNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [selectedDiscoveredCode, setSelectedDiscoveredCode] = useState<string | undefined>(undefined);
+  const [applyModalModel, setApplyModalModel] = useState<ModelConfigItem | null>(null);
+  const [applyScope, setApplyScope] = useState<"all" | "demo_only" | "selected">("all");
+  const [applyAgents, setApplyAgents] = useState<AgentItem[]>([]);
+  const [loadingApplyAgents, setLoadingApplyAgents] = useState(false);
+  const [selectedApplyAgentUids, setSelectedApplyAgentUids] = useState<string[]>([]);
+  const [applyingModel, setApplyingModel] = useState(false);
   const [providerForm] = Form.useForm();
   const [modelForm] = Form.useForm();
   const watchedModelPurpose = Form.useWatch("model_purpose", modelForm) as "chat" | "embedding" | undefined;
@@ -349,6 +357,52 @@ export default function ModelsPage() {
     }
   };
 
+  const openApplyModal = async (model: ModelConfigItem) => {
+    setApplyModalModel(model);
+    setApplyScope("all");
+    setSelectedApplyAgentUids([]);
+    setLoadingApplyAgents(true);
+    try {
+      const res = await request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=100");
+      const items = res.items || [];
+      setApplyAgents(isAdmin ? items : items.filter((a) => !a.is_default));
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载 Agent 列表失败");
+      setApplyAgents([]);
+    } finally {
+      setLoadingApplyAgents(false);
+    }
+  };
+
+  const handleConfirmApplyModel = async () => {
+    if (!applyModalModel) return;
+    if (applyScope === "selected" && selectedApplyAgentUids.length === 0) {
+      message.warning("请至少选择一个目标 Agent");
+      return;
+    }
+    setApplyingModel(true);
+    try {
+      const res = await applyModelToAgents(applyModalModel.model_uid, {
+        scope: applyScope,
+        agent_uids: applyScope === "selected" ? selectedApplyAgentUids : [],
+      });
+      if (res.updated_count > 0) {
+        message.success(
+          `已将「${res.model_name}」应用到 ${res.updated_count} 个 Agent${res.skipped_count > 0 ? `（另有 ${res.skipped_count} 个已在使用该模型）` : ""}`,
+        );
+      } else if (res.skipped_count > 0) {
+        message.info(`符合条件的 ${res.skipped_count} 个 Agent 已在使用「${res.model_name}」`);
+      } else {
+        message.info("没有符合条件的可更新 Agent");
+      }
+      setApplyModalModel(null);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "批量应用模型失败");
+    } finally {
+      setApplyingModel(false);
+    }
+  };
+
   return (
     <div className="yp-page-scroll">
       <div className="yp-page-container">
@@ -552,12 +606,43 @@ export default function ModelsPage() {
                       {
                         title: "操作",
                         key: "actions",
-                        width: 152,
-                        render: (_v, r) =>
-                          r.can_manage === false ? (
-                            <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
-                          ) : (
+                        width: 228,
+                        render: (_v, r) => {
+                          const canBatchApply = r.is_enabled && !isEmbeddingModel(r);
+                          if (r.can_manage === false) {
+                            return canBatchApply ? (
+                              <Space size={6} wrap>
+                                <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  className="yp-action-primary"
+                                  icon={<Wand2 size={13} />}
+                                  onClick={() => void openApplyModal(r)}
+                                >
+                                  批量应用
+                                </Button>
+                              </Space>
+                            ) : (
+                              <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
+                            );
+                          }
+                          return (
                             <div className="yp-table-actions">
+                              {canBatchApply ? (
+                                <>
+                                  <Button
+                                    type="text"
+                                    size="small"
+                                    className="yp-action-primary"
+                                    icon={<Wand2 size={13} />}
+                                    onClick={() => void openApplyModal(r)}
+                                  >
+                                    批量应用
+                                  </Button>
+                                  <span className="yp-table-action-divider" aria-hidden="true" />
+                                </>
+                              ) : null}
                               <Button
                                 type="text"
                                 size="small"
@@ -577,7 +662,8 @@ export default function ModelsPage() {
                                 </Button>
                               </Popconfirm>
                             </div>
-                          ),
+                          );
+                        },
                       },
                     ]}
                   />
@@ -821,6 +907,76 @@ export default function ModelsPage() {
               </Form.Item>
             </Space>
           </Form>
+        </Modal>
+
+        <Modal
+          title={applyModalModel ? `批量将「${applyModalModel.display_name}」应用到 Agent` : "批量应用模型"}
+          open={Boolean(applyModalModel)}
+          confirmLoading={applyingModel}
+          okText="确认应用"
+          onOk={() => void handleConfirmApplyModel()}
+          onCancel={() => {
+            if (!applyingModel) setApplyModalModel(null);
+          }}
+        >
+          <Space direction="vertical" size={14} style={{ width: "100%" }}>
+            <div style={{ color: "var(--yp-color-text-muted)", fontSize: 13 }}>
+              {isAdmin
+                ? "将该对话模型一键设为所选范围 Agent（含主协调与各类协同子 Agent）的默认主模型。"
+                : "将该对话模型一键设为您名下自建私有 Agent 的默认主模型（系统默认主 Agent 仅管理员可调整）。"}
+            </div>
+            <Radio.Group
+              value={applyScope}
+              onChange={(e) => setApplyScope(e.target.value as "all" | "demo_only" | "selected")}
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <Radio value="all">
+                <span>全部可管理 Agent</span>
+                <span style={{ color: "var(--yp-color-text-muted)", fontSize: 12, marginLeft: 6 }}>
+                  （覆盖全部可管理的主 Agent 与子 Agent）
+                </span>
+              </Radio>
+              <Radio value="demo_only">
+                <span>仅替换仍使用演示模型的 Agent</span>
+                <span style={{ color: "var(--yp-color-text-muted)", fontSize: 12, marginLeft: 6 }}>
+                  （保留已单独指定其他真实模型的 Agent）
+                </span>
+              </Radio>
+              <Radio value="selected">
+                <span>手动勾选指定 Agent</span>
+              </Radio>
+            </Radio.Group>
+            {applyScope === "selected" ? (
+              <Select
+                mode="multiple"
+                allowClear
+                showSearch
+                loading={loadingApplyAgents}
+                style={{ width: "100%" }}
+                placeholder="请选择要更新默认模型的 Agent"
+                optionFilterProp="searchText"
+                value={selectedApplyAgentUids}
+                onChange={(vals) => setSelectedApplyAgentUids(vals)}
+                options={applyAgents.map((a) => ({
+                  value: a.agent_uid,
+                  searchText: `${a.name} ${a.code} ${a.agent_uid}`.toLowerCase(),
+                  label: (
+                    <Space size={6}>
+                      <span>{a.name}</span>
+                      {a.is_default ? (
+                        <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                          主 Agent
+                        </Tag>
+                      ) : null}
+                      {a.model_uid === "mdl_demo_multi_agent" ? (
+                        <Tag style={{ marginInlineEnd: 0 }}>当前：演示模型</Tag>
+                      ) : null}
+                    </Space>
+                  ),
+                }))}
+              />
+            ) : null}
+          </Space>
         </Modal>
       </div>
     </div>

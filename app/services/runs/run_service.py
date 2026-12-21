@@ -83,6 +83,7 @@ async def submit_or_resume_run(
     agent_uid: str | None = None,
     team_uid: str | None = None,
     model_uid: str | None = None,
+    apply_model_to_subagents: bool = False,
     thinking_mode: str = ThinkingMode.AUTO,
     idempotency_key: str | None = None,
     trigger_type: str = RunTriggerType.USER_MESSAGE,
@@ -334,6 +335,11 @@ async def submit_or_resume_run(
             "extra_subagent_uids": list(extra_subagent_uids or []),
             "team_uid": team_context["team_uid"] if team_context else None,
             "enable_web_search": enable_web_search,
+            **(
+                {"subagent_model_uid_override": model_uid.strip()}
+                if (apply_model_to_subagents and isinstance(model_uid, str) and model_uid.strip())
+                else {}
+            ),
             **({"scheduled_task_uid": scheduled_task_uid} if scheduled_task_uid else {}),
         },
         agent_config_snapshot_json=snapshot,

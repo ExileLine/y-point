@@ -2008,6 +2008,25 @@ export default function ChatPage() {
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [selectedAgentUid, setSelectedAgentUid] = useState<string>("");
   const [selectedModelUid, setSelectedModelUid] = useState<string>("");
+  const [applyModelToSubagents, setApplyModelToSubagents] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem("yp.chat.apply_model_to_subagents");
+      return stored === null ? true : stored === "1";
+    } catch {
+      return true;
+    }
+  });
+  const toggleApplyModelToSubagents = () => {
+    setApplyModelToSubagents((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("yp.chat.apply_model_to_subagents", next ? "1" : "0");
+      } catch {
+        // 忽略受限存储环境异常
+      }
+      return next;
+    });
+  };
   const [thinkingMode, setThinkingMode] = useState<"auto" | "enabled" | "disabled">("enabled");
   const [draft, setDraft] = useState("");
   const [pendingUserMsg, setPendingUserMsg] = useState<{
@@ -3025,6 +3044,7 @@ export default function ChatPage() {
             agent_uid: selectedAgentUid || undefined,
             team_uid: selectedTeamUid || undefined,
             model_uid: selectedModelUid || undefined,
+            apply_model_to_subagents: Boolean(selectedModelUid && applyModelToSubagents),
             thinking_mode: thinkingMode,
             idempotency_key: createClientId("req"),
             trigger_type: opts?.triggerType || "user_message",
@@ -5890,6 +5910,26 @@ export default function ChatPage() {
                       label: m.display_name || m.model_code,
                     }))}
                   />
+                  <Tooltip
+                    title={
+                      !selectedModelUid
+                        ? "请先选择本轮覆盖模型"
+                        : applyModelToSubagents
+                          ? "已开启：本轮协同子 Agent 也将同步使用上方所选模型，点击关闭（子 Agent 将沿用各自配置模型）"
+                          : "已关闭：仅主协调 Agent 使用所选模型，子 Agent 沿用各自配置的默认模型，点击开启"
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={!selectedModelUid}
+                      className={`yp-composer-web-toggle${Boolean(selectedModelUid && applyModelToSubagents) ? " is-active" : ""}`}
+                      aria-pressed={Boolean(selectedModelUid && applyModelToSubagents)}
+                      onClick={toggleApplyModelToSubagents}
+                    >
+                      <UsersRound size={13} />
+                      <span>含子Agent</span>
+                    </button>
+                  </Tooltip>
                   <Select
                     size="small"
                     style={{ width: 112 }}

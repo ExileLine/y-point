@@ -21,10 +21,12 @@ from app.core.permissions import (
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
+from app.models.agents.agent_profile import AgentProfile
 from app.models.base import build_deleted_code
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
 from app.schemas.llm.llm import (
+    ModelApplyAgentsIn,
     ModelConfigCreateIn,
     ModelConfigUpdateIn,
     ModelProviderCreateIn,
@@ -665,3 +667,91 @@ async def delete_model(db: AsyncSession, model_uid: str, *, actor: Admin | None 
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
+
+
+async def apply_model_to_agents(
+    db: AsyncSession,
+    model_uid: str,
+    payload: ModelApplyAgentsIn,
+    *,
+    actor: Admin | None = None,
+) -> dict[str, Any]:
+    """将指定对话模型批量应用到当前用户可管理的 Agent（含主协调与子 Agent）。"""
+    model = (await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))).scalars().first()
+    if not model:
+        raise CustomException(status_code=404, detail="模型配置不存在", custom_code=10002)
+    if not model.is_enabled:
+        raise CustomException(status_code=400, detail="目标模型未启用，请先启用后再批量应用", custom_code=400)
+
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == model.provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    if not provider or not provider.is_enabled:
+        raise CustomException(status_code=400, detail="所属模型供应商不存在或未启用", custom_code=400)
+
+    caps = [str(c).lower() for c in (model.capabilities_json or [])]
+    if "embedding" in caps and "chat" not in caps:
+        raise CustomException(status_code=400, detail="向量（Embedding）模型不可作为对话 Agent 的主模型", custom_code=400)
+
+    from app.services.agents.agent_service import assert_can_use_model
+
+    await assert_can_use_model(db, model_uid, actor)
+
+    demo_rows = (
+        (
+            await db.execute(
+                select(ModelConfig.model_uid)
+                .join(ModelProvider, ModelConfig.provider_uid == ModelProvider.provider_uid)
+                .where(
+                    ModelConfig.is_deleted == 0,
+                    ModelProvider.is_deleted == 0,
+                    or_(
+                        ModelProvider.code == "local_demo",
+                        ModelConfig.model_code == "yp-demo-multi-agent",
+                        ModelConfig.model_uid == "mdl_demo_multi_agent",
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    demo_model_uids = set(demo_rows) | {"mdl_demo_multi_agent"}
+
+    stmt = select(AgentProfile).where(AgentProfile.is_deleted == 0)
+    if actor is not None and not is_platform_admin(actor):
+        stmt = stmt.where(AgentProfile.owner_id == actor.id, AgentProfile.is_default.is_(False))
+
+    if payload.scope == "selected":
+        wanted_uids = list(dict.fromkeys(str(u).strip() for u in (payload.agent_uids or []) if str(u).strip()))
+        if not wanted_uids:
+            raise CustomException(status_code=400, detail="请至少选择一个目标 Agent", custom_code=400)
+        stmt = stmt.where(AgentProfile.agent_uid.in_(wanted_uids))
+
+    agents = list((await db.execute(stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.id.asc()))).scalars().all())
+    if payload.scope == "demo_only":
+        candidates = [a for a in agents if a.model_uid in demo_model_uids]
+    else:
+        candidates = agents
+
+    updated_agents: list[dict[str, str]] = []
+    skipped_count = 0
+    for agent in candidates:
+        if agent.model_uid == model_uid:
+            skipped_count += 1
+            continue
+        agent.model_uid = model_uid
+        agent.config_version = int(agent.config_version or 1) + 1
+        updated_agents.append({"agent_uid": agent.agent_uid, "name": agent.name})
+
+    if updated_agents:
+        await db.commit()
+
+    return {
+        "model_uid": model.model_uid,
+        "model_name": model.display_name,
+        "scope": payload.scope,
+        "updated_count": len(updated_agents),
+        "skipped_count": skipped_count,
+        "updated_agents": updated_agents,
+    }
