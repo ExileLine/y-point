@@ -17,6 +17,28 @@ import {
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
+function parseProviderPasteOrKey(raw: string): { apiKey: string; baseUrl?: string; strippedPrefix: boolean } {
+  const trimmed = String(raw || "").trim();
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  let extractedUrl: string | undefined;
+  let tokenCandidate = trimmed;
+  if (lines.length > 1) {
+    const urlLine = lines.find((line) => /^https?:\/\/\S+$/i.test(line));
+    const keyLine = lines.find((line) => !/^https?:\/\/\S+$/i.test(line));
+    if (urlLine) extractedUrl = urlLine;
+    if (keyLine) tokenCandidate = keyLine;
+  }
+  const stripped = tokenCandidate.replace(/^\s*(?:authorization\s*:\s*(?:bearer\s+)?|bearer\s+)/i, "").trim();
+  return {
+    apiKey: stripped,
+    baseUrl: extractedUrl,
+    strippedPrefix: stripped !== trimmed || Boolean(extractedUrl),
+  };
+}
+
 export default function ModelsPage() {
   const { message } = AntdApp.useApp();
   const [providers, setProviders] = useState<ModelProviderItem[]>([]);
@@ -247,7 +269,7 @@ export default function ModelsPage() {
       if (isAdmin && editingProvider?.code !== "local_demo") {
         basePayload.is_shared = Boolean(values.is_shared);
       }
-      const rawKey = String(values.api_key || "").trim();
+      const rawKey = parseProviderPasteOrKey(String(values.api_key || "")).apiKey;
       if (rawKey) {
         basePayload.api_key = rawKey;
       }
@@ -711,20 +733,51 @@ export default function ModelsPage() {
                 ]}
               />
             </Form.Item>
-            <Form.Item label="Base URL（可选）" name="base_url">
-              <Input placeholder="https://api.deepseek.com/v1" />
+            <Form.Item
+              label="Base URL（可选）"
+              name="base_url"
+              extra="OpenAI 兼容接口（GPUStack / vLLM / OneAPI / Ollama 等）通常需以 /v1 结尾。"
+            >
+              <Input placeholder="https://api.deepseek.com/v1 或 http://192.168.x.x/v1" />
             </Form.Item>
             <Form.Item
-              label="API Key（服务端加密落库，不回显）"
+              label="API Key / Bearer Token（服务端加密落库，不回显）"
               name="api_key"
               extra={
                 editingProvider?.has_api_key
-                  ? `当前已配置：${editingProvider.api_key_masked || "已加密保存"}；留空将保留原密钥，输入新值则覆盖。`
-                  : undefined
+                  ? `当前已配置：${editingProvider.api_key_masked || "已加密保存"}；留空保留原密钥，输入新值覆盖。仅填纯 Token，无需填 Authorization: Bearer。`
+                  : "请求上游时会自动附带 Authorization: Bearer <Token>，直接填写纯密钥（如 gpustack_xxx / sk-xxx）即可；若直接粘贴整行 Authorization: Bearer xxx 也会自动去除前缀；无鉴权本地服务可留空。"
               }
             >
               <Input.Password
-                placeholder={editingProvider?.has_api_key ? "留空保持原 API Key 不变" : "sk-..."}
+                placeholder={
+                  editingProvider?.has_api_key
+                    ? "留空保持原 API Key 不变"
+                    : "直接填纯密钥/Token（如 sk-... 或 gpustack_...），无需填 Bearer"
+                }
+                onPaste={(ev) => {
+                  const text = ev.clipboardData?.getData("text");
+                  if (!text) return;
+                  const parsed = parseProviderPasteOrKey(text);
+                  if (parsed.strippedPrefix) {
+                    ev.preventDefault();
+                    const patch: Record<string, string> = { api_key: parsed.apiKey };
+                    const curBase = String(providerForm.getFieldValue("base_url") || "").trim();
+                    if (parsed.baseUrl && !curBase) {
+                      patch.base_url = parsed.baseUrl;
+                      message.info("已自动拆分 Base URL 与纯 Token（已移除 Bearer 前缀）");
+                    } else {
+                      message.info("已自动去除 Authorization / Bearer 前缀，仅保留纯密钥");
+                    }
+                    providerForm.setFieldsValue(patch);
+                  }
+                }}
+                onBlur={(ev) => {
+                  const parsed = parseProviderPasteOrKey(ev.target.value);
+                  if (parsed.apiKey !== ev.target.value) {
+                    providerForm.setFieldsValue({ api_key: parsed.apiKey });
+                  }
+                }}
               />
             </Form.Item>
             <Space size={16} style={{ width: "100%" }} wrap>

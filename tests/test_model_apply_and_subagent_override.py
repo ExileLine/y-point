@@ -21,6 +21,7 @@ from app.main import create_app
 from app.models.admin import Admin
 from app.models.runs.agent_run import AgentRun
 from app.runtime.engine import pydantic_runner
+from app.runtime.engine.agent_factory import resolve_provider_credentials
 
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
@@ -494,3 +495,54 @@ def test_subagent_model_override_propagation(monkeypatch):
                 client.delete(f"/api/v1/llm/models/{uid}", headers=headers)
             for uid in created_providers:
                 client.delete(f"/api/v1/llm/providers/{uid}", headers=headers)
+
+
+def test_provider_api_key_strips_authorization_bearer_prefix():
+    """验证新增与更新供应商时自动剥离误粘入的 Authorization / Bearer 前缀，仅加密保存纯 Token。"""
+    suffix = shortuuid.uuid()[:6].lower()
+    prov_uid: str | None = None
+    raw_token_1 = f"gpustack_{suffix}_abc123xyz"
+    raw_token_2 = f"sk-updated-{suffix}-9999"
+
+    with TestClient(create_app()) as client:
+        headers = _login(client)
+        try:
+            create_resp = client.post(
+                "/api/v1/llm/providers",
+                headers=headers,
+                json={
+                    "code": f"strip_bearer_{suffix}",
+                    "name": f"Bearer 清洗测试 {suffix}",
+                    "provider_type": "openai_compatible",
+                    "base_url": "http://192.168.7.153/v1",
+                    "api_key": f"Authorization: Bearer {raw_token_1}",
+                    "is_enabled": True,
+                },
+            )
+            assert create_resp.status_code in (200, 201), create_resp.text
+            created = create_resp.json()["data"]
+            prov_uid = created["provider_uid"]
+            assert created["has_api_key"] is True
+            assert "bearer" not in (created.get("api_key_masked") or "").lower()
+            assert "authorization" not in (created.get("api_key_masked") or "").lower()
+
+            key_after_create, base_url_1, _ = asyncio.run(resolve_provider_credentials(prov_uid))
+            assert key_after_create == raw_token_1
+            assert base_url_1 == "http://192.168.7.153/v1"
+
+            upd_resp = client.put(
+                f"/api/v1/llm/providers/{prov_uid}",
+                headers=headers,
+                json={
+                    "api_key": f"  bearer   {raw_token_2}  ",
+                },
+            )
+            assert upd_resp.status_code == 200, upd_resp.text
+            updated = upd_resp.json()["data"]
+            assert "bearer" not in (updated.get("api_key_masked") or "").lower()
+
+            key_after_upd, _, _ = asyncio.run(resolve_provider_credentials(prov_uid))
+            assert key_after_upd == raw_token_2
+        finally:
+            if prov_uid:
+                client.delete(f"/api/v1/llm/providers/{prov_uid}", headers=headers)

@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : llm_service.py
 
+import re
 from typing import Any
 
 import httpx
@@ -32,6 +33,17 @@ from app.schemas.llm.llm import (
     ModelProviderCreateIn,
     ModelProviderUpdateIn,
 )
+
+
+_AUTH_PREFIX_RE = re.compile(r"^\s*(?:authorization\s*:\s*(?:bearer\s+)?|bearer\s+)", re.IGNORECASE)
+
+
+def _normalize_api_key(raw: str | None) -> str | None:
+    """剥离用户误粘入的 Authorization / Bearer 前缀，仅保留纯 API Key / Token。"""
+    if raw is None:
+        return None
+    cleaned = _AUTH_PREFIX_RE.sub("", str(raw).strip()).strip()
+    return cleaned or None
 
 
 def _serialize_provider(item: ModelProvider, *, actor: Admin | None = None) -> dict:
@@ -131,14 +143,16 @@ async def create_provider(
         for other in others:
             other.is_default = False
 
+    normalized_api_key = _normalize_api_key(payload.api_key)
+
     item = ModelProvider(
         provider_uid=f"prv_{shortuuid.uuid()[:16]}",
         code=payload.code.strip(),
         name=payload.name.strip(),
         provider_type=payload.provider_type.value,
         base_url=payload.base_url.strip() if payload.base_url else None,
-        api_key_encrypted=encrypt_secret(payload.api_key) if payload.api_key else None,
-        api_key_masked=mask_secret(payload.api_key) if payload.api_key else None,
+        api_key_encrypted=encrypt_secret(normalized_api_key) if normalized_api_key else None,
+        api_key_masked=mask_secret(normalized_api_key) if normalized_api_key else None,
         extra_headers_json=payload.extra_headers_json,
         timeout_seconds=payload.timeout_seconds,
         max_retries=payload.max_retries,
@@ -178,9 +192,10 @@ async def update_provider(
             require_platform_admin(actor, action_desc="取消模型供应商团队共享")
             if actor is not None:
                 item.owner_id = actor.id
-    api_key = data.pop("api_key", None)
+    raw_api_key = data.pop("api_key", None)
+    normalized_api_key = _normalize_api_key(raw_api_key)
     has_stored_key = bool(item.api_key_encrypted)
-    replacing_key = bool(api_key is not None and api_key.strip())
+    replacing_key = bool(normalized_api_key)
     old_base = (item.base_url or "").strip().rstrip("/")
     next_base = (data["base_url"] or "").strip().rstrip("/") if "base_url" in data else old_base
     old_ptype = str(item.provider_type or "")
@@ -198,9 +213,9 @@ async def update_provider(
         for other in others:
             other.is_default = False
 
-    if replacing_key and api_key is not None:
-        item.api_key_encrypted = encrypt_secret(api_key.strip())
-        item.api_key_masked = mask_secret(api_key.strip())
+    if replacing_key and normalized_api_key is not None:
+        item.api_key_encrypted = encrypt_secret(normalized_api_key)
+        item.api_key_masked = mask_secret(normalized_api_key)
 
     for key, value in data.items():
         if key == "provider_type" and value is not None:
