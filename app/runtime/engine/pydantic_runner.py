@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from typing import Any
 
 import shortuuid
@@ -794,6 +794,7 @@ async def _spawn_and_run_subagent(
     )
 
     sem = subagent_semaphore or asyncio.Semaphore(3)
+    child_usage: dict[str, Any] = {}
     try:
         async with sem:
             summary, artifact_uids = await _execute_single_agent_turn(
@@ -812,12 +813,16 @@ async def _spawn_and_run_subagent(
                 effective_max_depth=max_depth,
                 owner_id=owner_id,
                 subagent_model_uid_override=model_uid_override,
+                usage_sink=child_usage,
             )
         async with AsyncSessionLocal() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
             if row and row.state not in {RunState.CANCELLED, RunState.TIMED_OUT}:
                 row.state = RunState.COMPLETED
                 row.output_summary = summary
+                row.step_count = max(int(row.step_count or 0), int(child_usage.get("llm_requests") or 1))
+                if child_usage:
+                    row.usage_json = child_usage
                 row.finished_at = shanghai_now(naive=True)
                 await db.commit()
 
@@ -838,7 +843,31 @@ async def _spawn_and_run_subagent(
             "agent_name": child_name,
             "summary": summary,
             "artifact_uids": artifact_uids,
+            "_token_usage": child_usage,
         }
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            async with AsyncSessionLocal() as db:
+                row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
+                if row and row.state in {RunState.QUEUED, RunState.RUNNING}:
+                    row.state = RunState.CANCELLED
+                    row.failure_code = RunFailureCode.CANCELLED_BY_USER
+                    row.error_message = "子 Agent 运行已取消"
+                    row.finished_at = shanghai_now(naive=True)
+                    await db.commit()
+        with suppress(Exception):
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=child_run_uid,
+                payload=ag_ui_mapper.subagent_finished(
+                    subagent_run_id=child_run_uid,
+                    parent_run_id=parent_run_uid,
+                    summary="子 Agent 运行已随父任务取消",
+                    outcome="cancelled",
+                ),
+            )
+        raise
     except Exception as exc:
         safe_reason, error_detail = _extract_error_details(exc, child_snapshot)
         err_msg = f"子 Agent {child_name} 执行异常：{safe_reason}"
@@ -1662,6 +1691,13 @@ async def _execute_demo_pipeline(
 
     # 7. 若为主 Agent 且动态匹配到可用子 Agent，递归委派子 Agent（同构执行）
     subagent_results: list[dict[str, Any]] = []
+    demo_subagent_usage: dict[str, int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "llm_requests": 0,
+        "tool_calls": 0,
+    }
     max_depth = int(runtime_settings.get("max_subagent_depth", 3))
     if not is_subagent and runtime_settings.get("enable_subagent_delegation", True) and selected_subs:
         for sub_spec in selected_subs:
@@ -1708,6 +1744,16 @@ async def _execute_demo_pipeline(
                 parent_team_context=team_cfg,
                 model_uid_override=subagent_model_uid_override,
             )
+            child_u = sub_res.pop("_token_usage", None)
+            if isinstance(child_u, dict) and child_u:
+                c_in = int(child_u.get("input_tokens") or 0)
+                c_out = int(child_u.get("output_tokens") or 0)
+                c_tot = int(child_u.get("total_tokens") or (c_in + c_out))
+                demo_subagent_usage["input_tokens"] += c_in
+                demo_subagent_usage["output_tokens"] += c_out
+                demo_subagent_usage["total_tokens"] += c_tot
+                demo_subagent_usage["llm_requests"] += int(child_u.get("llm_requests") or 0)
+                demo_subagent_usage["tool_calls"] += int(child_u.get("tool_calls") or 0)
             subagent_results.append(sub_res)
             await run_event_bus.publish(
                 session_uid=session_uid,
@@ -1852,18 +1898,28 @@ async def _execute_demo_pipeline(
         + demo_breakdown["images"]["tokens"]
     )
     est_out = _estimate_tokens(final_text) + (_estimate_tokens(reasoning_text) if show_thinking else 0)
+    self_demo_total = est_in + est_out
+    demo_sub_in = demo_subagent_usage["input_tokens"]
+    demo_sub_out = demo_subagent_usage["output_tokens"]
+    demo_sub_tot = demo_subagent_usage["total_tokens"]
     demo_usage = {
         "model_code": model_cfg.get("model_code") or "yp-demo-multi-agent",
         "model_display_name": model_cfg.get("display_name") or model_cfg.get("model_code") or "Y-Point Demo",
         "thinking_mode": thinking_mode,
         "duration_ms": max(1, int((time.perf_counter() - turn_t0) * 1000)),
         "ttft_ms": 60,
-        "input_tokens": est_in,
-        "output_tokens": est_out,
-        "total_tokens": est_in + est_out,
+        "input_tokens": est_in + demo_sub_in,
+        "output_tokens": est_out + demo_sub_out,
+        "total_tokens": self_demo_total + demo_sub_tot,
+        "self_input_tokens": est_in,
+        "self_output_tokens": est_out,
+        "self_total_tokens": self_demo_total,
+        "subagent_input_tokens": demo_sub_in,
+        "subagent_output_tokens": demo_sub_out,
+        "subagent_total_tokens": demo_sub_tot,
         "is_estimated": True,
-        "llm_requests": 1,
-        "tool_calls": 1 + len(subagent_results),
+        "llm_requests": 1 + demo_subagent_usage["llm_requests"],
+        "tool_calls": 1 + len(subagent_results) + demo_subagent_usage["tool_calls"],
         "subagent_count": len(subagent_results),
         "context_breakdown": demo_breakdown,
     }
@@ -2450,6 +2506,13 @@ async def _execute_real_pydantic_ai(
         "output_tokens": 0,
         "total_tokens": 0,
         "requests": 0,
+        "tool_calls": 0,
+    }
+    subagent_usage_totals: dict[str, int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "llm_requests": 0,
         "tool_calls": 0,
     }
     subagent_invoked_count = 0
@@ -3626,6 +3689,16 @@ async def _execute_real_pydantic_ai(
                     parent_team_context=snapshot.get("team") if isinstance(snapshot.get("team"), dict) else None,
                     model_uid_override=subagent_model_uid_override,
                 )
+                child_u = res.pop("_token_usage", None)
+                if isinstance(child_u, dict) and child_u:
+                    c_in = int(child_u.get("input_tokens") or 0)
+                    c_out = int(child_u.get("output_tokens") or 0)
+                    c_tot = int(child_u.get("total_tokens") or (c_in + c_out))
+                    subagent_usage_totals["input_tokens"] += c_in
+                    subagent_usage_totals["output_tokens"] += c_out
+                    subagent_usage_totals["total_tokens"] += c_tot
+                    subagent_usage_totals["llm_requests"] += int(child_u.get("llm_requests") or 0)
+                    subagent_usage_totals["tool_calls"] += int(child_u.get("tool_calls") or 0)
                 return json.dumps(res, ensure_ascii=False)
 
         return ag
@@ -4546,21 +4619,34 @@ async def _execute_real_pydantic_ai(
     )
     est_output_tokens = _estimate_tokens(final_text) + _estimate_tokens(final_reasoning or "")
     has_actual_usage = captured_usage["total_tokens"] > 0 or captured_usage["input_tokens"] > 0 or captured_usage["output_tokens"] > 0
-    in_tokens = captured_usage["input_tokens"] if has_actual_usage else est_input_tokens
-    out_tokens = captured_usage["output_tokens"] if has_actual_usage else est_output_tokens
-    total_tokens = captured_usage["total_tokens"] if has_actual_usage and captured_usage["total_tokens"] > 0 else (in_tokens + out_tokens)
+    self_in_tokens = captured_usage["input_tokens"] if has_actual_usage else est_input_tokens
+    self_out_tokens = captured_usage["output_tokens"] if has_actual_usage else est_output_tokens
+    self_total_tokens = (
+        captured_usage["total_tokens"]
+        if has_actual_usage and captured_usage["total_tokens"] > 0
+        else (self_in_tokens + self_out_tokens)
+    )
+    sub_in_tokens = subagent_usage_totals["input_tokens"]
+    sub_out_tokens = subagent_usage_totals["output_tokens"]
+    sub_total_tokens = subagent_usage_totals["total_tokens"]
     usage_payload: dict[str, Any] = {
         "model_code": active_model_cfg.get("model_code") or "",
         "model_display_name": active_model_cfg.get("display_name") or active_model_cfg.get("model_code") or "",
         "thinking_mode": thinking_mode,
         "duration_ms": duration_ms,
         "ttft_ms": ttft_ms,
-        "input_tokens": in_tokens,
-        "output_tokens": out_tokens,
-        "total_tokens": total_tokens,
+        "input_tokens": self_in_tokens + sub_in_tokens,
+        "output_tokens": self_out_tokens + sub_out_tokens,
+        "total_tokens": self_total_tokens + sub_total_tokens,
+        "self_input_tokens": self_in_tokens,
+        "self_output_tokens": self_out_tokens,
+        "self_total_tokens": self_total_tokens,
+        "subagent_input_tokens": sub_in_tokens,
+        "subagent_output_tokens": sub_out_tokens,
+        "subagent_total_tokens": sub_total_tokens,
         "is_estimated": not has_actual_usage,
-        "llm_requests": captured_usage["requests"] or 1,
-        "tool_calls": captured_usage["tool_calls"] or len(completed_tool_records),
+        "llm_requests": (captured_usage["requests"] or 1) + subagent_usage_totals["llm_requests"],
+        "tool_calls": (captured_usage["tool_calls"] or len(completed_tool_records)) + subagent_usage_totals["tool_calls"],
         "subagent_count": subagent_invoked_count,
         "context_breakdown": breakdown,
     }
@@ -4613,6 +4699,7 @@ async def _execute_single_agent_turn(
     effective_max_depth: int | None = None,
     owner_id: int | None = None,
     subagent_model_uid_override: str | None = None,
+    usage_sink: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """根据模型配置自动路由至本地演示引擎或真实 PydanticAI 执行引擎。"""
     model_cfg = snapshot.get("model") or {}
@@ -4628,6 +4715,7 @@ async def _execute_single_agent_turn(
             depth=depth,
             is_subagent=is_subagent,
             resume_entries=resume_entries,
+            usage_sink=usage_sink,
             owner_id=owner_id,
             subagent_model_uid_override=subagent_model_uid_override,
         )
@@ -4646,6 +4734,7 @@ async def _execute_single_agent_turn(
         session_file_attachments=session_file_attachments,
         ancestor_agent_uids=ancestor_agent_uids,
         subagent_semaphore=subagent_semaphore,
+        usage_sink=usage_sink,
         effective_max_depth=effective_max_depth,
         owner_id=owner_id,
         subagent_model_uid_override=subagent_model_uid_override,

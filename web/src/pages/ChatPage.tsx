@@ -2141,6 +2141,16 @@ export default function ChatPage() {
 
   const enabledModels = useMemo(() => models.filter((m) => m.is_enabled && !isEmbeddingModel(m)), [models]);
 
+  const activeAgentDefaultModelLabel = useMemo(() => {
+    const activeTeam = selectedTeamUid ? teams.find((t) => t.team_uid === selectedTeamUid) : null;
+    const effectiveAgentUid = activeTeam?.coordinator_agent_uid || selectedAgentUid;
+    const ag = agents.find((a) => a.agent_uid === effectiveAgentUid) || agents.find((a) => a.is_default);
+    const boundModel = ag?.model_uid ? models.find((m) => m.model_uid === ag.model_uid) : null;
+    const fallbackDefault = models.find((m) => m.is_default);
+    const target = boundModel || fallbackDefault;
+    return target ? target.display_name || target.model_code : "";
+  }, [agents, models, selectedAgentUid, selectedTeamUid, teams]);
+
   const loadPromptTemplates = useCallback(async () => {
     try {
       const list = await fetchPromptTemplates();
@@ -2341,7 +2351,12 @@ export default function ChatPage() {
           const refreshed = await loadSessionDetail(sessionUid);
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
           if (!refreshed || !refreshed.active_run_uid) {
-            setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+            setLive((prev) => ({
+              ...prev,
+              status: prev.status === "streaming" ? "completed" : prev.status,
+              artifacts: [],
+              interrupts: [],
+            }));
             setPendingUserMsg(null);
           }
         })
@@ -2419,15 +2434,12 @@ export default function ChatPage() {
     }
   }, [currentSessionUid, message, sessionDetail?.earliest_message_seq, sessionDetail?.has_more_messages]);
 
-  // 切换主 Agent 时，默认同步该 Agent 绑定的模型与联网默认开关
+  // 切换主 Agent 时，仅同步该 Agent 的联网默认开关；模型保持“跟随各 Agent 默认模型”，避免静默覆盖子 Agent 模型
   useEffect(() => {
     if (!selectedAgentUid || !agents.length) {
       return;
     }
     const ag = agents.find((a) => a.agent_uid === selectedAgentUid);
-    if (ag?.model_uid) {
-      setSelectedModelUid(ag.model_uid);
-    }
     if (ag) {
       setWebSearchEnabled(ag.runtime_settings_json?.enable_web_search !== false);
     }
@@ -2484,7 +2496,6 @@ export default function ChatPage() {
         const defAgent = agentList.find((a) => a.is_default) || agentList[0];
         if (defAgent) {
           setSelectedAgentUid(defAgent.agent_uid);
-          setSelectedModelUid(defAgent.model_uid);
         }
         const startNewDraft = initialNewParamRef.current;
         initialNewParamRef.current = false;
@@ -2577,6 +2588,7 @@ export default function ChatPage() {
       setMobileRailOpen(false);
       setActiveSessionUid(null);
       setSessionDetail(null);
+      setSelectedModelUid("");
       setSelectedTeamUid(urlTeamUid);
       const matched = teams.find((t) => t.team_uid === urlTeamUid);
       if (matched) {
@@ -2596,6 +2608,7 @@ export default function ChatPage() {
       setMobileRailOpen(false);
       setActiveSessionUid(null);
       setSessionDetail(null);
+      setSelectedModelUid("");
       setSelectedTeamUid(null);
       if (urlRecruitFlag === "1") {
         setDraft("帮我组建一个「」智能体团队，需要包含以下角色分工，并推荐合适的协作模式（自由协调 / 顺序接力 SOP / 并行+质检审核）：\n1. \n2. ");
@@ -2622,6 +2635,7 @@ export default function ChatPage() {
       appliedSessionSearchRef.current = "";
     }
     setActiveSessionUid(urlSessionUid);
+    setSelectedModelUid("");
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
     setShowScrollToBottom(false);
@@ -2851,6 +2865,7 @@ export default function ChatPage() {
     setMobileRailOpen(false);
     setActiveSessionUid(null);
     setSessionDetail(null);
+    setSelectedModelUid("");
     setPreviewArt(null);
     setSearchParams({}, { replace: true });
     setPendingUserMsg(null);
@@ -2938,6 +2953,7 @@ export default function ChatPage() {
     abortRef.current?.abort();
     setMobileRailOpen(false);
     setActiveSessionUid(uid);
+    setSelectedModelUid("");
     setSearchParams({ session: uid });
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
@@ -3090,7 +3106,12 @@ export default function ChatPage() {
       }
       setPendingUserMsg(null);
       if (!detail || !detail.active_run_uid) {
-        setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+        setLive((prev) => ({
+          ...prev,
+          status: prev.status === "streaming" ? "completed" : prev.status,
+          artifacts: [],
+          interrupts: [],
+        }));
       }
     } catch (err) {
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
@@ -3127,7 +3148,12 @@ export default function ChatPage() {
           }
           setPendingUserMsg(null);
           if (!detail || !detail.active_run_uid) {
-            setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
+            setLive((prev) => ({
+              ...prev,
+              status: prev.status === "streaming" ? "completed" : prev.status,
+              artifacts: [],
+              interrupts: [],
+            }));
           }
           return;
         } catch {
@@ -3837,7 +3863,25 @@ export default function ChatPage() {
     ? live.interrupts
     : sessionDetail?.pending_interrupts || [];
   const hasPendingUserInputInterrupt = activeInterrupts.some((intr) => intr.kind === "user_input");
-  const visibleArtifacts = live.artifacts.length ? live.artifacts : sessionDetail?.artifacts || [];
+  const visibleArtifacts = useMemo(() => {
+    const base = sessionDetail?.artifacts || [];
+    if (!live.artifacts.length) {
+      return base;
+    }
+    const merged: ArtifactMeta[] = base.map((item) => ({ ...item }));
+    const indexByUid = new Map<string, number>();
+    merged.forEach((item, idx) => indexByUid.set(item.artifact_uid, idx));
+    for (const art of live.artifacts) {
+      const existingIdx = indexByUid.get(art.artifact_uid);
+      if (existingIdx !== undefined) {
+        merged[existingIdx] = { ...merged[existingIdx], ...art };
+      } else {
+        indexByUid.set(art.artifact_uid, merged.length);
+        merged.push(art);
+      }
+    }
+    return merged;
+  }, [live.artifacts, sessionDetail?.artifacts]);
   const liveSupplementMap = useMemo(
     () => new Map(live.supplements.map((s) => [s.messageId, s])),
     [live.supplements],
@@ -5907,11 +5951,12 @@ export default function ChatPage() {
                 <div className="yp-composer-controls">
                   <Select
                     size="small"
+                    allowClear
                     style={{ minWidth: 180, maxWidth: 240 }}
                     value={selectedModelUid || undefined}
-                    placeholder="选择模型"
+                    placeholder={activeAgentDefaultModelLabel ? `默认：${activeAgentDefaultModelLabel}` : "跟随默认模型"}
                     suffixIcon={<Cpu size={13} />}
-                    onChange={(val) => setSelectedModelUid(val)}
+                    onChange={(val) => setSelectedModelUid(val || "")}
                     options={enabledModels.map((m) => ({
                       value: m.model_uid,
                       label: m.display_name || m.model_code,
@@ -5920,7 +5965,7 @@ export default function ChatPage() {
                   <Tooltip
                     title={
                       !selectedModelUid
-                        ? "请先选择本轮覆盖模型"
+                        ? "当前跟随各 Agent 自身配置模型；如需临时覆盖主/子 Agent 模型，请先在左侧选择覆盖模型"
                         : applyModelToSubagents
                           ? "已开启：本轮协同子 Agent 也将同步使用上方所选模型，点击关闭（子 Agent 将沿用各自配置模型）"
                           : "已关闭：仅主协调 Agent 使用所选模型，子 Agent 沿用各自配置的默认模型，点击开启"

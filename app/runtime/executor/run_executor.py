@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 import json
 
@@ -15,9 +16,16 @@ REDIS_CANCEL_KEY_PREFIX = "yp:run:cancel:"
 REDIS_CANCEL_CHANNEL = "yp:run:cancel:broadcast"
 REDIS_CANCEL_TTL_SECONDS = 3600
 
+REDIS_ALIVE_KEY_PREFIX = "yp:run:alive:"
+REDIS_ALIVE_TTL_SECONDS = 45
+REDIS_ALIVE_REFRESH_SECONDS = 15
+
 REDIS_STEER_QUEUE_PREFIX = "yp:run:steer:q:"
 REDIS_STEER_CHANNEL = "yp:run:steer:broadcast"
 REDIS_STEER_CANCEL_CHANNEL = "yp:run:steer:cancel"
+REDIS_STEER_CANCEL_TOMBSTONE_PREFIX = "yp:run:steer:cancel_req:"
+REDIS_STEER_CANCEL_ACK_PREFIX = "yp:run:steer:cancel_ack:"
+REDIS_STEER_CANCEL_STATE_TTL_SECONDS = 60
 REDIS_STEER_TTL_SECONDS = 3600
 
 
@@ -78,6 +86,19 @@ class RunExecutor:
         """判断当前进程内是否存在尚未结束的对应根 Run 后台协程。"""
         task = self._tasks.get(root_run_uid)
         return bool(task is not None and not task.done())
+
+    async def is_run_alive_async(self, root_run_uid: str) -> bool:
+        """判断指定根 Run 在当前进程或集群其他 Worker 上是否仍在活跃执行。"""
+        if self.has_active_local_task(root_run_uid):
+            return True
+        pool = redis_client.redis_pool
+        if pool is not None:
+            try:
+                return bool(await pool.exists(f"{REDIS_ALIVE_KEY_PREFIX}{root_run_uid}"))
+            except Exception:
+                logger.warning(f"检查 Redis Run 存活心跳失败: root_run_uid={root_run_uid}")
+                return True
+        return False
 
     def register_steer_handler(
         self,
@@ -161,7 +182,7 @@ class RunExecutor:
         return False
 
     async def cancel_supplement_async(self, root_run_uid: str, message_uid: str) -> bool:
-        """撤回尚未注入的补充上下文（本地优先，多 Worker 时尝试清理 Redis 队列并广播撤回）。"""
+        """撤回尚未注入的补充上下文（本地优先，多 Worker 时写撤回墓碑、清理 Redis 队列并等待持锁 Worker 确认）。"""
         if self._cancel_supplement_local(root_run_uid, message_uid):
             return True
 
@@ -169,7 +190,10 @@ class RunExecutor:
         if pool is not None:
             removed_from_redis = False
             q_key = f"{REDIS_STEER_QUEUE_PREFIX}{root_run_uid}"
+            tombstone_key = f"{REDIS_STEER_CANCEL_TOMBSTONE_PREFIX}{root_run_uid}:{message_uid}"
+            ack_key = f"{REDIS_STEER_CANCEL_ACK_PREFIX}{root_run_uid}:{message_uid}"
             try:
+                await pool.set(tombstone_key, "1", ex=REDIS_STEER_CANCEL_STATE_TTL_SECONDS)
                 raw_items = await pool.lrange(q_key, 0, -1)
                 for raw in raw_items or []:
                     text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
@@ -182,10 +206,16 @@ class RunExecutor:
                         if removed_cnt:
                             removed_from_redis = True
                             break
+                if removed_from_redis:
+                    return True
                 await pool.publish(
                     REDIS_STEER_CANCEL_CHANNEL,
                     json.dumps({"root_run_uid": root_run_uid, "message_uid": message_uid}, ensure_ascii=False),
                 )
+                for _ in range(12):
+                    if await pool.exists(ack_key):
+                        return True
+                    await asyncio.sleep(0.025)
             except Exception as exc:
                 logger.warning(f"Redis 跨节点撤回补充上下文失败: root_run_uid={root_run_uid}, err={type(exc).__name__}: {exc}")
             return removed_from_redis
@@ -193,10 +223,26 @@ class RunExecutor:
         return False
 
     def submit(self, root_run_uid: str, coro_factory: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
-        """提交解耦的后台异步执行任务。"""
+        """提交解耦的后台异步执行任务，并在启用 Redis 时维护 Run 存活租约心跳。"""
         self._cancel_events[root_run_uid] = asyncio.Event()
 
+        async def _alive_heartbeat(alive_key: str) -> None:
+            while True:
+                await asyncio.sleep(REDIS_ALIVE_REFRESH_SECONDS)
+                pool = redis_client.redis_pool
+                if pool is None:
+                    return
+                with suppress(Exception):
+                    await pool.expire(alive_key, REDIS_ALIVE_TTL_SECONDS)
+
         async def _runner() -> None:
+            alive_key = f"{REDIS_ALIVE_KEY_PREFIX}{root_run_uid}"
+            hb_task: asyncio.Task[None] | None = None
+            pool = redis_client.redis_pool
+            if pool is not None:
+                with suppress(Exception):
+                    await pool.set(alive_key, "1", ex=REDIS_ALIVE_TTL_SECONDS)
+                hb_task = asyncio.create_task(_alive_heartbeat(alive_key), name=f"yp-alive-{root_run_uid}")
             try:
                 await coro_factory()
             except asyncio.CancelledError:
@@ -204,6 +250,14 @@ class RunExecutor:
             except Exception:
                 logger.exception(f"后台 Run 执行未捕获异常: root_run_uid={root_run_uid}")
             finally:
+                if hb_task is not None and not hb_task.done():
+                    hb_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await hb_task
+                active_pool = redis_client.redis_pool
+                if active_pool is not None:
+                    with suppress(Exception):
+                        await active_pool.delete(alive_key)
                 current = asyncio.current_task()
                 if self._tasks.get(root_run_uid) is current:
                     self._tasks.pop(root_run_uid, None)
@@ -264,6 +318,15 @@ class RunExecutor:
             except Exception:
                 continue
             if item.message_uid:
+                tombstone_key = f"{REDIS_STEER_CANCEL_TOMBSTONE_PREFIX}{root_run_uid}:{item.message_uid}"
+                cancelled_in_flight = False
+                with suppress(Exception):
+                    cancelled_in_flight = bool(await pool.exists(tombstone_key))  # type: ignore[attr-defined]
+                if cancelled_in_flight:
+                    ack_key = f"{REDIS_STEER_CANCEL_ACK_PREFIX}{root_run_uid}:{item.message_uid}"
+                    with suppress(Exception):
+                        await pool.set(ack_key, "1", ex=REDIS_STEER_CANCEL_STATE_TTL_SECONDS)  # type: ignore[attr-defined]
+                    continue
                 await self.push_supplement_async(root_run_uid, item)
 
     async def start_cancel_listener(self) -> None:
@@ -301,7 +364,10 @@ class RunExecutor:
                                     r_uid = str(payload.get("root_run_uid") or "")
                                     m_uid = str(payload.get("message_uid") or "")
                                     if r_uid and m_uid:
-                                        self._cancel_supplement_local(r_uid, m_uid)
+                                        if self._cancel_supplement_local(r_uid, m_uid):
+                                            ack_key = f"{REDIS_STEER_CANCEL_ACK_PREFIX}{r_uid}:{m_uid}"
+                                            with suppress(Exception):
+                                                await active_pool.set(ack_key, "1", ex=REDIS_STEER_CANCEL_STATE_TTL_SECONDS)
                                 except Exception:
                                     pass
                 except asyncio.CancelledError:

@@ -583,6 +583,7 @@ async def build_agent_config_snapshot(
                 effective_extra_skills.append(sk_uid)
 
     # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）
+    user_pinned_uids = set(extra_subagent_uids or [])
     excluded = {agent_uid} | set(exclude_agent_uids or set())
     available = await load_available_subagents(db, exclude_agent_uids=excluded, actor=actor)
     routing = match_subagents_for_message(user_message, available, pinned_agent_uids=effective_extra_subagents)
@@ -595,17 +596,19 @@ async def build_agent_config_snapshot(
                 sub["team_role_title"] = tm.get("role_title") or sub.get("name")
                 sub["team_role_kind"] = tm.get("role_kind") or "specialist"
                 sub["team_responsibility"] = tm.get("responsibility") or ""
-                if sub.get("agent_uid") not in set(extra_subagent_uids or []):
+                if sub.get("agent_uid") not in user_pinned_uids:
+                    sub["pinned"] = False
                     sub["match_source"] = "team_member"
                     reasons = [r for r in (sub.get("match_reasons") or []) if r != "用户 @ 点名"]
                     reasons.insert(0, f"团队成员 · {sub['team_role_title']}")
                     sub["match_reasons"] = reasons
+    actual_pinned_uids = [u for u in (routing.get("pinned_uids") or []) if u in user_pinned_uids]
     subagent_routing = {
         "strategy": routing["strategy"],
         "total_available": routing["total_available"],
         "selected_count": routing["selected_count"],
-        "pinned_count": routing["pinned_count"],
-        "pinned_uids": routing["pinned_uids"],
+        "pinned_count": len(actual_pinned_uids),
+        "pinned_uids": actual_pinned_uids,
         "recommended_uids": routing["recommended_uids"],
         "items": routing["items"],
     }

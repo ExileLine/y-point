@@ -4,12 +4,15 @@
 
 from typing import Any
 
+from loguru import logger
 import shortuuid
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.db import redis_client
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
+from app.db.session import AsyncSessionLocal
 from app.core.enums import (
     InterruptKind,
     InterruptState,
@@ -40,6 +43,71 @@ from app.runtime.executor.run_executor import ContextSupplementItem, run_executo
 from app.services.agents.agent_service import build_agent_config_snapshot
 from app.services.attachments.attachment_service import load_attachments_for_user, serialize_attachment
 from app.services.teams.team_service import resolve_team_runtime_context
+
+
+async def recover_orphaned_runs(*, grace_seconds: int = 0) -> int:
+    """扫描并自愈失联的 QUEUED/RUNNING 孤儿 Run（含子 Agent）及悬空会话锁，不影响 WAITING_RESUME 审批态。"""
+    now_dt = shanghai_now(naive=True)
+    recovered_count = 0
+    recovered_root_uids: set[str] = set()
+    redis_active = redis_client.redis_pool is not None
+
+    async with AsyncSessionLocal() as db:
+        stale_runs = (
+            await db.execute(
+                select(AgentRun).where(
+                    AgentRun.state.in_([RunState.QUEUED, RunState.RUNNING]),
+                    AgentRun.is_deleted == 0,
+                )
+            )
+        ).scalars().all()
+
+        alive_cache: dict[str, bool] = {}
+        for run in stale_runs:
+            root_uid = run.root_run_uid or run.run_uid
+            if root_uid not in alive_cache:
+                alive_cache[root_uid] = await run_executor.is_run_alive_async(root_uid)
+            if alive_cache[root_uid]:
+                continue
+            ref_time = run.started_at or run.create_time
+            if redis_active and grace_seconds > 0 and ref_time is not None:
+                if (now_dt - ref_time).total_seconds() < grace_seconds:
+                    continue
+            run.state = RunState.FAILED
+            run.failure_code = RunFailureCode.INTERNAL_ERROR
+            run.error_message = "服务重启或后台执行中断，已自动恢复会话状态"
+            run.finished_at = now_dt
+            recovered_count += 1
+            recovered_root_uids.add(root_uid)
+
+        locked_sessions = (
+            await db.execute(
+                select(AgentSession).where(
+                    AgentSession.active_run_uid.is_not(None),
+                    AgentSession.is_deleted == 0,
+                )
+            )
+        ).scalars().all()
+        if locked_sessions:
+            active_uids = {s.active_run_uid for s in locked_sessions if s.active_run_uid}
+            run_rows = (
+                await db.execute(select(AgentRun).where(AgentRun.run_uid.in_(active_uids)))
+            ).scalars().all()
+            run_by_uid = {r.run_uid: r for r in run_rows}
+            for sess in locked_sessions:
+                target_run = run_by_uid.get(sess.active_run_uid or "")
+                if (
+                    target_run is None
+                    or target_run.run_uid in recovered_root_uids
+                    or target_run.state not in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}
+                ):
+                    sess.active_run_uid = None
+
+        await db.commit()
+
+    if recovered_count:
+        logger.warning(f">>> 启动自愈：已收敛 {recovered_count} 条失联的 QUEUED/RUNNING 孤儿运行记录并释放会话锁")
+    return recovered_count
 
 
 def _serialize_run(row: AgentRun) -> dict[str, Any]:
@@ -242,14 +310,47 @@ async def submit_or_resume_run(
         if existing:
             return existing, 0
 
-    # 3. 检查会话活跃 Run 互斥锁
+    # 3. 检查会话活跃 Run 互斥锁（遇到已失联的孤儿 QUEUED/RUNNING 运行实例时自动自愈解锁）
     if session_row.active_run_uid:
         active_run = (await db.execute(select(AgentRun).where(AgentRun.run_uid == session_row.active_run_uid))).scalars().first()
-        if active_run and active_run.state in {RunState.QUEUED, RunState.RUNNING, RunState.WAITING_RESUME}:
+        if active_run and active_run.state == RunState.WAITING_RESUME:
             raise CustomException(
                 status_code=409,
                 detail="当前会话已有正在执行或等待确认的运行实例，请先等待完成、处理确认或取消当前运行",
                 custom_code=409,
+            )
+        if active_run and active_run.state in {RunState.QUEUED, RunState.RUNNING}:
+            root_uid_to_check = active_run.root_run_uid or active_run.run_uid
+            is_alive = await run_executor.is_run_alive_async(root_uid_to_check)
+            now_dt = shanghai_now(naive=True)
+            ref_time = active_run.started_at or active_run.create_time
+            within_redis_grace = (
+                redis_client.redis_pool is not None
+                and ref_time is not None
+                and (now_dt - ref_time).total_seconds() < 10.0
+            )
+            if is_alive or within_redis_grace:
+                raise CustomException(
+                    status_code=409,
+                    detail="当前会话已有正在执行或等待确认的运行实例，请先等待完成、处理确认或取消当前运行",
+                    custom_code=409,
+                )
+            # 确认前序 Run 已失联，自愈该根 Run 及名下遗留子 Run 并释放互斥锁
+            stuck_family = (
+                await db.execute(
+                    select(AgentRun).where(
+                        AgentRun.root_run_uid == root_uid_to_check,
+                        AgentRun.state.in_([RunState.QUEUED, RunState.RUNNING]),
+                    )
+                )
+            ).scalars().all()
+            for stuck_row in stuck_family:
+                stuck_row.state = RunState.FAILED
+                stuck_row.failure_code = RunFailureCode.INTERNAL_ERROR
+                stuck_row.error_message = "前序运行实例已失联中断，系统已自动恢复会话锁"
+                stuck_row.finished_at = now_dt
+            logger.warning(
+                f"检测到会话失联互斥锁，已自动收敛孤儿运行并放行新对话: session_uid={session_uid}, orphan_run_uid={active_run.run_uid}"
             )
         session_row.active_run_uid = None
 

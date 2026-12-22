@@ -341,6 +341,9 @@ def compose_system_instructions(
             reasons_str = f" | 匹配依据: {'; '.join(sub['match_reasons'])}" if sub.get("match_reasons") else ""
             if sub.get("pinned"):
                 rec_mark = "[用户 @ 点名] "
+            elif sub.get("team_member"):
+                role_tag = "质检审核官" if sub.get("team_role_kind") == "reviewer" else "团队成员"
+                rec_mark = f"[{role_tag}] "
             elif sub.get("recommended"):
                 rec_mark = "[推荐] "
             else:

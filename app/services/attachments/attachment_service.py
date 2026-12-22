@@ -17,6 +17,7 @@ from app.core.custom_exception import CustomException
 from app.models.base import shanghai_now
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.attachment import Attachment
+from app.models.sessions.session_message import SessionMessage
 from app.services.attachments.document_indexer import (
     cleanup_attachment_sidecars,
     parse_document_structured,
@@ -294,30 +295,52 @@ async def delete_attachment(db: AsyncSession, owner_id: int, attachment_uid: str
         pass
 
 
+def _is_cancelled_supplement_parts(parts_json: Any) -> bool:
+    """判断消息 parts_json 是否属于已被撤回或取消的动态补充上下文。"""
+    if not isinstance(parts_json, list):
+        return False
+    return any(
+        isinstance(part, dict)
+        and part.get("type") == "context_supplement"
+        and part.get("status") == "cancelled"
+        for part in parts_json
+    )
+
+
 async def load_session_file_attachments(
     db: AsyncSession,
     session_uid: str,
     *,
     limit: int = 20,
 ) -> list[Attachment]:
-    """加载指定会话下最近上传及从父分支继承的文档类附件（供多轮持续分段阅读与全文检索）。"""
+    """加载指定会话下已正式发送及从父分支继承的文档类附件（自动过滤未发送草稿与已撤回补充附件）。"""
     clean_sess = (session_uid or "").strip()
     if not clean_sess:
         return []
     safe_limit = max(1, min(limit, 50))
-    rows = (
+    raw_pairs = (
         await db.execute(
-            select(Attachment)
+            select(Attachment, SessionMessage.parts_json)
+            .join(SessionMessage, SessionMessage.message_uid == Attachment.message_uid)
             .where(
                 Attachment.session_uid == clean_sess,
                 Attachment.kind == "file",
                 Attachment.is_deleted == 0,
+                Attachment.message_uid.is_not(None),
+                SessionMessage.session_uid == clean_sess,
+                SessionMessage.is_deleted == 0,
             )
             .order_by(Attachment.id.desc())
-            .limit(safe_limit)
+            .limit(safe_limit * 2)
         )
-    ).scalars().all()
-    result = list(rows)
+    ).all()
+    result: list[Attachment] = []
+    for att_row, msg_parts in raw_pairs:
+        if _is_cancelled_supplement_parts(msg_parts):
+            continue
+        result.append(att_row)
+        if len(result) >= safe_limit:
+            break
     seen_uids = {a.attachment_uid for a in result}
 
     sess_row = (

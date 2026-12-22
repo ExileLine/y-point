@@ -19,6 +19,7 @@ from app.core.telemetry import init_telemetry
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, init_db
 from app.runtime.executor.run_executor import run_executor
+from app.services.runs.run_service import recover_orphaned_runs
 from app.services.system.seed_service import (
     ensure_default_agent_teams,
     ensure_default_coordinator_agent,
@@ -127,6 +128,7 @@ async def startup_event(app: FastAPI) -> None:
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
+        await recover_orphaned_runs(grace_seconds=15 if project_config.REDIS_ENABLED else 0)
         if project_config.SCHEDULER_ENABLED:
             await _init_scheduler()
     except Exception:

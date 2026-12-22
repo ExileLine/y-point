@@ -340,10 +340,20 @@ def test_subagent_omits_approval_required_tools(tmp_path: Path):
     )
     assert "safe_lookup" in source_map
     assert "risky_delete" not in source_map
-    assert "run_skill_script" not in source_map
-    assert len(entries) == 1
-    assert entries[0]["has_approval_tools"] is False
-    assert type(entries[0]["toolset"]).__name__ == "FunctionToolset"
+    # 受控沙箱技能脚本在非交互模式（on_risky_tools）下保留执行能力，但不附加会触发 CallDeferred 的审批包装
+    assert "run_skill_script" in source_map
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry["has_approval_tools"] is False
+        assert type(entry["toolset"]).__name__ == "FunctionToolset"
+
+    # 显式配置 ApprovalPolicy.ALWAYS 时，非交互模式仍应全量剔除（含技能脚本）
+    strict_snapshot = {**snapshot, "runtime_settings": {"approval_policy": ApprovalPolicy.ALWAYS.value}}
+    strict_entries, strict_source_map, _ = asyncio.run(
+        assemble_runtime_external_toolsets(strict_snapshot, is_subagent=True, owner_id=99)
+    )
+    assert strict_entries == []
+    assert "run_skill_script" not in strict_source_map
 
 
 def test_runtime_custom_script_propagates_owner_id_to_quota_and_audit(monkeypatch):

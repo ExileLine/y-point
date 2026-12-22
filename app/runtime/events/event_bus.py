@@ -34,6 +34,15 @@ REDIS_SEQ_KEY_PREFIX = "yp:run:seq:"
 REDIS_EVENT_CHANNEL_PREFIX = "yp:run:ev:"
 REDIS_SEQ_TTL_SECONDS = 86400
 
+_REDIS_ALLOC_SEQ_SCRIPT = """
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    redis.call("SET", KEYS[1], tonumber(ARGV[1]), "EX", tonumber(ARGV[2]))
+end
+local next_val = redis.call("INCR", KEYS[1])
+redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+return next_val
+"""
+
 
 def format_sse_frame(seq: int, payload: dict[str, Any]) -> str:
     """将 AG-UI 事件封装为带递增 ID 的标准 SSE 帧。"""
@@ -79,13 +88,19 @@ class RunEventBus:
         return lock
 
     async def _allocate_seq_redis(self, pool: Any, db: Any, root_run_uid: str) -> int:
-        """通过 Redis 原子 INCR 分配严格递增序号，冷启动时与数据库 MAX(seq) 对齐防回退。"""
+        """通过 Redis 原子 Lua 脚本分配严格递增序号，消除冷启动初始化与 TTL 过期竞态。"""
         seq_key = f"{REDIS_SEQ_KEY_PREFIX}{root_run_uid}"
+        seed_seq = 0
         if not await pool.exists(seq_key):
             max_seq = (
                 await db.execute(select(func.max(RunEvent.seq)).where(RunEvent.root_run_uid == root_run_uid))
             ).scalar()
-            await pool.set(seq_key, int(max_seq or 0), nx=True, ex=REDIS_SEQ_TTL_SECONDS)
+            seed_seq = int(max_seq or 0)
+        if hasattr(pool, "eval"):
+            next_seq = int(await pool.eval(_REDIS_ALLOC_SEQ_SCRIPT, 1, seq_key, seed_seq, REDIS_SEQ_TTL_SECONDS))
+            return next_seq
+        if seed_seq or not await pool.exists(seq_key):
+            await pool.set(seq_key, seed_seq, nx=True, ex=REDIS_SEQ_TTL_SECONDS)
         next_seq = int(await pool.incr(seq_key))
         await pool.expire(seq_key, REDIS_SEQ_TTL_SECONDS)
         return next_seq
@@ -99,38 +114,42 @@ class RunEventBus:
         payload: dict[str, Any],
     ) -> int:
         """先持久化写入 yp_run_event，再按当前模式经 Redis Pub/Sub 或内存队列扇出推送。"""
-        pool = _get_active_redis()
-        if pool is not None:
-            async with AsyncSessionLocal() as db:
-                next_seq = await self._allocate_seq_redis(pool, db, root_run_uid)
-                event_row = RunEvent(
-                    session_uid=session_uid,
-                    root_run_uid=root_run_uid,
-                    run_uid=run_uid,
-                    seq=next_seq,
-                    event_type=str(payload.get("type", "CUSTOM")),
-                    payload_json=payload,
-                )
-                db.add(event_row)
-                await db.commit()
-
-            channel = f"{REDIS_EVENT_CHANNEL_PREFIX}{root_run_uid}"
-            envelope = json.dumps({"seq": next_seq, "payload": payload}, ensure_ascii=False)
-            try:
-                await pool.publish(channel, envelope)
-            except Exception:
-                logger.warning(f"Redis Pub/Sub 发布失败，事件已安全落库: root_run_uid={root_run_uid}, seq={next_seq}")
-
-            for queue in list(self._subscribers.get(root_run_uid, set())):
-                try:
-                    queue.put_nowait((next_seq, payload))
-                except asyncio.QueueFull:
-                    pass
-            return next_seq
-
-        lock = self._get_lock(root_run_uid)
         event_type = str(payload.get("type", "CUSTOM"))
         is_terminal = event_type in TERMINAL_EVENT_TYPES
+        lock = self._get_lock(root_run_uid)
+        pool = _get_active_redis()
+        if pool is not None:
+            async with lock:
+                async with AsyncSessionLocal() as db:
+                    next_seq = await self._allocate_seq_redis(pool, db, root_run_uid)
+                    event_row = RunEvent(
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        seq=next_seq,
+                        event_type=event_type,
+                        payload_json=payload,
+                    )
+                    db.add(event_row)
+                    await db.commit()
+
+                channel = f"{REDIS_EVENT_CHANNEL_PREFIX}{root_run_uid}"
+                envelope = json.dumps({"seq": next_seq, "payload": payload}, ensure_ascii=False)
+                try:
+                    await pool.publish(channel, envelope)
+                except Exception:
+                    logger.warning(f"Redis Pub/Sub 发布失败，事件已安全落库: root_run_uid={root_run_uid}, seq={next_seq}")
+
+                for queue in list(self._subscribers.get(root_run_uid, set())):
+                    try:
+                        queue.put_nowait((next_seq, payload))
+                    except asyncio.QueueFull:
+                        pass
+
+            if is_terminal and not lock.locked():
+                self._seq_locks.pop((id(asyncio.get_running_loop()), root_run_uid), None)
+            return next_seq
+
         async with lock:
             async with AsyncSessionLocal() as db:
                 if root_run_uid not in self._seq_counters:
@@ -221,20 +240,28 @@ class RunEventBus:
                     if seq <= last_sent_seq:
                         continue
                     if seq > last_sent_seq + 1:
-                        async with AsyncSessionLocal() as db:
-                            missed = (
-                                await db.execute(
-                                    select(RunEvent)
-                                    .where(RunEvent.root_run_uid == root_run_uid, RunEvent.seq > last_sent_seq)
-                                    .order_by(RunEvent.seq.asc())
-                                )
-                            ).scalars().all()
-                        for row in missed:
-                            last_sent_seq = row.seq
-                            last_activity = time.monotonic()
-                            yield row.seq, row.payload_json
-                            if row.event_type in TERMINAL_EVENT_TYPES:
-                                return
+                        for gap_attempt in range(4):
+                            async with AsyncSessionLocal() as db:
+                                missed = (
+                                    await db.execute(
+                                        select(RunEvent)
+                                        .where(RunEvent.root_run_uid == root_run_uid, RunEvent.seq > last_sent_seq)
+                                        .order_by(RunEvent.seq.asc())
+                                    )
+                                ).scalars().all()
+                            for row in missed:
+                                if row.seq <= last_sent_seq:
+                                    continue
+                                if row.seq >= seq and last_sent_seq < seq - 1 and gap_attempt < 3:
+                                    break
+                                last_sent_seq = row.seq
+                                last_activity = time.monotonic()
+                                yield row.seq, row.payload_json
+                                if row.event_type in TERMINAL_EVENT_TYPES:
+                                    return
+                            if last_sent_seq >= seq - 1 or gap_attempt >= 3:
+                                break
+                            await asyncio.sleep(0.03)
                         if seq <= last_sent_seq:
                             continue
                     last_sent_seq = seq

@@ -904,15 +904,20 @@ async def assemble_runtime_external_toolsets(
             tool_source_map[name] = ToolSourceType.CUSTOM_TOOL
 
     skill_specs = snapshot.get("skills") or []
-    skill_script_toolset, has_skill_script_approval = build_skill_scripts_toolset(
-        skill_specs,
-        approval_policy=approval_policy,
-        owner_id=owner_id,
-        exclude_approval_required=skip_approval_tools,
-        on_script_output_files=on_script_output_files,
-        session_uid=session_uid,
-        session_attachments=session_attachments,
-    )
+    # 子 Agent 与定时/事件自动化任务无法渲染人工审批弹窗，但技能脚本运行在受控沙箱内：
+    # 仅在显式配置 ApprovalPolicy.ALWAYS 时全量屏蔽，其余策略保留 run_skill_script 并以 NEVER 自动获批执行。
+    if skip_approval_tools and approval_policy == ApprovalPolicy.ALWAYS:
+        skill_script_toolset, has_skill_script_approval = None, False
+    else:
+        skill_script_toolset, has_skill_script_approval = build_skill_scripts_toolset(
+            skill_specs,
+            approval_policy=ApprovalPolicy.NEVER if skip_approval_tools else approval_policy,
+            owner_id=owner_id,
+            exclude_approval_required=False,
+            on_script_output_files=on_script_output_files,
+            session_uid=session_uid,
+            session_attachments=session_attachments,
+        )
     if skill_script_toolset is not None:
         toolset_entries.append(
             {

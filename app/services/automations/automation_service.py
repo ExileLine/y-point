@@ -244,13 +244,29 @@ def _serialize_task(
     }
 
 
+class _ScheduledTaskDisabledError(Exception):
+    """定时任务已被暂停或禁用，自动触发回调应静默跳过并清理本地残留 Job。"""
+
+
 def get_automation_scheduler_status() -> dict[str, Any]:
-    """返回调度器运行状态与已挂载任务计数。"""
+    """返回调度器运行状态与已挂载任务计数（同步本进程视图）。"""
     conf = get_config()
     return {
         "scheduler_enabled": bool(conf.SCHEDULER_ENABLED),
         "scheduler_running": scheduler_module.is_scheduler_running(),
         "active_jobs_count": scheduler_module.count_scheduled_jobs(),
+        "timezone": "Asia/Shanghai",
+    }
+
+
+async def get_automation_scheduler_status_async() -> dict[str, Any]:
+    """返回多 Worker 一致的调度器运行状态与已挂载任务计数。"""
+    conf = get_config()
+    running, active_jobs_count = await scheduler_module.get_cluster_scheduler_status()
+    return {
+        "scheduler_enabled": bool(conf.SCHEDULER_ENABLED),
+        "scheduler_running": running,
+        "active_jobs_count": active_jobs_count,
         "timezone": "Asia/Shanghai",
     }
 
@@ -441,6 +457,7 @@ async def create_scheduled_task(
         scheduler_module.sync_scheduled_task_job(row)
     except Exception as exc:
         logger.warning(f"同步定时任务到调度器失败: task_uid={row.task_uid}, err={exc}")
+    await scheduler_module.broadcast_scheduler_sync(row.task_uid, action="sync")
 
     return _serialize_task(
         row,
@@ -551,6 +568,10 @@ async def update_scheduled_task(
         scheduler_module.sync_scheduled_task_job(row)
     except Exception as exc:
         logger.warning(f"热同步定时任务失败: task_uid={row.task_uid}, err={exc}")
+    await scheduler_module.broadcast_scheduler_sync(
+        row.task_uid,
+        action="sync" if row.is_enabled and row.trigger_type != "webhook" else "remove",
+    )
 
     return _serialize_task(
         row,
@@ -604,6 +625,7 @@ async def delete_scheduled_task(db: AsyncSession, task_uid: str, actor: Admin) -
     row.is_enabled = False
     await db.commit()
     scheduler_module.remove_scheduled_task_job(task_uid)
+    await scheduler_module.broadcast_scheduler_sync(task_uid, action="remove")
 
 
 async def _prepare_task_run(
@@ -612,6 +634,7 @@ async def _prepare_task_run(
     trigger_type_override: str | None = None,
     prompt_override: str | None = None,
     title_prefix: str | None = None,
+    require_enabled: bool = False,
 ) -> tuple[str, str, str, str]:
     """在独立数据库会话中校验归属、准备目标会话并创建自动化 AgentRun，返回 (run_uid, session_uid, task_name, agent_name)。"""
     async with AsyncSessionLocal() as db:
@@ -620,6 +643,8 @@ async def _prepare_task_run(
         ).scalars().first()
         if not row:
             raise CustomException(status_code=404, detail="定时任务不存在", custom_code=10002)
+        if require_enabled and not row.is_enabled:
+            raise _ScheduledTaskDisabledError(f"定时任务已暂停，跳过自动触发: {task_uid}")
 
         owner = (await db.execute(select(Admin).where(Admin.id == row.owner_id, Admin.is_deleted == 0))).scalars().first()
         if not owner or is_admin_disabled(owner):
@@ -783,13 +808,18 @@ async def _execute_and_finalize_scheduled_run(
 
 
 async def execute_scheduled_task_job(task_uid: str) -> None:
-    """APScheduler 定时到点回调入口（带单任务防重入并发保护）。"""
+    """APScheduler 定时到点回调入口（带单任务防重入并发保护与启用态实时复核）。"""
     if task_uid in _active_task_uids:
         logger.warning(f"定时任务上一次执行尚未结束，本次触发已跳过: task_uid={task_uid}")
         return
     _active_task_uids.add(task_uid)
     try:
-        run_uid, session_uid, task_name, agent_name = await _prepare_task_run(task_uid)
+        run_uid, session_uid, task_name, agent_name = await _prepare_task_run(task_uid, require_enabled=True)
+    except _ScheduledTaskDisabledError:
+        _active_task_uids.discard(task_uid)
+        scheduler_module.remove_scheduled_task_job(task_uid)
+        logger.info(f"定时任务已暂停或停用，已跳过本次自动触发并清理残留调度 Job: task_uid={task_uid}")
+        return
     except Exception as exc:
         _active_task_uids.discard(task_uid)
         logger.warning(f"定时任务触发准备失败: task_uid={task_uid}, err={exc}")

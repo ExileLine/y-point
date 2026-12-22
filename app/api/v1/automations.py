@@ -20,7 +20,7 @@ async def get_automation_status(
     _admin: Admin = Depends(check_admin_existence),
 ):
     """返回后端 APScheduler 调度器启用状态与当前已挂载任务数。"""
-    return api_response(data=automation_service.get_automation_scheduler_status())
+    return api_response(data=await automation_service.get_automation_scheduler_status_async())
 
 
 @router.get("", summary="查询定时自动化 Agent 任务列表")
