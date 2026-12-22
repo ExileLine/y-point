@@ -2,25 +2,34 @@
 # @Author  : yangyuexiong
 # @File    : resources.py
 
+from pathlib import Path
+import tempfile
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.permissions import assert_owner_or_admin
+from app.core.enums import ToolExecutionType
+from app.core.permissions import assert_owner_or_admin, is_platform_admin
 from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.skills.skill_definition import SkillDefinition
+from app.runtime.engine.mcp_matcher import _extract_tokens
+from app.runtime.engine.skill_matcher import _expand_skill_tokens, resolve_skill_candidates_for_turn
+from app.runtime.harness.script_executor import execute_script_tool
 from app.schemas.resources.resource import (
     KbRetrieveIn,
     KnowledgeBaseCreateIn,
     KnowledgeBaseUpdateIn,
     SkillCreateIn,
+    SkillFileUpdateIn,
+    SkillMatchDiagnoseIn,
+    SkillScriptTestRunIn,
     SkillUpdateIn,
 )
 from app.services.knowledge import rag_service
@@ -99,6 +108,41 @@ async def import_skill(
     return api_response(http_code=201, code=201, data=resource_service._serialize_skill(item, include_instructions=True, actor=admin))
 
 
+@router.post("/skills/diagnose-match", summary="诊断测试用户消息与技能库自动匹配结果")
+async def diagnose_skill_match(
+    payload: SkillMatchDiagnoseIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """输入模拟用户问题，返回分词提取结果、双语语义扩展词与技能匹配得分明细。"""
+    stmt = (
+        select(SkillDefinition)
+        .where(SkillDefinition.is_enabled.is_(True), SkillDefinition.is_deleted == 0)
+        .order_by(SkillDefinition.id.asc())
+    )
+    if not is_platform_admin(admin):
+        stmt = stmt.where(or_(SkillDefinition.owner_id == admin.id, SkillDefinition.owner_id.is_(None)))
+    rows = list((await db.execute(stmt)).scalars().all())
+    direct_tokens = _extract_tokens(payload.message)
+    expanded_tokens = _expand_skill_tokens(payload.message, direct_tokens)
+    route_res = resolve_skill_candidates_for_turn(
+        user_message=payload.message,
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_skills=rows,
+        max_auto_skills=payload.max_auto_skills,
+    )
+    return api_response(
+        data={
+            "message": payload.message,
+            "query_tokens": sorted(direct_tokens),
+            "expanded_tokens": sorted(expanded_tokens),
+            "selected_skills": route_res["selected_skills"],
+            "routing": route_res["skill_routing"],
+        }
+    )
+
+
 @router.get("/skills/{skill_uid}/export", summary="按业界标准导出技能 .zip 包")
 async def export_skill(
     skill_uid: str,
@@ -131,6 +175,103 @@ async def get_skill_file_content(
     assert_owner_or_admin(admin, item.owner_id, resource_name="技能", allow_shared_none=True)
     data = skill_package_service.read_skill_package_file(item.package_uri, item.package_manifest_json, path)
     return api_response(data=data)
+
+
+@router.put("/skills/{skill_uid}/files/content", summary="在线编辑并保存技能包内文本文件")
+async def update_skill_file_content(
+    skill_uid: str,
+    payload: SkillFileUpdateIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """编辑技能包内指定文本文件（校验归属权限与 Python 语法，编辑 SKILL.md 时同步更新数据库）。"""
+    data = await skill_package_service.update_skill_package_file(
+        db,
+        skill_uid,
+        payload.path,
+        payload.content,
+        actor=admin,
+    )
+    return api_response(data=data)
+
+
+@router.post("/skills/{skill_uid}/scripts/test-run", summary="在隔离沙箱中试运行技能包脚本")
+async def test_run_skill_script(
+    skill_uid: str,
+    payload: SkillScriptTestRunIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """校验归属权限后在临时沙箱工作区试运行技能包 scripts/ 下的 .py 或 .sh 脚本。"""
+    item = (
+        await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))
+    ).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    assert_owner_or_admin(admin, item.owner_id, resource_name="技能")
+
+    pkg_dir = skill_package_service.resolve_skill_package_dir(item.package_uri)
+    if not pkg_dir:
+        raise CustomException(status_code=404, detail="当前技能不包含已落盘的技能包文件", custom_code=10002)
+
+    clean_path = (payload.script_path or "").strip()
+    allowed_scripts = {
+        str(m.get("path") or "")
+        for m in (item.package_manifest_json or [])
+        if isinstance(m, dict)
+        and str(m.get("category") or "") == "script"
+        and str(m.get("path") or "").lower().endswith((".py", ".sh"))
+    }
+    if clean_path not in allowed_scripts:
+        raise CustomException(
+            status_code=400,
+            detail=f"脚本 {clean_path} 不在当前技能可执行脚本清单中",
+            custom_code=10005,
+        )
+
+    file_info = skill_package_service.read_skill_package_file(item.package_uri, item.package_manifest_json, clean_path)
+    exec_type = ToolExecutionType.PYTHON_SCRIPT if clean_path.lower().endswith(".py") else ToolExecutionType.SHELL_SCRIPT
+
+    with tempfile.TemporaryDirectory(prefix="yp_skill_test_") as tmp_dir:
+        res = await execute_script_tool(
+            execution_type=exec_type,
+            script_content=file_info["content"],
+            arguments=payload.arguments or {},
+            timeout_seconds=payload.timeout_seconds,
+            skill_dir=pkg_dir,
+            script_rel_path=clean_path,
+            cli_args=payload.cli_args,
+            work_dir=Path(tmp_dir),
+            owner_id=admin.id,
+            source_type="skill_script_test",
+            target_name=f"{item.code}:{clean_path}",
+        )
+
+    output_files_summary = [
+        {
+            "name": str(f.get("name") or f.get("rel_path") or "output"),
+            "rel_path": str(f.get("rel_path") or f.get("name") or ""),
+            "size_bytes": len(f.get("raw_bytes") or b""),
+            "mime_type": str(f.get("mime_type") or "application/octet-stream"),
+        }
+        for f in (res.output_files or [])
+        if isinstance(f, dict)
+    ]
+    return api_response(
+        data={
+            "ok": res.ok,
+            "skill_code": item.code,
+            "script_path": clean_path,
+            "sandbox_mode": res.sandbox_mode,
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "timed_out": res.timed_out,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "error": res.error_message,
+            "output_files": output_files_summary,
+        }
+    )
 
 
 @router.get("/skills/{skill_uid}/files/download", summary="下载技能包内指定文件")

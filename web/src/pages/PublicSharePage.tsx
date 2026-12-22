@@ -9,6 +9,7 @@ import {
   FileText,
   Lock,
   Moon,
+  Paperclip,
   Sun,
   UsersRound,
   Wrench,
@@ -108,7 +109,7 @@ export default function PublicSharePage() {
   const artifactsByRun = useMemo(() => {
     const map = new Map<string, ArtifactMeta[]>();
     for (const art of detail?.artifacts || []) {
-      const key = art.run_uid || "__root__";
+      const key = art.root_run_uid || art.run_uid || "__root__";
       const list = map.get(key) || [];
       list.push(art);
       map.set(key, list);
@@ -314,6 +315,59 @@ export default function PublicSharePage() {
                     >
                       {isUser ? (
                         <div className="yp-msg-user" style={{ maxWidth: "82%" }}>
+                          {msg.attachments && msg.attachments.length > 0 ? (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: msg.content_text ? 8 : 0 }}>
+                              {msg.attachments.map((att) => {
+                                const isImg = att.kind === "image" || (att.mime_type || "").startsWith("image/");
+                                return isImg ? (
+                                  <a
+                                    key={att.attachment_uid}
+                                    href={att.content_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    style={{ display: "inline-block" }}
+                                  >
+                                    <img
+                                      src={att.content_url}
+                                      alt={att.filename}
+                                      style={{
+                                        maxWidth: 220,
+                                        maxHeight: 160,
+                                        borderRadius: "var(--yp-radius-md)",
+                                        border: "1px solid var(--yp-color-border)",
+                                        objectFit: "cover",
+                                      }}
+                                    />
+                                  </a>
+                                ) : (
+                                  <a
+                                    key={att.attachment_uid}
+                                    href={att.content_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      padding: "4px 10px",
+                                      borderRadius: "var(--yp-radius-md)",
+                                      border: "1px solid var(--yp-color-border)",
+                                      background: "var(--yp-color-surface)",
+                                      color: "var(--yp-color-text)",
+                                      fontSize: 12,
+                                      textDecoration: "none",
+                                    }}
+                                  >
+                                    <Paperclip size={12} />
+                                    <span>{att.filename}</span>
+                                    <span className="yp-mono" style={{ fontSize: 11, opacity: 0.65 }}>
+                                      {formatBytes(att.size_bytes)}
+                                    </span>
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          ) : null}
                           <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{msg.content_text}</div>
                         </div>
                       ) : (
@@ -377,6 +431,9 @@ export default function PublicSharePage() {
                                 {msg.tool_invocations.map((t, idx) => (
                                   <Tag key={`${t.tool_name}-${idx}`} style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
                                     <Space size={4}>
+                                      {t.is_subagent && t.agent_name ? (
+                                        <span style={{ opacity: 0.72 }}>[{t.agent_name}]</span>
+                                      ) : null}
                                       <span className="yp-mono">{t.tool_name}</span>
                                       <StatusBadge value={t.state} />
                                       {typeof t.duration_ms === "number" ? (
@@ -435,6 +492,8 @@ export default function PublicSharePage() {
 
       <ArtifactPreviewDrawer
         artifact={activeArtifact}
+        artifacts={detail?.artifacts}
+        onSelectArtifact={setActiveArtifact}
         onClose={() => setActiveArtifact(null)}
         previewFetcher={previewFetcher}
         blobFetcher={blobFetcher}

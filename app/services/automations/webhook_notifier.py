@@ -105,6 +105,8 @@ def build_webhook_request(
     artifacts: list[dict[str, Any]] | None = None,
     triggered_at: str | None = None,
     secret: str | None = None,
+    share_url: str | None = None,
+    session_url: str | None = None,
     is_test: bool = False,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """按不同群机器人协议构造目标 URL、请求头与 JSON 载荷。"""
@@ -119,12 +121,61 @@ def build_webhook_request(
     if triggered_at:
         meta_line += f" ｜ 时间：{triggered_at}"
 
+    clean_share_url = (share_url or "").strip() or None
+    clean_session_url = (session_url or "").strip() or None
+    share_is_http = bool(clean_share_url and clean_share_url.startswith(("http://", "https://")))
+    session_is_http = bool(clean_session_url and clean_session_url.startswith(("http://", "https://")))
+
+    md_links: list[str] = []
+    slack_links: list[str] = []
+    if clean_share_url:
+        if share_is_http:
+            md_links.append(f"[📄 免登录查看报告与下载产物]({clean_share_url})")
+            slack_links.append(f"<{clean_share_url}|📄 免登录查看报告与下载产物>")
+        else:
+            md_links.append(f"📄 报告只读分享路径：`{clean_share_url}`")
+            slack_links.append(f"📄 报告只读分享路径：`{clean_share_url}`")
+    if clean_session_url:
+        if session_is_http:
+            md_links.append(f"[🔗 打开工作台会话]({clean_session_url})")
+            slack_links.append(f"<{clean_session_url}|🔗 打开工作台会话>")
+        else:
+            md_links.append(f"🔗 工作台会话路径：`{clean_session_url}`")
+            slack_links.append(f"🔗 工作台会话路径：`{clean_session_url}`")
+    md_links_block = f"\n\n{' ｜ '.join(md_links)}" if md_links else ""
+    slack_links_block = f"\n\n{' ｜ '.join(slack_links)}" if slack_links else ""
+
     target_url = webhook_url.strip()
     headers: dict[str, str] = {"Content-Type": "application/json; charset=utf-8"}
     clean_secret = (secret or "").strip()
 
     if wtype == "feishu":
-        md_body = _truncate_utf8(f"{meta_line}{art_line}\n\n---\n\n{clean_summary}", 3600)
+        feishu_note = "" if (share_is_http or session_is_http) else md_links_block
+        md_body = _truncate_utf8(f"{meta_line}{art_line}\n\n---\n\n{clean_summary}", 3400) + feishu_note
+        elements: list[dict[str, Any]] = [
+            {"tag": "markdown", "content": md_body},
+        ]
+        feishu_actions: list[dict[str, Any]] = []
+        if share_is_http and clean_share_url:
+            feishu_actions.append(
+                {
+                    "tag": "button",
+                    "type": "primary",
+                    "text": {"tag": "plain_text", "content": "📄 免登录查看报告与下载产物"},
+                    "url": clean_share_url,
+                }
+            )
+        if session_is_http and clean_session_url:
+            feishu_actions.append(
+                {
+                    "tag": "button",
+                    "type": "default",
+                    "text": {"tag": "plain_text", "content": "🔗 打开工作台会话"},
+                    "url": clean_session_url,
+                }
+            )
+        if feishu_actions:
+            elements.append({"tag": "action", "actions": feishu_actions})
         payload: dict[str, Any] = {
             "msg_type": "interactive",
             "card": {
@@ -132,9 +183,7 @@ def build_webhook_request(
                     "template": "blue" if is_test else ("green" if is_ok else "red"),
                     "title": {"tag": "plain_text", "content": f"[Y-Point] {task_name} · {status_label}"},
                 },
-                "elements": [
-                    {"tag": "markdown", "content": md_body},
-                ],
+                "elements": elements,
             },
         }
         if clean_secret:
@@ -146,15 +195,15 @@ def build_webhook_request(
     if wtype == "wecom":
         content = _truncate_utf8(
             f"### [Y-Point] {task_name} · {status_label}\n> {meta_line}{art_line}\n\n{clean_summary}",
-            3800,
-        )
+            3400,
+        ) + md_links_block
         return target_url, headers, {"msgtype": "markdown", "markdown": {"content": content}}
 
     if wtype == "dingtalk":
         text = _truncate_utf8(
             f"### [Y-Point] {task_name} · {status_label}\n> {meta_line}{art_line}\n\n{clean_summary}",
-            3800,
-        )
+            3400,
+        ) + md_links_block
         if clean_secret:
             ts_ms = str(int(time.time() * 1000))
             sign = _dingtalk_sign(ts_ms, clean_secret)
@@ -166,7 +215,10 @@ def build_webhook_request(
         }
 
     if wtype == "slack":
-        slack_text = _truncate_utf8(f"*[Y-Point] {task_name} · {status_label}*\n_{meta_line}_{art_line}\n\n{clean_summary}", 2800)
+        slack_text = _truncate_utf8(
+            f"*[Y-Point] {task_name} · {status_label}*\n_{meta_line}_{art_line}\n\n{clean_summary}",
+            2500,
+        ) + slack_links_block
         return target_url, headers, {
             "text": f"[Y-Point] {task_name} · {status_label}",
             "blocks": [
@@ -186,6 +238,8 @@ def build_webhook_request(
         "summary": clean_summary[:6000],
         "duration_ms": duration_ms,
         "artifacts": artifacts or [],
+        "share_url": clean_share_url,
+        "session_url": clean_session_url,
         "triggered_at": triggered_at,
     }
     if clean_secret:
@@ -210,6 +264,8 @@ async def send_webhook_notification(
     artifacts: list[dict[str, Any]] | None = None,
     triggered_at: str | None = None,
     secret: str | None = None,
+    share_url: str | None = None,
+    session_url: str | None = None,
     is_test: bool = False,
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -233,6 +289,8 @@ async def send_webhook_notification(
         artifacts=artifacts,
         triggered_at=triggered_at,
         secret=secret,
+        share_url=share_url,
+        session_url=session_url,
         is_test=is_test,
     )
     client_kwargs: dict[str, Any] = {"timeout": 12.0, "follow_redirects": False}

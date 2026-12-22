@@ -55,6 +55,13 @@ class SessionShare(CustomBaseModel):
         server_default=false(),
         comment="是否公开展示脱敏后的工具调用摘要",
     )
+    include_attachments: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        comment="是否公开展示用户上传附件（默认关闭防隐私泄露）",
+    )
     expires_at: Mapped[datetime | None] = mapped_column(
         ShanghaiDateTime(),
         nullable=True,

@@ -112,6 +112,29 @@ class KnowledgeBaseOut(BaseModel):
     can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除/维护该知识库", examples=[True])
 
 
+class SkillFileUpdateIn(BaseModel):
+    """在线编辑技能包内文本文件入参。"""
+
+    path: str = Field(min_length=1, max_length=255, description="包内相对路径，例如 SKILL.md 或 scripts/analyze.py")
+    content: str = Field(..., max_length=131072, description="完整 UTF-8 文本内容（上限 128 KB）")
+
+
+class SkillScriptTestRunIn(BaseModel):
+    """在线沙箱试运行技能包脚本入参。"""
+
+    script_path: str = Field(min_length=1, max_length=255, description="scripts/ 下的脚本相对路径，例如 scripts/run.py")
+    arguments: dict[str, Any] = Field(default_factory=dict, description="传给脚本的 JSON 参数对象（YP_TOOL_ARGS_JSON）")
+    cli_args: list[str] | None = Field(default=None, description="可选命令行参数列表")
+    timeout_seconds: int = Field(default=30, ge=1, le=120, description="执行超时秒数（1-120）")
+
+
+class SkillMatchDiagnoseIn(BaseModel):
+    """技能自动匹配诊断测试入参。"""
+
+    message: str = Field(min_length=1, max_length=2000, description="模拟用户输入消息")
+    max_auto_skills: int = Field(default=5, ge=1, le=10, description="最多返回自动匹配 Top-K 数量")
+
+
 class KbRetrieveIn(BaseModel):
     """知识库在线召回测试入参。"""
 

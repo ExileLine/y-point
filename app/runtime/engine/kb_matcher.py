@@ -7,7 +7,12 @@ import re
 from typing import Any
 
 from app.models.knowledge.knowledge_base import KnowledgeBase
-from app.runtime.engine.mcp_matcher import _expand_bilingual_tokens, _extract_tokens, _overlap_terms
+from app.runtime.engine.mcp_matcher import (
+    _expand_bilingual_tokens,
+    _expand_synonym_table,
+    _extract_tokens,
+    _overlap_terms,
+)
 
 _FILENAME_SEP_RE = re.compile(r"[_\-\./]+")
 
@@ -29,14 +34,9 @@ _KB_BILINGUAL_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 def _expand_kb_tokens(user_message: str, direct_tokens: set[str]) -> set[str]:
-    """合并通用双语扩展与知识库领域扩展词元。"""
+    """合并通用双语扩展与知识库领域双向扩展词元。"""
     expanded = set(_expand_bilingual_tokens(user_message, direct_tokens))
-    if not user_message:
-        return expanded
-    lower_msg = user_message.lower()
-    for triggers, synonyms in _KB_BILINGUAL_SYNONYMS:
-        if any(t in lower_msg or t in direct_tokens for t in triggers):
-            expanded.update(synonyms)
+    expanded.update(_expand_synonym_table(user_message, direct_tokens, _KB_BILINGUAL_SYNONYMS))
     return expanded - direct_tokens
 
 
@@ -156,13 +156,18 @@ def resolve_kb_candidates_for_turn(
         name_target = f"{row.name} {row.code}"
         name_hits = _overlap_terms(direct_tokens, name_target)
         if name_hits:
-            score += 5.0 * len(name_hits)
+            score += 5.0 * min(len(name_hits), 4)
             reasons.append(f"名称命中: {'/'.join(name_hits[:3])}")
+        else:
+            name_exp = _overlap_terms(expanded_tokens, name_target)
+            if name_exp:
+                score += 2.5 * min(len(name_exp), 2)
+                reasons.append(f"语义命中名称: {'/'.join(name_exp[:3])}")
 
         desc_target = row.description or ""
         desc_direct = _overlap_terms(direct_tokens, desc_target)
         if desc_direct:
-            score += 3.0 * len(desc_direct)
+            score += 3.0 * min(len(desc_direct), 4)
             reasons.append(f"说明命中: {'/'.join(desc_direct[:3])}")
         desc_exp = _overlap_terms(expanded_tokens, desc_target)
         if desc_exp:

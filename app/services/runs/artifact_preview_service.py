@@ -298,7 +298,11 @@ def _parse_csv_sheet(raw: bytes, *, delimiter: str = ",", sheet_name: str = "She
     return [{"name": sheet_name, "headers": headers, "rows": data_rows, "truncated": truncated}], text[:65536]
 
 
-def build_artifact_preview(art: RunArtifact) -> dict[str, Any]:
+def build_artifact_preview(
+    art: RunArtifact,
+    *,
+    download_url_override: str | None = None,
+) -> dict[str, Any]:
     """根据产物格式生成统一的在线预览响应负载（覆盖 docx/pdf/pptx/html/xlsx/csv/image/md/code）。"""
     raw = _read_artifact_bytes(art)
     name = (art.name or "").strip()
@@ -313,7 +317,7 @@ def build_artifact_preview(art: RunArtifact) -> dict[str, Any]:
         "mime_type": art.mime_type,
         "size_bytes": art.size_bytes or len(raw),
         "ext": ext,
-        "download_url": f"/api/v1/artifacts/{art.artifact_uid}/download",
+        "download_url": download_url_override or f"/api/v1/artifacts/{art.artifact_uid}/download",
     }
 
     if ext == ".docx" or "wordprocessingml" in mime:

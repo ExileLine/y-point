@@ -12,14 +12,17 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums import AgentVisibility
 from app.core.permissions import is_admin_disabled, is_platform_admin
 from app.db.session import AsyncSessionLocal
 from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.automations.scheduled_task import ScheduledTask
 from app.models.base import shanghai_now
+from app.models.llm.model_config import ModelConfig
+from app.models.teams.agent_team import AgentTeam
 from app.schemas.automations.automation import ScheduledTaskCreateIn, ScheduledTaskUpdateIn
-from app.services.agents.agent_service import assert_can_use_agent
+from app.services.agents.agent_service import assert_can_use_agent, assert_can_use_model
 from app.services.automations.webhook_notifier import mask_webhook_url
 
 
@@ -55,6 +58,10 @@ def _compact_task_card(task: dict[str, Any]) -> dict[str, Any]:
         "task_uid": task.get("task_uid"),
         "name": task.get("name"),
         "agent_name": task.get("agent_name"),
+        "team_uid": task.get("team_uid"),
+        "team_name": task.get("team_name"),
+        "model_uid": task.get("model_uid"),
+        "apply_model_to_subagents": bool(task.get("apply_model_to_subagents", True)),
         "trigger_type": task.get("trigger_type"),
         "schedule_text": _format_schedule_text(task),
         "cron_expression": task.get("cron_expression"),
@@ -67,6 +74,7 @@ def _compact_task_card(task: dict[str, Any]) -> dict[str, Any]:
         "webhook_type": task.get("webhook_type") or "none",
         "webhook_url_masked": task.get("webhook_url_masked"),
         "notify_policy": task.get("notify_policy") or "always",
+        "auto_share_on_notify": bool(task.get("auto_share_on_notify")),
         "run_count": int(task.get("run_count") or 0),
         "last_run_state": task.get("last_run_state"),
         "last_run_at": task.get("last_run_at"),
@@ -219,6 +227,68 @@ def _compute_run_at_from_delay(delay_minutes: int) -> str:
     return target.strftime("%Y-%m-%d %H:%M:%S")
 
 
+async def _resolve_team_uid(
+    db: AsyncSession,
+    actor: Admin,
+    team_ref: str | None,
+    default_team_uid: str | None = None,
+) -> tuple[str | None, str | None]:
+    clean_ref = (team_ref or "").strip()
+    if not clean_ref:
+        if not default_team_uid:
+            return None, None
+        clean_ref = default_team_uid
+    row = (
+        await db.execute(
+            select(AgentTeam).where(
+                AgentTeam.is_deleted == 0,
+                AgentTeam.is_enabled.is_(True),
+                or_(
+                    AgentTeam.team_uid == clean_ref,
+                    AgentTeam.code == clean_ref,
+                    AgentTeam.name == clean_ref,
+                ),
+            )
+        )
+    ).scalars().first()
+    if not row:
+        if team_ref:
+            raise CustomException(status_code=404, detail=f"未找到可用的智能体团队「{clean_ref}」", custom_code=10002)
+        return None, None
+    if not is_platform_admin(actor) and not row.is_builtin:
+        if row.owner_id != actor.id and row.visibility not in {AgentVisibility.WORKSPACE, AgentVisibility.PUBLIC}:
+            raise CustomException(status_code=403, detail=f"无权使用智能体团队「{row.name}」", custom_code=403)
+    return row.team_uid, row.coordinator_agent_uid
+
+
+async def _resolve_model_uid(
+    db: AsyncSession,
+    actor: Admin,
+    model_ref: str | None,
+    default_model_uid: str | None = None,
+) -> str | None:
+    clean_ref = (model_ref or "").strip()
+    if not clean_ref:
+        return default_model_uid
+    row = (
+        await db.execute(
+            select(ModelConfig).where(
+                ModelConfig.is_deleted == 0,
+                ModelConfig.is_enabled.is_(True),
+                or_(
+                    ModelConfig.model_uid == clean_ref,
+                    ModelConfig.model_code == clean_ref,
+                    ModelConfig.display_name == clean_ref,
+                ),
+            )
+        )
+    ).scalars().first()
+    if not row:
+        raise CustomException(status_code=404, detail=f"未找到可用的模型「{clean_ref}」", custom_code=10002)
+    await assert_can_use_model(db, row.model_uid, actor)
+    return row.model_uid
+
+
 async def execute_create_scheduled_task_tool(
     *,
     owner_id: int | None,
@@ -226,6 +296,8 @@ async def execute_create_scheduled_task_tool(
     default_enable_web_search: bool,
     default_thinking_mode: str,
     pinned_subagent_uids: list[str] | None,
+    default_team_uid: str | None = None,
+    default_model_uid: str | None = None,
     name: str,
     prompt: str,
     trigger_type: str = "cron",
@@ -235,6 +307,9 @@ async def execute_create_scheduled_task_tool(
     delay_minutes: int | None = None,
     description: str = "",
     agent_code_or_uid: str | None = None,
+    team_code_or_uid: str | None = None,
+    model_code_or_uid: str | None = None,
+    apply_model_to_subagents: bool = True,
     extra_subagent_codes: list[str] | None = None,
     session_mode: str = "new_session",
     enable_web_search: bool | None = None,
@@ -244,6 +319,8 @@ async def execute_create_scheduled_task_tool(
     webhook_secret: str | None = None,
     notify_policy: str = "always",
     notify_keywords: list[str] | None = None,
+    auto_share_on_notify: bool = False,
+    share_expires_in_days: int | None = 7,
     timezone: str = "Asia/Shanghai",
     is_enabled: bool = True,
 ) -> dict[str, Any]:
@@ -272,7 +349,10 @@ async def execute_create_scheduled_task_tool(
 
         async with AsyncSessionLocal() as db:
             actor = await _load_actor_or_error(db, owner_id)
-            target_agent_uid = await _resolve_agent_uid(db, actor, agent_code_or_uid, default_agent_uid)
+            resolved_team_uid, team_coord_uid = await _resolve_team_uid(db, actor, team_code_or_uid, default_team_uid)
+            fallback_agent = team_coord_uid or default_agent_uid
+            target_agent_uid = await _resolve_agent_uid(db, actor, agent_code_or_uid, fallback_agent)
+            resolved_model_uid = await _resolve_model_uid(db, actor, model_code_or_uid, default_model_uid)
             sub_uids = await _resolve_subagent_uids(
                 db,
                 actor,
@@ -284,6 +364,9 @@ async def execute_create_scheduled_task_tool(
                 name=(name or "").strip(),
                 description=(description or "").strip(),
                 agent_uid=target_agent_uid,
+                team_uid=resolved_team_uid,
+                model_uid=resolved_model_uid,
+                apply_model_to_subagents=bool(apply_model_to_subagents),
                 prompt=(prompt or "").strip(),
                 thinking_mode=eff_thinking,  # type: ignore[arg-type]
                 enable_web_search=default_enable_web_search if enable_web_search is None else bool(enable_web_search),
@@ -299,6 +382,8 @@ async def execute_create_scheduled_task_tool(
                 webhook_secret=(webhook_secret or "").strip() or None,
                 notify_policy=(notify_policy or "always").strip().lower(),  # type: ignore[arg-type]
                 notify_keywords=list(notify_keywords or []),
+                auto_share_on_notify=bool(auto_share_on_notify),
+                share_expires_in_days=share_expires_in_days,
                 is_enabled=bool(is_enabled),
             )
             automation_service = _get_automation_service()
@@ -368,6 +453,11 @@ async def execute_update_scheduled_task_tool(
     clear_webhook_secret: bool = False,
     notify_policy: str | None = None,
     notify_keywords: list[str] | None = None,
+    team_code_or_uid: str | None = None,
+    model_code_or_uid: str | None = None,
+    apply_model_to_subagents: bool | None = None,
+    auto_share_on_notify: bool | None = None,
+    share_expires_in_days: int | None = None,
 ) -> dict[str, Any]:
     """修改、暂停或恢复已有定时自动化任务（支持按 task_uid 或任务名称匹配）。"""
     try:
@@ -411,13 +501,32 @@ async def execute_update_scheduled_task_tool(
             update_fields["notify_policy"] = notify_policy.strip().lower()
         if notify_keywords is not None:
             update_fields["notify_keywords"] = list(notify_keywords)
+        if apply_model_to_subagents is not None:
+            update_fields["apply_model_to_subagents"] = bool(apply_model_to_subagents)
+        if auto_share_on_notify is not None:
+            update_fields["auto_share_on_notify"] = bool(auto_share_on_notify)
+        if share_expires_in_days is not None:
+            update_fields["share_expires_in_days"] = int(share_expires_in_days)
 
-        if not update_fields:
+        if not update_fields and team_code_or_uid is None and model_code_or_uid is None:
             return {"ok": False, "error": "未提供任何需要更新的字段"}
 
         automation_service = _get_automation_service()
         async with AsyncSessionLocal() as db:
             actor = await _load_actor_or_error(db, owner_id)
+            if team_code_or_uid is not None:
+                if team_code_or_uid.strip():
+                    resolved_tuid, team_coord_uid = await _resolve_team_uid(db, actor, team_code_or_uid)
+                    update_fields["team_uid"] = resolved_tuid
+                    if team_coord_uid:
+                        update_fields["agent_uid"] = team_coord_uid
+                else:
+                    update_fields["team_uid"] = None
+            if model_code_or_uid is not None:
+                if model_code_or_uid.strip():
+                    update_fields["model_uid"] = await _resolve_model_uid(db, actor, model_code_or_uid)
+                else:
+                    update_fields["model_uid"] = None
             row = await _resolve_task_for_actor(db, actor, task_uid)
             payload = ScheduledTaskUpdateIn(**update_fields)
             updated = await automation_service.update_scheduled_task(db, row.task_uid, payload, actor)

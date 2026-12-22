@@ -5,7 +5,9 @@
 """会话只读分享链接管理与免登录脱敏公开读取服务。"""
 
 from datetime import datetime, timedelta
+import re
 import secrets
+import time
 from typing import Any
 
 import shortuuid
@@ -19,9 +21,11 @@ from app.core.security import decrypt_secret, encrypt_secret, hash_token
 from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.base import shanghai_now
+from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_artifact import RunArtifact
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
+from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
 from app.models.sessions.session_share import SessionShare
 from app.models.teams.agent_team import AgentTeam
@@ -30,6 +34,9 @@ from app.schemas.sessions.share import SessionShareCreateIn
 
 _MAX_SHARED_MESSAGES = 500
 _SHARE_NOT_FOUND_MSG = "分享链接不存在、已过期或已被撤销"
+_INTERNAL_ARTIFACT_URL_RE = re.compile(r"/api/v1/artifacts/(art_[A-Za-z0-9_-]+)/(download|preview)")
+_SHARE_VIEW_THROTTLE_SECONDS = 2.0
+_SHARE_VIEW_LAST_WRITE: dict[str, float] = {}
 
 
 def _fmt_dt(dt: datetime | None) -> str | None:
@@ -67,6 +74,7 @@ def _serialize_share_item(row: SessionShare, *, include_token: bool = True) -> d
         "is_locked_snapshot": row.max_message_seq is not None,
         "include_reasoning": bool(row.include_reasoning),
         "include_tools": bool(row.include_tools),
+        "include_attachments": bool(row.include_attachments),
         "expires_at": _fmt_dt(row.expires_at),
         "is_revoked": bool(row.is_revoked),
         "revoked_at": _fmt_dt(row.revoked_at),
@@ -147,6 +155,7 @@ async def create_session_share(
         max_message_seq=max_seq,
         include_reasoning=bool(payload.include_reasoning),
         include_tools=bool(payload.include_tools),
+        include_attachments=bool(payload.include_attachments),
         expires_at=expires_at,
         is_revoked=False,
         view_count=0,
@@ -244,12 +253,17 @@ async def _load_shared_messages_and_run_uids(
 
 
 async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[str, Any]:
-    """免登录获取脱敏后的公开只读会话详情，并递增访问计数。"""
-    share, sess = await _resolve_active_share(db, share_token)
+    """免登录获取脱敏后的公开只读会话详情，并按节流策略递增访问计数。"""
+    clean_token = (share_token or "").strip()
+    share, sess = await _resolve_active_share(db, clean_token)
 
-    share.view_count = int(share.view_count or 0) + 1
-    share.last_viewed_at = shanghai_now(naive=True)
-    await db.commit()
+    now_mono = time.monotonic()
+    last_write = _SHARE_VIEW_LAST_WRITE.get(share.share_uid, 0.0)
+    if int(share.view_count or 0) == 0 or (now_mono - last_write) >= _SHARE_VIEW_THROTTLE_SECONDS:
+        share.view_count = int(share.view_count or 0) + 1
+        share.last_viewed_at = shanghai_now(naive=True)
+        await db.commit()
+        _SHARE_VIEW_LAST_WRITE[share.share_uid] = now_mono
 
     agent_name = "Y-Point Agent"
     if sess.default_agent_uid:
@@ -272,29 +286,42 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
             team_collaboration_mode = tm.collaboration_mode
 
     msgs, run_uids, root_run_uids = await _load_shared_messages_and_run_uids(db, share)
+    allowed_roots = root_run_uids | run_uids
 
     tools_by_run: dict[str, list[dict[str, Any]]] = {}
-    if share.include_tools and run_uids:
+    if share.include_tools and allowed_roots:
         tool_rows = (
             await db.execute(
                 select(RunToolInvocation)
                 .where(
                     RunToolInvocation.session_uid == share.session_uid,
-                    RunToolInvocation.run_uid.in_(run_uids),
+                    (RunToolInvocation.root_run_uid.in_(allowed_roots)) | (RunToolInvocation.run_uid.in_(allowed_roots)),
                     RunToolInvocation.is_deleted == 0,
                 )
                 .order_by(RunToolInvocation.id.asc())
             )
         ).scalars().all()
+        tool_run_uids = {t.run_uid for t in tool_rows if t.run_uid}
+        run_agent_names: dict[str, str] = {}
+        if tool_run_uids:
+            run_name_rows = (
+                await db.execute(
+                    select(AgentRun.run_uid, AgentRun.agent_name).where(AgentRun.run_uid.in_(tool_run_uids))
+                )
+            ).all()
+            run_agent_names = {str(r_uid): str(r_name or "") for r_uid, r_name in run_name_rows}
         for t in tool_rows:
             preview = sanitize_llm_output_text(t.result_preview)[:300] if t.result_preview else None
-            tools_by_run.setdefault(t.run_uid, []).append(
+            group_key = t.root_run_uid or t.run_uid
+            tools_by_run.setdefault(group_key, []).append(
                 {
                     "tool_name": t.tool_name,
                     "tool_source": t.tool_source,
                     "state": t.state,
                     "duration_ms": t.duration_ms,
                     "result_preview": preview,
+                    "agent_name": run_agent_names.get(t.run_uid) or None,
+                    "is_subagent": bool(t.root_run_uid and t.run_uid != t.root_run_uid),
                 }
             )
 
@@ -304,7 +331,6 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
         RunArtifact.is_deleted == 0,
     )
     if share.max_message_seq is not None:
-        allowed_roots = root_run_uids | run_uids
         if allowed_roots:
             art_stmt = art_stmt.where(
                 (RunArtifact.root_run_uid.in_(allowed_roots)) | (RunArtifact.run_uid.in_(allowed_roots))
@@ -317,6 +343,8 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
             {
                 "artifact_uid": a.artifact_uid,
                 "run_uid": a.run_uid,
+                "root_run_uid": a.root_run_uid,
+                "message_uid": a.message_uid,
                 "name": a.name,
                 "kind": a.kind,
                 "mime_type": a.mime_type,
@@ -326,14 +354,48 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
             for a in art_rows
         ]
 
+    shared_art_uids = {str(a["artifact_uid"]) for a in artifacts_out}
+
+    def _rewrite_artifact_links(text: str) -> str:
+        if not text or "/api/v1/artifacts/" not in text:
+            return text
+
+        def _repl(match: re.Match[str]) -> str:
+            art_uid = match.group(1)
+            action = match.group(2)
+            if art_uid in shared_art_uids:
+                return f"/api/v1/public/shares/{clean_token}/artifacts/{art_uid}/{action}"
+            return match.group(0)
+
+        return _INTERNAL_ARTIFACT_URL_RE.sub(_repl, text)
+
     messages_out: list[dict[str, Any]] = []
     for m in msgs:
-        clean_content = sanitize_llm_output_text(m.content_text) if m.content_text else ""
+        clean_content = _rewrite_artifact_links(sanitize_llm_output_text(m.content_text) if m.content_text else "")
         clean_reasoning = (
             sanitize_llm_output_text(m.reasoning_text)
             if (share.include_reasoning and m.reasoning_text)
             else None
         )
+        msg_attachments: list[dict[str, Any]] = []
+        if share.include_attachments and isinstance(m.parts_json, list):
+            for part in m.parts_json:
+                if not isinstance(part, dict) or part.get("type") != "attachment":
+                    continue
+                att_uid = str(part.get("attachment_uid") or "").strip()
+                if not att_uid:
+                    continue
+                msg_attachments.append(
+                    {
+                        "attachment_uid": att_uid,
+                        "kind": str(part.get("kind") or "file"),
+                        "filename": str(part.get("filename") or "附件"),
+                        "mime_type": str(part.get("mime_type") or "application/octet-stream"),
+                        "size_bytes": int(part.get("size_bytes") or 0),
+                        "content_url": f"/api/v1/public/shares/{clean_token}/attachments/{att_uid}/content",
+                    }
+                )
+        msg_tool_key = m.root_run_uid or m.run_uid
         messages_out.append(
             {
                 "message_uid": m.message_uid,
@@ -343,7 +405,8 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
                 "reasoning_text": clean_reasoning,
                 "run_uid": m.run_uid,
                 "create_time": _fmt_dt(m.create_time),
-                "tool_invocations": tools_by_run.get(m.run_uid, []) if (share.include_tools and m.run_uid) else [],
+                "tool_invocations": tools_by_run.get(msg_tool_key, []) if (share.include_tools and msg_tool_key) else [],
+                "attachments": msg_attachments,
             }
         )
 
@@ -355,12 +418,50 @@ async def get_public_share_detail(db: AsyncSession, share_token: str) -> dict[st
         "is_locked_snapshot": share.max_message_seq is not None,
         "include_reasoning": bool(share.include_reasoning),
         "include_tools": bool(share.include_tools),
+        "include_attachments": bool(share.include_attachments),
         "created_at": _fmt_dt(share.create_time),
         "expires_at": _fmt_dt(share.expires_at),
         "view_count": int(share.view_count or 0),
         "messages": messages_out,
         "artifacts": artifacts_out,
     }
+
+
+async def get_public_share_attachment(
+    db: AsyncSession,
+    share_token: str,
+    attachment_uid: str,
+) -> Attachment:
+    """校验公开分享是否开启附件公开访问及快照范围后返回对应用户上传附件。"""
+    share, _sess = await _resolve_active_share(db, share_token)
+    if not share.include_attachments:
+        raise CustomException(status_code=404, detail="该分享未开启附件公开访问", custom_code=10002)
+
+    msgs, _run_uids, _root_run_uids = await _load_shared_messages_and_run_uids(db, share)
+    allowed_att_uids: set[str] = set()
+    for m in msgs:
+        if not isinstance(m.parts_json, list):
+            continue
+        for part in m.parts_json:
+            if isinstance(part, dict) and part.get("type") == "attachment":
+                uid = str(part.get("attachment_uid") or "").strip()
+                if uid:
+                    allowed_att_uids.add(uid)
+    if attachment_uid not in allowed_att_uids:
+        raise CustomException(status_code=404, detail="附件不存在或不在当前分享范围内", custom_code=10002)
+
+    att = (
+        await db.execute(
+            select(Attachment).where(
+                Attachment.attachment_uid == attachment_uid,
+                Attachment.session_uid == share.session_uid,
+                Attachment.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not att:
+        raise CustomException(status_code=404, detail="附件不存在或不在当前分享范围内", custom_code=10002)
+    return att
 
 
 async def get_public_share_artifact(

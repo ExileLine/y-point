@@ -752,6 +752,8 @@ async def _spawn_and_run_subagent(
             extra_skill_uids=shared_skill_uids,
             enable_web_search_override=enable_web_search_override,
             team_shared_instructions=shared_instr,
+            team_authorized_kb_uids=shared_kb_uids,
+            team_authorized_skill_uids=shared_skill_uids,
             actor=actor,
         )
         session_file_attachments = await load_session_file_attachments(db, session_uid)
@@ -2474,6 +2476,27 @@ def _format_ask_user_tool_result(
     return json.dumps(result_obj, ensure_ascii=False), summary_text[:500]
 
 
+_VERDICT_TAG_RE = re.compile(r"\[\s*VERDICT\s*:\s*(PASS|REJECT)\s*\]", re.IGNORECASE)
+
+
+def _parse_review_verdict(summary_text: str) -> str:
+    """解析门下省质检审核结论（优先匹配 [VERDICT: PASS|REJECT]，兼容中文退回关键词）。"""
+    text = str(summary_text or "").strip()
+    if not text:
+        return "PASS"
+    matches = _VERDICT_TAG_RE.findall(text)
+    if matches:
+        return matches[-1].upper()
+    lower = text.lower()
+    reject_markers = ("verdict: reject", "审核结论：不通过", "审核结论: 不通过", "审核不通过", "质检不通过", "打回重做", "拒绝通过")
+    pass_markers = ("verdict: pass", "审核结论：通过", "审核结论: 通过", "审核通过", "质检通过")
+    if any(m in lower for m in reject_markers):
+        return "REJECT"
+    if any(m in lower for m in pass_markers):
+        return "PASS"
+    return "PASS"
+
+
 async def _execute_real_pydantic_ai(
     *,
     run_uid: str,
@@ -2522,6 +2545,7 @@ async def _execute_real_pydantic_ai(
         CallDeferred,
         DeferredToolRequests,
         DeferredToolResults,
+        ModelRetry,
         ToolApproved,
         ToolDenied,
     )
@@ -2619,6 +2643,38 @@ async def _execute_real_pydantic_ai(
     sem = subagent_semaphore or asyncio.Semaphore(max_concurrent)
     bound_subagents = {s["alias_name"]: s for s in (snapshot.get("subagents") or []) if s.get("agent_uid") not in chain_uids}
     pinned_subagent_uids = [str(s["agent_uid"]) for s in (snapshot.get("subagents") or []) if s.get("match_source") == "pinned_user" and s.get("agent_uid")]
+    team_cfg: dict[str, Any] | None = (
+        snapshot.get("team") if (not is_subagent and isinstance(snapshot.get("team"), dict)) else None
+    )
+    team_mode = str(team_cfg.get("collaboration_mode") or "coordinator") if team_cfg else "coordinator"
+    team_sop_steps: list[dict[str, Any]] = list(team_cfg.get("sop_steps") or []) if team_cfg else []
+    team_reviewer_uid = str(team_cfg.get("reviewer_agent_uid") or "").strip() if team_cfg else ""
+    team_reviewer_code = str(team_cfg.get("reviewer_agent_code") or team_reviewer_uid) if team_cfg else ""
+    team_max_review_rounds = max(1, int(team_cfg.get("max_review_rounds") or 1)) if team_cfg else 1
+    team_has_non_reviewer_members = bool(
+        team_cfg
+        and any(
+            str(m.get("agent_uid") or "").strip() not in {"", team_reviewer_uid}
+            for m in (team_cfg.get("members") or [])
+        )
+    )
+    team_workflow_state: dict[str, Any] = {
+        "next_sop_index": 0,
+        "completed_stages": [],
+        "pipeline_aborted_by_user": False,
+        "specialist_completed_count": 0,
+        "specialist_outputs": [],
+        "review_rounds": 0,
+        "last_review_verdict": None,
+        "last_review_summary": "",
+        "reworked_after_last_reject": False,
+    }
+    workflow_retry_count = 0
+    max_workflow_retries = (
+        max(2, len(team_sop_steps) + 1)
+        if team_mode == "pipeline"
+        else max(2, team_max_review_rounds + 2)
+    )
     pydantic_history = _build_pydantic_history(history_messages, exclude_run_uid=None if is_subagent else run_uid)
 
     assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
@@ -2754,6 +2810,8 @@ async def _execute_real_pydantic_ai(
             agent_kwargs["toolsets"] = active_toolsets
         if enable_deferred_requests:
             agent_kwargs["output_type"] = [str, DeferredToolRequests]
+        if team_cfg is not None and team_mode in {"pipeline", "parallel_review"}:
+            agent_kwargs["retries"] = max(2, max_workflow_retries)
         ag = Agent(**agent_kwargs)
 
         if not is_subagent and not is_scheduled:
@@ -2872,6 +2930,9 @@ async def _execute_real_pydantic_ai(
                     delay_minutes: int | None = None,
                     description: str = "",
                     agent_code_or_uid: str | None = None,
+                    team_code_or_uid: str | None = None,
+                    model_code_or_uid: str | None = None,
+                    apply_model_to_subagents: bool = True,
                     extra_subagent_codes: list[str] | None = None,
                     session_mode: str = "new_session",
                     enable_web_search: bool | None = None,
@@ -2881,6 +2942,8 @@ async def _execute_real_pydantic_ai(
                     webhook_secret: str | None = None,
                     notify_policy: str = "always",
                     notify_keywords: list[str] | None = None,
+                    auto_share_on_notify: bool = False,
+                    share_expires_in_days: int | None = 7,
                     timezone: str = "Asia/Shanghai",
                     is_enabled: bool = True,
                 ) -> str:
@@ -2896,6 +2959,9 @@ async def _execute_real_pydantic_ai(
                         delay_minutes: trigger_type='date' 时可选：相对当前时间延迟多少分钟后执行（如 10 分钟后传 10，免自行推算日期）。
                         description: 可选任务用途说明。
                         agent_code_or_uid: 可选目标 Agent 编码/名称/UID，留空默认使用当前对话 Agent。
+                        team_code_or_uid: 可选绑定执行的智能体团队编码/名称/UID，留空自动继承当前团队对话。
+                        model_code_or_uid: 可选临时覆盖使用的模型编码/名称/UID，留空跟随 Agent 默认模型。
+                        apply_model_to_subagents: 指定模型时是否同步覆盖团队成员/子 Agent 模型，默认 True。
                         extra_subagent_codes: 可选固定挂载的协同子 Agent 编码/名称列表，留空自动继承本轮 @ 点名的子 Agent。
                         session_mode: 会话模式：new_session（每次新建独立会话，默认）或 fixed_session（复用同一会话保留历史上下文）。
                         enable_web_search: 定时执行时是否开启内置联网搜索，留空默认跟随当前对话设置。
@@ -2905,12 +2971,15 @@ async def _execute_real_pydantic_ai(
                         webhook_secret: 可选群机器人加签密钥（飞书/钉钉/自定义 HMAC）。
                         notify_policy: 推送策略：always（每次）/ on_error（仅失败告警）/ on_keyword（命中关键词）。
                         notify_keywords: notify_policy='on_keyword' 时的关键词列表。
+                        auto_share_on_notify: 群推送时是否自动生成免登录只读报告分享链接（默认 False）。
+                        share_expires_in_days: 自动生成的分享链接有效天数（1-365，默认 7，空为永久）。
                         timezone: IANA 时区名，默认 Asia/Shanghai。
                         is_enabled: 创建后是否立即启用调度，默认 True。
                     """
                     res = await execute_create_scheduled_task_tool(
                         owner_id=owner_id,
                         default_agent_uid=current_agent_uid,
+                        default_team_uid=str(team_cfg.get("team_uid") or "") or None if team_cfg else None,
                         default_enable_web_search=web_tools_enabled,
                         default_thinking_mode=thinking_mode or "auto",
                         pinned_subagent_uids=pinned_subagent_uids,
@@ -2923,6 +2992,9 @@ async def _execute_real_pydantic_ai(
                         delay_minutes=delay_minutes,
                         description=description,
                         agent_code_or_uid=agent_code_or_uid,
+                        team_code_or_uid=team_code_or_uid,
+                        model_code_or_uid=model_code_or_uid,
+                        apply_model_to_subagents=apply_model_to_subagents,
                         extra_subagent_codes=extra_subagent_codes,
                         session_mode=session_mode,
                         enable_web_search=enable_web_search,
@@ -2932,6 +3004,8 @@ async def _execute_real_pydantic_ai(
                         webhook_secret=webhook_secret,
                         notify_policy=notify_policy,
                         notify_keywords=notify_keywords,
+                        auto_share_on_notify=auto_share_on_notify,
+                        share_expires_in_days=share_expires_in_days,
                         timezone=timezone,
                         is_enabled=is_enabled,
                     )
@@ -2969,6 +3043,11 @@ async def _execute_real_pydantic_ai(
                     clear_webhook_secret: bool = False,
                     notify_policy: str | None = None,
                     notify_keywords: list[str] | None = None,
+                    team_code_or_uid: str | None = None,
+                    model_code_or_uid: str | None = None,
+                    apply_model_to_subagents: bool | None = None,
+                    auto_share_on_notify: bool | None = None,
+                    share_expires_in_days: int | None = None,
                 ) -> str:
                     """修改、暂停（is_enabled=False）或恢复（is_enabled=True）已有定时任务；task_uid 支持传精确 UID 或任务名称。"""
                     res = await execute_update_scheduled_task_tool(
@@ -2993,6 +3072,11 @@ async def _execute_real_pydantic_ai(
                         clear_webhook_secret=clear_webhook_secret,
                         notify_policy=notify_policy,
                         notify_keywords=notify_keywords,
+                        team_code_or_uid=team_code_or_uid,
+                        model_code_or_uid=model_code_or_uid,
+                        apply_model_to_subagents=apply_model_to_subagents,
+                        auto_share_on_notify=auto_share_on_notify,
+                        share_expires_in_days=share_expires_in_days,
                     )
                     return json.dumps(res, ensure_ascii=False)
 
@@ -3670,6 +3754,100 @@ async def _execute_real_pydantic_ai(
                         },
                         ensure_ascii=False,
                     )
+
+                effective_task = task
+                active_sop_stage: tuple[int, dict[str, Any]] | None = None
+                is_parallel_review_reviewer = False
+                curr_review_round = 0
+
+                if (
+                    team_cfg is not None
+                    and team_mode == "pipeline"
+                    and team_sop_steps
+                    and not team_workflow_state.get("pipeline_aborted_by_user")
+                ):
+                    next_idx = int(team_workflow_state.get("next_sop_index") or 0)
+                    if next_idx < len(team_sop_steps):
+                        expected_step = team_sop_steps[next_idx]
+                        expected_uid = str(expected_step.get("agent_uid") or "")
+                        if expected_uid and spec.get("agent_uid") != expected_uid:
+                            exp_code = str(expected_step.get("agent_code") or expected_uid)
+                            exp_title = str(expected_step.get("title") or f"阶段 {next_idx + 1}")
+                            return json.dumps(
+                                {
+                                    "ok": False,
+                                    "guardrail": "pipeline_order_violation",
+                                    "expected_stage_index": next_idx + 1,
+                                    "expected_step_id": str(expected_step.get("step_id") or f"step_{next_idx + 1}"),
+                                    "expected_stage_title": exp_title,
+                                    "expected_agent_code": exp_code,
+                                    "error": (
+                                        f"当前团队处于「顺序接力 SOP (pipeline)」模式，禁止跳步执行！"
+                                        f"请先执行第 {next_idx + 1}/{len(team_sop_steps)} 阶段《{exp_title}》（委派 `{exp_code}`）。"
+                                    ),
+                                },
+                                ensure_ascii=False,
+                            )
+                        active_sop_stage = (next_idx, expected_step)
+                        stage_parts = [f"【SOP 阶段 {next_idx + 1}/{len(team_sop_steps)}：{expected_step.get('title') or f'阶段 {next_idx + 1}'}】"]
+                        step_instr = str(expected_step.get("instruction") or "").strip()
+                        if step_instr:
+                            stage_parts.append(f"阶段执行规范：{step_instr}")
+                        stage_parts.append(f"当前阶段任务：{task}")
+                        completed_prior = list(team_workflow_state.get("completed_stages") or [])
+                        if completed_prior:
+                            handoff_lines = ["【前序已完成 SOP 阶段交接摘要】"]
+                            for prev in completed_prior:
+                                prev_arts = ", ".join(prev.get("artifact_uids") or [])
+                                art_note = f"（关联产物：{prev_arts}）" if prev_arts else ""
+                                handoff_lines.append(
+                                    f"- 阶段 {int(prev.get('index', 0)) + 1}《{prev.get('title') or ''}》"
+                                    f"（{prev.get('agent_name') or ''}）{art_note}：\n{str(prev.get('summary') or '')[:1500]}"
+                                )
+                            stage_parts.append("\n".join(handoff_lines))
+                        effective_task = "\n\n".join(stage_parts)
+
+                elif team_cfg is not None and team_mode == "parallel_review" and team_reviewer_uid:
+                    if spec.get("agent_uid") == team_reviewer_uid:
+                        is_parallel_review_reviewer = True
+                        if team_has_non_reviewer_members and int(team_workflow_state.get("specialist_completed_count") or 0) == 0:
+                            return json.dumps(
+                                {
+                                    "ok": False,
+                                    "guardrail": "reviewer_before_specialist",
+                                    "error": "门下省质检模式下，必须在至少一位执行专家完成初稿后才能调用质检审核官！请先调用 delegate_subagent 委派执行专家。",
+                                },
+                                ensure_ascii=False,
+                            )
+                        curr_review_round = int(team_workflow_state.get("review_rounds") or 0)
+                        if curr_review_round >= team_max_review_rounds:
+                            return json.dumps(
+                                {
+                                    "ok": False,
+                                    "guardrail": "max_review_rounds_reached",
+                                    "max_review_rounds": team_max_review_rounds,
+                                    "last_review_verdict": team_workflow_state.get("last_review_verdict"),
+                                    "error": (
+                                        f"已达到最大质检审核轮次上限（{team_max_review_rounds} 轮），"
+                                        "请勿继续循环送审，直接结合既有审核意见收敛输出最终答复。"
+                                    ),
+                                },
+                                ensure_ascii=False,
+                            )
+                        rev_parts = [
+                            f"【门下省质检审核 · 第 {curr_review_round + 1}/{team_max_review_rounds} 轮】",
+                            "请严格审查以下方案/初稿的完整性、准确性、风险与可执行性。"
+                            "在审核报告末尾必须显式输出唯一裁决标记：[VERDICT: PASS]（通过）或 [VERDICT: REJECT]（打回重做并列明整改清单）。",
+                            f"待审核内容与要求：\n{task}",
+                        ]
+                        spec_outs = list(team_workflow_state.get("specialist_outputs") or [])
+                        if spec_outs:
+                            out_lines = ["【执行专家产出汇总】"]
+                            for item in spec_outs[-6:]:
+                                out_lines.append(f"- {item.get('agent_name') or ''}：\n{str(item.get('summary') or '')[:1200]}")
+                            rev_parts.append("\n".join(out_lines))
+                        effective_task = "\n\n".join(rev_parts)
+
                 nonlocal subagent_invoked_count
                 subagent_invoked_count += 1
                 res = await _spawn_and_run_subagent(
@@ -3680,7 +3858,7 @@ async def _execute_real_pydantic_ai(
                     parent_depth=depth,
                     max_depth=max_depth,
                     subagent_spec=spec,
-                    task_prompt=task,
+                    task_prompt=effective_task,
                     thinking_mode=thinking_mode,
                     ancestor_agent_uids=chain_uids,
                     subagent_semaphore=sem,
@@ -3699,7 +3877,122 @@ async def _execute_real_pydantic_ai(
                     subagent_usage_totals["total_tokens"] += c_tot
                     subagent_usage_totals["llm_requests"] += int(child_u.get("llm_requests") or 0)
                     subagent_usage_totals["tool_calls"] += int(child_u.get("tool_calls") or 0)
+
+                if res.get("ok"):
+                    if active_sop_stage is not None:
+                        st_idx, st_cfg = active_sop_stage
+                        st_title = str(st_cfg.get("title") or f"阶段 {st_idx + 1}")
+                        st_id = str(st_cfg.get("step_id") or f"step_{st_idx + 1}")
+                        stage_rec = {
+                            "index": st_idx,
+                            "step_id": st_id,
+                            "title": st_title,
+                            "agent_uid": str(spec.get("agent_uid") or ""),
+                            "agent_name": str(res.get("agent_name") or spec.get("name") or ""),
+                            "summary": str(res.get("summary") or "")[:2000],
+                            "artifact_uids": list(res.get("artifact_uids") or []),
+                        }
+                        team_workflow_state.setdefault("completed_stages", []).append(stage_rec)
+                        team_workflow_state["next_sop_index"] = st_idx + 1
+                        res["sop_stage"] = {
+                            "stage_number": st_idx + 1,
+                            "total_stages": len(team_sop_steps),
+                            "step_id": st_id,
+                            "title": st_title,
+                        }
+                        if bool(st_cfg.get("require_confirmation")) and not is_scheduled:
+                            confirm_meta = {
+                                "title": f"SOP 阶段确认（{st_idx + 1}/{len(team_sop_steps)}）：{st_title}",
+                                "question": (
+                                    f"第 {st_idx + 1}/{len(team_sop_steps)} 阶段《{st_title}》"
+                                    f"（执行专家：{stage_rec['agent_name']}）已完成，请确认是否继续推进？"
+                                ),
+                                "context": stage_rec["summary"][:600] or "该阶段已执行完毕。",
+                                "options": ["确认继续下一阶段", "补充修改意见后继续", "终止后续阶段直接汇总"],
+                                "multi_select": False,
+                                "allow_custom": True,
+                                "placeholder": "可选：输入对后续阶段的补充指令或修改意见…",
+                                "_sop_stage_result": res,
+                            }
+                            raise CallDeferred(metadata=confirm_meta, kind="question")
+                    elif team_cfg is not None and team_mode == "parallel_review" and team_reviewer_uid:
+                        if is_parallel_review_reviewer:
+                            verdict = _parse_review_verdict(str(res.get("summary") or ""))
+                            team_workflow_state["review_rounds"] = curr_review_round + 1
+                            team_workflow_state["last_review_verdict"] = verdict
+                            team_workflow_state["last_review_summary"] = str(res.get("summary") or "")[:1500]
+                            team_workflow_state["reworked_after_last_reject"] = False
+                            res["review_verdict"] = verdict
+                            res["review_round"] = curr_review_round + 1
+                            res["max_review_rounds"] = team_max_review_rounds
+                        else:
+                            team_workflow_state["specialist_completed_count"] = int(team_workflow_state.get("specialist_completed_count") or 0) + 1
+                            team_workflow_state.setdefault("specialist_outputs", []).append(
+                                {
+                                    "agent_uid": str(spec.get("agent_uid") or ""),
+                                    "agent_name": str(res.get("agent_name") or spec.get("name") or ""),
+                                    "summary": str(res.get("summary") or "")[:1500],
+                                    "artifact_uids": list(res.get("artifact_uids") or []),
+                                }
+                            )
+                            if team_workflow_state.get("last_review_verdict") == "REJECT":
+                                team_workflow_state["reworked_after_last_reject"] = True
+
                 return json.dumps(res, ensure_ascii=False)
+
+        if team_cfg is not None and team_mode in {"pipeline", "parallel_review"}:
+
+            @ag.output_validator
+            async def _enforce_team_workflow_guardrails(output: Any) -> Any:
+                nonlocal workflow_retry_count
+                if isinstance(output, DeferredToolRequests):
+                    return output
+                if workflow_retry_count >= max_workflow_retries:
+                    return output
+
+                if team_mode == "pipeline" and team_sop_steps and not team_workflow_state.get("pipeline_aborted_by_user"):
+                    next_idx = int(team_workflow_state.get("next_sop_index") or 0)
+                    if next_idx < len(team_sop_steps):
+                        nxt = team_sop_steps[next_idx]
+                        nxt_code = str(nxt.get("agent_code") or nxt.get("agent_uid") or "")
+                        nxt_title = str(nxt.get("title") or f"阶段 {next_idx + 1}")
+                        workflow_retry_count += 1
+                        if text_buf:
+                            await _publish_text_chunk("\n\n", already_filtered=True)
+                        raise ModelRetry(
+                            f"【SOP 流程守卫】当前团队为顺序接力 SOP 模式，尚有第 {next_idx + 1}/{len(team_sop_steps)} 阶段"
+                            f"《{nxt_title}》未执行！请立即调用 delegate_subagent 委派 `{nxt_code}` 完成该阶段，严禁提前结束。"
+                        )
+
+                elif team_mode == "parallel_review" and team_reviewer_uid:
+                    if team_has_non_reviewer_members and int(team_workflow_state.get("specialist_completed_count") or 0) == 0:
+                        workflow_retry_count += 1
+                        if text_buf:
+                            await _publish_text_chunk("\n\n", already_filtered=True)
+                        raise ModelRetry(
+                            "【门下省质检守卫】当前团队为「并行 + 门下省质检」模式，尚未委派任何执行专家产出初稿。"
+                            "请先调用 delegate_subagent 委派至少一位执行专家，再提交质检审核官审核。"
+                        )
+                    if int(team_workflow_state.get("review_rounds") or 0) == 0:
+                        workflow_retry_count += 1
+                        if text_buf:
+                            await _publish_text_chunk("\n\n", already_filtered=True)
+                        raise ModelRetry(
+                            f"【门下省质检守卫】你尚未将初稿提交给质检审核官 `{team_reviewer_code}`！"
+                            f"请立即调用 delegate_subagent 委派 `{team_reviewer_code}` 进行强制质检审核，通过后方可输出最终答复。"
+                        )
+                    curr_r = int(team_workflow_state.get("review_rounds") or 0)
+                    if team_workflow_state.get("last_review_verdict") == "REJECT" and curr_r < team_max_review_rounds:
+                        workflow_retry_count += 1
+                        if text_buf:
+                            await _publish_text_chunk("\n\n", already_filtered=True)
+                        raise ModelRetry(
+                            f"【门下省质检打回】第 {curr_r}/{team_max_review_rounds} 轮审核结论为 [VERDICT: REJECT]。"
+                            "请先根据审核意见修正方案（可重新委派执行专家返工），"
+                            f"然后再次调用 delegate_subagent 提交 `{team_reviewer_code}` 进行第 {curr_r + 1} 轮复审！"
+                        )
+
+                return output
 
         return ag
 
@@ -3717,6 +4010,9 @@ async def _execute_real_pydantic_ai(
         async with AsyncSessionLocal() as db:
             run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
             run_input_payload = (run_obj.input_payload_json or {}) if run_obj else {}
+            saved_wf_state = run_input_payload.get("team_workflow_state")
+            if isinstance(saved_wf_state, dict):
+                team_workflow_state.update(saved_wf_state)
             deferred_raw = run_input_payload.get("deferred_messages_json")
             deferred_reasoning = str(run_input_payload.get("deferred_reasoning_text") or "")
             resolved_ints = (
@@ -3760,7 +4056,24 @@ async def _execute_real_pydantic_ai(
                 res_payload = intr.resolution_payload_json or {}
                 if intr.kind == InterruptKind.USER_INPUT:
                     tool_return_str, _ = _format_ask_user_tool_result(res_payload, intr.state)
-                    calls_map[tc_id] = tool_return_str
+                    saved_stage_res = (intr.request_payload_json or {}).get("_sop_stage_result")
+                    if isinstance(saved_stage_res, dict):
+                        try:
+                            ans_obj = json.loads(tool_return_str)
+                        except json.JSONDecodeError:
+                            ans_obj = {"answer_text": tool_return_str}
+                        if intr.state == InterruptState.CANCELLED or "终止后续阶段" in str(ans_obj.get("answer_text") or ""):
+                            team_workflow_state["pipeline_aborted_by_user"] = True
+                        calls_map[tc_id] = json.dumps(
+                            {
+                                **saved_stage_res,
+                                "human_stage_confirmation": ans_obj,
+                                "pipeline_aborted": bool(team_workflow_state.get("pipeline_aborted_by_user")),
+                            },
+                            ensure_ascii=False,
+                        )
+                    else:
+                        calls_map[tc_id] = tool_return_str
                 elif intr.state == InterruptState.APPROVED or res_payload.get("approved") is True:
                     approvals_map[tc_id] = ToolApproved()
                 else:
@@ -3782,7 +4095,24 @@ async def _execute_real_pydantic_ai(
                 if is_user_input_entry:
                     entry_state = InterruptState.CANCELLED if entry.get("status") == "cancelled" else InterruptState.RESOLVED
                     tool_return_str, _ = _format_ask_user_tool_result(p_obj, entry_state)
-                    calls_map[tc_id] = tool_return_str
+                    saved_stage_res = (matched_intr.request_payload_json or {}).get("_sop_stage_result") if matched_intr else None
+                    if isinstance(saved_stage_res, dict):
+                        try:
+                            ans_obj = json.loads(tool_return_str)
+                        except json.JSONDecodeError:
+                            ans_obj = {"answer_text": tool_return_str}
+                        if entry_state == InterruptState.CANCELLED or "终止后续阶段" in str(ans_obj.get("answer_text") or ""):
+                            team_workflow_state["pipeline_aborted_by_user"] = True
+                        calls_map[tc_id] = json.dumps(
+                            {
+                                **saved_stage_res,
+                                "human_stage_confirmation": ans_obj,
+                                "pipeline_aborted": bool(team_workflow_state.get("pipeline_aborted_by_user")),
+                            },
+                            ensure_ascii=False,
+                        )
+                    else:
+                        calls_map[tc_id] = tool_return_str
                 elif p_obj.get("approved") is True and entry.get("status") != "cancelled":
                     approvals_map[tc_id] = ToolApproved()
                 else:
@@ -4387,6 +4717,8 @@ async def _execute_real_pydantic_ai(
                 new_payload["deferred_messages_json"] = serialized_msgs
                 if saved_reasoning:
                     new_payload["deferred_reasoning_text"] = saved_reasoning
+                if team_cfg is not None:
+                    new_payload["team_workflow_state"] = team_workflow_state
                 run_obj.input_payload_json = new_payload
 
             for call in pending_deferred_req.approvals:
@@ -4501,6 +4833,11 @@ async def _execute_real_pydantic_ai(
                     "placeholder": first_q["placeholder"],
                     "questions": norm_questions,
                 }
+                db_req_payload = (
+                    {**req_payload, "_sop_stage_result": meta_obj["_sop_stage_result"]}
+                    if isinstance(meta_obj.get("_sop_stage_result"), dict)
+                    else req_payload
+                )
                 db.add(
                     RunInterrupt(
                         interrupt_uid=interrupt_uid,
@@ -4512,7 +4849,7 @@ async def _execute_real_pydantic_ai(
                         state=InterruptState.PENDING,
                         title=ask_title,
                         prompt_text=ask_question,
-                        request_payload_json=req_payload,
+                        request_payload_json=db_req_payload,
                         response_schema_json={
                             "type": "object",
                             "properties": {

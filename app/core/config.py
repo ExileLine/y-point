@@ -100,6 +100,7 @@ class BaseConfig(BaseSettings):
     DEBUG: bool = True
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
+    PUBLIC_BASE_URL: Optional[str] = None
 
     ALLOW_ORIGINS: list[str] = ["*"]
     ALLOW_CREDENTIALS: bool = False

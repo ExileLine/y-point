@@ -977,8 +977,26 @@ async def resolve_team_runtime_context(
             }
         )
 
-    shared_kb_uids = [ku for ku in (team.shared_kb_uids_json or []) if ku in kb_map and kb_map[ku].is_enabled]
-    shared_skill_uids = [su for su in (team.shared_skill_uids_json or []) if su in skill_map and skill_map[su].is_enabled]
+    shared_kb_uids = [
+        ku
+        for ku in (team.shared_kb_uids_json or [])
+        if ku in kb_map
+        and kb_map[ku].is_enabled
+        and (
+            kb_map[ku].owner_id is None
+            or (team.owner_id is not None and int(kb_map[ku].owner_id) == int(team.owner_id))
+        )
+    ]
+    shared_skill_uids = [
+        su
+        for su in (team.shared_skill_uids_json or [])
+        if su in skill_map
+        and skill_map[su].is_enabled
+        and (
+            skill_map[su].owner_id is None
+            or (team.owner_id is not None and int(skill_map[su].owner_id) == int(team.owner_id))
+        )
+    ]
 
     return {
         "team_uid": team.team_uid,

@@ -1067,6 +1067,71 @@ def search_attachment_text(att: Attachment, query: str, *, max_hits: int = 10) -
         if len(hits) >= limit:
             break
 
+    # 若精确完整短语命中不足且含中文/混合复合词，启用分词窗口召回以兼容非连续多词检索（如“水泥杆登杆高风险隐患”）
+    if len(hits) < limit:
+        from app.runtime.engine.mcp_matcher import _extract_tokens
+
+        raw_tokens = _extract_tokens(clean_q)
+        for t in terms:
+            tl = t.lower()
+            if len(tl) >= 2:
+                raw_tokens.add(tl)
+        # 优先保留长词（3-gram/复合词/英文词），按长度降序减少重复碎片
+        cjk_tri = [tok for tok in raw_tokens if len(tok) >= 3 and all("\u4e00" <= c <= "\u9fff" for c in tok)]
+        token_list = sorted(
+            [
+                tok
+                for tok in raw_tokens
+                if not (len(tok) == 2 and all("\u4e00" <= c <= "\u9fff" for c in tok) and any(tok in tri for tri in cjk_tri))
+            ],
+            key=lambda x: (-len(x), x),
+        )
+        if not token_list and raw_tokens:
+            token_list = sorted(raw_tokens, key=lambda x: (-len(x), x))
+
+        if token_list:
+            # 将全文按约 280 字的滑窗切块打分，优先召回共现词元最多的段落
+            win_size = 280
+            step = 180
+            min_required = 2 if len(token_list) >= 2 else 1
+            scored_windows: list[tuple[int, int, int, list[str]]] = []
+            text_len = len(lower_text)
+            for w_start in range(0, text_len, step):
+                w_end = min(text_len, w_start + win_size)
+                chunk_l = lower_text[w_start:w_end]
+                matched_toks = [tok for tok in token_list if tok in chunk_l]
+                if len(matched_toks) < min_required:
+                    continue
+                best_tok = matched_toks[0]
+                rel_pos = chunk_l.find(best_tok)
+                abs_pos = w_start + (rel_pos if rel_pos >= 0 else 0)
+                bucket = abs_pos // 180
+                if bucket in seen_buckets:
+                    continue
+                scored_windows.append((len(matched_toks), max(len(t) for t in matched_toks), abs_pos, matched_toks))
+
+            scored_windows.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            for _cnt, _max_len, abs_pos, matched_toks in scored_windows:
+                if len(hits) >= limit:
+                    break
+                bucket = abs_pos // 180
+                if bucket in seen_buckets:
+                    continue
+                seen_buckets.add(bucket)
+                snip_start = max(0, abs_pos - 160)
+                snip_end = min(len(full_text), abs_pos + 220)
+                sec_id, sec_title = _find_section(abs_pos)
+                hits.append(
+                    {
+                        "section_id": sec_id,
+                        "section_title": sec_title,
+                        "page": _char_to_page(abs_pos, pages),
+                        "char_offset": abs_pos,
+                        "matched_term": " / ".join(matched_toks[:4]),
+                        "snippet": full_text[snip_start:snip_end].strip(),
+                    }
+                )
+
     return {
         "ok": True,
         "attachment_uid": att.attachment_uid,

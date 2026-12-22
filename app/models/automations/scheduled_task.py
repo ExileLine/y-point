@@ -4,7 +4,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text, true
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel, ShanghaiDateTime
@@ -32,6 +32,13 @@ class ScheduledTask(CustomBaseModel):
     agent_uid: Mapped[str] = mapped_column(String(64), nullable=False, comment="执行该任务的目标 Agent UID")
     team_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="可选：绑定执行该任务的智能体团队 UID")
     model_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="可选：临时覆盖使用的模型 UID")
+    apply_model_to_subagents: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=true(),
+        comment="指定模型时是否同步覆盖子 Agent 与团队成员模型",
+    )
     prompt: Mapped[str] = mapped_column(Text, nullable=False, comment="每次触发时下发给 Agent 的自然语言任务指令")
     thinking_mode: Mapped[str] = mapped_column(
         String(16),
@@ -116,6 +123,20 @@ class ScheduledTask(CustomBaseModel):
         default=list,
         server_default=text("'[]'"),
         comment="命中关键词推送列表",
+    )
+    auto_share_on_notify: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        comment="触发群推送时是否自动生成免登录只读报告分享链接",
+    )
+    share_expires_in_days: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=7,
+        server_default=text("7"),
+        comment="自动生成只读分享链接的有效天数（空为永久）",
     )
     is_enabled: Mapped[bool] = mapped_column(
         Boolean,

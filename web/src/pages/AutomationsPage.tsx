@@ -114,6 +114,9 @@ interface AutomationFormValues {
   clear_webhook_secret?: boolean;
   notify_policy: WebhookNotifyPolicy;
   notify_keywords?: string[];
+  apply_model_to_subagents?: boolean;
+  auto_share_on_notify?: boolean;
+  share_expires_in_days?: number | null;
   is_enabled: boolean;
 }
 
@@ -234,6 +237,8 @@ export default function AutomationsPage() {
   const watchedWebhookType = Form.useWatch("webhook_type", form) || "none";
   const watchedNotifyPolicy = Form.useWatch("notify_policy", form) || "always";
   const watchedAgentUid = Form.useWatch("agent_uid", form);
+  const watchedModelUid = Form.useWatch("model_uid", form);
+  const watchedAutoShare = Boolean(Form.useWatch("auto_share_on_notify", form));
 
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
@@ -335,6 +340,7 @@ export default function AutomationsPage() {
       agent_uid: defaultAgent?.agent_uid,
       team_uid: null,
       model_uid: null,
+      apply_model_to_subagents: true,
       extra_subagent_uids: [],
       prompt: "",
       thinking_mode: "auto",
@@ -353,6 +359,8 @@ export default function AutomationsPage() {
       clear_webhook_secret: false,
       notify_policy: "always",
       notify_keywords: [],
+      auto_share_on_notify: false,
+      share_expires_in_days: 7,
       is_enabled: true,
     });
     setModalOpen(true);
@@ -370,6 +378,7 @@ export default function AutomationsPage() {
       agent_uid: task.agent_uid,
       team_uid: task.team_uid || null,
       model_uid: task.model_uid || null,
+      apply_model_to_subagents: task.apply_model_to_subagents !== false,
       extra_subagent_uids: task.extra_subagent_uids || [],
       prompt: task.prompt,
       thinking_mode: (task.thinking_mode as "disabled" | "auto" | "enabled") || "auto",
@@ -388,6 +397,8 @@ export default function AutomationsPage() {
       clear_webhook_secret: false,
       notify_policy: (task.notify_policy as WebhookNotifyPolicy) || "always",
       notify_keywords: task.notify_keywords || [],
+      auto_share_on_notify: Boolean(task.auto_share_on_notify),
+      share_expires_in_days: task.share_expires_in_days ?? 7,
       is_enabled: Boolean(task.is_enabled),
     });
     setModalOpen(true);
@@ -404,6 +415,7 @@ export default function AutomationsPage() {
         agent_uid: values.agent_uid,
         team_uid: values.team_uid || null,
         model_uid: values.model_uid || null,
+        apply_model_to_subagents: values.apply_model_to_subagents !== false,
         extra_subagent_uids: (values.extra_subagent_uids || []).filter((uid) => uid !== values.agent_uid),
         prompt: values.prompt.trim(),
         thinking_mode: values.thinking_mode || "auto",
@@ -417,6 +429,11 @@ export default function AutomationsPage() {
         webhook_type: values.webhook_type || "none",
         notify_policy: values.notify_policy || "always",
         notify_keywords: values.notify_policy === "on_keyword" ? values.notify_keywords || [] : [],
+        auto_share_on_notify: values.webhook_type !== "none" ? Boolean(values.auto_share_on_notify) : false,
+        share_expires_in_days:
+          values.webhook_type !== "none" && values.auto_share_on_notify
+            ? (values.share_expires_in_days ?? 7)
+            : 7,
         is_enabled: Boolean(values.is_enabled),
       };
 
@@ -1004,6 +1021,16 @@ export default function AutomationsPage() {
             </Form.Item>
           </div>
 
+          {watchedModelUid ? (
+            <Form.Item
+              name="apply_model_to_subagents"
+              valuePropName="checked"
+              style={{ marginTop: -8, marginBottom: 14 }}
+            >
+              <Checkbox>指定模型时同步覆盖团队成员与协同子 Agent 模型</Checkbox>
+            </Form.Item>
+          ) : null}
+
           <Form.Item
             name="team_uid"
             label="绑定智能体团队（可选，按团队 SOP / 门下省质检协作执行）"
@@ -1268,11 +1295,27 @@ export default function AutomationsPage() {
                     name="notify_keywords"
                     label="触发推送的关键词列表（命中任意一个即推送，回车添加）"
                     rules={[{ required: true, message: "请至少填写一个关键词" }]}
-                    style={{ marginBottom: 0 }}
+                    style={{ marginBottom: 12 }}
                   >
                     <Select mode="tags" tokenSeparators={[",", "，", " "]} placeholder="例如：告警、异常、降价、故障" />
                   </Form.Item>
                 ) : null}
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 12, alignItems: "center" }}>
+                  <Form.Item
+                    name="auto_share_on_notify"
+                    valuePropName="checked"
+                    style={{ marginBottom: 0 }}
+                    extra="开启后推送消息将附带免登录只读报告分享链接与产物下载入口（需配置 PUBLIC_BASE_URL 生成完整外链）"
+                  >
+                    <Checkbox>自动生成免登录报告分享链接随群消息推送</Checkbox>
+                  </Form.Item>
+                  {watchedAutoShare ? (
+                    <Form.Item name="share_expires_in_days" label="有效期（天）" style={{ marginBottom: 0, width: 120 }}>
+                      <InputNumber min={1} max={365} placeholder="7" style={{ width: "100%" }} />
+                    </Form.Item>
+                  ) : null}
+                </div>
               </>
             ) : null}
           </div>

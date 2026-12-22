@@ -77,6 +77,7 @@ export function SessionShareModal({ open, sessionUid, sessionTitle, onClose }: S
   const [lockSnapshot, setLockSnapshot] = useState(true);
   const [includeReasoning, setIncludeReasoning] = useState(false);
   const [includeTools, setIncludeTools] = useState(false);
+  const [includeAttachments, setIncludeAttachments] = useState(false);
 
   const loadShares = useCallback(async () => {
     if (!sessionUid) return;
@@ -98,6 +99,7 @@ export function SessionShareModal({ open, sessionUid, sessionTitle, onClose }: S
       setLockSnapshot(true);
       setIncludeReasoning(false);
       setIncludeTools(false);
+      setIncludeAttachments(false);
       void loadShares();
     }
   }, [loadShares, open, sessionTitle, sessionUid]);
@@ -128,6 +130,7 @@ export function SessionShareModal({ open, sessionUid, sessionTitle, onClose }: S
         lock_to_current_messages: lockSnapshot,
         include_reasoning: includeReasoning,
         include_tools: includeTools,
+        include_attachments: includeAttachments,
       });
       await copyShareUrl(created.share_path);
       await loadShares();
@@ -225,6 +228,16 @@ export function SessionShareModal({ open, sessionUid, sessionTitle, onClose }: S
                 </div>
               </div>
               <Switch size="small" checked={includeTools} onChange={setIncludeTools} />
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <div>
+                <div style={{ fontSize: 13 }}>公开用户上传的图片/文档附件</div>
+                <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>
+                  默认关闭以保护原始资料隐私；开启后访客可查看或下载快照内用户上传附件
+                </div>
+              </div>
+              <Switch size="small" checked={includeAttachments} onChange={setIncludeAttachments} />
             </div>
           </div>
 

@@ -21,6 +21,7 @@ class SessionShareCreateIn(BaseModel):
     )
     include_reasoning: bool = Field(default=False, description="是否公开展示助手思考过程")
     include_tools: bool = Field(default=False, description="是否公开展示脱敏后的工具调用摘要")
+    include_attachments: bool = Field(default=False, description="是否公开展示用户上传的图片与文档附件（默认关闭保护隐私）")
 
     @field_validator("title")
     @classmethod

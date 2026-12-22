@@ -19,21 +19,42 @@ import {
   Tag,
   Tooltip,
 } from "antd";
-import { Download, FileCode, FileText, FolderOpen, FolderUp, LayoutGrid, List, Package, Pencil, Plus, Trash2, Upload } from "lucide-react";
+import {
+  Download,
+  FileCode,
+  FileText,
+  FolderOpen,
+  FolderUp,
+  LayoutGrid,
+  List,
+  Package,
+  Pencil,
+  Play,
+  Plus,
+  Save,
+  SearchCheck,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import {
   ApiError,
+  diagnoseSkillMatch,
   downloadSkillFile,
   downloadSkillPackageZip,
   fetchSkillFileBlob,
   getCachedUser,
   request,
+  testRunSkillScript,
+  updateSkillPackageFile,
   type PaginatedResult,
   type SkillFileContentResult,
+  type SkillMatchDiagnoseResult,
   type SkillPackageFileItem,
   type SkillPackagePreviewResult,
   type SkillPackageSummary,
+  type SkillScriptTestRunResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
@@ -143,6 +164,21 @@ export default function SkillsPage() {
   const [docxPreviewError, setDocxPreviewError] = useState(false);
   const docxPreviewRef = useRef<HTMLDivElement | null>(null);
   const [exportingUid, setExportingUid] = useState<string | null>(null);
+
+  // 包内文本在线编辑与脚本试运行状态
+  const [editingFile, setEditingFile] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [scriptArgsText, setScriptArgsText] = useState("{}");
+  const [scriptCliText, setScriptCliText] = useState("");
+  const [runningScript, setRunningScript] = useState(false);
+  const [scriptRunResult, setScriptRunResult] = useState<SkillScriptTestRunResult | null>(null);
+
+  // 自动匹配诊断弹窗状态
+  const [diagnoseOpen, setDiagnoseOpen] = useState(false);
+  const [diagnoseInput, setDiagnoseInput] = useState("");
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnoseResult, setDiagnoseResult] = useState<SkillMatchDiagnoseResult | null>(null);
 
   const isDocxBinaryFile = Boolean(fileContent?.is_binary && fileContent.path.toLowerCase().endsWith(".docx"));
 
@@ -434,12 +470,15 @@ export default function SkillsPage() {
   const loadSkillFilePreview = useCallback(
     async (skillUid: string, relPath: string) => {
       setSelectedFilePath(relPath);
+      setEditingFile(false);
+      setScriptRunResult(null);
       setLoadingFileContent(true);
       try {
         const res = await request<SkillFileContentResult>(
           `/api/v1/skills/${skillUid}/files/content?path=${encodeURIComponent(relPath)}`,
         );
         setFileContent(res);
+        setEditDraft(res.content || "");
       } catch (err) {
         setFileContent(null);
         message.error(err instanceof ApiError ? err.message : "读取文件内容失败");
@@ -449,6 +488,82 @@ export default function SkillsPage() {
     },
     [message],
   );
+
+  const handleSaveEditedFile = async () => {
+    if (!filesDrawerSkill || !fileContent) return;
+    setSavingFile(true);
+    try {
+      const saved = await updateSkillPackageFile(filesDrawerSkill.skill_uid, fileContent.path, editDraft);
+      setFileContent(saved.file);
+      setFilesManifest(saved.manifest || filesManifest);
+      setEditingFile(false);
+      message.success(`已保存 ${fileContent.path}`);
+      if (fileContent.path === "SKILL.md") {
+        void loadSkills();
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "保存文件失败");
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const handleTestRunScript = async () => {
+    if (!filesDrawerSkill || !fileContent) return;
+    let parsedArgs: Record<string, unknown> = {};
+    const rawArgs = scriptArgsText.trim();
+    if (rawArgs) {
+      try {
+        const loaded = JSON.parse(rawArgs);
+        if (!loaded || typeof loaded !== "object" || Array.isArray(loaded)) {
+          message.warning("脚本入参 arguments 必须为合法 JSON 对象，例如 {}");
+          return;
+        }
+        parsedArgs = loaded as Record<string, unknown>;
+      } catch {
+        message.warning("脚本入参 JSON 解析失败，请检查格式");
+        return;
+      }
+    }
+    const cliArgs = scriptCliText.trim() ? scriptCliText.trim().split(/\s+/).filter(Boolean) : undefined;
+    setRunningScript(true);
+    setScriptRunResult(null);
+    try {
+      const res = await testRunSkillScript(filesDrawerSkill.skill_uid, {
+        script_path: fileContent.path,
+        arguments: parsedArgs,
+        cli_args: cliArgs,
+        timeout_seconds: 30,
+      });
+      setScriptRunResult(res);
+      if (res.ok) {
+        message.success(`脚本试运行成功（${res.duration_ms}ms）`);
+      } else {
+        message.warning(`脚本退出码 ${res.exit_code}，请查看下方输出`);
+      }
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "脚本试运行失败");
+    } finally {
+      setRunningScript(false);
+    }
+  };
+
+  const handleRunDiagnose = async () => {
+    const q = diagnoseInput.trim();
+    if (!q) {
+      message.warning("请输入一条模拟用户提问");
+      return;
+    }
+    setDiagnosing(true);
+    try {
+      const res = await diagnoseSkillMatch(q, 5);
+      setDiagnoseResult(res);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "匹配诊断失败");
+    } finally {
+      setDiagnosing(false);
+    }
+  };
 
   const openFilesDrawer = async (row: SkillRow) => {
     setFilesDrawerSkill(row);
@@ -482,6 +597,15 @@ export default function SkillsPage() {
             </p>
           </div>
           <Space wrap>
+            <Button
+              icon={<SearchCheck size={14} />}
+              onClick={() => {
+                setDiagnoseResult(null);
+                setDiagnoseOpen(true);
+              }}
+            >
+              匹配诊断
+            </Button>
             <Button icon={<Upload size={14} />} onClick={openImportModal}>
               导入技能包
             </Button>
@@ -1076,6 +1200,60 @@ export default function SkillsPage() {
                     <Tag color="purple">{previewResult.summary.assets} 个资产文件</Tag>
                   </Space>
 
+                  {previewResult.dependencies && previewResult.dependencies.items.length > 0 ? (
+                    <div
+                      style={{
+                        border: "1px solid var(--yp-color-border)",
+                        borderRadius: "var(--yp-radius-sm)",
+                        padding: 10,
+                        background: "var(--yp-color-surface-muted)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 500 }}>
+                        Python 依赖健康检查（检测自 requirements.txt / scripts/*.py）
+                      </div>
+                      <Space size={[6, 6]} wrap>
+                        {previewResult.dependencies.items.map((dep) => {
+                          const ok =
+                            previewResult.dependencies?.sandbox_mode === "opensandbox"
+                              ? dep.installed_in_sandbox_image
+                              : dep.installed_in_host;
+                          return (
+                            <Tooltip
+                              key={dep.package}
+                              title={`来源：${dep.source} ｜ 宿主机：${dep.installed_in_host ? "已安装" : "缺失"} ｜ 预制镜像 yp-sandbox-py:3.12：${dep.installed_in_sandbox_image ? "已预装" : "未预装"}`}
+                            >
+                              <Tag color={ok ? "success" : "warning"} style={{ marginInlineEnd: 0 }}>
+                                {dep.package}
+                                {dep.specifier || ""}
+                                {ok ? " ✓" : " 缺失"}
+                              </Tag>
+                            </Tooltip>
+                          );
+                        })}
+                      </Space>
+                      {previewResult.dependencies.recommend_switch_to_prebuilt_image ? (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message="当前 OpenSandbox 默认镜像为 python:3.12-slim（不含第三方库）"
+                          description="建议切换 OPENSANDBOX_DEFAULT_IMAGE=yp-sandbox-py:3.12 或在沙箱治理页预热业务分析镜像，避免技能脚本报 ModuleNotFoundError。"
+                        />
+                      ) : previewResult.dependencies.missing_in_host.length > 0 &&
+                        previewResult.dependencies.sandbox_mode !== "opensandbox" ? (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message={`当前本地沙箱缺少依赖：${previewResult.dependencies.missing_in_host.join("、")}`}
+                          description="请在运行环境中安装上述依赖包，或启用预制镜像 OpenSandbox 后再执行技能脚本。"
+                        />
+                      ) : null}
+                    </div>
+                  ) : null}
+
                   <div
                     style={{
                       maxHeight: 170,
@@ -1241,6 +1419,41 @@ export default function SkillsPage() {
                             <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
                               {fileContent.mime_type} · {formatBytes(fileContent.size_bytes)}
                             </span>
+                            {!fileContent.is_binary && !fileContent.truncated && filesDrawerSkill.can_manage !== false ? (
+                              editingFile ? (
+                                <>
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    icon={<Save size={12} />}
+                                    loading={savingFile}
+                                    onClick={() => void handleSaveEditedFile()}
+                                  >
+                                    保存
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    onClick={() => {
+                                      setEditingFile(false);
+                                      setEditDraft(fileContent.content || "");
+                                    }}
+                                  >
+                                    取消
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button
+                                  size="small"
+                                  icon={<Pencil size={12} />}
+                                  onClick={() => {
+                                    setEditDraft(fileContent.content || "");
+                                    setEditingFile(true);
+                                  }}
+                                >
+                                  编辑
+                                </Button>
+                              )
+                            ) : null}
                             <Button
                               size="small"
                               icon={<Download size={12} />}
@@ -1297,24 +1510,148 @@ export default function SkillsPage() {
                             {fileContent.truncated ? (
                               <Alert type="info" showIcon message="文件超过 64 KB，预览已截断，完整内容请点击右上角下载。" />
                             ) : null}
-                            <pre
-                              className="yp-mono"
-                              style={{
-                                margin: "8px 0 0",
-                                padding: 12,
-                                borderRadius: "var(--yp-radius-md)",
-                                border: "1px solid var(--yp-color-border)",
-                                background: "var(--yp-color-surface-muted)",
-                                fontSize: 12,
-                                lineHeight: 1.55,
-                                maxHeight: "62vh",
-                                overflow: "auto",
-                                whiteSpace: "pre-wrap",
-                                wordBreak: "break-word",
-                              }}
-                            >
-                              {fileContent.content}
-                            </pre>
+                            {editingFile ? (
+                              <Input.TextArea
+                                className="yp-mono"
+                                value={editDraft}
+                                onChange={(e) => setEditDraft(e.target.value)}
+                                rows={18}
+                                style={{ marginTop: 8, fontSize: 12, lineHeight: 1.55 }}
+                              />
+                            ) : (
+                              <pre
+                                className="yp-mono"
+                                style={{
+                                  margin: "8px 0 0",
+                                  padding: 12,
+                                  borderRadius: "var(--yp-radius-md)",
+                                  border: "1px solid var(--yp-color-border)",
+                                  background: "var(--yp-color-surface-muted)",
+                                  fontSize: 12,
+                                  lineHeight: 1.55,
+                                  maxHeight: "48vh",
+                                  overflow: "auto",
+                                  whiteSpace: "pre-wrap",
+                                  wordBreak: "break-word",
+                                }}
+                              >
+                                {fileContent.content}
+                              </pre>
+                            )}
+
+                            {fileContent.category === "script" &&
+                            (fileContent.path.toLowerCase().endsWith(".py") || fileContent.path.toLowerCase().endsWith(".sh")) &&
+                            filesDrawerSkill.can_manage !== false ? (
+                              <div
+                                style={{
+                                  marginTop: 12,
+                                  padding: 12,
+                                  borderRadius: "var(--yp-radius-md)",
+                                  border: "1px solid var(--yp-color-border)",
+                                  background: "var(--yp-color-surface-subtle)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>在线沙箱试运行脚本</span>
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    icon={<Play size={12} />}
+                                    loading={runningScript}
+                                    disabled={editingFile}
+                                    onClick={() => void handleTestRunScript()}
+                                  >
+                                    沙箱试运行
+                                  </Button>
+                                </div>
+                                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                                  <div>
+                                    <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", marginBottom: 4 }}>
+                                      JSON 入参（YP_TOOL_ARGS_JSON）
+                                    </div>
+                                    <Input
+                                      size="small"
+                                      className="yp-mono"
+                                      value={scriptArgsText}
+                                      onChange={(e) => setScriptArgsText(e.target.value)}
+                                      placeholder='{"input": "demo"}'
+                                    />
+                                  </div>
+                                  <div>
+                                    <div style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", marginBottom: 4 }}>
+                                      可选 CLI 参数（空格分隔）
+                                    </div>
+                                    <Input
+                                      size="small"
+                                      className="yp-mono"
+                                      value={scriptCliText}
+                                      onChange={(e) => setScriptCliText(e.target.value)}
+                                      placeholder="--help"
+                                    />
+                                  </div>
+                                </div>
+                                {scriptRunResult ? (
+                                  <div
+                                    style={{
+                                      borderRadius: "var(--yp-radius-sm)",
+                                      border: "1px solid var(--yp-color-border)",
+                                      background: "var(--yp-color-surface)",
+                                      padding: 8,
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <Space size={6} wrap>
+                                      <Tag color={scriptRunResult.ok ? "success" : "error"} style={{ marginInlineEnd: 0 }}>
+                                        {scriptRunResult.ok ? "运行成功" : `运行失败 (exit=${scriptRunResult.exit_code})`}
+                                      </Tag>
+                                      <Tag style={{ marginInlineEnd: 0 }}>{scriptRunResult.sandbox_mode}</Tag>
+                                      <span className="yp-mono" style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>
+                                        {scriptRunResult.duration_ms}ms
+                                      </span>
+                                    </Space>
+                                    {scriptRunResult.stdout ? (
+                                      <pre
+                                        className="yp-mono"
+                                        style={{
+                                          margin: 0,
+                                          maxHeight: 150,
+                                          overflow: "auto",
+                                          fontSize: 11.5,
+                                          whiteSpace: "pre-wrap",
+                                        }}
+                                      >
+                                        {scriptRunResult.stdout}
+                                      </pre>
+                                    ) : null}
+                                    {scriptRunResult.stderr || scriptRunResult.error ? (
+                                      <pre
+                                        className="yp-mono"
+                                        style={{
+                                          margin: 0,
+                                          maxHeight: 120,
+                                          overflow: "auto",
+                                          fontSize: 11.5,
+                                          color: "var(--yp-color-error, #cf1322)",
+                                          whiteSpace: "pre-wrap",
+                                        }}
+                                      >
+                                        {scriptRunResult.stderr || scriptRunResult.error}
+                                      </pre>
+                                    ) : null}
+                                    {scriptRunResult.output_files.length > 0 ? (
+                                      <div style={{ fontSize: 11.5, color: "var(--yp-color-text-secondary)" }}>
+                                        产出文件：{scriptRunResult.output_files.map((f) => `${f.name} (${formatBytes(f.size_bytes)})`).join("、")}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
                           </>
                         )}
                       </>
@@ -1327,6 +1664,99 @@ export default function SkillsPage() {
             )}
           </Spin>
         </Drawer>
+
+        {/* 技能自动匹配诊断弹窗 */}
+        <Modal
+          title="技能自动匹配诊断（中文 / 混合词元路由调试）"
+          open={diagnoseOpen}
+          onCancel={() => setDiagnoseOpen(false)}
+          footer={null}
+          width={640}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 8 }}>
+            <Input.TextArea
+              rows={3}
+              value={diagnoseInput}
+              onChange={(e) => setDiagnoseInput(e.target.value)}
+              placeholder="输入一条模拟用户提问，例如：请对水泥杆F列登杆隐患做风险统计并导出Excel报表"
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button type="primary" icon={<SearchCheck size={14} />} loading={diagnosing} onClick={() => void handleRunDiagnose()}>
+                运行匹配诊断
+              </Button>
+            </div>
+            {diagnoseResult ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 4 }}>
+                    直接提取词元（{diagnoseResult.query_tokens.length}）
+                  </div>
+                  <Space size={[4, 4]} wrap>
+                    {diagnoseResult.query_tokens.slice(0, 30).map((tok) => (
+                      <Tag key={tok} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                        {tok}
+                      </Tag>
+                    ))}
+                  </Space>
+                </div>
+                {diagnoseResult.expanded_tokens.length > 0 ? (
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 4 }}>
+                      双语语义扩展词（{diagnoseResult.expanded_tokens.length}）
+                    </div>
+                    <Space size={[4, 4]} wrap>
+                      {diagnoseResult.expanded_tokens.slice(0, 24).map((tok) => (
+                        <Tag key={tok} color="cyan" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                          {tok}
+                        </Tag>
+                      ))}
+                    </Space>
+                  </div>
+                ) : null}
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 6 }}>
+                    命中技能结果（共扫描 {diagnoseResult.routing.total_enabled} 个启用技能，命中{" "}
+                    {diagnoseResult.selected_skills.length} 个）
+                  </div>
+                  {diagnoseResult.selected_skills.length === 0 ? (
+                    <Empty description="当前消息未达到自动匹配得分阈值（2.0）" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {diagnoseResult.selected_skills.map((s) => (
+                        <div
+                          key={s.skill_uid}
+                          style={{
+                            padding: 10,
+                            borderRadius: "var(--yp-radius-sm)",
+                            border: "1px solid var(--yp-color-border)",
+                            background: "var(--yp-color-surface-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                            <Space size={6}>
+                              <span style={{ fontWeight: 600, fontSize: 13 }}>{s.name}</span>
+                              <span className="yp-mono" style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)" }}>
+                                {s.code}
+                              </span>
+                            </Space>
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                              得分 {s.match_score}
+                            </Tag>
+                          </div>
+                          {s.match_reasons.length > 0 ? (
+                            <div style={{ fontSize: 12, color: "var(--yp-color-text-secondary)", marginTop: 4 }}>
+                              {s.match_reasons.join(" ｜ ")}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </Modal>
       </div>
     </div>
   );

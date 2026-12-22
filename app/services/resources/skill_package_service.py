@@ -2,7 +2,10 @@
 # @Author  : yangyuexiong
 # @File    : skill_package_service.py
 
+import ast
 import hashlib
+import importlib.metadata
+import importlib.util
 from io import BytesIO
 import json
 import mimetypes
@@ -10,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 from typing import Any
 import zipfile
 
@@ -19,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import yaml
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import SkillState
 from app.core.permissions import assert_owner_or_admin, require_platform_admin, resolve_resource_owner_id
@@ -31,6 +36,46 @@ _SKILL_STORAGE_ROOT = _PROJECT_ROOT / "storage" / "skills"
 _MAX_PACKAGE_BYTES = 30 * 1024 * 1024  # 30 MB uncompressed
 _MAX_PACKAGE_FILES = 200
 _MAX_TEXT_PREVIEW_BYTES = 64 * 1024  # 64 KB text preview cap
+_MAX_TEXT_EDIT_BYTES = 128 * 1024  # 128 KB online edit cap
+
+_PREBUILT_SANDBOX_PACKAGES = frozenset(
+    {
+        "pandas",
+        "numpy",
+        "openpyxl",
+        "tabulate",
+        "python-docx",
+        "pypdf",
+        "markdown",
+        "httpx",
+        "beautifulsoup4",
+        "lxml",
+        "pydantic",
+        "matplotlib",
+        "pillow",
+        "python-dateutil",
+        "pytz",
+        "pyyaml",
+        "docxtpl",
+        "jsonschema",
+    }
+)
+
+_IMPORT_TO_PYPI: dict[str, str] = {
+    "docx": "python-docx",
+    "pil": "pillow",
+    "yaml": "pyyaml",
+    "bs4": "beautifulsoup4",
+    "fitz": "pymupdf",
+    "sklearn": "scikit-learn",
+    "cv2": "opencv-python",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "pptx": "python-pptx",
+    "crypto": "pycryptodome",
+}
+_PYPI_TO_IMPORT: dict[str, str] = {v: k for k, v in _IMPORT_TO_PYPI.items()}
+_REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*([^#;\s]*).*$")
 
 _FRONTMATTER_RE = re.compile(r"\A\ufeff?---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTALL)
 _SLUG_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -331,13 +376,161 @@ def _parse_package_entries(entries: dict[str, bytes], root_hint: str) -> dict[st
     }
 
 
+def _normalize_pkg_name(raw_name: str) -> str:
+    return re.sub(r"[-_.]+", "-", (raw_name or "").strip().lower()).strip("-")
+
+
+def _is_pkg_installed_in_host(pypi_name: str, import_hint: str | None = None) -> bool:
+    norm = _normalize_pkg_name(pypi_name)
+    candidates = [norm, norm.replace("-", "_")]
+    if import_hint:
+        candidates.insert(0, import_hint)
+    mapped_imp = _PYPI_TO_IMPORT.get(norm)
+    if mapped_imp:
+        candidates.insert(0, mapped_imp)
+    for mod in candidates:
+        if not mod:
+            continue
+        try:
+            if importlib.util.find_spec(mod) is not None:
+                return True
+        except (ValueError, ModuleNotFoundError):
+            pass
+    for dist_name in {pypi_name, norm, norm.replace("-", "_")}:
+        try:
+            importlib.metadata.distribution(dist_name)
+            return True
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return False
+
+
+def analyze_skill_dependencies(
+    *,
+    entries: dict[str, bytes] | None = None,
+    package_uri: str | None = None,
+) -> dict[str, Any]:
+    """解析技能包的 requirements.txt、y-point.yaml 与 scripts/*.py 导入依赖，并校验宿主机与预制沙箱镜像覆盖度。"""
+    file_map: dict[str, bytes] = {}
+    if entries is not None:
+        file_map = dict(entries)
+    elif package_uri:
+        pkg_dir = resolve_skill_package_dir(package_uri)
+        if pkg_dir:
+            for fp in pkg_dir.rglob("*"):
+                if fp.is_file():
+                    rel = fp.relative_to(pkg_dir).as_posix()
+                    if rel.lower() in {"requirements.txt", "scripts/requirements.txt", "y-point.yaml", "y-point.yml"} or (
+                        rel.lower().startswith("scripts/") and rel.lower().endswith(".py")
+                    ):
+                        try:
+                            file_map[rel] = fp.read_bytes()
+                        except OSError:
+                            continue
+
+    discovered: dict[str, dict[str, Any]] = {}
+    stdlib_names = set(getattr(sys, "stdlib_module_names", set())) | set(sys.builtin_module_names)
+    local_script_stems = {
+        Path(p).stem.lower()
+        for p in file_map
+        if p.lower().startswith("scripts/") and p.lower().endswith(".py")
+    }
+
+    def _add_dep(raw_pkg: str, *, specifier: str = "", source: str, import_hint: str | None = None) -> None:
+        norm = _normalize_pkg_name(raw_pkg)
+        if not norm or norm in {"python", "pip", "setuptools", "wheel"}:
+            return
+        if norm in discovered:
+            if source == "requirements.txt":
+                discovered[norm]["source"] = "requirements.txt"
+                if specifier:
+                    discovered[norm]["specifier"] = specifier
+            return
+        in_host = _is_pkg_installed_in_host(norm, import_hint=import_hint)
+        in_sandbox = norm in _PREBUILT_SANDBOX_PACKAGES
+        discovered[norm] = {
+            "package": norm,
+            "specifier": specifier,
+            "source": source,
+            "installed_in_host": in_host,
+            "installed_in_sandbox_image": in_sandbox,
+        }
+
+    for rel_path, raw in file_map.items():
+        low = rel_path.lower()
+        if low in {"requirements.txt", "scripts/requirements.txt"}:
+            text = raw.decode("utf-8", errors="replace")
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", "-r", "--", "-e", "git+", "http://", "https://")):
+                    continue
+                m = _REQ_LINE_RE.match(stripped)
+                if m:
+                    _add_dep(m.group(1), specifier=m.group(2) or "", source="requirements.txt")
+        elif low in {"y-point.yaml", "y-point.yml"}:
+            try:
+                loaded = yaml.safe_load(raw.decode("utf-8", errors="replace"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("dependencies"), list):
+                    for dep in loaded["dependencies"]:
+                        m = _REQ_LINE_RE.match(str(dep or "").strip())
+                        if m:
+                            _add_dep(m.group(1), specifier=m.group(2) or "", source="y-point.yaml")
+            except Exception:
+                pass
+
+    for rel_path, raw in file_map.items():
+        low = rel_path.lower()
+        if not (low.startswith("scripts/") and low.endswith(".py")):
+            continue
+        try:
+            tree = ast.parse(raw.decode("utf-8", errors="replace"), filename=rel_path)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            mod_roots: list[str] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = (alias.name or "").split(".", 1)[0].strip()
+                    if root_mod:
+                        mod_roots.append(root_mod)
+            elif isinstance(node, ast.ImportFrom):
+                if getattr(node, "level", 0) and node.level > 0:
+                    continue
+                root_mod = (node.module or "").split(".", 1)[0].strip()
+                if root_mod:
+                    mod_roots.append(root_mod)
+            for root_mod in mod_roots:
+                low_mod = root_mod.lower()
+                if root_mod in stdlib_names or low_mod in stdlib_names or low_mod in local_script_stems:
+                    continue
+                pypi_name = _IMPORT_TO_PYPI.get(low_mod, root_mod)
+                _add_dep(pypi_name, source="script_import", import_hint=root_mod)
+
+    items = sorted(discovered.values(), key=lambda x: x["package"])
+    missing_host = [x["package"] for x in items if not x["installed_in_host"]]
+    missing_sandbox = [x["package"] for x in items if not x["installed_in_sandbox_image"]]
+    conf = get_config()
+    sandbox_mode = (conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower()
+    default_image = (conf.OPENSANDBOX_DEFAULT_IMAGE or "python:3.12-slim").strip()
+    recommend_prebuilt = bool(items and sandbox_mode == "opensandbox" and default_image == "python:3.12-slim")
+
+    return {
+        "items": items,
+        "missing_in_host": missing_host,
+        "missing_in_sandbox_image": missing_sandbox,
+        "sandbox_mode": sandbox_mode,
+        "opensandbox_default_image": default_image,
+        "recommend_switch_to_prebuilt_image": recommend_prebuilt,
+    }
+
+
 async def preview_skill_package(
     db: AsyncSession,
     *,
     entries: dict[str, bytes],
     root_hint: str,
 ) -> dict[str, Any]:
-    """预解析技能包元信息、目录清单与冲突状态（不写盘、不入库）。"""
+    """预解析技能包元信息、目录清单、第三方依赖健康度与冲突状态（不写盘、不入库）。"""
     parsed = _parse_package_entries(entries, root_hint)
     code = parsed["metadata"]["code"]
     existing = (
@@ -345,11 +538,13 @@ async def preview_skill_package(
             select(SkillDefinition).where(SkillDefinition.code == code, SkillDefinition.is_deleted == 0)
         )
     ).scalars().first()
+    dependencies = analyze_skill_dependencies(entries=parsed["entries"])
     return {
         "metadata": parsed["metadata"],
         "manifest": parsed["manifest"],
         "summary": parsed["summary"],
         "has_scripts": parsed["summary"]["scripts"] > 0,
+        "dependencies": dependencies,
         "conflict_exists": existing is not None,
         "existing_skill_uid": existing.skill_uid if existing else None,
         "existing_skill_name": existing.name if existing else None,
@@ -553,6 +748,109 @@ def build_standard_skill_md(item: SkillDefinition) -> str:
     yaml_text = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
     body = (item.instructions_markdown or "").strip()
     return f"---\n{yaml_text}\n---\n\n{body}\n"
+
+
+def _build_manifest_entry(rel_path: str, raw: bytes) -> dict[str, Any]:
+    mime_type, _ = mimetypes.guess_type(rel_path)
+    return {
+        "path": rel_path,
+        "category": classify_skill_path(rel_path),
+        "size_bytes": len(raw),
+        "mime_type": mime_type or ("text/plain" if _is_text_file(rel_path, raw) else "application/octet-stream"),
+        "is_binary": not _is_text_file(rel_path, raw),
+        "sha256": hashlib.sha256(raw).hexdigest()[:16],
+    }
+
+
+def sync_skill_md_to_package_disk(item: SkillDefinition) -> None:
+    """当 DB 中的技能指令或元数据更新时，同步覆写已落盘技能包根目录的 SKILL.md 与文件清单。"""
+    pkg_dir = resolve_skill_package_dir(item.package_uri)
+    if not pkg_dir:
+        return
+    raw_md = build_standard_skill_md(item).encode("utf-8")
+    (pkg_dir / "SKILL.md").write_bytes(raw_md)
+    manifest = [m for m in (item.package_manifest_json or []) if isinstance(m, dict) and str(m.get("path") or "").lower() != "skill.md"]
+    manifest.append(_build_manifest_entry("SKILL.md", raw_md))
+    manifest.sort(key=lambda m: str(m.get("path") or ""))
+    item.package_manifest_json = manifest
+
+
+async def update_skill_package_file(
+    db: AsyncSession,
+    skill_uid: str,
+    rel_path: str,
+    content: str,
+    *,
+    actor: Admin,
+) -> dict[str, Any]:
+    """在线编辑并保存技能包内的文本文件（带权限、路径穿越与 Python 语法校验，编辑 SKILL.md 时反向同步 DB）。"""
+    item = (
+        await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))
+    ).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    assert_owner_or_admin(actor, item.owner_id, resource_name="技能")
+
+    pkg_dir = resolve_skill_package_dir(item.package_uri)
+    if not pkg_dir:
+        raise CustomException(status_code=404, detail="当前技能不包含已落盘的技能包文件", custom_code=10002)
+
+    clean_rel = _normalize_rel_path(rel_path)
+    if not clean_rel:
+        raise CustomException(status_code=400, detail="文件路径不合法", custom_code=10005)
+    if clean_rel.lower() == "skill.md":
+        clean_rel = "SKILL.md"
+    if not _is_text_file(clean_rel):
+        raise CustomException(status_code=400, detail=f"仅支持在线编辑文本文件：{clean_rel}", custom_code=10005)
+
+    raw_bytes = content.encode("utf-8")
+    if len(raw_bytes) > _MAX_TEXT_EDIT_BYTES:
+        raise CustomException(status_code=400, detail="在线编辑文本文件不能超过 128 KB", custom_code=10005)
+
+    if clean_rel.lower().endswith(".py"):
+        try:
+            ast.parse(content, filename=clean_rel)
+        except SyntaxError as exc:
+            raise CustomException(
+                status_code=400,
+                detail=f"Python 语法校验未通过（第 {exc.lineno or '?'} 行）：{exc.msg}",
+                custom_code=10005,
+            ) from exc
+
+    target = (pkg_dir / clean_rel).resolve()
+    try:
+        target.relative_to(pkg_dir)
+    except ValueError as exc:
+        raise CustomException(status_code=400, detail="禁止写入技能包目录之外的文件", custom_code=10005) from exc
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw_bytes)
+
+    manifest = [m for m in (item.package_manifest_json or []) if isinstance(m, dict) and str(m.get("path") or "") != clean_rel]
+    manifest.append(_build_manifest_entry(clean_rel, raw_bytes))
+    manifest.sort(key=lambda m: str(m.get("path") or ""))
+    item.package_manifest_json = manifest
+
+    if clean_rel == "SKILL.md":
+        fm, body = parse_skill_markdown(content)
+        item.instructions_markdown = body
+        if isinstance(fm.get("description"), str) and fm["description"].strip():
+            item.description = fm["description"].strip()[:512]
+        if isinstance(fm.get("version"), str) and fm["version"].strip():
+            item.version = fm["version"].strip()[:32]
+        raw_tags = fm.get("tags")
+        if isinstance(raw_tags, list):
+            item.tags_json = [str(t).strip() for t in raw_tags if str(t).strip()][:20]
+
+    await db.commit()
+    await db.refresh(item)
+    file_info = read_skill_package_file(item.package_uri, item.package_manifest_json, clean_rel)
+    return {
+        "file": file_info,
+        "manifest": list(item.package_manifest_json or []),
+        "summary": summarize_package_manifest(item.package_manifest_json),
+        "dependencies": analyze_skill_dependencies(package_uri=item.package_uri),
+    }
 
 
 async def export_skill_package_zip(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> tuple[str, bytes]:

@@ -694,6 +694,8 @@ async def build_agent_config_snapshot(
     enable_web_search_override: bool | None = None,
     team_context: dict[str, Any] | None = None,
     team_shared_instructions: str | None = None,
+    team_authorized_kb_uids: list[str] | None = None,
+    team_authorized_skill_uids: list[str] | None = None,
     actor: Admin | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户权限与消息动态匹配候选子 Agent 与能力池。"""
@@ -785,6 +787,8 @@ async def build_agent_config_snapshot(
     effective_extra_subagents: list[str] = list(extra_subagent_uids or [])
     effective_extra_kbs: list[str] = list(extra_kb_uids or [])
     effective_extra_skills: list[str] = list(extra_skill_uids or [])
+    auth_team_kbs: set[str] = {str(u).strip() for u in (team_authorized_kb_uids or []) if str(u).strip()}
+    auth_team_skills: set[str] = {str(u).strip() for u in (team_authorized_skill_uids or []) if str(u).strip()}
     team_member_meta_by_uid: dict[str, dict[str, Any]] = {}
     if team_context:
         for tm in team_context.get("members") or []:
@@ -797,11 +801,23 @@ async def build_agent_config_snapshot(
             if m_uid and m_uid not in effective_extra_subagents:
                 effective_extra_subagents.append(m_uid)
         for kb_uid in team_context.get("shared_kb_uids") or []:
-            if kb_uid and kb_uid not in effective_extra_kbs:
-                effective_extra_kbs.append(kb_uid)
+            clean_kb = str(kb_uid).strip()
+            if clean_kb:
+                auth_team_kbs.add(clean_kb)
+                if clean_kb not in effective_extra_kbs:
+                    effective_extra_kbs.append(clean_kb)
         for sk_uid in team_context.get("shared_skill_uids") or []:
-            if sk_uid and sk_uid not in effective_extra_skills:
-                effective_extra_skills.append(sk_uid)
+            clean_sk = str(sk_uid).strip()
+            if clean_sk:
+                auth_team_skills.add(clean_sk)
+                if clean_sk not in effective_extra_skills:
+                    effective_extra_skills.append(clean_sk)
+    for kb_uid in sorted(auth_team_kbs):
+        if kb_uid not in effective_extra_kbs:
+            effective_extra_kbs.append(kb_uid)
+    for sk_uid in sorted(auth_team_skills):
+        if sk_uid not in effective_extra_skills:
+            effective_extra_skills.append(sk_uid)
 
     # 动态匹配可用子 Agent（排除自身及当前调用链祖先，防止循环委派，并按调用者权限隔离私有 Agent）
     user_pinned_uids = set(extra_subagent_uids or [])
@@ -992,9 +1008,10 @@ async def build_agent_config_snapshot(
         .order_by(SkillDefinition.id.asc())
     )
     if non_admin_actor is not None:
-        skill_pool_stmt = skill_pool_stmt.where(
-            or_(SkillDefinition.owner_id == non_admin_actor.id, SkillDefinition.owner_id.is_(None))
-        )
+        skill_conds = [SkillDefinition.owner_id == non_admin_actor.id, SkillDefinition.owner_id.is_(None)]
+        if auth_team_skills:
+            skill_conds.append(SkillDefinition.skill_uid.in_(sorted(auth_team_skills)))
+        skill_pool_stmt = skill_pool_stmt.where(or_(*skill_conds))
     all_enabled_skills = (await db.execute(skill_pool_stmt)).scalars().all()
     skill_route_result = resolve_skill_candidates_for_turn(
         user_message=user_message,
@@ -1042,7 +1059,10 @@ async def build_agent_config_snapshot(
         .order_by(KnowledgeBase.id.asc())
     )
     if non_admin_actor is not None:
-        kb_pool_stmt = kb_pool_stmt.where(or_(KnowledgeBase.owner_id == non_admin_actor.id, KnowledgeBase.owner_id.is_(None)))
+        kb_conds = [KnowledgeBase.owner_id == non_admin_actor.id, KnowledgeBase.owner_id.is_(None)]
+        if auth_team_kbs:
+            kb_conds.append(KnowledgeBase.kb_uid.in_(sorted(auth_team_kbs)))
+        kb_pool_stmt = kb_pool_stmt.where(or_(*kb_conds))
     all_enabled_kbs = (await db.execute(kb_pool_stmt)).scalars().all()
     doc_filenames_by_kb: dict[str, list[str]] = {}
     if all_enabled_kbs:

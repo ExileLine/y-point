@@ -10,6 +10,8 @@ from app.models.tools.mcp_server import McpServer
 
 _EN_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
 _ZH_BLOCK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ALNUM_CJK_RE = re.compile(r"[a-z0-9]+[\u4e00-\u9fff]{1,3}")
+_CJK_ALNUM_RE = re.compile(r"[\u4e00-\u9fff]{1,3}[a-z0-9]+")
 
 _STOP_WORDS = {
     "请帮我",
@@ -106,7 +108,7 @@ _BILINGUAL_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 def _extract_tokens(text: str) -> set[str]:
-    """提取中英文混合词元（英文词元 + 中文 2-gram/3-gram）。"""
+    """提取中英文混合词元（英文词元 + 中英数字复合词元 + 中文 2-gram/3-gram）。"""
     if not text:
         return set()
     lower = text.lower()
@@ -114,6 +116,26 @@ def _extract_tokens(text: str) -> set[str]:
     for word in _EN_TOKEN_RE.findall(lower):
         if word not in _STOP_WORDS:
             tokens.add(word)
+    for compound in _ALNUM_CJK_RE.findall(lower):
+        if compound not in _STOP_WORDS:
+            tokens.add(compound)
+        m_tail = re.match(r"^([a-z0-9]+)([\u4e00-\u9fff]{1,3})$", compound)
+        if m_tail:
+            alnum_part, zh_part = m_tail.group(1), m_tail.group(2)
+            if len(zh_part) > 1:
+                tokens.add(f"{alnum_part}{zh_part[0]}")
+            if len(zh_part) > 2:
+                tokens.add(f"{alnum_part}{zh_part[:2]}")
+    for compound in _CJK_ALNUM_RE.findall(lower):
+        if compound not in _STOP_WORDS:
+            tokens.add(compound)
+        m_head = re.match(r"^([\u4e00-\u9fff]{1,3})([a-z0-9]+)$", compound)
+        if m_head:
+            zh_part, alnum_part = m_head.group(1), m_head.group(2)
+            if len(zh_part) > 1:
+                tokens.add(f"{zh_part[-1]}{alnum_part}")
+            if len(zh_part) > 2:
+                tokens.add(f"{zh_part[-2:]}{alnum_part}")
     for block in _ZH_BLOCK_RE.findall(text):
         length = len(block)
         for n in (2, 3):
@@ -126,26 +148,62 @@ def _extract_tokens(text: str) -> set[str]:
     return tokens
 
 
-def _expand_bilingual_tokens(user_message: str, direct_tokens: set[str]) -> set[str]:
-    """按轻量领域词典扩展中英跨语言检索词，不修改原始直接词元。"""
+def _trigger_matched(trigger: str, lower_msg: str, direct_tokens: set[str]) -> bool:
+    if trigger in direct_tokens:
+        return True
+    # 短英文词元必须整词命中 direct_tokens，避免 "api"/"go"/"ui" 在普通英文单词子串中误触发
+    if trigger.isascii() and len(trigger) <= 3:
+        return False
+    return trigger in lower_msg
+
+
+def _expand_synonym_table(
+    user_message: str,
+    direct_tokens: set[str],
+    table: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...],
+) -> set[str]:
+    """双向中英同义扩展：中文触发英文同义词，英文也可反向触发中文同义词。"""
     if not user_message:
         return set()
     lower_msg = user_message.lower()
     expanded: set[str] = set()
-    for triggers, synonyms in _BILINGUAL_SYNONYMS:
-        if any(t in lower_msg or t in direct_tokens for t in triggers):
-            expanded.update(synonyms)
+    for group_a, group_b in table:
+        hit_a = any(_trigger_matched(t, lower_msg, direct_tokens) for t in group_a)
+        hit_b = any(_trigger_matched(t, lower_msg, direct_tokens) for t in group_b)
+        if hit_a:
+            expanded.update(group_b)
+        if hit_b:
+            expanded.update(group_a)
     return expanded - direct_tokens
 
 
+def _expand_bilingual_tokens(user_message: str, direct_tokens: set[str]) -> set[str]:
+    """按轻量领域词典双向扩展中英跨语言检索词，不修改原始直接词元。"""
+    return _expand_synonym_table(user_message, direct_tokens, _BILINGUAL_SYNONYMS)
+
+
+def _is_cjk_token(tok: str) -> bool:
+    return bool(tok) and all("\u4e00" <= ch <= "\u9fff" for ch in tok)
+
+
 def _overlap_terms(query_tokens: set[str], target_text: str) -> list[str]:
-    """计算查询词元与目标文本的命中共现词。"""
+    """计算查询词元与目标文本的命中共现词，并剔除已被 3-gram 覆盖的冗余 2-gram 防线性虚高。"""
     if not query_tokens or not target_text:
         return []
     target_tokens = _extract_tokens(target_text)
     lower_target = target_text.lower()
-    hits = [tok for tok in query_tokens if tok in target_tokens or (len(tok) >= 3 and tok in lower_target)]
-    return sorted(set(hits))
+    raw_hits = {tok for tok in query_tokens if tok in target_tokens or (len(tok) >= 3 and tok in lower_target)}
+    if not raw_hits:
+        return []
+    cjk_tri = [h for h in raw_hits if len(h) >= 3 and _is_cjk_token(h)]
+    if cjk_tri:
+        pruned = {
+            h
+            for h in raw_hits
+            if not (len(h) == 2 and _is_cjk_token(h) and any(h in tri for tri in cjk_tri))
+        }
+        return sorted(pruned)
+    return sorted(raw_hits)
 
 
 def _mcp_row_to_spec(
@@ -251,13 +309,18 @@ def resolve_mcp_candidates_for_turn(
         name_target = f"{row.name} {row.code}"
         name_hits = _overlap_terms(direct_tokens, name_target)
         if name_hits:
-            score += 5.0 * len(name_hits)
+            score += 5.0 * min(len(name_hits), 4)
             reasons.append(f"名称命中: {'/'.join(name_hits[:3])}")
+        else:
+            name_exp = _overlap_terms(expanded_tokens, name_target)
+            if name_exp:
+                score += 2.5 * min(len(name_exp), 2)
+                reasons.append(f"语义命中名称: {'/'.join(name_exp[:3])}")
 
         desc_target = row.description or ""
         desc_direct = _overlap_terms(direct_tokens, desc_target)
         if desc_direct:
-            score += 3.0 * len(desc_direct)
+            score += 3.0 * min(len(desc_direct), 4)
             reasons.append(f"说明命中: {'/'.join(desc_direct[:3])}")
         desc_exp = _overlap_terms(expanded_tokens, desc_target)
         if desc_exp:

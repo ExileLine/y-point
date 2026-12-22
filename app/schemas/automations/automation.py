@@ -35,6 +35,7 @@ class ScheduledTaskCreateIn(BaseModel):
     agent_uid: str = Field(min_length=1, max_length=64, description="执行该任务的目标 Agent UID")
     team_uid: str | None = Field(default=None, max_length=64, description="可选：绑定执行该任务的智能体团队 UID")
     model_uid: str | None = Field(default=None, max_length=64, description="可选：临时覆盖使用的模型 UID")
+    apply_model_to_subagents: bool = Field(default=True, description="指定模型时是否同步覆盖团队成员与子 Agent 模型")
     prompt: str = Field(min_length=1, max_length=20000, description="每次触发时下发给 Agent 的任务指令")
     thinking_mode: ThinkingModeLiteral = Field(default="auto", description="思考模式（enabled / auto / disabled）")
     enable_web_search: bool = Field(default=True, description="是否允许本次任务使用内置联网搜索与网页抓取")
@@ -53,6 +54,8 @@ class ScheduledTaskCreateIn(BaseModel):
     webhook_secret: str | None = Field(default=None, max_length=512, description="可选：加签密钥（飞书/钉钉/自定义）")
     notify_policy: NotifyPolicyLiteral = Field(default="always", description="推送策略（always / on_error / on_keyword）")
     notify_keywords: list[str] = Field(default_factory=list, description="命中关键词推送列表")
+    auto_share_on_notify: bool = Field(default=False, description="群机器人推送时自动生成免登录只读报告分享链接")
+    share_expires_in_days: int | None = Field(default=7, ge=1, le=365, description="自动生成分享链接有效天数（空为永久）")
     is_enabled: bool = Field(default=True, description="是否立即启用定时调度")
 
     @field_validator("name")
@@ -107,6 +110,7 @@ class ScheduledTaskUpdateIn(BaseModel):
     agent_uid: str | None = Field(default=None, min_length=1, max_length=64)
     team_uid: str | None = Field(default=None, max_length=64)
     model_uid: str | None = Field(default=None, max_length=64)
+    apply_model_to_subagents: bool | None = Field(default=None)
     prompt: str | None = Field(default=None, min_length=1, max_length=20000)
     thinking_mode: ThinkingModeLiteral | None = Field(default=None)
     enable_web_search: bool | None = Field(default=None)
@@ -127,6 +131,8 @@ class ScheduledTaskUpdateIn(BaseModel):
     clear_webhook_secret: bool = Field(default=False, description="是否清空已保存的加签密钥")
     notify_policy: NotifyPolicyLiteral | None = Field(default=None)
     notify_keywords: list[str] | None = Field(default=None)
+    auto_share_on_notify: bool | None = Field(default=None)
+    share_expires_in_days: int | None = Field(default=None, ge=1, le=365)
     is_enabled: bool | None = Field(default=None)
 
     @field_validator("name")

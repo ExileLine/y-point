@@ -6,7 +6,12 @@ from typing import Any
 
 from app.core.enums import SkillLoadMode
 from app.models.skills.skill_definition import SkillDefinition
-from app.runtime.engine.mcp_matcher import _expand_bilingual_tokens, _extract_tokens, _overlap_terms
+from app.runtime.engine.mcp_matcher import (
+    _expand_bilingual_tokens,
+    _expand_synonym_table,
+    _extract_tokens,
+    _overlap_terms,
+)
 
 # 轻量技能领域中英同义扩展，提升中文任务描述对英文技能名称/说明的召回率
 _SKILL_BILINGUAL_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -34,18 +39,17 @@ _SKILL_BILINGUAL_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] =
         ("前端", "界面", "样式", "组件", "设计"),
         ("ui", "ux", "frontend", "react", "css", "design"),
     ),
+    (
+        ("表格", "工作簿", "报表", "统计表", "导出excel", "电子表格"),
+        ("excel", "xlsx", "spreadsheet", "openpyxl", "pandas", "csv", "workbook"),
+    ),
 )
 
 
 def _expand_skill_tokens(user_message: str, direct_tokens: set[str]) -> set[str]:
-    """合并通用双语扩展与技能领域扩展词元。"""
+    """合并通用双语扩展与技能领域双向扩展词元。"""
     expanded = set(_expand_bilingual_tokens(user_message, direct_tokens))
-    if not user_message:
-        return expanded
-    lower_msg = user_message.lower()
-    for triggers, synonyms in _SKILL_BILINGUAL_SYNONYMS:
-        if any(t in lower_msg or t in direct_tokens for t in triggers):
-            expanded.update(synonyms)
+    expanded.update(_expand_synonym_table(user_message, direct_tokens, _SKILL_BILINGUAL_SYNONYMS))
     return expanded - direct_tokens
 
 
@@ -151,8 +155,13 @@ def resolve_skill_candidates_for_turn(
         name_target = f"{row.name} {row.code}"
         name_hits = _overlap_terms(direct_tokens, name_target)
         if name_hits:
-            score += 5.0 * len(name_hits)
+            score += 5.0 * min(len(name_hits), 4)
             reasons.append(f"名称命中: {'/'.join(name_hits[:3])}")
+        else:
+            name_exp = _overlap_terms(expanded_tokens, name_target)
+            if name_exp:
+                score += 2.5 * min(len(name_exp), 2)
+                reasons.append(f"语义命中名称: {'/'.join(name_exp[:3])}")
 
         tags_blob = " ".join(str(t) for t in (row.tags_json or []) if t)
         if tags_blob:
@@ -160,11 +169,16 @@ def resolve_skill_candidates_for_turn(
             if tag_hits:
                 score += 4.0 * min(len(tag_hits), 3)
                 reasons.append(f"标签命中: {'/'.join(tag_hits[:3])}")
+            else:
+                tag_exp = _overlap_terms(expanded_tokens, tags_blob)
+                if tag_exp:
+                    score += 2.0 * min(len(tag_exp), 2)
+                    reasons.append(f"语义命中标签: {'/'.join(tag_exp[:3])}")
 
         desc_target = row.description or ""
         desc_direct = _overlap_terms(direct_tokens, desc_target)
         if desc_direct:
-            score += 3.0 * len(desc_direct)
+            score += 3.0 * min(len(desc_direct), 4)
             reasons.append(f"说明命中: {'/'.join(desc_direct[:3])}")
         desc_exp = _overlap_terms(expanded_tokens, desc_target)
         if desc_exp:

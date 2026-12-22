@@ -15,7 +15,7 @@ from typing import Any
 
 from loguru import logger
 import shortuuid
-from sqlalchemy import or_, select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
@@ -39,6 +39,7 @@ from app.runtime.executor.run_executor import run_executor
 from app.runtime.harness.web_toolset import validate_public_http_url
 from app.schemas.automations.automation import ScheduledTaskCreateIn, ScheduledTaskUpdateIn, WebhookTestIn
 from app.schemas.sessions.session import SessionCreateIn
+from app.schemas.sessions.share import SessionShareCreateIn
 from app.services.agents.agent_service import assert_can_use_agent, assert_can_use_model
 from app.services.automations.webhook_notifier import (
     mask_webhook_url,
@@ -46,7 +47,7 @@ from app.services.automations.webhook_notifier import (
     should_send_notification,
 )
 from app.services.runs import run_service
-from app.services.sessions import session_service
+from app.services.sessions import session_service, share_service
 from app.tasks import scheduler as scheduler_module
 
 _active_task_uids: set[str] = set()
@@ -209,6 +210,7 @@ def _serialize_task(
         "team_uid": row.team_uid,
         "team_name": tm.name if tm else None,
         "model_uid": row.model_uid,
+        "apply_model_to_subagents": bool(row.apply_model_to_subagents),
         "prompt": row.prompt,
         "thinking_mode": row.thinking_mode or "auto",
         "enable_web_search": bool(row.enable_web_search),
@@ -228,6 +230,8 @@ def _serialize_task(
         "has_webhook_secret": bool(row.webhook_secret_encrypted),
         "notify_policy": row.notify_policy or "always",
         "notify_keywords": list(row.notify_keywords_json or []),
+        "auto_share_on_notify": bool(row.auto_share_on_notify),
+        "share_expires_in_days": row.share_expires_in_days,
         "is_enabled": bool(row.is_enabled),
         "is_running_now": row.task_uid in _active_task_uids,
         "next_run_at": _compute_task_next_run_str(row),
@@ -429,6 +433,7 @@ async def create_scheduled_task(
         agent_uid=payload.agent_uid,
         team_uid=tm.team_uid if tm else None,
         model_uid=(payload.model_uid or "").strip() or None,
+        apply_model_to_subagents=bool(payload.apply_model_to_subagents),
         prompt=payload.prompt,
         thinking_mode=payload.thinking_mode,
         enable_web_search=bool(payload.enable_web_search),
@@ -447,6 +452,8 @@ async def create_scheduled_task(
         inbound_secret_encrypted=encrypt_secret(clean_in_secret) if clean_in_secret else None,
         notify_policy=payload.notify_policy,
         notify_keywords_json=list(payload.notify_keywords),
+        auto_share_on_notify=bool(payload.auto_share_on_notify),
+        share_expires_in_days=payload.share_expires_in_days,
         is_enabled=bool(payload.is_enabled),
     )
     db.add(row)
@@ -558,6 +565,12 @@ async def update_scheduled_task(
         row.notify_policy = payload.notify_policy
     if "notify_keywords" in fields and payload.notify_keywords is not None:
         row.notify_keywords_json = list(payload.notify_keywords)
+    if "apply_model_to_subagents" in fields and payload.apply_model_to_subagents is not None:
+        row.apply_model_to_subagents = bool(payload.apply_model_to_subagents)
+    if "auto_share_on_notify" in fields and payload.auto_share_on_notify is not None:
+        row.auto_share_on_notify = bool(payload.auto_share_on_notify)
+    if "share_expires_in_days" in fields:
+        row.share_expires_in_days = payload.share_expires_in_days
     if "is_enabled" in fields and payload.is_enabled is not None:
         row.is_enabled = bool(payload.is_enabled)
 
@@ -651,9 +664,13 @@ async def _prepare_task_run(
             raise CustomException(status_code=403, detail="任务归属用户不存在或已被禁用", custom_code=403)
 
         effective_team_uid: str | None = None
+        effective_agent_uid = row.agent_uid
         if row.team_uid:
             tm = await _validate_team_optional(db, team_uid=row.team_uid, actor=owner)
-            effective_team_uid = tm.team_uid if tm else None
+            if tm:
+                effective_team_uid = tm.team_uid
+                if tm.coordinator_agent_uid:
+                    effective_agent_uid = tm.coordinator_agent_uid
 
         session_uid: str | None = None
         if row.session_mode == "fixed_session" and row.fixed_session_uid:
@@ -677,7 +694,7 @@ async def _prepare_task_run(
                 db,
                 int(owner.id),
                 SessionCreateIn(
-                    default_agent_uid=row.agent_uid,
+                    default_agent_uid=effective_agent_uid,
                     team_uid=effective_team_uid,
                     title=title[:64],
                 ),
@@ -695,9 +712,10 @@ async def _prepare_task_run(
             user_id=int(owner.id),
             session_uid=session_uid,
             user_message=prompt_override or row.prompt,
-            agent_uid=row.agent_uid,
+            agent_uid=None if effective_team_uid else effective_agent_uid,
             team_uid=effective_team_uid,
             model_uid=row.model_uid,
+            apply_model_to_subagents=bool(row.model_uid and row.apply_model_to_subagents),
             thinking_mode=row.thinking_mode or "auto",
             trigger_type=effective_trigger,
             extra_subagent_uids=list(row.extra_subagent_uids_json or []),
@@ -777,6 +795,40 @@ async def _execute_and_finalize_scheduled_run(
                 row.last_notify_status = "skipped"
                 row.last_notify_error = None
             else:
+                public_base = (get_config().PUBLIC_BASE_URL or "").strip().rstrip("/")
+                session_url = f"{public_base}/chat?session={session_uid}" if public_base else f"/chat?session={session_uid}"
+                share_url: str | None = None
+                if bool(row.auto_share_on_notify):
+                    try:
+                        owner = (
+                            await db.execute(select(Admin).where(Admin.id == row.owner_id, Admin.is_deleted == 0))
+                        ).scalars().first()
+                        if owner:
+                            share_data = await share_service.create_session_share(
+                                db,
+                                session_uid=session_uid,
+                                payload=SessionShareCreateIn(
+                                    title=f"{task_name} · 自动执行报告"[:255],
+                                    expires_in_days=row.share_expires_in_days,
+                                    lock_to_current_messages=True,
+                                    include_reasoning=False,
+                                    include_tools=True,
+                                    include_attachments=False,
+                                ),
+                                actor=owner,
+                            )
+                            s_path = str(share_data.get("share_path") or "")
+                            s_tok = str(share_data.get("share_token") or "")
+                            if s_path:
+                                share_url = f"{public_base}{s_path}" if public_base else s_path
+                            if s_tok:
+                                for art_item in artifacts:
+                                    art_uid = art_item["artifact_uid"]
+                                    dl_path = f"/api/v1/public/shares/{s_tok}/artifacts/{art_uid}/download"
+                                    art_item["download_url"] = f"{public_base}{dl_path}" if public_base else dl_path
+                    except Exception as share_exc:
+                        logger.warning(f"自动生成任务报告分享链接失败: task_uid={row.task_uid}, err={share_exc}")
+
                 res = await send_webhook_notification(
                     webhook_type=webhook_type,
                     webhook_url=webhook_url,
@@ -791,6 +843,8 @@ async def _execute_and_finalize_scheduled_run(
                     artifacts=artifacts,
                     triggered_at=_fmt_dt(row.last_run_at),
                     secret=webhook_secret or None,
+                    share_url=share_url,
+                    session_url=session_url,
                 )
                 row.last_notify_status = "sent" if res["ok"] else "failed"
                 row.last_notify_error = (res.get("error") or "")[:500] or None
@@ -1015,15 +1069,19 @@ async def list_scheduled_task_runs(
     assert_owner_or_admin(actor, row.owner_id, resource_name="定时任务")
 
     safe_limit = max(1, min(int(limit or 20), 100))
+    match_conds = [cast(AgentRun.input_payload_json, String).contains(task_uid)]
+    if row.last_run_uid:
+        match_conds.append(AgentRun.run_uid == row.last_run_uid)
     rows = (
         await db.execute(
             select(AgentRun)
             .where(
                 AgentRun.trigger_type.in_([RunTriggerType.SCHEDULED, RunTriggerType.WEBHOOK]),
                 AgentRun.is_deleted == 0,
+                or_(*match_conds),
             )
             .order_by(AgentRun.id.desc())
-            .limit(300)
+            .limit(safe_limit + 20)
         )
     ).scalars().all()
 

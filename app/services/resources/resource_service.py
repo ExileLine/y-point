@@ -28,7 +28,7 @@ from app.schemas.resources.resource import (
     SkillUpdateIn,
 )
 from app.services.agents.agent_service import assert_can_use_model
-from app.services.resources.skill_package_service import summarize_package_manifest
+from app.services.resources.skill_package_service import summarize_package_manifest, sync_skill_md_to_package_disk
 
 
 def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True, actor: Admin | None = None) -> dict[str, Any]:
@@ -164,6 +164,9 @@ async def update_skill(db: AsyncSession, skill_uid: str, payload: SkillUpdateIn,
 
     for key, value in data.items():
         setattr(item, key, value.value if hasattr(value, "value") else value)
+
+    if item.package_uri:
+        sync_skill_md_to_package_disk(item)
 
     await db.commit()
     await db.refresh(item)

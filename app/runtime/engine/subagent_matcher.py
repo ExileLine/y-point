@@ -2,7 +2,6 @@
 # @Author  : yangyuexiong
 # @File    : subagent_matcher.py
 
-import re
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -18,62 +17,7 @@ from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
 from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.tool_definition import ToolDefinition
-
-_EN_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
-_ZH_BLOCK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
-
-_STOP_WORDS = {
-    "请帮我",
-    "帮我",
-    "一下",
-    "一个",
-    "可以",
-    "需要",
-    "怎么",
-    "如何",
-    "什么",
-    "进行",
-    "完成",
-    "输出",
-    "给我",
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-}
-
-
-def _extract_tokens(text: str) -> set[str]:
-    """提取中英文混合检索词元（英文词元 + 中文 2-gram/3-gram）。"""
-    if not text:
-        return set()
-    lower = text.lower()
-    tokens: set[str] = set()
-    for word in _EN_TOKEN_RE.findall(lower):
-        if word not in _STOP_WORDS:
-            tokens.add(word)
-    for block in _ZH_BLOCK_RE.findall(text):
-        length = len(block)
-        for n in (2, 3):
-            if length < n:
-                continue
-            for idx in range(length - n + 1):
-                gram = block[idx : idx + n]
-                if gram not in _STOP_WORDS:
-                    tokens.add(gram)
-    return tokens
-
-
-def _overlap_terms(query_tokens: set[str], target_text: str) -> list[str]:
-    """计算查询词元与目标文本的命中共现词。"""
-    if not query_tokens or not target_text:
-        return []
-    target_tokens = _extract_tokens(target_text)
-    lower_target = target_text.lower()
-    hits = [tok for tok in query_tokens if tok in target_tokens or tok in lower_target]
-    return sorted(set(hits))
+from app.runtime.engine.mcp_matcher import _expand_bilingual_tokens, _extract_tokens, _overlap_terms
 
 
 async def load_available_subagents(
@@ -213,7 +157,9 @@ def match_subagents_for_message(
             pinned_order.append(uid)
     pinned_rank = {uid: idx for idx, uid in enumerate(pinned_order)}
 
-    query_tokens = _extract_tokens(user_message or "")
+    clean_msg = (user_message or "").strip()
+    query_tokens = _extract_tokens(clean_msg)
+    expanded_tokens = _expand_bilingual_tokens(clean_msg, query_tokens)
     pinned_scored: list[dict[str, Any]] = []
     non_pinned_scored: list[dict[str, Any]] = []
 
@@ -221,21 +167,29 @@ def match_subagents_for_message(
         score = 0.0
         reasons: list[str] = []
 
-        name_hits = _overlap_terms(query_tokens, f"{item['name']} {item['code']}")
+        name_target = f"{item['name']} {item['code']}"
+        name_hits = _overlap_terms(query_tokens, name_target)
         if name_hits:
-            score += 4.0 * len(name_hits)
+            score += 4.0 * min(len(name_hits), 4)
             reasons.append(f"名称命中: {'/'.join(name_hits[:3])}")
 
         tags_text = " ".join(item.get("tags") or [])
         tag_hits = _overlap_terms(query_tokens, tags_text)
         if tag_hits:
-            score += 3.5 * len(tag_hits)
+            score += 3.5 * min(len(tag_hits), 4)
             reasons.append(f"标签命中: {'/'.join(tag_hits[:3])}")
 
-        desc_hits = _overlap_terms(query_tokens, item.get("delegation_description") or "")
+        desc_text = item.get("delegation_description") or ""
+        desc_hits = _overlap_terms(query_tokens, desc_text)
         if desc_hits:
-            score += 2.5 * len(desc_hits)
+            score += 2.5 * min(len(desc_hits), 4)
             reasons.append(f"简介命中: {'/'.join(desc_hits[:3])}")
+
+        if expanded_tokens:
+            exp_hits = _overlap_terms(expanded_tokens, f"{name_target} {tags_text} {desc_text}")
+            if exp_hits:
+                score += 1.5 * min(len(exp_hits), 3)
+                reasons.append(f"双语语义命中: {'/'.join(exp_hits[:3])}")
 
         caps = item.get("capabilities_summary") or {}
         cap_text = " ".join(
@@ -243,12 +197,12 @@ def match_subagents_for_message(
         )
         cap_hits = _overlap_terms(query_tokens, cap_text)
         if cap_hits:
-            score += 2.0 * len(cap_hits)
+            score += 2.0 * min(len(cap_hits), 4)
             reasons.append(f"能力命中: {'/'.join(cap_hits[:3])}")
 
         prompt_hits = _overlap_terms(query_tokens, item.get("system_prompt_excerpt") or "")
         if prompt_hits:
-            score += 1.0 * len(prompt_hits)
+            score += 1.0 * min(len(prompt_hits), 3)
 
         is_pinned = item["agent_uid"] in pinned_set
         if is_pinned:
@@ -271,6 +225,12 @@ def match_subagents_for_message(
     if pinned_scored:
         non_pinned_limit = max(3, max_candidates - len(pinned_scored))
         selected = pinned_scored + non_pinned_scored[:non_pinned_limit]
+    elif clean_msg:
+        positive = [c for c in non_pinned_scored if c["match_score"] > 0]
+        if positive:
+            selected = positive[:max_candidates]
+        else:
+            selected = non_pinned_scored[: min(3, max_candidates)]
     else:
         selected = non_pinned_scored if len(non_pinned_scored) <= max_candidates else non_pinned_scored[:max_candidates]
 

@@ -28,6 +28,8 @@ RUN pip install --index-url "${PIP_INDEX_URL}" \
     pillow \
     python-dateutil \
     pytz \
-    pyyaml
+    pyyaml \
+    docxtpl \
+    jsonschema
 
 WORKDIR /workspace

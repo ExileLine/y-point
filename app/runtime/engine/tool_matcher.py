@@ -6,7 +6,12 @@ from typing import Any
 
 from app.core.enums import ApprovalPolicy, ToolCallability, ToolExecutionType
 from app.models.tools.tool_definition import ToolDefinition
-from app.runtime.engine.mcp_matcher import _expand_bilingual_tokens, _extract_tokens, _overlap_terms
+from app.runtime.engine.mcp_matcher import (
+    _expand_bilingual_tokens,
+    _expand_synonym_table,
+    _extract_tokens,
+    _overlap_terms,
+)
 
 _CUSTOM_EXECUTION_TYPES = frozenset(
     {
@@ -41,14 +46,9 @@ _TOOL_BILINGUAL_SYNONYMS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = 
 
 
 def _expand_tool_tokens(user_message: str, direct_tokens: set[str]) -> set[str]:
-    """合并通用双语扩展与自定义工具领域词元。"""
+    """合并通用双语扩展与自定义工具领域双向词元。"""
     expanded = set(_expand_bilingual_tokens(user_message, direct_tokens))
-    if not user_message:
-        return expanded
-    lower_msg = user_message.lower()
-    for triggers, synonyms in _TOOL_BILINGUAL_SYNONYMS:
-        if any(t in lower_msg or t in direct_tokens for t in triggers):
-            expanded.update(synonyms)
+    expanded.update(_expand_synonym_table(user_message, direct_tokens, _TOOL_BILINGUAL_SYNONYMS))
     return expanded - direct_tokens
 
 

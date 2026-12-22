@@ -966,6 +966,23 @@ export interface SkillPackageSummary {
   assets: number;
 }
 
+export interface SkillDependencyItem {
+  package: string;
+  specifier: string;
+  source: string;
+  installed_in_host: boolean;
+  installed_in_sandbox_image: boolean;
+}
+
+export interface SkillDependenciesReport {
+  items: SkillDependencyItem[];
+  missing_in_host: string[];
+  missing_in_sandbox_image: string[];
+  sandbox_mode: string;
+  opensandbox_default_image: string;
+  recommend_switch_to_prebuilt_image: boolean;
+}
+
 export interface SkillPackagePreviewResult {
   metadata: {
     code: string;
@@ -977,6 +994,7 @@ export interface SkillPackagePreviewResult {
   manifest: SkillPackageFileItem[];
   summary: SkillPackageSummary;
   has_scripts: boolean;
+  dependencies?: SkillDependenciesReport;
   conflict_exists: boolean;
   existing_skill_uid: string | null;
   existing_skill_name: string | null;
@@ -990,6 +1008,82 @@ export interface SkillFileContentResult {
   is_binary: boolean;
   truncated: boolean;
   content: string;
+}
+
+export interface SkillFileSaveResult {
+  file: SkillFileContentResult;
+  manifest: SkillPackageFileItem[];
+  summary: SkillPackageSummary;
+  dependencies?: SkillDependenciesReport;
+}
+
+export interface SkillScriptTestRunResult {
+  ok: boolean;
+  skill_code: string;
+  script_path: string;
+  sandbox_mode: string;
+  exit_code: number;
+  duration_ms: number;
+  timed_out: boolean;
+  stdout: string;
+  stderr: string;
+  error: string | null;
+  output_files: Array<{ name: string; rel_path: string; size_bytes: number; mime_type: string }>;
+}
+
+export interface SkillMatchDiagnoseResult {
+  message: string;
+  query_tokens: string[];
+  expanded_tokens: string[];
+  selected_skills: Array<{
+    skill_uid: string;
+    code: string;
+    name: string;
+    match_source: string;
+    match_score: number;
+    match_reasons: string[];
+  }>;
+  routing: {
+    total_enabled: number;
+    auto_matched_count: number;
+    skipped_count: number;
+  };
+}
+
+export async function updateSkillPackageFile(
+  skillUid: string,
+  path: string,
+  content: string,
+): Promise<SkillFileSaveResult> {
+  return request<SkillFileSaveResult>(`/api/v1/skills/${skillUid}/files/content`, {
+    method: "PUT",
+    body: JSON.stringify({ path, content }),
+  });
+}
+
+export async function testRunSkillScript(
+  skillUid: string,
+  payload: {
+    script_path: string;
+    arguments?: Record<string, unknown>;
+    cli_args?: string[] | null;
+    timeout_seconds?: number;
+  },
+): Promise<SkillScriptTestRunResult> {
+  return request<SkillScriptTestRunResult>(`/api/v1/skills/${skillUid}/scripts/test-run`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function diagnoseSkillMatch(
+  message: string,
+  maxAutoSkills = 5,
+): Promise<SkillMatchDiagnoseResult> {
+  return request<SkillMatchDiagnoseResult>("/api/v1/skills/diagnose-match", {
+    method: "POST",
+    body: JSON.stringify({ message, max_auto_skills: maxAutoSkills }),
+  });
 }
 
 async function triggerAuthenticatedDownload(url: string, fallbackFilename: string): Promise<void> {
@@ -1165,6 +1259,7 @@ export interface SessionShareItem {
   is_locked_snapshot: boolean;
   include_reasoning: boolean;
   include_tools: boolean;
+  include_attachments?: boolean;
   expires_at: string | null;
   is_revoked: boolean;
   revoked_at: string | null;
@@ -1179,6 +1274,7 @@ export interface SessionShareCreatePayload {
   lock_to_current_messages?: boolean;
   include_reasoning?: boolean;
   include_tools?: boolean;
+  include_attachments?: boolean;
 }
 
 export interface PublicShareToolItem {
@@ -1187,6 +1283,17 @@ export interface PublicShareToolItem {
   state: string;
   duration_ms: number | null;
   result_preview: string | null;
+  agent_name?: string | null;
+  is_subagent?: boolean;
+}
+
+export interface PublicShareAttachmentItem {
+  attachment_uid: string;
+  kind: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  content_url: string;
 }
 
 export interface PublicShareMessageItem {
@@ -1198,6 +1305,7 @@ export interface PublicShareMessageItem {
   run_uid: string | null;
   create_time: string | null;
   tool_invocations: PublicShareToolItem[];
+  attachments?: PublicShareAttachmentItem[];
 }
 
 export interface PublicShareDetail {
@@ -1208,6 +1316,7 @@ export interface PublicShareDetail {
   is_locked_snapshot: boolean;
   include_reasoning: boolean;
   include_tools: boolean;
+  include_attachments?: boolean;
   created_at: string | null;
   expires_at: string | null;
   view_count: number;
@@ -1728,6 +1837,7 @@ export interface ScheduledTaskItem {
   team_uid: string | null;
   team_name: string | null;
   model_uid: string | null;
+  apply_model_to_subagents?: boolean;
   prompt: string;
   thinking_mode: "disabled" | "auto" | "enabled" | string;
   enable_web_search: boolean;
@@ -1747,6 +1857,8 @@ export interface ScheduledTaskItem {
   has_webhook_secret: boolean;
   notify_policy: WebhookNotifyPolicy | string;
   notify_keywords: string[];
+  auto_share_on_notify?: boolean;
+  share_expires_in_days?: number | null;
   is_enabled: boolean;
   is_running_now: boolean;
   next_run_at: string | null;
@@ -1768,6 +1880,7 @@ export interface ScheduledTaskPayload {
   agent_uid: string;
   team_uid?: string | null;
   model_uid?: string | null;
+  apply_model_to_subagents?: boolean;
   prompt: string;
   thinking_mode?: "disabled" | "auto" | "enabled";
   enable_web_search?: boolean;
@@ -1786,6 +1899,8 @@ export interface ScheduledTaskPayload {
   clear_webhook_secret?: boolean;
   notify_policy?: WebhookNotifyPolicy;
   notify_keywords?: string[];
+  auto_share_on_notify?: boolean;
+  share_expires_in_days?: number | null;
   is_enabled?: boolean;
 }
 
