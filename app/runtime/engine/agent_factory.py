@@ -8,11 +8,13 @@ from typing import Any
 from loguru import logger
 from sqlalchemy import select
 
+from app.core.config import get_config
 from app.core.enums import ModelProviderType, PromptMergeStrategy, SkillLoadMode
 from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
 from app.models.llm.model_provider import ModelProvider
+from app.runtime.harness.code_interpreter_toolset import get_code_interpreter_status
 from app.services.resources.skill_package_service import load_skill_ypoint_config
 
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -50,7 +52,10 @@ HARNESS_SYSTEM_RULES = (
     "   - 若团队目标与角色分工已较明确，直接调用 create_agent_team 一次性招募新专家并创建团队"
     "（可合理选择 coordinator 自由协调 / pipeline 顺序接力 / parallel_review 并行+质检审核），"
     "无需反复确认；仅当团队领域或核心目标极度模糊时通过 ask_user 简明确认一次；\n"
-    "   - 创建或激活完成后，清晰列出招募的岗位成员、协作模式、SOP 或质检规则，并附上可点击入口 [智能体团队控制台](/teams)。"
+    "   - 创建或激活完成后，清晰列出招募的岗位成员、协作模式、SOP 或质检规则，并附上可点击入口 [智能体团队控制台](/teams)。\n"
+    "8. 当用户上传了 Excel（.xlsx）/ CSV / TSV / JSON 等数据文件需要统计分析、透视汇总、数据清洗、数值校验或生成图表与新表格时，"
+    "若已挂载 run_python_analysis，请优先在隔离沙箱中编写并运行 Python 脚本做真实精确计算，切勿口算或估算数值；"
+    "将生成的报表（.xlsx/.csv）或图表（.png/.svg/.html）保存到 OUTPUT_DIR（或直接保存至当前工作目录），系统会自动展示为可在线预览和下载的产物。"
 )
 
 SUBAGENT_HARNESS_SYSTEM_RULES = (
@@ -61,7 +66,8 @@ SUBAGENT_HARNESS_SYSTEM_RULES = (
     "（需要生成 Excel .xlsx 文件时调用 save_excel_artifact），并返回精炼明确的结论供主 Agent 汇总。\n"
     "4. 诚实边界与拒单规范：若委派任务明显超出你的专业职责范围，或你缺少完成任务所必需的工具、数据或权限，"
     "严禁编造结果或硬撑，请在返回结果中明确说明「无法完成的原因」与「缺失的能力/工具」，交还主 Agent 补位或改派。\n"
-    "5. 若已挂载 web_search / fetch_webpage 且任务需要检索最新公开资料或阅读指定链接，请直接调用并附上可点击来源链接。"
+    "5. 若已挂载 web_search / fetch_webpage 且任务需要检索最新公开资料或阅读指定链接，请直接调用并附上可点击来源链接。\n"
+    "6. 若已挂载 run_python_analysis 且需要精确处理表格数据、统计计算或生成图表，直接运行 Python 沙箱脚本并将产物写入 OUTPUT_DIR。"
 )
 
 
@@ -70,6 +76,7 @@ def compose_system_instructions(
     *,
     is_subagent: bool = False,
     context_summary: str | None = None,
+    uploaded_filenames: list[str] | None = None,
 ) -> str:
     """按合并策略拼装用户系统指令、常驻技能指令、历史压缩摘要、子 Agent 目录与内置 Harness 规范。"""
     instructions_cfg = snapshot.get("instructions") or {}
@@ -91,6 +98,39 @@ def compose_system_instructions(
     sections.append(
         f"【当前系统时间】{now_local.strftime('%Y-%m-%d %H:%M:%S')}（{_WEEKDAY_CN[now_local.weekday()]}，时区 Asia/Shanghai）"
     )
+
+    snap_runtime = snapshot.get("runtime_settings") or {}
+    if snap_runtime.get("enable_code_interpreter", True) and get_config().CODE_INTERPRETER_ENABLED:
+        ci_status = get_code_interpreter_status()
+        avail_pkgs = ci_status.get("available_packages") or []
+        pkg_line = ", ".join(avail_pkgs) if avail_pkgs else "仅 Python 标准库（csv, json, sqlite3, statistics, math 等）"
+        chart_hint = (
+            "可视化图表优先使用 matplotlib（已自动配置无头 Agg 与中文字体）保存 .png/.svg 至 output_path('xxx.png')"
+            if ci_status.get("has_matplotlib")
+            else (
+                "当前沙箱未安装 matplotlib，如需绘制柱状图/折线图/饼图请直接用 Python 生成规范矢量 .svg 文件"
+                "（含清晰中文标注与数值）写入 output_path('chart.svg')，前端 Canvas 原生支持高清预览"
+            )
+        )
+        if ci_status.get("has_pandas"):
+            table_hint = "可用 pandas 或 openpyxl 读写 Excel/CSV"
+        elif ci_status.get("has_openpyxl"):
+            table_hint = "当前沙箱未安装 pandas，请直接使用 openpyxl 读写 .xlsx、csv/sqlite3/numpy 处理数据，切勿 import pandas"
+        else:
+            table_hint = "请使用 Python 标准库 csv/json/sqlite3 处理表格数据"
+        ci_lines = [
+            "【内置 Python 代码解释器（run_python_analysis）运行环境】",
+            f"- 沙箱模式：{ci_status['sandbox_mode']}；可用第三方库：{pkg_line}；标准库：csv, json, sqlite3, statistics, math, decimal, datetime。",
+            f"- 数据处理提示：{table_hint}。",
+            f"- 图表生成提示：{chart_hint}。",
+            (
+                "- 预置路径对象：UPLOADS_DIR / upload_path('文件名')（只读访问会话上传文件）、"
+                "WORK_DIR（当前工作目录，同会话多步持久化）、OUTPUT_DIR / output_path('文件名')（交付产物自动采集目录）。"
+            ),
+        ]
+        if uploaded_filenames:
+            ci_lines.append(f"- 当前已挂载至 UPLOADS_DIR 的会话文件：{', '.join(uploaded_filenames[:20])}")
+        sections.append("\n".join(ci_lines))
 
     skills = snapshot.get("skills") or []
     skill_source_labels = {

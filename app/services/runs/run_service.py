@@ -165,6 +165,7 @@ async def submit_or_resume_run(
     extra_subagent_uids: list[str] | None = None,
     attachment_uids: list[str] | None = None,
     enable_web_search: bool | None = None,
+    enable_code_interpreter: bool | None = None,
     scheduled_task_uid: str | None = None,
     auto_submit: bool = True,
     actor: Admin | None = None,
@@ -389,6 +390,7 @@ async def submit_or_resume_run(
         extra_tool_uids=extra_tool_uids,
         extra_subagent_uids=extra_subagent_uids,
         enable_web_search_override=enable_web_search,
+        enable_code_interpreter_override=enable_code_interpreter,
         team_context=team_context,
         actor=effective_actor,
     )
@@ -436,6 +438,7 @@ async def submit_or_resume_run(
             "extra_subagent_uids": list(extra_subagent_uids or []),
             "team_uid": team_context["team_uid"] if team_context else None,
             "enable_web_search": enable_web_search,
+            "enable_code_interpreter": enable_code_interpreter,
             **(
                 {"subagent_model_uid_override": model_uid.strip()}
                 if (apply_model_to_subagents and isinstance(model_uid, str) and model_uid.strip())

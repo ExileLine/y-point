@@ -298,7 +298,7 @@ def _normalize_tool_schema(raw_schema: dict[str, Any] | None) -> dict[str, Any]:
     return schema
 
 
-def _build_script_input_files(session_attachments: list[Any] | None) -> list[dict[str, Any]]:
+def build_script_input_files(session_attachments: list[Any] | None) -> list[dict[str, Any]]:
     """将会话内附件对象转换为沙箱输入文件描述（仅映射存在且路径合法的文件）。"""
     items: list[dict[str, Any]] = []
     for att in session_attachments or []:
@@ -317,6 +317,9 @@ def _build_script_input_files(session_attachments: list[Any] | None) -> list[dic
                 }
             )
     return items
+
+
+_build_script_input_files = build_script_input_files
 
 
 def build_custom_http_toolset(

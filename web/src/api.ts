@@ -355,6 +355,7 @@ export interface AgentRuntimeSettings {
   enable_planning: boolean;
   enable_subagent_delegation: boolean;
   enable_web_search?: boolean;
+  enable_code_interpreter?: boolean;
 }
 
 export interface AgentItem {
@@ -1813,6 +1814,23 @@ export interface WebSearchStatus {
 
 export async function fetchWebSearchStatus(): Promise<WebSearchStatus> {
   return request<WebSearchStatus>("/api/v1/tools/web-status");
+}
+
+export interface CodeInterpreterStatus {
+  enabled: boolean;
+  require_approval: boolean;
+  default_timeout_seconds: number;
+  sandbox_mode: string;
+  default_image: string;
+  available_packages: string[];
+  stdlib_highlights: string[];
+  has_pandas: boolean;
+  has_openpyxl: boolean;
+  has_matplotlib: boolean;
+}
+
+export async function fetchCodeInterpreterStatus(): Promise<CodeInterpreterStatus> {
+  return request<CodeInterpreterStatus>("/api/v1/tools/code-interpreter-status");
 }
 
 export type ScheduledTriggerType = "cron" | "interval" | "date" | "webhook";

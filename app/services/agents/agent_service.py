@@ -692,6 +692,7 @@ async def build_agent_config_snapshot(
     extra_tool_uids: list[str] | None = None,
     extra_subagent_uids: list[str] | None = None,
     enable_web_search_override: bool | None = None,
+    enable_code_interpreter_override: bool | None = None,
     team_context: dict[str, Any] | None = None,
     team_shared_instructions: str | None = None,
     team_authorized_kb_uids: list[str] | None = None,
@@ -781,6 +782,8 @@ async def build_agent_config_snapshot(
     runtime_settings = AgentRuntimeSettings.model_validate(agent.runtime_settings_json or {}).model_dump()
     if enable_web_search_override is not None:
         runtime_settings["enable_web_search"] = bool(enable_web_search_override)
+    if enable_code_interpreter_override is not None:
+        runtime_settings["enable_code_interpreter"] = bool(enable_code_interpreter_override)
     approval_policy = runtime_settings["approval_policy"]
 
     # 合并智能体团队成员与共享资产（确保团队成员永不被 Top-K 截断，团队知识库与技能自动共享）

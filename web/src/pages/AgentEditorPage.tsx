@@ -170,7 +170,11 @@ export default function AgentEditorPage() {
       const rawOverrides = (detail.model_params_override_json || {}) as Record<string, unknown>;
       form.setFieldsValue({
         ...detail,
-        runtime_settings: detail.runtime_settings_json,
+        runtime_settings: {
+          ...detail.runtime_settings_json,
+          enable_web_search: detail.runtime_settings_json?.enable_web_search !== false,
+          enable_code_interpreter: detail.runtime_settings_json?.enable_code_interpreter !== false,
+        },
         model_params_override: {
           temperature: typeof rawOverrides.temperature === "number" ? rawOverrides.temperature : null,
           top_p: typeof rawOverrides.top_p === "number" ? rawOverrides.top_p : null,
@@ -952,6 +956,13 @@ export default function AgentEditorPage() {
                           <Form.Item
                             label="启用内置联网搜索与网页正文抓取"
                             name={["runtime_settings", "enable_web_search"]}
+                            valuePropName="checked"
+                          >
+                            <Switch />
+                          </Form.Item>
+                          <Form.Item
+                            label="启用内置 Python 代码解释器（数据分析与图表）"
+                            name={["runtime_settings", "enable_code_interpreter"]}
                             valuePropName="checked"
                           >
                             <Switch />

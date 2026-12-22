@@ -57,6 +57,11 @@ class AgentRuntimeSettings(BaseModel):
     enable_planning: bool = Field(default=True, description="是否挂载任务拆解与进度追踪工具", examples=[True])
     enable_subagent_delegation: bool = Field(default=True, description="是否允许挂载子 Agent 委派工具", examples=[True])
     enable_web_search: bool = Field(default=True, description="是否挂载内置联网搜索与网页正文抓取工具", examples=[True])
+    enable_code_interpreter: bool = Field(
+        default=True,
+        description="是否挂载内置 Python 代码解释器（数据分析、表格处理与可视化图表生成）",
+        examples=[True],
+    )
 
 
 class ToolBindingItemIn(BaseModel):

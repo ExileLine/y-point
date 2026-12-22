@@ -58,6 +58,7 @@ DEFAULT_RUNTIME_SETTINGS = {
     "enable_planning": True,
     "enable_subagent_delegation": True,
     "enable_web_search": True,
+    "enable_code_interpreter": True,
 }
 
 

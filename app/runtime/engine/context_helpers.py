@@ -229,6 +229,14 @@ def _build_context_breakdown(
                     "parameters": {"url": "string", "max_chars": "integer", "start_char": "integer"},
                 }
             )
+    if snap_runtime.get("enable_code_interpreter", True) and get_config().CODE_INTERPRETER_ENABLED:
+        builtin_schemas.append(
+            {
+                "name": "run_python_analysis",
+                "description": "在隔离沙箱中执行 Python 数据分析、清洗计算、制表与图表绘制代码并自动保存产出文件",
+                "parameters": {"code": "string", "description": "string", "workspace_files": "object", "timeout_seconds": "integer"},
+            }
+        )
     bound_tools = snapshot.get("tools") or []
     all_tool_schemas = builtin_schemas + [
         {

@@ -444,8 +444,10 @@ export default function SandboxPage() {
                     setPage(1);
                   }}
                   options={[
+                    { value: "code_interpreter", label: "代码解释器" },
                     { value: "custom_tool", label: "自定义工具" },
                     { value: "skill_script", label: "技能包脚本" },
+                    { value: "skill_script_test", label: "技能试运行" },
                     { value: "tool_test", label: "在线试运行" },
                     { value: "warmup", label: "镜像预热" },
                   ]}
@@ -497,21 +499,34 @@ export default function SandboxPage() {
                 {
                   title: "来源 / 目标",
                   key: "target",
-                  render: (_v, r) => (
-                    <div>
-                      <Space size={6}>
-                        <Tag style={{ marginInlineEnd: 0, fontSize: 11 }}>{r.source_type}</Tag>
-                        <span className="yp-mono" style={{ fontSize: 12, fontWeight: 500 }}>
-                          {r.target_name || "-"}
-                        </span>
-                      </Space>
-                      {r.script_path ? (
-                        <div className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                          {r.script_path}
-                        </div>
-                      ) : null}
-                    </div>
-                  ),
+                  render: (_v, r) => {
+                    const sourceMeta: Record<string, { label: string; color?: string }> = {
+                      code_interpreter: { label: "代码解释器", color: "geekblue" },
+                      custom_tool: { label: "自定义工具", color: "blue" },
+                      skill_script: { label: "技能包脚本", color: "purple" },
+                      skill_script_test: { label: "技能试运行", color: "purple" },
+                      tool_test: { label: "在线试运行", color: "cyan" },
+                      warmup: { label: "镜像预热", color: "default" },
+                    };
+                    const meta = sourceMeta[r.source_type] || { label: r.source_type };
+                    return (
+                      <div>
+                        <Space size={6}>
+                          <Tag color={meta.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                            {meta.label}
+                          </Tag>
+                          <span className="yp-mono" style={{ fontSize: 12, fontWeight: 500 }}>
+                            {r.target_name || "-"}
+                          </span>
+                        </Space>
+                        {r.script_path ? (
+                          <div className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {r.script_path}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  },
                 },
                 {
                   title: "沙箱 / 镜像",

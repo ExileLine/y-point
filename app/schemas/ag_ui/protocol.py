@@ -54,6 +54,11 @@ class AgUiForwardedPropsIn(BaseModel):
         description="本轮是否启用内置联网搜索与网页正文抓取（留空则沿用 Agent 默认配置）",
         examples=[True],
     )
+    enable_code_interpreter: bool | None = Field(
+        default=None,
+        description="本轮是否启用内置 Python 代码解释器（留空则沿用 Agent 默认配置）",
+        examples=[True],
+    )
 
 
 class RunAgentInput(BaseModel):

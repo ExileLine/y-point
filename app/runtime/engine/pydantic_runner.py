@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_config
 from app.core.enums import (
+    ApprovalPolicy,
     ArtifactKind,
     InterruptKind,
     InterruptState,
@@ -104,6 +105,7 @@ from app.runtime.harness.automation_toolset import (
     execute_update_scheduled_task_tool,
     sanitize_automation_tool_args,
 )
+from app.runtime.harness.code_interpreter_toolset import execute_python_analysis, get_code_interpreter_status
 from app.runtime.harness.external_toolsets import (
     assemble_runtime_external_toolsets,
     enter_external_toolsets,
@@ -470,6 +472,7 @@ async def _spawn_and_run_subagent(
     subagent_semaphore: asyncio.Semaphore | None = None,
     owner_id: int | None = None,
     enable_web_search_override: bool | None = None,
+    enable_code_interpreter_override: bool | None = None,
     parent_team_context: dict[str, Any] | None = None,
     model_uid_override: str | None = None,
 ) -> dict[str, Any]:
@@ -504,6 +507,7 @@ async def _spawn_and_run_subagent(
             extra_kb_uids=shared_kb_uids,
             extra_skill_uids=shared_skill_uids,
             enable_web_search_override=enable_web_search_override,
+            enable_code_interpreter_override=enable_code_interpreter_override,
             team_shared_instructions=shared_instr,
             team_authorized_kb_uids=shared_kb_uids,
             team_authorized_skill_uids=shared_skill_uids,
@@ -1911,7 +1915,18 @@ async def _execute_real_pydantic_ai(
         else:
             raise
 
-    instructions = compose_system_instructions(snapshot, is_subagent=is_subagent, context_summary=context_summary)
+    file_attachments_map: dict[str, Attachment] = {}
+    for att_item in [*(attachments or []), *(session_file_attachments or [])]:
+        if att_item.kind == "file" and att_item.attachment_uid not in file_attachments_map:
+            file_attachments_map[att_item.attachment_uid] = att_item
+    uploaded_file_names = [a.filename for a in file_attachments_map.values() if getattr(a, "filename", None)]
+
+    instructions = compose_system_instructions(
+        snapshot,
+        is_subagent=is_subagent,
+        context_summary=context_summary,
+        uploaded_filenames=uploaded_file_names,
+    )
     if is_scheduled and not is_subagent:
         instructions = (
             instructions + "\n\n【后台定时自动化执行模式】当前为无人值守定时任务，无法向用户发起交互式确认；"
@@ -1993,7 +2008,7 @@ async def _execute_real_pydantic_ai(
                 run_uid=run_uid,
                 name=fname,
                 raw_bytes=bytes(raw_bytes),
-                kind=ArtifactKind.FILE,
+                kind=ArtifactKind.IMAGE if mime.startswith("image/") else ArtifactKind.FILE,
                 mime_type=mime,
                 metadata={
                     **(source_meta or {}),
@@ -2013,11 +2028,6 @@ async def _execute_real_pydantic_ai(
                 }
             )
         return persisted
-
-    file_attachments_map: dict[str, Attachment] = {}
-    for att_item in [*(attachments or []), *(session_file_attachments or [])]:
-        if att_item.kind == "file" and att_item.attachment_uid not in file_attachments_map:
-            file_attachments_map[att_item.attachment_uid] = att_item
 
     external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(
         snapshot,
@@ -2205,6 +2215,59 @@ async def _execute_real_pydantic_ai(
                     start_char=start_char,
                 )
                 return json.dumps(res, ensure_ascii=False)
+
+        code_ci_enabled = bool(runtime_settings.get("enable_code_interpreter", True))
+        ci_approval_policy = str(runtime_settings.get("approval_policy") or ApprovalPolicy.ON_RISKY_TOOLS)
+        code_ci_requires_approval = (
+            ci_approval_policy == ApprovalPolicy.ALWAYS
+            or bool(web_conf.CODE_INTERPRETER_REQUIRE_APPROVAL)
+        )
+        if (
+            code_ci_enabled
+            and web_conf.CODE_INTERPRETER_ENABLED
+            and "run_python_analysis" not in tool_source_map
+            and not (code_ci_requires_approval and (is_subagent or is_scheduled))
+        ):
+            ci_env = get_code_interpreter_status()
+            ci_pkgs_desc = ", ".join(ci_env.get("available_packages") or []) or "Python 标准库"
+            ci_files_desc = f"；当前已挂载文件: {', '.join(uploaded_file_names[:12])}" if uploaded_file_names else ""
+            ci_desc = (
+                "在隔离沙箱中执行 Python 数据分析、表格清洗统计、多表 Excel 生成或可视化图表绘制代码。"
+                "脚本可直接访问预置变量 UPLOADS_DIR / upload_path('文件名')、持久化工作区 WORK_DIR（当前工作目录）"
+                "以及产物目录 OUTPUT_DIR / output_path('文件名')；写入 OUTPUT_DIR 或 WORK_DIR 的 .xlsx/.csv/.png/.svg/.docx/.html "
+                f"会自动保存为可在线预览和下载的产物。当前可用库：{ci_pkgs_desc}{ci_files_desc}。"
+            )
+
+            async def run_python_analysis(
+                code: str,
+                description: str = "",
+                workspace_files: dict[str, str] | None = None,
+                timeout_seconds: int | None = None,
+            ) -> str:
+                res = await execute_python_analysis(
+                    code=code,
+                    description=description,
+                    workspace_files=workspace_files,
+                    timeout_seconds=timeout_seconds,
+                    session_uid=session_uid,
+                    owner_id=owner_id,
+                    session_attachments=list(file_attachments_map.values()),
+                    on_script_output_files=_persist_script_output_files,
+                )
+                return json.dumps(res, ensure_ascii=False)
+
+            run_python_analysis.__doc__ = (
+                f"{ci_desc}\n\n"
+                "Args:\n"
+                "    code: 要执行的完整 Python 代码（可直接读取 upload_path('文件名') 并将结果写入 output_path('结果文件名')）。\n"
+                "    description: 简短的中文步骤描述（例如「统计各区域季度销售额并绘制趋势图」）。\n"
+                '    workspace_files: 可选，执行前写入 WORK_DIR 的辅助文本/JSON 文件映射 {"相对路径": "内容"}。\n'
+                "    timeout_seconds: 可选执行超时秒数（默认 60 秒，不超过沙箱硬上限）。\n"
+            )
+            if code_ci_requires_approval:
+                ag.tool_plain(requires_approval=True)(run_python_analysis)
+            else:
+                ag.tool_plain(run_python_analysis)
 
         if not is_subagent and not is_scheduled and owner_id is not None:
             if "create_scheduled_task" not in tool_source_map:
@@ -3154,6 +3217,7 @@ async def _execute_real_pydantic_ai(
                     subagent_semaphore=sem,
                     owner_id=owner_id,
                     enable_web_search_override=bool(runtime_settings.get("enable_web_search", True)),
+                    enable_code_interpreter_override=bool(runtime_settings.get("enable_code_interpreter", True)),
                     parent_team_context=snapshot.get("team") if isinstance(snapshot.get("team"), dict) else None,
                     model_uid_override=subagent_model_uid_override,
                 )

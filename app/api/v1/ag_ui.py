@@ -78,6 +78,7 @@ async def ag_ui_run(
         extra_subagent_uids=forwarded.extra_subagent_uids,
         attachment_uids=forwarded.attachment_uids,
         enable_web_search=forwarded.enable_web_search,
+        enable_code_interpreter=forwarded.enable_code_interpreter,
         actor=admin,
     )
 

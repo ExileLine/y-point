@@ -12,6 +12,7 @@ from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.runtime.harness import sandbox_governance
+from app.runtime.harness.code_interpreter_toolset import get_code_interpreter_status
 from app.runtime.harness.script_executor import execute_script_tool
 from app.runtime.harness.web_toolset import get_web_capabilities_status
 from app.schemas.tools.tool import (
@@ -45,6 +46,14 @@ async def get_web_tools_status(
 ):
     """返回服务端内置联网搜索与网页抓取开关及引擎路由状态（不含任何密钥）。"""
     return api_response(data=get_web_capabilities_status())
+
+
+@router.get("/tools/code-interpreter-status", summary="查询内置 Python 代码解释器能力状态")
+async def get_code_interpreter_tools_status(
+    _admin: Admin = Depends(check_admin_existence),
+):
+    """返回服务端内置 Python 代码解释器开关、沙箱模式与当前可用数据分析库清单。"""
+    return api_response(data=get_code_interpreter_status())
 
 
 @router.post("/tools", summary="新增自定义工具")

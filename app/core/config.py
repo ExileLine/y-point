@@ -165,6 +165,11 @@ class BaseConfig(BaseSettings):
     SANDBOX_DAILY_QUOTA_PER_USER: int = 500
     SANDBOX_ALLOW_FALLBACK_TO_SUBPROCESS: bool = False
 
+    # 内置通用 Python 代码解释器（Code Interpreter / Data Analyst）配置（零迁移，复用沙箱治理）
+    CODE_INTERPRETER_ENABLED: bool = True
+    CODE_INTERPRETER_DEFAULT_TIMEOUT_SECONDS: int = 60
+    CODE_INTERPRETER_REQUIRE_APPROVAL: bool = False
+
     # 平台超级管理员用户名列表与登录暴力破解限流配置
     SUPERADMIN_USERNAMES: List[str] = ["admin"]
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10

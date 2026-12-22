@@ -30,6 +30,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Code2,
   Copy,
   CornerDownRight,
   Cpu,
@@ -110,6 +111,7 @@ import {
   downloadSessionArtifactsZip,
   fetchAgentTeams,
   fetchAttachmentOutline,
+  fetchCodeInterpreterStatus,
   fetchMentionableAgents,
   fetchPromptTemplates,
   fetchSessionExportMarkdown,
@@ -127,6 +129,7 @@ import {
   type AgentTeamItem,
   type ArtifactMeta,
   type AttachmentOutlineResult,
+  type CodeInterpreterStatus,
   type KbChunkItem,
   type KbCitationItem,
   type KbSummaryItem,
@@ -481,6 +484,9 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   if (toolName === "fetch_webpage") {
     return { badge: "网页抓取", badgeColor: "geekblue", label: toolName };
   }
+  if (toolName === "run_python_analysis") {
+    return { badge: "代码解释器", badgeColor: "geekblue", label: "Python 数据分析" };
+  }
   if (toolName === "create_scheduled_task") {
     return { badge: "定时任务", badgeColor: "purple", label: "创建定时任务" };
   }
@@ -534,10 +540,11 @@ const WELCOME_STARTERS = [
     icon: BookOpen,
   },
   {
-    title: "代码与接口评审",
-    desc: "从并发安全、性能瓶颈与可维护性给出建议",
-    prompt: "请帮我梳理一份高并发后端 API 的代码评审清单，重点覆盖幂等性、数据库索引与流式超时治理。",
-    icon: Sparkles,
+    title: "Python 数据分析与制表",
+    desc: "拖入 Excel / CSV 即可在沙箱清洗统计、生成汇总表与图表",
+    prompt:
+      "请使用内置 Python 代码解释器生成一份示例季度销售明细分析：计算各区域同比增长率、导出多工作表汇总 Excel（.xlsx）并绘制一张清晰的对比柱状图（.svg 或 .png）。",
+    icon: Code2,
   },
 ];
 
@@ -1890,6 +1897,8 @@ export default function ChatPage() {
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [webStatus, setWebStatus] = useState<WebSearchStatus | null>(null);
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
+  const [codeInterpreterStatus, setCodeInterpreterStatus] = useState<CodeInterpreterStatus | null>(null);
+  const [codeInterpreterEnabled, setCodeInterpreterEnabled] = useState<boolean>(true);
   const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
   const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
   const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
@@ -1969,6 +1978,9 @@ export default function ChatPage() {
     fetchWebSearchStatus()
       .then((st) => setWebStatus(st))
       .catch(() => setWebStatus(null));
+    fetchCodeInterpreterStatus()
+      .then((st) => setCodeInterpreterStatus(st))
+      .catch(() => setCodeInterpreterStatus(null));
   }, [loadPromptTemplates]);
 
   const refreshMentionableAgents = useCallback(async (agentUidOverride?: string) => {
@@ -2363,7 +2375,7 @@ export default function ChatPage() {
     }
   }, [currentSessionUid, message, sessionDetail?.earliest_message_seq, sessionDetail?.has_more_messages]);
 
-  // 切换主 Agent 时，仅同步该 Agent 的联网默认开关；模型保持“跟随各 Agent 默认模型”，避免静默覆盖子 Agent 模型
+  // 切换主 Agent 时，仅同步该 Agent 的联网与代码解释器默认开关；模型保持“跟随各 Agent 默认模型”，避免静默覆盖子 Agent 模型
   useEffect(() => {
     if (!selectedAgentUid || !agents.length) {
       return;
@@ -2371,6 +2383,7 @@ export default function ChatPage() {
     const ag = agents.find((a) => a.agent_uid === selectedAgentUid);
     if (ag) {
       setWebSearchEnabled(ag.runtime_settings_json?.enable_web_search !== false);
+      setCodeInterpreterEnabled(ag.runtime_settings_json?.enable_code_interpreter !== false);
     }
   }, [agents, selectedAgentUid]);
 
@@ -3070,6 +3083,7 @@ export default function ChatPage() {
             extra_subagent_uids: pinnedSubagentsForTurn,
             attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
             enable_web_search: webSearchEnabled,
+            enable_code_interpreter: codeInterpreterEnabled,
           },
         },
         signal: ctrl.signal,
@@ -6186,6 +6200,33 @@ export default function ChatPage() {
                         >
                           <Globe size={13} />
                           <span>联网</span>
+                        </button>
+                      </Tooltip>
+                    );
+                  })()}
+                  {(() => {
+                    const serverAllowsCi = !codeInterpreterStatus || codeInterpreterStatus.enabled;
+                    const active = serverAllowsCi && codeInterpreterEnabled;
+                    const pkgsHint =
+                      codeInterpreterStatus && codeInterpreterStatus.available_packages?.length
+                        ? `引擎：${codeInterpreterStatus.sandbox_mode} · 已装：${codeInterpreterStatus.available_packages.slice(0, 6).join(" / ")}`
+                        : "支持沙箱 Python 清洗统计、生成 Excel 与图表";
+                    const tip = !serverAllowsCi
+                      ? "服务端已关闭内置 Python 代码解释器"
+                      : active
+                        ? `本轮已开启 Python 代码解释器（${pkgsHint}），点击关闭`
+                        : "本轮已关闭 Python 代码解释器，点击开启";
+                    return (
+                      <Tooltip title={tip}>
+                        <button
+                          type="button"
+                          disabled={!serverAllowsCi}
+                          className={`yp-composer-web-toggle${active ? " is-active" : ""}`}
+                          aria-pressed={active}
+                          onClick={() => setCodeInterpreterEnabled((v) => !v)}
+                        >
+                          <Code2 size={13} />
+                          <span>代码解释器</span>
                         </button>
                       </Tooltip>
                     );
