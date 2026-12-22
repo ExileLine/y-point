@@ -155,6 +155,8 @@ class AgentOut(BaseModel):
     tags_json: list[str] = Field(default_factory=list, description="能力标签列表", examples=[["默认"]])
     is_default: bool = Field(description="是否默认主 Agent", examples=[True])
     visibility: str = Field(description="可见范围", examples=["workspace"])
+    owner_id: int | None = Field(default=None, description="归属用户 ID")
+    can_manage: bool = Field(default=True, description="当前用户是否可编辑/删除")
     is_enabled: bool = Field(description="是否启用", examples=[True])
     config_version: int = Field(description="配置版本号", examples=[1])
     model_uid: str = Field(description="主模型 UID", examples=["mdl_demo_multi_agent"])

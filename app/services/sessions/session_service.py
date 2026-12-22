@@ -3,15 +3,18 @@
 # @File    : session_service.py
 
 from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
 import re
 from typing import Any
+import zipfile
 
 import shortuuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import InterruptState, MessageRole, MessageState, MessageVisibility, SessionState
+from app.core.enums import ArtifactKind, InterruptState, MessageRole, MessageState, MessageVisibility, SessionState
 from app.core.telemetry import export_feedback_score_if_enabled
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
@@ -26,6 +29,7 @@ from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
 from app.models.teams.agent_team import AgentTeam
 from app.runtime.engine.text_sanitizer import sanitize_llm_output_text
+from app.runtime.harness.artifact_toolset import resolve_artifact_file_path
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionForkIn, SessionUpdateIn
 from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
@@ -36,10 +40,15 @@ def _serialize_session(
     item: AgentSession,
     agent_map: dict[str, AgentProfile] | None = None,
     team_map: dict[str, AgentTeam] | None = None,
+    *,
+    active_run_state_map: dict[str, str] | None = None,
+    pending_interrupt_sessions: set[str] | None = None,
 ) -> dict:
-    """序列化会话摘要并附带归属 Agent 与绑定智能体团队摘要。"""
+    """序列化会话摘要并附带归属 Agent、绑定智能体团队与运行/待确认实时状态。"""
     owner_agent = (agent_map or {}).get(item.default_agent_uid)
     bound_team = (team_map or {}).get(item.team_uid) if item.team_uid else None
+    active_run_state = (active_run_state_map or {}).get(item.active_run_uid) if item.active_run_uid else None
+    has_pending_interrupt = bool(pending_interrupt_sessions and item.session_uid in pending_interrupt_sessions)
     return {
         "session_uid": item.session_uid,
         "default_agent_uid": item.default_agent_uid,
@@ -53,6 +62,8 @@ def _serialize_session(
         "title": item.title,
         "state": item.state,
         "active_run_uid": item.active_run_uid,
+        "active_run_state": active_run_state,
+        "has_pending_interrupt": has_pending_interrupt,
         "last_run_uid": item.last_run_uid,
         "last_message_seq": item.last_message_seq,
         "context_summary": item.context_summary,
@@ -60,6 +71,44 @@ def _serialize_session(
         "create_time": item.create_time.strftime("%Y-%m-%d %H:%M:%S") if item.create_time else None,
         "update_time": item.update_time.strftime("%Y-%m-%d %H:%M:%S") if item.update_time else None,
     }
+
+
+async def _load_session_live_flags(
+    db: AsyncSession,
+    rows: list[AgentSession],
+) -> tuple[dict[str, str], set[str]]:
+    """批量加载会话活跃运行状态与是否存在待处理人工中断，避免列表 N+1 查询。"""
+    if not rows:
+        return {}, set()
+    active_run_uids = {r.active_run_uid for r in rows if r.active_run_uid}
+    session_uids = {r.session_uid for r in rows}
+    active_run_state_map: dict[str, str] = {}
+    if active_run_uids:
+        run_rows = (
+            await db.execute(
+                select(AgentRun.run_uid, AgentRun.state).where(
+                    AgentRun.run_uid.in_(active_run_uids),
+                    AgentRun.is_deleted == 0,
+                )
+            )
+        ).all()
+        active_run_state_map = {str(uid): str(state) for uid, state in run_rows}
+
+    pending_interrupt_sessions: set[str] = set()
+    if session_uids:
+        intr_rows = (
+            await db.execute(
+                select(RunInterrupt.session_uid)
+                .where(
+                    RunInterrupt.session_uid.in_(session_uids),
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .distinct()
+            )
+        ).scalars().all()
+        pending_interrupt_sessions = {str(uid) for uid in intr_rows}
+    return active_run_state_map, pending_interrupt_sessions
 
 
 async def _load_agent_map(db: AsyncSession, agent_uids: set[str]) -> dict[str, AgentProfile]:
@@ -148,8 +197,18 @@ async def list_sessions(
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     agent_map = await _load_agent_map(db, {r.default_agent_uid for r in rows})
     team_map = await _load_team_map(db, {r.team_uid for r in rows if r.team_uid})
+    active_run_state_map, pending_interrupt_sessions = await _load_session_live_flags(db, rows)
     return build_page_result(
-        [_serialize_session(r, agent_map, team_map) for r in rows],
+        [
+            _serialize_session(
+                r,
+                agent_map,
+                team_map,
+                active_run_state_map=active_run_state_map,
+                pending_interrupt_sessions=pending_interrupt_sessions,
+            )
+            for r in rows
+        ],
         total=total,
         page=safe_page,
         page_size=safe_size,
@@ -430,7 +489,27 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str, *
 
     agent_map = await _load_agent_map(db, {item.default_agent_uid})
     team_map = await _load_team_map(db, {item.team_uid} if item.team_uid else set())
-    data = _serialize_session(item, agent_map, team_map)
+    active_run_state_map: dict[str, str] = {}
+    if item.active_run_uid:
+        active_run = next((r for r in root_runs if r.run_uid == item.active_run_uid), None)
+        if active_run:
+            active_run_state_map[item.active_run_uid] = str(active_run.state)
+        else:
+            active_state = (
+                await db.execute(
+                    select(AgentRun.state).where(AgentRun.run_uid == item.active_run_uid, AgentRun.is_deleted == 0)
+                )
+            ).scalar()
+            if active_state:
+                active_run_state_map[item.active_run_uid] = str(active_state)
+    pending_interrupt_sessions = {item.session_uid} if interrupts else set()
+    data = _serialize_session(
+        item,
+        agent_map,
+        team_map,
+        active_run_state_map=active_run_state_map,
+        pending_interrupt_sessions=pending_interrupt_sessions,
+    )
     data["metrics"] = {
         "turn_count": len(root_runs),
         "total_duration_ms": total_duration_ms,
@@ -446,6 +525,8 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str, *
         {
             "artifact_uid": a.artifact_uid,
             "run_uid": a.run_uid,
+            "root_run_uid": a.root_run_uid,
+            "message_uid": a.message_uid,
             "name": a.name,
             "kind": a.kind,
             "mime_type": a.mime_type,
@@ -1017,3 +1098,61 @@ async def export_session_markdown(
     safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip("._ ")[:48] or "y-point-chat"
     filename = f"{safe_title}_{session_uid[-6:]}.md"
     return filename, "\n".join(lines).strip() + "\n"
+
+
+async def export_session_artifacts_zip(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+) -> tuple[str, bytes]:
+    """将指定会话下的全部未删除产物打包为 ZIP 字节流返回，并自动去重同名文件。"""
+    session_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not session_row:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    artifacts = (
+        await db.execute(
+            select(RunArtifact)
+            .where(RunArtifact.session_uid == session_uid, RunArtifact.is_deleted == 0)
+            .order_by(RunArtifact.id.asc())
+        )
+    ).scalars().all()
+    if not artifacts:
+        raise CustomException(status_code=400, detail="当前会话暂无可打包下载的产物", custom_code=10005)
+
+    buf = BytesIO()
+    used_names: dict[str, int] = {}
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for art in artifacts:
+            raw_name = Path(str(art.name or art.artifact_uid)).name
+            clean_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", raw_name).strip(" .") or f"{art.artifact_uid}.txt"
+            if "." not in clean_name and art.kind == ArtifactKind.MARKDOWN:
+                clean_name = f"{clean_name}.md"
+            lower_key = clean_name.lower()
+            count = used_names.get(lower_key, 0) + 1
+            used_names[lower_key] = count
+            if count > 1:
+                p = Path(clean_name)
+                entry_name = f"{p.stem} ({count}){p.suffix}"
+            else:
+                entry_name = clean_name
+
+            file_path = resolve_artifact_file_path(art.storage_uri)
+            if file_path is not None:
+                payload = file_path.read_bytes()
+            else:
+                payload = (art.content_text or "").encode("utf-8")
+            zf.writestr(entry_name, payload)
+
+    title = (session_row.title or "y-point-artifacts").strip()
+    safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip("._ ")[:48] or "y-point-artifacts"
+    filename = f"{safe_title}-artifacts.zip"
+    return filename, buf.getvalue()

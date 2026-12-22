@@ -77,6 +77,21 @@ async def get_mentionable_agents(
     return api_response(data={"items": items})
 
 
+@router.post("/{agent_uid}/clone", summary="一键克隆 Agent 为个人私有副本")
+async def clone_agent(
+    agent_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将当前用户可见的任意 Agent 一键克隆为本人可自由编辑的私有副本。"""
+    return api_response(
+        http_code=201,
+        code=201,
+        data=await agent_service.clone_agent(db, agent_uid, actor=admin),
+        message="已克隆为你的私有 Agent",
+    )
+
+
 @router.get("/{agent_uid}", summary="查询 Agent 详情")
 async def get_agent(
     agent_uid: str,

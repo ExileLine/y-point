@@ -366,6 +366,8 @@ export interface AgentItem {
   tags_json: string[];
   is_default: boolean;
   visibility: string;
+  owner_id?: number | null;
+  can_manage?: boolean;
   is_enabled: boolean;
   config_version: number;
   model_uid: string;
@@ -430,6 +432,8 @@ export interface SessionItem {
   title: string | null;
   state: string;
   active_run_uid: string | null;
+  active_run_state?: string | null;
+  has_pending_interrupt?: boolean;
   last_run_uid: string | null;
   last_message_seq: number;
   metadata_json?: {
@@ -456,6 +460,8 @@ export interface PlanTaskItem {
 export interface ArtifactMeta {
   artifact_uid: string;
   run_uid: string;
+  root_run_uid?: string | null;
+  message_uid?: string | null;
   name: string;
   kind: string;
   mime_type: string;
@@ -1031,6 +1037,22 @@ export async function downloadSkillFile(skillUid: string, relPath: string): Prom
 
 export async function downloadArtifactFile(artifactUid: string, fallbackFilename: string): Promise<void> {
   await triggerAuthenticatedDownload(`/api/v1/artifacts/${artifactUid}/download`, fallbackFilename);
+}
+
+export async function downloadSessionArtifactsZip(
+  sessionUid: string,
+  fallbackFilename = "artifacts.zip",
+): Promise<void> {
+  await triggerAuthenticatedDownload(
+    `/api/v1/sessions/${encodeURIComponent(sessionUid)}/artifacts/archive`,
+    fallbackFilename,
+  );
+}
+
+export async function cloneAgent(agentUid: string): Promise<AgentItem> {
+  return request<AgentItem>(`/api/v1/agents/${encodeURIComponent(agentUid)}/clone`, {
+    method: "POST",
+  });
 }
 
 export async function forkSession(

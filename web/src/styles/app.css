@@ -1306,6 +1306,50 @@ body,
   border-color: rgba(47, 91, 255, 0.22);
 }
 
+.yp-session-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--yp-radius-pill);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.yp-session-live-pill.is-running {
+  color: var(--yp-color-brand);
+  background-color: var(--yp-color-brand-soft);
+  border: var(--yp-border-width) solid rgba(47, 91, 255, 0.25);
+}
+
+.yp-session-live-pill.is-waiting {
+  color: #b45309;
+  background-color: #fef3c7;
+  border: var(--yp-border-width) solid rgba(217, 119, 6, 0.3);
+}
+
+.yp-session-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: currentColor;
+  animation: yp-session-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes yp-session-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.75);
+  }
+}
+
 .yp-session-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3310,6 +3354,34 @@ body,
 .yp-artifact-meta {
   font-size: 11.5px;
   color: var(--yp-color-text-muted);
+}
+
+.yp-turn-artifacts-box {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.yp-turn-artifacts-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-session-artifacts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--yp-radius-lg);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle);
 }
 
 /* 去套壳观测与治理 KPI 指标体系 */

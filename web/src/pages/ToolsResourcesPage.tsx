@@ -27,6 +27,7 @@ import {
   type ToolTestRunResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 interface ToolRow {
   tool_uid: string;
@@ -141,11 +142,41 @@ export default function ToolsResourcesPage() {
   const [toolsTotal, setToolsTotal] = useState(0);
   const [toolsPage, setToolsPage] = useState(1);
   const [toolsPageSize, setToolsPageSize] = useState(20);
+  const [toolSearch, setToolSearch] = useState("");
+  const [appliedToolQuery, setAppliedToolQuery] = useState("");
+  const debouncedToolSearch = useDebouncedValue(toolSearch, 300);
+  const prevToolSearchRef = useRef(debouncedToolSearch.trim());
   const [mcps, setMcps] = useState<McpRow[]>([]);
   const [mcpsTotal, setMcpsTotal] = useState(0);
   const [mcpsPage, setMcpsPage] = useState(1);
   const [mcpsPageSize, setMcpsPageSize] = useState(20);
+  const [mcpSearch, setMcpSearch] = useState("");
+  const [appliedMcpQuery, setAppliedMcpQuery] = useState("");
+  const debouncedMcpSearch = useDebouncedValue(mcpSearch, 300);
+  const prevMcpSearchRef = useRef(debouncedMcpSearch.trim());
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const trimmed = debouncedToolSearch.trim();
+    if (trimmed === prevToolSearchRef.current) return;
+    prevToolSearchRef.current = trimmed;
+    setAppliedToolQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setToolsPage(1);
+      return trimmed;
+    });
+  }, [debouncedToolSearch]);
+
+  useEffect(() => {
+    const trimmed = debouncedMcpSearch.trim();
+    if (trimmed === prevMcpSearchRef.current) return;
+    prevMcpSearchRef.current = trimmed;
+    setAppliedMcpQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setMcpsPage(1);
+      return trimmed;
+    });
+  }, [debouncedMcpSearch]);
 
   const [toolOpen, setToolOpen] = useState(false);
   const [editingTool, setEditingTool] = useState<ToolRow | null>(null);
@@ -184,9 +215,23 @@ export default function ToolsResourcesPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
+      const tParams = new URLSearchParams({
+        page: String(toolsPage),
+        page_size: String(toolsPageSize),
+      });
+      if (appliedToolQuery) {
+        tParams.set("q", appliedToolQuery);
+      }
+      const mParams = new URLSearchParams({
+        page: String(mcpsPage),
+        page_size: String(mcpsPageSize),
+      });
+      if (appliedMcpQuery) {
+        mParams.set("q", appliedMcpQuery);
+      }
       const [tPage, mPage] = await Promise.all([
-        request<PaginatedResult<ToolRow>>(`/api/v1/tools?page=${toolsPage}&page_size=${toolsPageSize}`),
-        request<PaginatedResult<McpRow>>(`/api/v1/mcp-servers?page=${mcpsPage}&page_size=${mcpsPageSize}`),
+        request<PaginatedResult<ToolRow>>(`/api/v1/tools?${tParams.toString()}`),
+        request<PaginatedResult<McpRow>>(`/api/v1/mcp-servers?${mParams.toString()}`),
       ]);
       let clamped = false;
       if (tPage.items.length === 0 && tPage.total > 0 && toolsPage > 1) {
@@ -209,7 +254,7 @@ export default function ToolsResourcesPage() {
     } finally {
       setLoading(false);
     }
-  }, [mcpsPage, mcpsPageSize, message, toolsPage, toolsPageSize]);
+  }, [appliedMcpQuery, appliedToolQuery, mcpsPage, mcpsPageSize, message, toolsPage, toolsPageSize]);
 
   useEffect(() => {
     void loadAll();
@@ -613,7 +658,28 @@ export default function ToolsResourcesPage() {
                 key: "tools",
                 label: `Tools (${toolsTotal})`,
                 children: (
-                  <Table<ToolRow>
+                  <>
+                    <div style={{ marginBottom: 12 }}>
+                      <Input.Search
+                        allowClear
+                        placeholder="搜索工具名称、编码或用途说明"
+                        style={{ maxWidth: 320 }}
+                        value={toolSearch}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setToolSearch(v);
+                          if (!v.trim() && appliedToolQuery) {
+                            setAppliedToolQuery("");
+                            setToolsPage(1);
+                          }
+                        }}
+                        onSearch={(v) => {
+                          setAppliedToolQuery(v.trim());
+                          setToolsPage(1);
+                        }}
+                      />
+                    </div>
+                    <Table<ToolRow>
                     rowKey="tool_uid"
                     loading={loading}
                     dataSource={tools}
@@ -720,13 +786,35 @@ export default function ToolsResourcesPage() {
                       },
                     ]}
                   />
+                  </>
                 ),
               },
               {
                 key: "mcp",
                 label: `MCP Servers (${mcpsTotal})`,
                 children: (
-                  <Table<McpRow>
+                  <>
+                    <div style={{ marginBottom: 12 }}>
+                      <Input.Search
+                        allowClear
+                        placeholder="搜索 MCP 名称、编码或端点地址"
+                        style={{ maxWidth: 320 }}
+                        value={mcpSearch}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setMcpSearch(v);
+                          if (!v.trim() && appliedMcpQuery) {
+                            setAppliedMcpQuery("");
+                            setMcpsPage(1);
+                          }
+                        }}
+                        onSearch={(v) => {
+                          setAppliedMcpQuery(v.trim());
+                          setMcpsPage(1);
+                        }}
+                      />
+                    </div>
+                    <Table<McpRow>
                     rowKey="mcp_uid"
                     loading={loading}
                     dataSource={mcps}
@@ -843,6 +931,7 @@ export default function ToolsResourcesPage() {
                       },
                     ]}
                   />
+                  </>
                 ),
               },
             ]}

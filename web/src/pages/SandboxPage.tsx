@@ -1,11 +1,13 @@
-import { App as AntdApp, Button, Input, Select, Space, Table, Tag } from "antd";
+import { App as AntdApp, Button, Input, Select, Space, Table, Tag, Tooltip } from "antd";
 import { Copy, Flame, PackageCheck, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
+  ensureAuthenticatedSession,
   fetchSandboxAudits,
   fetchSandboxStatus,
+  getCachedUser,
   warmupSandboxImage,
   type SandboxAuditItem,
   type SandboxGovernanceStatus,
@@ -14,6 +16,7 @@ import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 export default function SandboxPage() {
   const { message } = AntdApp.useApp();
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => Boolean(getCachedUser()?.is_admin));
   const [status, setStatus] = useState<SandboxGovernanceStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [warmupImage, setWarmupImage] = useState<string>("");
@@ -79,6 +82,20 @@ export default function SandboxPage() {
       setLoadingAudits(false);
     }
   }, [appliedQuery, message, page, pageSize, sourceFilter, stateFilter]);
+
+  useEffect(() => {
+    let active = true;
+    void ensureAuthenticatedSession()
+      .then((user) => {
+        if (active && user) {
+          setIsAdmin(Boolean(user.is_admin));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     void loadStatus();
@@ -251,9 +268,17 @@ export default function SandboxPage() {
                 placeholder="选择白名单镜像"
                 options={(status?.allowed_images || []).map((img) => ({ value: img, label: img }))}
               />
-              <Button type="primary" icon={<Flame size={14} />} loading={warmingUp} onClick={() => void handleWarmup()}>
-                预热镜像
-              </Button>
+              <Tooltip title={!isAdmin ? "仅平台管理员可执行全局容器镜像预热" : undefined}>
+                <Button
+                  type="primary"
+                  icon={<Flame size={14} />}
+                  loading={warmingUp}
+                  disabled={!isAdmin}
+                  onClick={() => void handleWarmup()}
+                >
+                  预热镜像
+                </Button>
+              </Tooltip>
             </Space>
           </div>
 
@@ -360,15 +385,18 @@ export default function SandboxPage() {
                             复制构建命令
                           </Button>
                         ) : null}
-                        <Button
-                          size="small"
-                          type={preset.recommended ? "primary" : "default"}
-                          icon={<Flame size={13} />}
-                          loading={warmingUp && warmupImage === preset.image}
-                          onClick={() => void handleWarmup(preset.image)}
-                        >
-                          预热此镜像
-                        </Button>
+                        <Tooltip title={!isAdmin ? "仅平台管理员可执行全局容器镜像预热" : undefined}>
+                          <Button
+                            size="small"
+                            type={preset.recommended ? "primary" : "default"}
+                            icon={<Flame size={13} />}
+                            loading={warmingUp && warmupImage === preset.image}
+                            disabled={!isAdmin}
+                            onClick={() => void handleWarmup(preset.image)}
+                          >
+                            预热此镜像
+                          </Button>
+                        </Tooltip>
                       </Space>
                     </div>
                   </div>

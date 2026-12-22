@@ -227,6 +227,24 @@ async def export_session_markdown(
     )
 
 
+@router.get("/{session_uid}/artifacts/archive", summary="打包下载当前会话全部产物 (.zip)")
+async def download_session_artifacts_archive(
+    session_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将当前会话下全部未删除产物打包为 ZIP 压缩包下载。"""
+    filename, zip_bytes = await session_service.export_session_artifacts_zip(db, admin.id, session_uid)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/{session_uid}/shares", summary="查询会话只读分享链接列表")
 async def get_session_shares(
     session_uid: str,

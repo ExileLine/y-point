@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 import shortuuid
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -229,11 +229,30 @@ async def update_provider(
 
 
 async def delete_provider(db: AsyncSession, provider_uid: str, *, actor: Admin | None = None) -> None:
-    """逻辑删除模型供应商。"""
+    """逻辑删除模型供应商（禁止删除内置演示供应商或仍有活跃模型的供应商）。"""
     item = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="模型供应商不存在", custom_code=10002)
     assert_owner_or_admin(actor, item.owner_id, resource_name="模型供应商")
+    if item.code == "local_demo":
+        raise CustomException(status_code=400, detail="系统内置演示供应商不可删除", custom_code=10005)
+    model_count = int(
+        (
+            await db.execute(
+                select(func.count(ModelConfig.id)).where(
+                    ModelConfig.provider_uid == provider_uid,
+                    ModelConfig.is_deleted == 0,
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    if model_count > 0:
+        raise CustomException(
+            status_code=400,
+            detail=f"该供应商下仍有 {model_count} 个模型配置，请先删除或迁移下属模型",
+            custom_code=10005,
+        )
     item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False

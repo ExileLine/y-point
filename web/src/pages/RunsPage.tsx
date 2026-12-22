@@ -1,7 +1,7 @@
 import { App as AntdApp, Button, Drawer, Empty, Input, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip } from "antd";
 import { BarChart3, ExternalLink, Eye, FileText, ListTree, RefreshCw, Wrench } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   ApiError,
@@ -32,6 +32,7 @@ function formatCompactTokens(tokens: number): string {
 
 export default function RunsPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { message } = AntdApp.useApp();
   const [activeTab, setActiveTab] = useState<string>("trace");
 
@@ -114,14 +115,29 @@ export default function RunsPage() {
     }
   }, [activeTab, loadAnalytics]);
 
-  const openTree = async (runUid: string) => {
-    try {
-      const data = await request<RunTreeDetail>(`/api/v1/runs/${runUid}/tree`);
-      setTree(data);
-    } catch (err) {
-      message.error(err instanceof ApiError ? err.message : "加载运行树失败");
+  const openTree = useCallback(
+    async (runUid: string) => {
+      try {
+        const data = await request<RunTreeDetail>(`/api/v1/runs/${runUid}/tree`);
+        setTree(data);
+      } catch (err) {
+        message.error(err instanceof ApiError ? err.message : "加载运行树失败");
+      }
+    },
+    [message],
+  );
+
+  const deepLinkRunUid = searchParams.get("run");
+  useEffect(() => {
+    if (!deepLinkRunUid) {
+      return;
     }
-  };
+    setActiveTab("trace");
+    void openTree(deepLinkRunUid);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("run");
+    setSearchParams(nextParams, { replace: true });
+  }, [deepLinkRunUid, openTree, searchParams, setSearchParams]);
 
   return (
     <div className="yp-page-scroll">

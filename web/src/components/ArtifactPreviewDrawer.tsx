@@ -17,6 +17,8 @@ import { sanitizeDocxContainer } from "../utils/sanitize";
 
 interface ArtifactPreviewDrawerProps {
   artifact: ArtifactMeta | null;
+  artifacts?: ArtifactMeta[];
+  onSelectArtifact?: (artifact: ArtifactMeta) => void;
   onClose: () => void;
   mode?: "drawer" | "split";
   previewFetcher?: (artifactUid: string) => Promise<ArtifactPreviewResult>;
@@ -70,6 +72,8 @@ function renderSheetTable(sheet: ArtifactPreviewSheet) {
 
 export function ArtifactPreviewDrawer({
   artifact,
+  artifacts,
+  onSelectArtifact,
   onClose,
   mode = "drawer",
   previewFetcher = fetchArtifactPreview,
@@ -244,8 +248,39 @@ export function ArtifactPreviewDrawer({
     "产物预览"
   );
 
+  const navList = artifacts && artifacts.length > 1 ? artifacts : [];
+  const navIndex = useMemo(() => {
+    if (!artifact || !navList.length) return -1;
+    return navList.findIndex((a) => a.artifact_uid === artifact.artifact_uid);
+  }, [artifact, navList]);
+
   const headerExtra = (
     <Space size={6}>
+      {navIndex >= 0 && onSelectArtifact ? (
+        <Space size={4} style={{ marginRight: 4 }}>
+          <Button
+            size="small"
+            aria-label="上一份产物"
+            icon={<ChevronLeft size={13} />}
+            disabled={navIndex <= 0}
+            onClick={() => {
+              if (navIndex > 0) onSelectArtifact(navList[navIndex - 1]);
+            }}
+          />
+          <span className="yp-mono" style={{ fontSize: 11.5, color: "var(--yp-color-text-muted)", minWidth: 34, textAlign: "center" }}>
+            {navIndex + 1}/{navList.length}
+          </span>
+          <Button
+            size="small"
+            aria-label="下一份产物"
+            icon={<ChevronRight size={13} />}
+            disabled={navIndex >= navList.length - 1}
+            onClick={() => {
+              if (navIndex < navList.length - 1) onSelectArtifact(navList[navIndex + 1]);
+            }}
+          />
+        </Space>
+      ) : null}
       {copyableText ? (
         <Button size="small" icon={<Copy size={13} />} onClick={() => void handleCopy()}>
           复制

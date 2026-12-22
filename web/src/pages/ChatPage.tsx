@@ -108,6 +108,7 @@ import {
   cancelRunContext,
   createClientId,
   downloadAuthenticatedUrl,
+  downloadSessionArtifactsZip,
   fetchAgentTeams,
   fetchAttachmentOutline,
   fetchMentionableAgents,
@@ -155,6 +156,7 @@ import {
   ComposerTriggerPopover,
   detectComposerTrigger,
   type ComposerTriggerState,
+  type SlashMenuEntry,
 } from "../components/ComposerTriggerPopover";
 import { PromptTemplateManagerModal } from "../components/PromptTemplateManagerModal";
 import { SessionShareModal } from "../components/SessionShareModal";
@@ -726,6 +728,76 @@ function MarkdownWithCitations({
     </ReactMarkdown>
   );
 }
+
+function TurnArtifactCards({
+  artifacts,
+  onOpen,
+  label,
+}: {
+  artifacts: ArtifactMeta[];
+  onOpen: (art: ArtifactMeta) => void;
+  label?: string;
+}) {
+  if (!artifacts.length) {
+    return null;
+  }
+  return (
+    <div className="yp-turn-artifacts-box">
+      {label ? (
+        <div className="yp-turn-artifacts-head">
+          <FileText size={12} />
+          <span>{label}</span>
+        </div>
+      ) : null}
+      <div className="yp-artifact-grid">
+        {artifacts.map((art) => {
+          const sizeKb =
+            art.size_bytes >= 1024 * 1024
+              ? `${(art.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+              : art.size_bytes >= 1024
+                ? `${(art.size_bytes / 1024).toFixed(1)} KB`
+                : `${art.size_bytes} B`;
+          const ext = art.name.includes(".") ? art.name.split(".").pop()?.toUpperCase() : art.kind.toUpperCase();
+          return (
+            <button
+              key={art.artifact_uid}
+              type="button"
+              className="yp-artifact-card"
+              onClick={() => onOpen(art)}
+            >
+              <span className="yp-artifact-icon" aria-hidden="true">
+                <FileText size={16} />
+              </span>
+              <span className="yp-artifact-info">
+                <span className="yp-artifact-name" title={art.name}>
+                  {art.name}
+                </span>
+                <span className="yp-artifact-meta yp-mono">
+                  {ext || "FILE"} · {sizeKb} · 点击预览
+                </span>
+              </span>
+              <ChevronRight size={15} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0 }} />
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+interface SessionComposerSnapshot {
+  draft: string;
+  uploadedAttachments: UploadedAttachment[];
+  selectedSkillUids: string[];
+  selectedMcpUids: string[];
+  selectedKbUids: string[];
+  selectedToolUids: string[];
+  selectedSubagentUids: string[];
+  selectedModelUid: string;
+  composerExpanded: boolean;
+}
+
+const NEW_DRAFT_STASH_KEY = "__new_draft__";
 
 function CitationsFooter({
   citations,
@@ -2062,7 +2134,9 @@ export default function ChatPage() {
   const [exportIncludeReasoning, setExportIncludeReasoning] = useState(true);
   const [exportIncludeTools, setExportIncludeTools] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [downloadingArtifactsZip, setDownloadingArtifactsZip] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const sessionComposerStashRef = useRef<Map<string, SessionComposerSnapshot>>(new Map());
 
   // 智能滚动回到底部状态
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -2166,6 +2240,19 @@ export default function ChatPage() {
       .then((st) => setWebStatus(st))
       .catch(() => setWebStatus(null));
   }, [loadPromptTemplates]);
+
+  const refreshMentionableAgents = useCallback(async (agentUidOverride?: string) => {
+    const targetUid = agentUidOverride !== undefined ? agentUidOverride : selectedAgentUid;
+    try {
+      const list = await fetchMentionableAgents(targetUid || undefined);
+      setMentionableAgents(list);
+      if (targetUid) {
+        setSelectedSubagentUids((prev) => prev.filter((uid) => uid !== targetUid));
+      }
+    } catch {
+      setMentionableAgents([]);
+    }
+  }, [selectedAgentUid]);
 
   useEffect(() => {
     let active = true;
@@ -2271,6 +2358,73 @@ export default function ChatPage() {
     [handleLoadMoreSessions, sessionsHasMore],
   );
 
+  const stashAndRestoreComposer = useCallback(
+    (
+      fromUid: string | null,
+      toUid: string | null,
+      opts?: { resetTarget?: boolean; presetDraft?: string },
+    ) => {
+      const fromKey = fromUid || NEW_DRAFT_STASH_KEY;
+      sessionComposerStashRef.current.set(fromKey, {
+        draft,
+        uploadedAttachments: [...uploadedAttachments],
+        selectedSkillUids: [...selectedSkillUids],
+        selectedMcpUids: [...selectedMcpUids],
+        selectedKbUids: [...selectedKbUids],
+        selectedToolUids: [...selectedToolUids],
+        selectedSubagentUids: [...selectedSubagentUids],
+        selectedModelUid,
+        composerExpanded,
+      });
+
+      setPreviewArt(null);
+      setPreviewCitation(null);
+      setOutlineOpen(false);
+      setEditingUserMsgUid(null);
+      setEditingUserDraft("");
+      setTriggerState(null);
+      setTriggerDismissedKey(null);
+
+      const toKey = toUid || NEW_DRAFT_STASH_KEY;
+      if (opts?.resetTarget) {
+        sessionComposerStashRef.current.delete(toKey);
+      }
+      const saved = opts?.resetTarget ? undefined : sessionComposerStashRef.current.get(toKey);
+      if (saved) {
+        setDraft(opts?.presetDraft !== undefined ? opts.presetDraft : saved.draft);
+        setUploadedAttachments(saved.uploadedAttachments);
+        setSelectedSkillUids(saved.selectedSkillUids);
+        setSelectedMcpUids(saved.selectedMcpUids);
+        setSelectedKbUids(saved.selectedKbUids);
+        setSelectedToolUids(saved.selectedToolUids);
+        setSelectedSubagentUids(saved.selectedSubagentUids);
+        setSelectedModelUid(saved.selectedModelUid);
+        setComposerExpanded(saved.composerExpanded);
+      } else {
+        setDraft(opts?.presetDraft ?? "");
+        setUploadedAttachments([]);
+        setSelectedSkillUids([]);
+        setSelectedMcpUids([]);
+        setSelectedKbUids([]);
+        setSelectedToolUids([]);
+        setSelectedSubagentUids([]);
+        setSelectedModelUid("");
+        setComposerExpanded(false);
+      }
+    },
+    [
+      composerExpanded,
+      draft,
+      selectedKbUids,
+      selectedMcpUids,
+      selectedModelUid,
+      selectedSkillUids,
+      selectedSubagentUids,
+      selectedToolUids,
+      uploadedAttachments,
+    ],
+  );
+
   const ensureSessionInList = useCallback((detail: SessionDetail) => {
     const summary: SessionItem = {
       session_uid: detail.session_uid,
@@ -2285,6 +2439,8 @@ export default function ChatPage() {
       title: detail.title,
       state: detail.state,
       active_run_uid: detail.active_run_uid,
+      active_run_state: detail.active_run_state ?? null,
+      has_pending_interrupt: Boolean(detail.has_pending_interrupt || detail.pending_interrupts?.length),
       last_run_uid: detail.last_run_uid,
       last_message_seq: detail.last_message_seq,
       update_time: detail.update_time,
@@ -2326,11 +2482,38 @@ export default function ChatPage() {
     [ensureSessionInList],
   );
 
+  const refreshDirectoryIfTeamMutated = useCallback(
+    async (detail: SessionDetail | null, liveCalls: LiveToolCall[], prevTeamUid: string | null) => {
+      const touchedTeamTool = liveCalls.some((tc) => TEAM_CARD_TOOL_NAMES.has(tc.toolCallName));
+      const lastRunUid = detail?.last_run_uid || detail?.active_run_uid || null;
+      const persistedTools = lastRunUid ? detail?.tool_invocations?.[lastRunUid] || [] : [];
+      const persistedTouchedTeam = persistedTools.some((inv) => TEAM_CARD_TOOL_NAMES.has(inv.tool_name));
+      const teamChanged = Boolean(detail && (detail.team_uid ?? null) !== prevTeamUid);
+      if (!touchedTeamTool && !persistedTouchedTeam && !teamChanged) {
+        return;
+      }
+      try {
+        const [agentPage, teamPage] = await Promise.all([
+          request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=100"),
+          fetchAgentTeams({ page_size: 100 }),
+        ]);
+        setAgents(agentPage.items);
+        setTeams((teamPage.items || []).filter((t) => t.is_enabled));
+        await refreshMentionableAgents(detail?.default_agent_uid || selectedAgentUid);
+      } catch {
+        // 忽略目录刷新失败，不打断主对话
+      }
+    },
+    [refreshMentionableAgents, selectedAgentUid],
+  );
+
   const attachRunReconnect = useCallback(
     (sessionUid: string, runUid: string, afterSeq = 0) => {
       abortRef.current?.abort();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
+      const prevTeamUid = selectedTeamUid;
+      let reconnectedTools: LiveToolCall[] = [];
       setLive((prev) => ({
         ...prev,
         runUid,
@@ -2343,13 +2526,18 @@ export default function ChatPage() {
         signal: ctrl.signal,
         onEvent: (ev, evId) => {
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
-          setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+          setLive((prev) => {
+            const next = reduceAgUiEvent(prev, ev, evId);
+            reconnectedTools = next.toolCalls;
+            return next;
+          });
         },
       })
         .then(async () => {
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
-          const refreshed = await loadSessionDetail(sessionUid);
+          const [refreshed] = await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
+          void refreshDirectoryIfTeamMutated(refreshed, reconnectedTools, prevTeamUid);
           if (!refreshed || !refreshed.active_run_uid) {
             setLive((prev) => ({
               ...prev,
@@ -2373,7 +2561,7 @@ export default function ChatPage() {
           );
         });
     },
-    [loadSessionDetail],
+    [loadSessionDetail, loadSessions, refreshDirectoryIfTeamMutated, selectedTeamUid],
   );
 
   useEffect(() => {
@@ -2574,6 +2762,53 @@ export default function ChatPage() {
     };
   }, [attachRunReconnect, loadSessionDetail, loadSessions, message, setActiveSessionUid]);
 
+  // 后台会话存在活跃运行或待确认时，每 4 秒轻量轮询首页会话状态以更新左侧状态角标
+  const hasBackgroundActiveSession = useMemo(
+    () =>
+      sessions.some(
+        (s) =>
+          s.session_uid !== currentSessionUid &&
+          (Boolean(s.active_run_uid) || Boolean(s.has_pending_interrupt)),
+      ),
+    [currentSessionUid, sessions],
+  );
+
+  useEffect(() => {
+    if (!hasBackgroundActiveSession) {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const params = new URLSearchParams({ page: "1", page_size: "30" });
+        if (sessionAgentFilterRef.current) {
+          params.set("agent_uid", sessionAgentFilterRef.current);
+        }
+        if (appliedSessionSearchRef.current) {
+          params.set("q", appliedSessionSearchRef.current);
+        }
+        const res = await request<PaginatedResult<SessionItem>>(`/api/v1/sessions?${params.toString()}`);
+        if (cancelled) return;
+        const freshMap = new Map(res.items.map((item) => [item.session_uid, item]));
+        setSessions((prev) =>
+          prev.map((item) => {
+            const fresh = freshMap.get(item.session_uid);
+            return fresh ? { ...item, ...fresh } : item;
+          }),
+        );
+      } catch {
+        // 忽略后台轮询偶发失败
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasBackgroundActiveSession]);
+
   // 响应 URL ?session= / ?new=1 / ?team= / ?recruit=1 参数变化
   const urlSessionUid = searchParams.get("session");
   const urlNewFlag = searchParams.get("new");
@@ -2586,15 +2821,14 @@ export default function ChatPage() {
     if (urlTeamUid) {
       abortRef.current?.abort();
       setMobileRailOpen(false);
+      stashAndRestoreComposer(currentSessionUidRef.current, null, { resetTarget: true });
       setActiveSessionUid(null);
       setSessionDetail(null);
-      setSelectedModelUid("");
       setSelectedTeamUid(urlTeamUid);
       const matched = teams.find((t) => t.team_uid === urlTeamUid);
       if (matched) {
         setSelectedAgentUid(matched.coordinator_agent_uid);
       }
-      setPreviewArt(null);
       setPendingUserMsg(null);
       setLive(createInitialLiveRunState());
       setShowScrollToBottom(false);
@@ -2606,14 +2840,17 @@ export default function ChatPage() {
     if (urlNewFlag === "1") {
       abortRef.current?.abort();
       setMobileRailOpen(false);
+      const recruitPreset =
+        urlRecruitFlag === "1"
+          ? "帮我组建一个「」智能体团队，需要包含以下角色分工，并推荐合适的协作模式（自由协调 / 顺序接力 SOP / 并行+质检审核）：\n1. \n2. "
+          : "";
+      stashAndRestoreComposer(currentSessionUidRef.current, null, {
+        resetTarget: true,
+        presetDraft: recruitPreset,
+      });
       setActiveSessionUid(null);
       setSessionDetail(null);
-      setSelectedModelUid("");
       setSelectedTeamUid(null);
-      if (urlRecruitFlag === "1") {
-        setDraft("帮我组建一个「」智能体团队，需要包含以下角色分工，并推荐合适的协作模式（自由协调 / 顺序接力 SOP / 并行+质检审核）：\n1. \n2. ");
-      }
-      setPreviewArt(null);
       setPendingUserMsg(null);
       setLive(createInitialLiveRunState());
       setShowScrollToBottom(false);
@@ -2634,8 +2871,8 @@ export default function ChatPage() {
       setSessionSearch("");
       appliedSessionSearchRef.current = "";
     }
+    stashAndRestoreComposer(currentSessionUidRef.current, urlSessionUid);
     setActiveSessionUid(urlSessionUid);
-    setSelectedModelUid("");
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
     setShowScrollToBottom(false);
@@ -2651,7 +2888,7 @@ export default function ChatPage() {
           message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
         }
       });
-  }, [attachRunReconnect, loadSessionDetail, message, setActiveSessionUid, urlNewFlag, urlSessionUid]);
+  }, [attachRunReconnect, loadSessionDetail, message, setActiveSessionUid, stashAndRestoreComposer, teams, urlNewFlag, urlRecruitFlag, urlSessionUid, urlTeamUid]);
 
   // 切换或定位会话时，仅在首次定位到该会话时将其滚入可视区，避免向下分页加载更多会话时把滚动条拉回顶部
   useEffect(() => {
@@ -2863,10 +3100,9 @@ export default function ChatPage() {
   const handleCreateSession = () => {
     abortRef.current?.abort();
     setMobileRailOpen(false);
+    stashAndRestoreComposer(currentSessionUidRef.current, null, { resetTarget: true });
     setActiveSessionUid(null);
     setSessionDetail(null);
-    setSelectedModelUid("");
-    setPreviewArt(null);
     setSearchParams({}, { replace: true });
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
@@ -2950,10 +3186,14 @@ export default function ChatPage() {
   };
 
   const handleSelectSession = async (uid: string) => {
+    if (uid === currentSessionUidRef.current) {
+      setMobileRailOpen(false);
+      return;
+    }
     abortRef.current?.abort();
     setMobileRailOpen(false);
+    stashAndRestoreComposer(currentSessionUidRef.current, uid);
     setActiveSessionUid(uid);
-    setSelectedModelUid("");
     setSearchParams({ session: uid });
     setPendingUserMsg(null);
     setLive(createInitialLiveRunState());
@@ -3012,6 +3252,7 @@ export default function ChatPage() {
           }),
         });
         sessionUid = created.session_uid;
+        sessionComposerStashRef.current.delete(NEW_DRAFT_STASH_KEY);
         setActiveSessionUid(sessionUid);
         setSearchParams({ session: sessionUid });
         await loadSessions();
@@ -3050,6 +3291,8 @@ export default function ChatPage() {
 
     let trackedRunUid: string | null = null;
     let lastEventId = 0;
+    const prevTeamUid = selectedTeamUid;
+    let streamedTools: LiveToolCall[] = [];
 
     try {
       await streamAgUiRun({
@@ -3094,7 +3337,11 @@ export default function ChatPage() {
           if (evId) {
             lastEventId = Math.max(lastEventId, evId);
           }
-          setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+          setLive((prev) => {
+            const next = reduceAgUiEvent(prev, ev, evId);
+            streamedTools = next.toolCalls;
+            return next;
+          });
         },
       });
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
@@ -3104,6 +3351,7 @@ export default function ChatPage() {
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
       }
+      void refreshDirectoryIfTeamMutated(detail, streamedTools, prevTeamUid);
       setPendingUserMsg(null);
       if (!detail || !detail.active_run_uid) {
         setLive((prev) => ({
@@ -3136,7 +3384,11 @@ export default function ChatPage() {
             signal: ctrl.signal,
             onEvent: (ev, evId) => {
               if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
-              setLive((prev) => reduceAgUiEvent(prev, ev, evId));
+              setLive((prev) => {
+                const next = reduceAgUiEvent(prev, ev, evId);
+                streamedTools = next.toolCalls;
+                return next;
+              });
             },
           });
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
@@ -3146,6 +3398,7 @@ export default function ChatPage() {
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
             return;
           }
+          void refreshDirectoryIfTeamMutated(detail, streamedTools, prevTeamUid);
           setPendingUserMsg(null);
           if (!detail || !detail.active_run_uid) {
             setLive((prev) => ({
@@ -3882,6 +4135,46 @@ export default function ChatPage() {
     }
     return merged;
   }, [live.artifacts, sessionDetail?.artifacts]);
+  const { turnArtifactsByMessageUid, unmatchedSessionArtifacts } = useMemo(() => {
+    const byMsg = new Map<string, ArtifactMeta[]>();
+    const unmatched: ArtifactMeta[] = [];
+    const assistantMsgs = (sessionDetail?.messages || []).filter((m) => m.role === "assistant");
+    const validMsgUids = new Set<string>();
+    const lastMsgByRunUid = new Map<string, string>();
+    for (const m of assistantMsgs) {
+      validMsgUids.add(m.message_uid);
+      if (m.run_uid) {
+        lastMsgByRunUid.set(m.run_uid, m.message_uid);
+      }
+      if (m.root_run_uid) {
+        lastMsgByRunUid.set(m.root_run_uid, m.message_uid);
+      }
+    }
+    const renderedInLiveBubble = new Set<string>(
+      live.status !== "idle" && !hasPersistedLiveAssistant ? live.artifacts.map((a) => a.artifact_uid) : [],
+    );
+    for (const art of visibleArtifacts) {
+      let targetMsgUid: string | undefined;
+      if (art.message_uid && validMsgUids.has(art.message_uid)) {
+        targetMsgUid = art.message_uid;
+      } else if (art.root_run_uid && lastMsgByRunUid.has(art.root_run_uid)) {
+        targetMsgUid = lastMsgByRunUid.get(art.root_run_uid);
+      } else if (art.run_uid && lastMsgByRunUid.has(art.run_uid)) {
+        targetMsgUid = lastMsgByRunUid.get(art.run_uid);
+      }
+      if (targetMsgUid) {
+        const list = byMsg.get(targetMsgUid);
+        if (list) {
+          list.push(art);
+        } else {
+          byMsg.set(targetMsgUid, [art]);
+        }
+      } else if (!renderedInLiveBubble.has(art.artifact_uid)) {
+        unmatched.push(art);
+      }
+    }
+    return { turnArtifactsByMessageUid: byMsg, unmatchedSessionArtifacts: unmatched };
+  }, [hasPersistedLiveAssistant, live.artifacts, live.status, sessionDetail?.messages, visibleArtifacts]);
   const liveSupplementMap = useMemo(
     () => new Map(live.supplements.map((s) => [s.messageId, s])),
     [live.supplements],
@@ -4000,22 +4293,30 @@ export default function ChatPage() {
     });
   }, [mentionableAgents, triggerState]);
 
-  const filteredTemplateItems = useMemo(() => {
+  const filteredSlashItems = useMemo<SlashMenuEntry[]>(() => {
     if (!triggerState || triggerState.kind !== "slash") return [];
     const q = triggerState.query.trim().toLowerCase();
-    const enabled = promptTemplates.filter((t) => t.is_enabled);
-    if (!q) return enabled;
-    return enabled.filter((t) =>
-      `${t.command} ${t.name} ${t.description} ${t.category}`.toLowerCase().includes(q),
-    );
-  }, [promptTemplates, triggerState]);
+    const matchedTemplates = promptTemplates
+      .filter((t) => t.is_enabled)
+      .filter((t) => !q || `${t.command} ${t.name} ${t.description} ${t.category}`.toLowerCase().includes(q))
+      .map<SlashMenuEntry>((template) => ({ kind: "template", template }));
+    const matchedSkills = skills
+      .filter((s) => s.is_enabled)
+      .filter((s) => !q || `${s.code} ${s.name} ${s.description || ""}`.toLowerCase().includes(q))
+      .map<SlashMenuEntry>((skill) => ({
+        kind: "skill",
+        skill,
+        isSelected: selectedSkillUids.includes(skill.skill_uid),
+      }));
+    return [...matchedTemplates, ...matchedSkills];
+  }, [promptTemplates, selectedSkillUids, skills, triggerState]);
 
   const activeTriggerCount =
     !isTriggerOpen || !triggerState
       ? 0
       : triggerState.kind === "mention"
         ? filteredMentionItems.length
-        : filteredTemplateItems.length;
+        : filteredSlashItems.length;
 
   useEffect(() => {
     if (triggerActiveIndex >= activeTriggerCount && activeTriggerCount > 0) {
@@ -4052,6 +4353,35 @@ export default function ChatPage() {
       setTriggerState(null);
       setTriggerDismissedKey(null);
       if (activeTrigger && activeTrigger.kind === "mention") {
+        const mentionToken = `@${agent.name} `;
+        const nextText = `${draft.slice(0, activeTrigger.start)}${mentionToken}${draft.slice(activeTrigger.end)}`;
+        const nextCaret = activeTrigger.start + mentionToken.length;
+        setDraft(nextText);
+        window.requestAnimationFrame(() => {
+          const ta = getComposerTextarea();
+          if (ta) {
+            ta.focus();
+            ta.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      } else {
+        window.requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    },
+    [draft, getComposerTextarea, triggerState],
+  );
+
+  const handleSelectSlashSkill = useCallback(
+    (skill: SkillSummaryItem) => {
+      const alreadyMounted = selectedSkillUids.includes(skill.skill_uid);
+      setSelectedSkillUids((prev) =>
+        alreadyMounted ? prev.filter((id) => id !== skill.skill_uid) : [...prev, skill.skill_uid],
+      );
+      const activeTrigger = triggerState;
+      setTriggerState(null);
+      setTriggerDismissedKey(null);
+      message.success(alreadyMounted ? `已取消挂载技能「${skill.name}」` : `已挂载技能「${skill.name}」`);
+      if (activeTrigger && activeTrigger.kind === "slash") {
         const nextText = `${draft.slice(0, activeTrigger.start)}${draft.slice(activeTrigger.end)}`;
         setDraft(nextText);
         window.requestAnimationFrame(() => {
@@ -4065,12 +4395,23 @@ export default function ChatPage() {
         window.requestAnimationFrame(() => composerRef.current?.focus());
       }
     },
-    [draft, getComposerTextarea, triggerState],
+    [draft, getComposerTextarea, message, selectedSkillUids, triggerState],
   );
 
   const handleApplyPromptTemplate = useCallback(
     (tpl: PromptTemplateItem) => {
-      const nextContent = tpl.content || "";
+      const tplContent = tpl.content || "";
+      const activeTrigger = triggerState;
+      let prefix = "";
+      let nextContent = tplContent;
+      if (activeTrigger && activeTrigger.kind === "slash") {
+        prefix = draft.slice(0, activeTrigger.start);
+        const suffix = draft.slice(activeTrigger.end);
+        nextContent = `${prefix}${tplContent}${suffix}`;
+      } else if (draft.trim()) {
+        prefix = `${draft.trimEnd()}\n\n`;
+        nextContent = `${prefix}${tplContent}`;
+      }
       setDraft(nextContent);
       setComposerExpanded(true);
       setTriggerState(null);
@@ -4099,17 +4440,19 @@ export default function ChatPage() {
         const ta = getComposerTextarea();
         if (!ta) return;
         ta.focus();
-        const placeholderMatch = /\{\{[^}]+\}\}/.exec(nextContent);
+        const placeholderMatch = /\{\{[^}]+\}\}/.exec(tplContent);
         if (placeholderMatch && placeholderMatch.index !== undefined) {
-          ta.setSelectionRange(placeholderMatch.index, placeholderMatch.index + placeholderMatch[0].length);
+          const startPos = prefix.length + placeholderMatch.index;
+          ta.setSelectionRange(startPos, startPos + placeholderMatch[0].length);
           ta.scrollTop = ta.scrollHeight;
         } else {
-          ta.setSelectionRange(nextContent.length, nextContent.length);
+          const endPos = prefix.length + tplContent.length;
+          ta.setSelectionRange(endPos, endPos);
           ta.scrollTop = ta.scrollHeight;
         }
       });
     },
-    [getComposerTextarea, mentionableAgents],
+    [draft, getComposerTextarea, mentionableAgents, triggerState],
   );
 
   const switchPlusSubTab = (tab: "skills" | "mcp" | "kb" | "tools" | null) => {
@@ -4475,16 +4818,38 @@ export default function ChatPage() {
                   }}
                 >
                   <div className="yp-session-item-head">
-                    <Tooltip
-                      title={s.team_name ? `智能体团队：${s.team_name}` : s.default_agent_name}
-                      placement="topLeft"
-                      mouseEnterDelay={0.25}
-                    >
-                      <span className={`yp-session-agent-badge${s.default_agent_is_default && !s.team_name ? " is-default" : ""}`}>
-                        {s.team_name ? <UsersRound size={11} /> : <Bot size={11} />}
-                        <span className="yp-session-agent-badge-text">{s.team_name || s.default_agent_name}</span>
-                      </span>
-                    </Tooltip>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
+                      <Tooltip
+                        title={s.team_name ? `智能体团队：${s.team_name}` : s.default_agent_name}
+                        placement="topLeft"
+                        mouseEnterDelay={0.25}
+                      >
+                        <span className={`yp-session-agent-badge${s.default_agent_is_default && !s.team_name ? " is-default" : ""}`}>
+                          {s.team_name ? <UsersRound size={11} /> : <Bot size={11} />}
+                          <span className="yp-session-agent-badge-text">{s.team_name || s.default_agent_name}</span>
+                        </span>
+                      </Tooltip>
+                      {(() => {
+                        const isCur = s.session_uid === currentSessionUid;
+                        const isWaiting = isCur
+                          ? activeInterrupts.length > 0 || live.status === "waiting_resume"
+                          : Boolean(s.has_pending_interrupt) || s.active_run_state === "waiting_resume";
+                        const isRunning =
+                          !isWaiting && (isCur ? live.status === "streaming" : Boolean(s.active_run_uid));
+                        if (isWaiting) {
+                          return <span className="yp-session-live-pill is-waiting">待确认</span>;
+                        }
+                        if (isRunning) {
+                          return (
+                            <span className="yp-session-live-pill is-running">
+                              <span className="yp-session-live-dot" aria-hidden="true" />
+                              <span>生成中</span>
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
+                    </div>
                     <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
                       <Tooltip title="编辑对话名称">
                         <Button
@@ -5197,6 +5562,15 @@ export default function ChatPage() {
                           onNavigate={(path) => navigate(path)}
                         />
                         <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
+                        <TurnArtifactCards
+                          artifacts={turnArtifactsByMessageUid.get(msg.message_uid) || []}
+                          onOpen={handleOpenArtifact}
+                          label={
+                            (turnArtifactsByMessageUid.get(msg.message_uid)?.length || 0) > 0
+                              ? `本轮产物 (${turnArtifactsByMessageUid.get(msg.message_uid)!.length})`
+                              : undefined
+                          }
+                        />
                         <MessageActionBar
                           msg={msg}
                           sessionUid={currentSessionUid}
@@ -5286,6 +5660,11 @@ export default function ChatPage() {
                     onNavigate={(path) => navigate(path)}
                   />
                   <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
+                  <TurnArtifactCards
+                    artifacts={live.artifacts}
+                    onOpen={handleOpenArtifact}
+                    label={live.artifacts.length > 0 ? `本轮产物 (${live.artifacts.length})` : undefined}
+                  />
                   {live.status === "streaming" ? (
                     <LiveRunningIndicator live={live} hasRootPlan={Boolean(rootPlan)} />
                   ) : null}
@@ -5453,38 +5832,45 @@ export default function ChatPage() {
                 />
               ) : null}
 
-              {visibleArtifacts.length > 0 ? (
-                <div className="yp-artifact-grid">
-                  {visibleArtifacts.map((art) => {
-                    const sizeKb =
-                      art.size_bytes >= 1024 * 1024
-                        ? `${(art.size_bytes / (1024 * 1024)).toFixed(1)} MB`
-                        : art.size_bytes >= 1024
-                          ? `${(art.size_bytes / 1024).toFixed(1)} KB`
-                          : `${art.size_bytes} B`;
-                    const ext = art.name.includes(".") ? art.name.split(".").pop()?.toUpperCase() : art.kind.toUpperCase();
-                    return (
-                      <button
-                        key={art.artifact_uid}
-                        type="button"
-                        className="yp-artifact-card"
-                        onClick={() => handleOpenArtifact(art)}
-                      >
-                        <span className="yp-artifact-icon" aria-hidden="true">
-                          <FileText size={16} />
-                        </span>
-                        <span className="yp-artifact-info">
-                          <span className="yp-artifact-name" title={art.name}>
-                            {art.name}
-                          </span>
-                          <span className="yp-artifact-meta yp-mono">
-                            {ext || "FILE"} · {sizeKb} · 点击预览
-                          </span>
-                        </span>
-                        <ChevronRight size={15} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0 }} />
-                      </button>
-                    );
-                  })}
+              {unmatchedSessionArtifacts.length > 0 ? (
+                <TurnArtifactCards
+                  artifacts={unmatchedSessionArtifacts}
+                  onOpen={handleOpenArtifact}
+                  label={`其他会话产物 (${unmatchedSessionArtifacts.length})`}
+                />
+              ) : null}
+
+              {visibleArtifacts.length > 0 && currentSessionUid ? (
+                <div className="yp-session-artifacts-bar">
+                  <Space size={8} wrap>
+                    <FileText size={15} style={{ color: "var(--yp-color-brand)" }} />
+                    <span style={{ fontSize: 13, fontWeight: 500 }}>
+                      本会话共生成 {visibleArtifacts.length} 份产物
+                    </span>
+                    <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      点击任意产物卡片可分栏预览，支持画布内一键翻页切换
+                    </span>
+                  </Space>
+                  <Button
+                    size="small"
+                    icon={<Download size={13} />}
+                    loading={downloadingArtifactsZip}
+                    onClick={async () => {
+                      if (!currentSessionUid || downloadingArtifactsZip) return;
+                      setDownloadingArtifactsZip(true);
+                      try {
+                        const safeName = `${(sessionDetail?.title || "y-point-artifacts").trim() || "y-point-artifacts"}-artifacts.zip`;
+                        await downloadSessionArtifactsZip(currentSessionUid, safeName);
+                        message.success("已开始下载全部产物压缩包 (.zip)");
+                      } catch (err) {
+                        message.error(err instanceof ApiError ? err.message : "打包下载产物失败");
+                      } finally {
+                        setDownloadingArtifactsZip(false);
+                      }
+                    }}
+                  >
+                    打包下载全部 (.zip)
+                  </Button>
                 </div>
               ) : null}
 
@@ -5606,11 +5992,12 @@ export default function ChatPage() {
                 trigger={triggerState}
                 mentionItems={filteredMentionItems}
                 selectedSubagentUids={selectedSubagentUids}
-                templateItems={filteredTemplateItems}
+                slashItems={filteredSlashItems}
                 activeIndex={triggerActiveIndex}
                 onHoverIndex={setTriggerActiveIndex}
                 onSelectAgent={handleSelectMentionAgent}
                 onSelectTemplate={handleApplyPromptTemplate}
+                onSelectSkill={handleSelectSlashSkill}
                 onOpenTemplateManager={(startInCreate) => {
                   setTriggerState(null);
                   setTriggerDismissedKey(null);
@@ -5821,7 +6208,7 @@ export default function ChatPage() {
                   ? "请先在上方卡片回答 Agent 的问题（也可在此补充额外背景上下文）"
                   : isRunAcceptingSupplements
                     ? "补充上下文或追加要求（Enter 动态注入当前运行，Shift + Enter 换行；支持拖拽文件或粘贴截图）"
-                    : "输入任务目标（输入 @ 点名协同子 Agent，行首输入 / 选用快捷模板；Enter 发送，Shift + Enter 换行）"
+                    : "输入任务目标（输入 @ 点名协同子 Agent，任意行首输入 / 选用快捷模板或挂载技能；Enter 发送，Shift + Enter 换行）"
               }
               autoSize={composerExpanded ? { minRows: 7, maxRows: 16 } : { minRows: 2, maxRows: 8 }}
               variant="borderless"
@@ -5866,8 +6253,12 @@ export default function ChatPage() {
                         const target = filteredMentionItems[triggerActiveIndex];
                         if (target) handleSelectMentionAgent(target);
                       } else {
-                        const target = filteredTemplateItems[triggerActiveIndex];
-                        if (target) handleApplyPromptTemplate(target);
+                        const target = filteredSlashItems[triggerActiveIndex];
+                        if (target?.kind === "template") {
+                          handleApplyPromptTemplate(target.template);
+                        } else if (target?.kind === "skill") {
+                          handleSelectSlashSkill(target.skill);
+                        }
                       }
                       return;
                     }
@@ -6099,6 +6490,8 @@ export default function ChatPage() {
         <Suspense fallback={null}>
           <ArtifactPreviewDrawer
             artifact={previewArt}
+            artifacts={visibleArtifacts}
+            onSelectArtifact={handleOpenArtifact}
             mode={isWideDesktop ? "split" : "drawer"}
             onClose={() => setPreviewArt(null)}
           />

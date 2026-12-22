@@ -1,6 +1,6 @@
 import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Radio, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip } from "antd";
 import { Pencil, Plus, RefreshCw, Search, Trash2, Wand2, Wifi } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   ApiError,
@@ -16,6 +16,7 @@ import {
   type ProviderModelDiscoveryResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 function parseProviderPasteOrKey(raw: string): { apiKey: string; baseUrl?: string; strippedPrefix: boolean } {
   const trimmed = String(raw || "").trim();
@@ -45,12 +46,42 @@ export default function ModelsPage() {
   const [providersTotal, setProvidersTotal] = useState(0);
   const [providersPage, setProvidersPage] = useState(1);
   const [providersPageSize, setProvidersPageSize] = useState(20);
+  const [providerSearch, setProviderSearch] = useState("");
+  const [appliedProviderQuery, setAppliedProviderQuery] = useState("");
+  const debouncedProviderSearch = useDebouncedValue(providerSearch, 300);
+  const prevProviderSearchRef = useRef(debouncedProviderSearch.trim());
   const [allProviders, setAllProviders] = useState<ModelProviderItem[]>([]);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
   const [modelsTotal, setModelsTotal] = useState(0);
   const [modelsPage, setModelsPage] = useState(1);
   const [modelsPageSize, setModelsPageSize] = useState(20);
+  const [modelSearch, setModelSearch] = useState("");
+  const [appliedModelQuery, setAppliedModelQuery] = useState("");
+  const debouncedModelSearch = useDebouncedValue(modelSearch, 300);
+  const prevModelSearchRef = useRef(debouncedModelSearch.trim());
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const trimmed = debouncedProviderSearch.trim();
+    if (trimmed === prevProviderSearchRef.current) return;
+    prevProviderSearchRef.current = trimmed;
+    setAppliedProviderQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setProvidersPage(1);
+      return trimmed;
+    });
+  }, [debouncedProviderSearch]);
+
+  useEffect(() => {
+    const trimmed = debouncedModelSearch.trim();
+    if (trimmed === prevModelSearchRef.current) return;
+    prevModelSearchRef.current = trimmed;
+    setAppliedModelQuery((cur) => {
+      if (cur === trimmed) return cur;
+      setModelsPage(1);
+      return trimmed;
+    });
+  }, [debouncedModelSearch]);
   const [providerModal, setProviderModal] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ModelProviderItem | null>(null);
   const [savingProvider, setSavingProvider] = useState(false);
@@ -88,13 +119,23 @@ export default function ModelsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
+      const pParams = new URLSearchParams({
+        page: String(providersPage),
+        page_size: String(providersPageSize),
+      });
+      if (appliedProviderQuery) {
+        pParams.set("q", appliedProviderQuery);
+      }
+      const mParams = new URLSearchParams({
+        page: String(modelsPage),
+        page_size: String(modelsPageSize),
+      });
+      if (appliedModelQuery) {
+        mParams.set("q", appliedModelQuery);
+      }
       const [pPage, mPage, allPPage] = await Promise.all([
-        request<PaginatedResult<ModelProviderItem>>(
-          `/api/v1/llm/providers?page=${providersPage}&page_size=${providersPageSize}`,
-        ),
-        request<PaginatedResult<ModelConfigItem>>(
-          `/api/v1/llm/models?page=${modelsPage}&page_size=${modelsPageSize}`,
-        ),
+        request<PaginatedResult<ModelProviderItem>>(`/api/v1/llm/providers?${pParams.toString()}`),
+        request<PaginatedResult<ModelConfigItem>>(`/api/v1/llm/models?${mParams.toString()}`),
         request<PaginatedResult<ModelProviderItem>>("/api/v1/llm/providers?page=1&page_size=100"),
       ]);
       let clamped = false;
@@ -119,7 +160,7 @@ export default function ModelsPage() {
     } finally {
       setLoading(false);
     }
-  }, [message, modelsPage, modelsPageSize, providersPage, providersPageSize]);
+  }, [appliedModelQuery, appliedProviderQuery, message, modelsPage, modelsPageSize, providersPage, providersPageSize]);
 
   useEffect(() => {
     loadData();
@@ -301,6 +342,16 @@ export default function ModelsPage() {
     }
   };
 
+  const handleDeleteProvider = async (providerUid: string) => {
+    try {
+      await request(`/api/v1/llm/providers/${providerUid}`, { method: "DELETE" });
+      message.success("已删除模型供应商");
+      await loadData();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "删除供应商失败");
+    }
+  };
+
   const handleTestProvider = async (uid: string) => {
     try {
       const res = await request<{ ok: boolean; message: string }>(`/api/v1/llm/providers/${uid}/test`, {
@@ -458,7 +509,28 @@ export default function ModelsPage() {
                 key: "providers",
                 label: `模型供应商 (${providersTotal})`,
                 children: (
-                  <Table<ModelProviderItem>
+                  <>
+                    <div style={{ marginBottom: 12 }}>
+                      <Input.Search
+                        allowClear
+                        placeholder="搜索供应商名称、编码或 Base URL"
+                        style={{ maxWidth: 320 }}
+                        value={providerSearch}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setProviderSearch(v);
+                          if (!v.trim() && appliedProviderQuery) {
+                            setAppliedProviderQuery("");
+                            setProvidersPage(1);
+                          }
+                        }}
+                        onSearch={(v) => {
+                          setAppliedProviderQuery(v.trim());
+                          setProvidersPage(1);
+                        }}
+                      />
+                    </div>
+                    <Table<ModelProviderItem>
                     rowKey="provider_uid"
                     loading={loading}
                     dataSource={providers}
@@ -519,7 +591,7 @@ export default function ModelsPage() {
                       {
                         title: "操作",
                         key: "actions",
-                        width: 256,
+                        width: 312,
                         render: (_v, r) =>
                           r.can_manage === false ? (
                             <Tag style={{ marginInlineEnd: 0 }}>团队共享 · 只读</Tag>
@@ -552,18 +624,54 @@ export default function ModelsPage() {
                               >
                                 编辑
                               </Button>
+                              {r.code !== "local_demo" ? (
+                                <>
+                                  <span className="yp-table-action-divider" aria-hidden="true" />
+                                  <Popconfirm
+                                    title={`确定删除供应商「${r.name}」吗？`}
+                                    description="若该供应商下仍有模型配置，请先在「模型目录」删除下属模型。"
+                                    onConfirm={() => void handleDeleteProvider(r.provider_uid)}
+                                  >
+                                    <Button type="text" size="small" danger icon={<Trash2 size={13} />}>
+                                      删除
+                                    </Button>
+                                  </Popconfirm>
+                                </>
+                              ) : null}
                             </div>
                           ),
                       },
                     ]}
                   />
+                  </>
                 ),
               },
               {
                 key: "models",
                 label: `模型目录 (${modelsTotal})`,
                 children: (
-                  <Table<ModelConfigItem>
+                  <>
+                    <div style={{ marginBottom: 12 }}>
+                      <Input.Search
+                        allowClear
+                        placeholder="搜索模型名称或模型编码"
+                        style={{ maxWidth: 320 }}
+                        value={modelSearch}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setModelSearch(v);
+                          if (!v.trim() && appliedModelQuery) {
+                            setAppliedModelQuery("");
+                            setModelsPage(1);
+                          }
+                        }}
+                        onSearch={(v) => {
+                          setAppliedModelQuery(v.trim());
+                          setModelsPage(1);
+                        }}
+                      />
+                    </div>
+                    <Table<ModelConfigItem>
                     rowKey="model_uid"
                     loading={loading}
                     dataSource={models}
@@ -689,6 +797,7 @@ export default function ModelsPage() {
                       },
                     ]}
                   />
+                  </>
                 ),
               },
             ]}

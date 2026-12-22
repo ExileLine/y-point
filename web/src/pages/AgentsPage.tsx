@@ -1,11 +1,26 @@
 import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
-import { Bot, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
+import { Bot, Copy, Eye, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type PaginatedResult, type SessionItem } from "../api";
+import {
+  ApiError,
+  cloneAgent,
+  isEmbeddingModel,
+  request,
+  type AgentItem,
+  type ModelConfigItem,
+  type PaginatedResult,
+  type SessionItem,
+} from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+
+const VISIBILITY_META: Record<string, { label: string; color: string }> = {
+  private: { label: "私有", color: "default" },
+  workspace: { label: "工作区共享", color: "cyan" },
+  public: { label: "全局公开", color: "green" },
+};
 
 export default function AgentsPage() {
   const navigate = useNavigate();
@@ -36,6 +51,7 @@ export default function AgentsPage() {
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
   const [createOpen, setCreateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [cloningUid, setCloningUid] = useState<string | null>(null);
   const [form] = Form.useForm();
 
   const loadData = useCallback(async () => {
@@ -130,6 +146,20 @@ export default function AgentsPage() {
       await loadData();
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "删除失败");
+    }
+  };
+
+  const handleClone = async (row: AgentItem) => {
+    if (cloningUid) return;
+    setCloningUid(row.agent_uid);
+    try {
+      const cloned = await cloneAgent(row.agent_uid);
+      message.success(`已克隆为你的私有 Agent「${cloned.name}」`);
+      navigate(`/agents/${cloned.agent_uid}`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "克隆 Agent 失败");
+    } finally {
+      setCloningUid(null);
     }
   };
 
@@ -234,6 +264,12 @@ export default function AgentsPage() {
                               {row.name}
                             </span>
                             {row.is_default ? <Tag color="blue" style={{ marginInlineEnd: 0 }}>默认主 Agent</Tag> : null}
+                            {!row.is_default && VISIBILITY_META[row.visibility] ? (
+                              <Tag color={VISIBILITY_META[row.visibility].color} style={{ marginInlineEnd: 0 }}>
+                                {VISIBILITY_META[row.visibility].label}
+                              </Tag>
+                            ) : null}
+                            {row.can_manage === false ? <Tag style={{ marginInlineEnd: 0 }}>只读</Tag> : null}
                           </Space>
                         </div>
                       </div>
@@ -272,17 +308,28 @@ export default function AgentsPage() {
                         发起对话
                       </Button>
                       <div className="yp-card-icon-actions">
-                        <Tooltip title="配置 Agent">
+                        <Tooltip title="克隆为我的私有副本">
                           <Button
                             type="text"
                             size="small"
                             className="yp-card-icon-btn"
-                            aria-label="配置 Agent"
-                            icon={<Pencil size={14} />}
+                            aria-label="克隆副本"
+                            loading={cloningUid === row.agent_uid}
+                            icon={<Copy size={14} />}
+                            onClick={() => void handleClone(row)}
+                          />
+                        </Tooltip>
+                        <Tooltip title={row.can_manage === false ? "查看配置（只读）" : "配置 Agent"}>
+                          <Button
+                            type="text"
+                            size="small"
+                            className="yp-card-icon-btn"
+                            aria-label={row.can_manage === false ? "查看配置" : "配置 Agent"}
+                            icon={row.can_manage === false ? <Eye size={14} /> : <Pencil size={14} />}
                             onClick={() => navigate(`/agents/${row.agent_uid}`)}
                           />
                         </Tooltip>
-                        {!row.is_default ? (
+                        {!row.is_default && row.can_manage !== false ? (
                           <Tooltip title="删除 Agent">
                             <Popconfirm
                               title={`确定删除 Agent「${row.name}」吗？`}
@@ -346,9 +393,15 @@ export default function AgentsPage() {
                   width: 240,
                   render: (_val, row) => (
                     <div>
-                      <Space size={6}>
+                      <Space size={6} wrap>
                         <span style={{ fontWeight: 500 }}>{row.name}</span>
-                        {row.is_default ? <Tag color="blue">默认主 Agent</Tag> : null}
+                        {row.is_default ? <Tag color="blue" style={{ marginInlineEnd: 0 }}>默认主 Agent</Tag> : null}
+                        {!row.is_default && VISIBILITY_META[row.visibility] ? (
+                          <Tag color={VISIBILITY_META[row.visibility].color} style={{ marginInlineEnd: 0 }}>
+                            {VISIBILITY_META[row.visibility].label}
+                          </Tag>
+                        ) : null}
+                        {row.can_manage === false ? <Tag style={{ marginInlineEnd: 0 }}>只读</Tag> : null}
                       </Space>
                       <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                         {row.code} · v{row.config_version}
@@ -381,7 +434,7 @@ export default function AgentsPage() {
                 {
                   title: "操作",
                   key: "actions",
-                  width: 210,
+                  width: 268,
                   render: (_val, row) => (
                     <div className="yp-table-actions">
                       <Button
@@ -397,12 +450,22 @@ export default function AgentsPage() {
                         type="text"
                         size="small"
                         className="yp-action-secondary"
-                        icon={<Pencil size={13} />}
+                        icon={row.can_manage === false ? <Eye size={13} /> : <Pencil size={13} />}
                         onClick={() => navigate(`/agents/${row.agent_uid}`)}
                       >
-                        配置
+                        {row.can_manage === false ? "查看" : "配置"}
                       </Button>
-                      {!row.is_default ? (
+                      <Button
+                        type="text"
+                        size="small"
+                        className="yp-action-secondary"
+                        loading={cloningUid === row.agent_uid}
+                        icon={<Copy size={13} />}
+                        onClick={() => void handleClone(row)}
+                      >
+                        克隆
+                      </Button>
+                      {!row.is_default && row.can_manage !== false ? (
                         <>
                           <span className="yp-table-action-divider" aria-hidden="true" />
                           <Popconfirm
@@ -444,6 +507,19 @@ export default function AgentsPage() {
             </Form.Item>
             <Form.Item label="唯一编码" name="code" rules={[{ required: true, message: "请输入编码" }]}>
               <Input placeholder="例如：code_reviewer" />
+            </Form.Item>
+            <Form.Item
+              label="可见范围"
+              name="visibility"
+              extra="设为私有仅本人可见与调用；设为工作区共享则全员可对话与 @ 协同，但仅创建者/管理员可修改。"
+            >
+              <Select
+                options={[
+                  { value: "private", label: "私有（仅自己可见与调用）" },
+                  { value: "workspace", label: "工作区共享（全员可用，仅自己可改）" },
+                  { value: "public", label: "全局公开（全员可用，仅自己可改）" },
+                ]}
+              />
             </Form.Item>
             <Form.Item label="默认模型" name="model_uid" rules={[{ required: true, message: "请选择模型" }]}>
               <Select

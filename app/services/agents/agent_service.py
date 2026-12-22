@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : agent_service.py
 
+import re
 from typing import Any
 
 import shortuuid
@@ -10,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ApprovalPolicy, ToolCallability
-from app.core.permissions import assert_owner_or_admin, is_platform_admin
+from app.core.permissions import assert_owner_or_admin, can_manage_resource, is_platform_admin
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
@@ -77,7 +78,7 @@ async def assert_can_use_model(db: AsyncSession, model_uid: str | None, actor: A
 _assert_can_use_model = assert_can_use_model
 
 
-def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True) -> dict[str, Any]:
+def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True, actor: Admin | None = None) -> dict[str, Any]:
     """序列化 Agent 配置主记录；列表接口可裁剪 system_prompt 等大字段。"""
     settings = AgentRuntimeSettings.model_validate(item.runtime_settings_json or {}).model_dump()
     data: dict[str, Any] = {
@@ -89,6 +90,8 @@ def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True) -> dict
         "tags_json": item.tags_json or [],
         "is_default": item.is_default,
         "visibility": item.visibility,
+        "owner_id": item.owner_id,
+        "can_manage": can_manage_resource(actor, item.owner_id),
         "is_enabled": item.is_enabled,
         "config_version": item.config_version,
         "model_uid": item.model_uid,
@@ -153,7 +156,7 @@ async def list_agents(
     stmt = stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.create_time.desc(), AgentProfile.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result(
-        [_serialize_agent(r, include_prompt=False) for r in rows],
+        [_serialize_agent(r, include_prompt=False, actor=actor) for r in rows],
         total=total,
         page=safe_page,
         page_size=safe_size,
@@ -181,7 +184,7 @@ async def get_agent_detail(db: AsyncSession, agent_uid: str, *, actor: Admin | N
         await db.execute(select(AgentKbBinding).where(AgentKbBinding.agent_uid == agent_uid).order_by(AgentKbBinding.sort_order.asc()))
     ).scalars().all()
 
-    data = _serialize_agent(agent)
+    data = _serialize_agent(agent, actor=actor)
     data["bindings"] = {
         "tools": [
             {
@@ -262,7 +265,7 @@ async def create_agent(db: AsyncSession, payload: AgentCreateIn, owner_id: int, 
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return await get_agent_detail(db, item.agent_uid)
+    return await get_agent_detail(db, item.agent_uid, actor=actor)
 
 
 async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn, *, actor: Admin | None = None) -> dict:
@@ -308,7 +311,7 @@ async def update_agent(db: AsyncSession, agent_uid: str, payload: AgentUpdateIn,
     item.config_version += 1
     await db.commit()
     await db.refresh(item)
-    return await get_agent_detail(db, item.agent_uid)
+    return await get_agent_detail(db, item.agent_uid, actor=actor)
 
 
 async def delete_agent(db: AsyncSession, agent_uid: str, *, actor: Admin | None = None) -> None:
@@ -323,6 +326,224 @@ async def delete_agent(db: AsyncSession, agent_uid: str, *, actor: Admin | None 
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
+
+
+def _is_embedding_model_row(model: ModelConfig) -> bool:
+    """判断模型配置是否属于 Embedding 向量模型（不应用于 Agent 对话主模型）。"""
+    caps = {str(c).strip().lower() for c in (model.capabilities_json or [])}
+    if "embedding" in caps:
+        return True
+    code_l = (model.model_code or "").lower()
+    return "embedding" in code_l or code_l.startswith("text-embed") or "bge-" in code_l
+
+
+async def _can_actor_use_existing_model(db: AsyncSession, model_uid: str | None, actor: Admin) -> bool:
+    """检查目标模型存在未删除且当前操作者有权限使用。"""
+    if not model_uid:
+        return False
+    model = (
+        await db.execute(select(ModelConfig).where(ModelConfig.model_uid == model_uid, ModelConfig.is_deleted == 0))
+    ).scalars().first()
+    if not model:
+        return False
+    try:
+        await _assert_can_use_model(db, model_uid, actor)
+    except CustomException:
+        return False
+    return True
+
+
+async def _pick_fallback_chat_model_uid(db: AsyncSession, actor: Admin) -> str:
+    """为克隆 Agent 选择当前用户可访问的默认对话模型。"""
+    prov_stmt = select(ModelProvider.provider_uid).where(ModelProvider.is_deleted == 0)
+    if not is_platform_admin(actor):
+        prov_stmt = prov_stmt.where(
+            or_(
+                ModelProvider.owner_id == actor.id,
+                ModelProvider.owner_id.is_(None),
+                ModelProvider.code == "local_demo",
+            )
+        )
+    accessible_provider_uids = set((await db.execute(prov_stmt)).scalars().all())
+    if not accessible_provider_uids:
+        raise CustomException(status_code=400, detail="当前账号暂无可用对话模型，请先配置模型后再克隆", custom_code=10005)
+    candidates = (
+        await db.execute(
+            select(ModelConfig)
+            .where(ModelConfig.is_deleted == 0, ModelConfig.provider_uid.in_(accessible_provider_uids))
+            .order_by(ModelConfig.is_enabled.desc(), ModelConfig.is_default.desc(), ModelConfig.id.asc())
+        )
+    ).scalars().all()
+    for m in candidates:
+        if not _is_embedding_model_row(m):
+            return m.model_uid
+    raise CustomException(status_code=400, detail="当前账号暂无可用对话模型，请先配置模型后再克隆", custom_code=10005)
+
+
+async def clone_agent(db: AsyncSession, agent_uid: str, *, actor: Admin) -> dict:
+    """将当前用户可见的任意 Agent 克隆为本人专属可编辑的私有副本，并过滤拷贝本人有权限的资源绑定。"""
+    src = (
+        await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))
+    ).scalars().first()
+    if not src:
+        raise CustomException(status_code=404, detail="Agent 不存在", custom_code=10002)
+    assert_can_use_agent(src, actor)
+
+    base_code = re.sub(r"[^a-zA-Z0-9_]+", "_", (src.code or "agent")).strip("_")[:48] or "agent"
+    new_code = f"{base_code}_copy_{shortuuid.uuid()[:6].lower()}"
+    for _ in range(5):
+        exists = (
+            await db.execute(select(AgentProfile.id).where(AgentProfile.code == new_code, AgentProfile.is_deleted == 0))
+        ).scalar()
+        if not exists:
+            break
+        new_code = f"{base_code}_copy_{shortuuid.uuid()[:6].lower()}"
+
+    new_name = f"{src.name}（副本）"[:128]
+    if await _can_actor_use_existing_model(db, src.model_uid, actor):
+        resolved_model_uid = src.model_uid
+    else:
+        resolved_model_uid = await _pick_fallback_chat_model_uid(db, actor)
+
+    resolved_fallback_uid: str | None = None
+    if (
+        src.fallback_model_uid
+        and src.fallback_model_uid != resolved_model_uid
+        and await _can_actor_use_existing_model(db, src.fallback_model_uid, actor)
+    ):
+        resolved_fallback_uid = src.fallback_model_uid
+
+    new_uid = f"agt_{shortuuid.uuid()[:16]}"
+    new_item = AgentProfile(
+        agent_uid=new_uid,
+        code=new_code,
+        name=new_name,
+        avatar_url=src.avatar_url,
+        description=src.description,
+        tags_json=list(src.tags_json or []),
+        is_default=False,
+        visibility="private",
+        is_enabled=True,
+        config_version=1,
+        model_uid=resolved_model_uid,
+        fallback_model_uid=resolved_fallback_uid,
+        model_params_override_json=dict(src.model_params_override_json or {}),
+        system_prompt=src.system_prompt or "",
+        prompt_variables_schema_json=dict(src.prompt_variables_schema_json or {}),
+        prompt_merge_strategy=src.prompt_merge_strategy,
+        runtime_settings_json=AgentRuntimeSettings.model_validate(src.runtime_settings_json or {}).model_dump(),
+        owner_id=int(actor.id),
+    )
+    db.add(new_item)
+    await db.flush()
+
+    actor_is_admin = is_platform_admin(actor)
+
+    # 1. 复制可访问的工具绑定
+    src_tools = (
+        await db.execute(select(AgentToolBinding).where(AgentToolBinding.agent_uid == src.agent_uid))
+    ).scalars().all()
+    if src_tools:
+        tool_uids = {b.tool_uid for b in src_tools}
+        tool_rows = (
+            await db.execute(select(ToolDefinition).where(ToolDefinition.tool_uid.in_(tool_uids), ToolDefinition.is_deleted == 0))
+        ).scalars().all()
+        allowed_tool_uids = {
+            r.tool_uid
+            for r in tool_rows
+            if actor_is_admin or r.is_builtin or r.owner_id is None or int(r.owner_id) == int(actor.id)
+        }
+        for b in src_tools:
+            if b.tool_uid in allowed_tool_uids:
+                db.add(
+                    AgentToolBinding(
+                        agent_uid=new_uid,
+                        tool_uid=b.tool_uid,
+                        is_enabled=b.is_enabled,
+                        requires_approval_override=b.requires_approval_override,
+                        parameter_overrides_json=dict(b.parameter_overrides_json or {}),
+                        sort_order=b.sort_order,
+                    )
+                )
+
+    # 2. 复制可访问的 MCP Server 绑定
+    src_mcps = (
+        await db.execute(select(AgentMcpBinding).where(AgentMcpBinding.agent_uid == src.agent_uid))
+    ).scalars().all()
+    if src_mcps:
+        mcp_uids = {b.mcp_uid for b in src_mcps}
+        mcp_rows = (
+            await db.execute(select(McpServer).where(McpServer.mcp_uid.in_(mcp_uids), McpServer.is_deleted == 0))
+        ).scalars().all()
+        allowed_mcp_uids = {
+            r.mcp_uid for r in mcp_rows if actor_is_admin or r.owner_id is None or int(r.owner_id) == int(actor.id)
+        }
+        for b in src_mcps:
+            if b.mcp_uid in allowed_mcp_uids:
+                db.add(
+                    AgentMcpBinding(
+                        agent_uid=new_uid,
+                        mcp_uid=b.mcp_uid,
+                        is_enabled=b.is_enabled,
+                        allowed_tool_names_json=list(b.allowed_tool_names_json) if b.allowed_tool_names_json is not None else None,
+                        blocked_tool_names_json=list(b.blocked_tool_names_json or []),
+                        approval_tool_names_json=list(b.approval_tool_names_json or []),
+                        sort_order=b.sort_order,
+                    )
+                )
+
+    # 3. 复制可访问的 Skill 绑定
+    src_skills = (
+        await db.execute(select(AgentSkillBinding).where(AgentSkillBinding.agent_uid == src.agent_uid))
+    ).scalars().all()
+    if src_skills:
+        skill_uids = {b.skill_uid for b in src_skills}
+        skill_rows = (
+            await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid.in_(skill_uids), SkillDefinition.is_deleted == 0))
+        ).scalars().all()
+        allowed_skill_uids = {
+            r.skill_uid for r in skill_rows if actor_is_admin or r.owner_id is None or int(r.owner_id) == int(actor.id)
+        }
+        for b in src_skills:
+            if b.skill_uid in allowed_skill_uids:
+                db.add(
+                    AgentSkillBinding(
+                        agent_uid=new_uid,
+                        skill_uid=b.skill_uid,
+                        load_mode=b.load_mode,
+                        is_enabled=b.is_enabled,
+                        sort_order=b.sort_order,
+                    )
+                )
+
+    # 4. 复制可访问的知识库绑定
+    src_kbs = (
+        await db.execute(select(AgentKbBinding).where(AgentKbBinding.agent_uid == src.agent_uid))
+    ).scalars().all()
+    if src_kbs:
+        kb_uids = {b.kb_uid for b in src_kbs}
+        kb_rows = (
+            await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid.in_(kb_uids), KnowledgeBase.is_deleted == 0))
+        ).scalars().all()
+        allowed_kb_uids = {
+            r.kb_uid for r in kb_rows if actor_is_admin or r.owner_id is None or int(r.owner_id) == int(actor.id)
+        }
+        for b in src_kbs:
+            if b.kb_uid in allowed_kb_uids:
+                db.add(
+                    AgentKbBinding(
+                        agent_uid=new_uid,
+                        kb_uid=b.kb_uid,
+                        retrieval_mode_override=b.retrieval_mode_override,
+                        top_k=b.top_k,
+                        score_threshold=b.score_threshold,
+                        is_enabled=b.is_enabled,
+                        sort_order=b.sort_order,
+                    )
+                )
+
+    await db.commit()
+    return await get_agent_detail(db, new_uid, actor=actor)
 
 
 async def replace_tool_bindings(db: AsyncSession, agent_uid: str, items: list[ToolBindingItemIn], *, actor: Admin | None = None) -> dict:

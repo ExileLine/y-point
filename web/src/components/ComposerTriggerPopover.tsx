@@ -1,7 +1,7 @@
 import { AtSign, Bot, Check, Database, Plus, Settings2, Slash, Sparkles, Wrench } from "lucide-react";
 import { useEffect, useRef } from "react";
 
-import type { MentionableAgentItem, PromptTemplateItem } from "../api";
+import type { MentionableAgentItem, PromptTemplateItem, SkillSummaryItem } from "../api";
 
 export interface ComposerTriggerState {
   kind: "mention" | "slash";
@@ -10,24 +10,31 @@ export interface ComposerTriggerState {
   end: number;
 }
 
+export type SlashMenuEntry =
+  | { kind: "template"; template: PromptTemplateItem }
+  | { kind: "skill"; skill: SkillSummaryItem; isSelected: boolean };
+
 const MENTION_BOUNDARY_RE = /[\s，。！？、；：（【《([{]/;
 
 /**
- * 识别光标前的 @（子 Agent 点名）或行首 /（快捷 Prompt 模板）触发词。
- * - `/` 仅在输入框起始位置触发且不含空格与第二个 `/`，避免对 URL 或路径误触发；
+ * 识别光标前的 @（子 Agent 点名）或任意行首 /（快捷 Prompt 模板与 Skills 挂载）触发词。
+ * - `/` 可在输入框首行或任意新行行首（允许行首空白）触发，且不含空格与第二个 `/`，避免对 URL 或路径误触发；
  * - `@` 仅在行首或空白/中文标点后触发且不含空白，避免对邮箱地址误触发。
  */
 export function detectComposerTrigger(text: string, caretPos: number): ComposerTriggerState | null {
   const safeCaret = Math.max(0, Math.min(caretPos, text.length));
   const before = text.slice(0, safeCaret);
 
-  // 1. 行首斜杠命令（/command）
-  const slashMatch = before.match(/^\/([^\s/]*)$/);
+  // 1. 任意行首斜杠命令（/command），兼容引用追问或多行草稿换行后触发
+  const lineStart = before.lastIndexOf("\n") + 1;
+  const lineBefore = before.slice(lineStart);
+  const slashMatch = lineBefore.match(/^([ \t]*)\/([^\s/]*)$/);
   if (slashMatch) {
+    const slashOffset = slashMatch[1].length;
     return {
       kind: "slash",
-      query: slashMatch[1] || "",
-      start: 0,
+      query: slashMatch[2] || "",
+      start: lineStart + slashOffset,
       end: safeCaret,
     };
   }
@@ -62,11 +69,12 @@ interface ComposerTriggerPopoverProps {
   trigger: ComposerTriggerState;
   mentionItems: MentionableAgentItem[];
   selectedSubagentUids: string[];
-  templateItems: PromptTemplateItem[];
+  slashItems: SlashMenuEntry[];
   activeIndex: number;
   onHoverIndex: (idx: number) => void;
   onSelectAgent: (agent: MentionableAgentItem) => void;
   onSelectTemplate: (template: PromptTemplateItem) => void;
+  onSelectSkill: (skill: SkillSummaryItem) => void;
   onOpenTemplateManager: (startInCreate: boolean) => void;
 }
 
@@ -74,11 +82,12 @@ export function ComposerTriggerPopover({
   trigger,
   mentionItems,
   selectedSubagentUids,
-  templateItems,
+  slashItems,
   activeIndex,
   onHoverIndex,
   onSelectAgent,
   onSelectTemplate,
+  onSelectSkill,
   onOpenTemplateManager,
 }: ComposerTriggerPopoverProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -188,29 +197,62 @@ export function ComposerTriggerPopover({
     <div
       className="yp-trigger-popover"
       role="listbox"
-      aria-label="快捷 Prompt 模板"
+      aria-label="快捷 Prompt 模板与技能挂载"
       onMouseDown={(e) => e.preventDefault()}
     >
       <div className="yp-trigger-header">
         <span className="yp-trigger-header-title">
           <Slash size={13} />
-          <span>快捷 Prompt 模板</span>
+          <span>快捷模板与技能挂载 (/)</span>
         </span>
-        <span className="yp-trigger-header-hint">↑↓ 选择 · Enter 套用 · Esc 关闭</span>
+        <span className="yp-trigger-header-hint">↑↓ 选择 · Enter 套用/挂载 · Esc 关闭</span>
       </div>
 
       <div ref={listRef} className="yp-trigger-list">
-        {templateItems.length === 0 ? (
+        {slashItems.length === 0 ? (
           <div className="yp-trigger-empty">
-            {trigger.query ? `未找到匹配「/${trigger.query}」的模板` : "暂无可用快捷模板"}
+            {trigger.query ? `未找到匹配「/${trigger.query}」的模板或技能` : "暂无可用快捷模板或技能"}
           </div>
         ) : (
-          templateItems.map((tpl, idx) => {
+          slashItems.map((entry, idx) => {
+            if (entry.kind === "skill") {
+              const sk = entry.skill;
+              return (
+                <button
+                  key={`skill_${sk.skill_uid}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeIndex}
+                  className={`yp-trigger-item${idx === activeIndex ? " is-active" : ""}`}
+                  onMouseEnter={() => onHoverIndex(idx)}
+                  onClick={() => onSelectSkill(sk)}
+                >
+                  <div className="yp-trigger-item-main">
+                    <div className="yp-trigger-item-head">
+                      <span className="yp-trigger-cmd yp-mono">/{sk.code}</span>
+                      <span className="yp-trigger-item-title">
+                        <Sparkles size={12} />
+                        <span>{sk.name}</span>
+                      </span>
+                      <span className="yp-trigger-pill is-cap">技能</span>
+                      {entry.isSelected ? (
+                        <span className="yp-trigger-pill is-selected">
+                          <Check size={11} />
+                          <span>已挂载</span>
+                        </span>
+                      ) : null}
+                    </div>
+                    {sk.description ? <div className="yp-trigger-item-desc">{sk.description}</div> : null}
+                  </div>
+                </button>
+              );
+            }
+            const tpl = entry.template;
             const presetAgents = tpl.default_subagent_uids?.length || 0;
             const thinkingText = tpl.default_thinking_mode ? THINKING_LABEL[tpl.default_thinking_mode] : "";
             return (
               <button
-                key={tpl.template_uid}
+                key={`tpl_${tpl.template_uid}`}
                 type="button"
                 role="option"
                 aria-selected={idx === activeIndex}
@@ -222,7 +264,7 @@ export function ComposerTriggerPopover({
                   <div className="yp-trigger-item-head">
                     <span className="yp-trigger-cmd yp-mono">/{tpl.command}</span>
                     <span className="yp-trigger-item-title">{tpl.name}</span>
-                    <span className="yp-trigger-pill">{tpl.category || "通用"}</span>
+                    <span className="yp-trigger-pill">模板 · {tpl.category || "通用"}</span>
                     <span className={`yp-trigger-pill${tpl.is_shared ? " is-shared" : ""}`}>
                       {tpl.is_shared ? "共享" : "私有"}
                     </span>

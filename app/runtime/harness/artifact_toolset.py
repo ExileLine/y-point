@@ -67,6 +67,8 @@ def _serialize_artifact(row: RunArtifact) -> dict[str, Any]:
     return {
         "artifact_uid": row.artifact_uid,
         "run_uid": row.run_uid,
+        "root_run_uid": row.root_run_uid,
+        "message_uid": row.message_uid,
         "name": row.name,
         "kind": row.kind,
         "mime_type": row.mime_type,

@@ -1429,7 +1429,7 @@ export default function AutomationsPage() {
                     <Button
                       size="small"
                       icon={<Activity size={12} />}
-                      onClick={() => navigate("/runs")}
+                      onClick={() => navigate(`/runs?run=${encodeURIComponent(run.run_uid)}`)}
                     >
                       运行树
                     </Button>
