@@ -268,6 +268,10 @@ def _parse_xlsx_sheets(raw: bytes) -> list[dict[str, Any]]:
                                     val = v_el.text
                             else:
                                 val = v_el.text
+                        else:
+                            f_el = c_el.find(f"{ns_main}f")
+                            if f_el is not None and f_el.text:
+                                val = f"={f_el.text}"
                     row_vals[col_i] = val
                     max_c = max(max_c, col_i)
                 if max_c >= 0:

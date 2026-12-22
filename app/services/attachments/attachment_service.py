@@ -263,6 +263,15 @@ async def get_attachment_for_user(db: AsyncSession, owner_id: int, attachment_ui
     return item
 
 
+def resolve_attachment_disk_path(att: Attachment) -> Path | None:
+    """安全解析已持久化附件的本地磁盘路径；路径非法或文件不存在时返回 None。"""
+    try:
+        disk_path = _resolve_disk_path(att.storage_rel_path)
+    except CustomException:
+        return None
+    return disk_path if disk_path.is_file() else None
+
+
 def read_attachment_bytes(att: Attachment) -> bytes:
     """读取已持久化附件的原始二进制内容。"""
     disk_path = _resolve_disk_path(att.storage_rel_path)

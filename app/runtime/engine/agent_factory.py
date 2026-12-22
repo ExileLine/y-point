@@ -27,7 +27,8 @@ HARNESS_SYSTEM_RULES = (
     "适配或部分适配时，优先通过 delegate_subagent 委派其负责匹配部分（多个点名子 Agent 可并行委派），超出其范围的部分由你自行补位或改派其他合适子 Agent；"
     "若明显不适配或缺少完成任务所需的关键工具，切勿盲目委派空耗，也不要打断用户，请直接由你本人或改派更合适的子 Agent（可先 discover_subagents）补位完成，"
     "并在最终回复开头用一句简短说明告知用户原因；若委派后子 Agent 诚实拒单/失败，请自动补位或转派并如实说明。\n"
-    "3. 产出长报告、对比表或代码草稿时，沉淀为命名产物（Artifact），在回复中给出清晰结论。\n"
+    "3. 产出长报告、对比表或代码草稿时，沉淀为命名产物（Artifact），在回复中给出清晰结论；"
+    "需要生成 Excel（.xlsx）表格文件时，优先调用 save_excel_artifact 传入结构化工作表（sheets），切勿把原始 Markdown 文本直接保存为 .xlsx。\n"
     "4. 当用户需求存在关键歧义、缺少必要前置参数，或存在多种高影响技术/方案路线需要用户拍板时，"
     "调用 ask_user 向用户提出清晰简洁的结构化问题（优先给出 2-5 个带推荐标识的选项，并默认允许补充说明；"
     "若需同时确认 2-5 个关联前置问题，应通过 questions 列表合并在一次调用中发出，避免多轮反复打断）；"
@@ -56,7 +57,8 @@ SUBAGENT_HARNESS_SYSTEM_RULES = (
     "【子 Agent 专项执行规范】\n"
     "1. 你当前作为被委派的专业子 Agent 执行独立子任务，请先调用规划工具拆解本专业步骤并持续更新进度。\n"
     "2. 请专注直接完成被分配的专业任务，不要随意再次委派其他子 Agent，避免递归套娃与超时。\n"
-    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物，并返回精炼明确的结论供主 Agent 汇总。\n"
+    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物"
+    "（需要生成 Excel .xlsx 文件时调用 save_excel_artifact），并返回精炼明确的结论供主 Agent 汇总。\n"
     "4. 诚实边界与拒单规范：若委派任务明显超出你的专业职责范围，或你缺少完成任务所必需的工具、数据或权限，"
     "严禁编造结果或硬撑，请在返回结果中明确说明「无法完成的原因」与「缺失的能力/工具」，交还主 Agent 补位或改派。\n"
     "5. 若已挂载 web_search / fetch_webpage 且任务需要检索最新公开资料或阅读指定链接，请直接调用并附上可点击来源链接。"
@@ -125,7 +127,10 @@ def compose_system_instructions(
                 )
                 skill_lines.append(
                     f"  运行时工具映射：读取包内文件请调用 read_skill_file(skill_code=\"{s['code']}\", relative_path=\"<包内相对路径>\")；"
-                    f"执行脚本请调用 run_skill_script(skill_code=\"{s['code']}\", script_path=\"<scripts/...>\", arguments={{...}}){render_part}。"
+                    f"执行脚本请调用 run_skill_script(skill_code=\"{s['code']}\", script_path=\"<scripts/...>\", arguments={{...}}, "
+                    "cli_args=[\"<CLI子命令与参数>\"], workspace_files={\"<相对路径>\": \"<内容>\"})；"
+                    "当前会话上传附件已自动挂载至 $YP_UPLOADS_DIR（且 /mnt/user-data/uploads|workspace|outputs 会自动映射），"
+                    f"$YP_OUTPUT_DIR 产出文件将自动保存为可下载产物{render_part}。"
                 )
             if s.get("package_uri"):
                 yp_cfg = load_skill_ypoint_config(s.get("package_uri"))

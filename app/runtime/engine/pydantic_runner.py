@@ -65,7 +65,14 @@ from app.runtime.engine.text_sanitizer import StreamingProtocolTagFilter, saniti
 from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import ContextSupplementItem, run_executor
-from app.runtime.harness.artifact_toolset import create_binary_run_artifact, create_run_artifact
+from app.runtime.harness.artifact_toolset import (
+    XLSX_MIME_TYPE,
+    build_xlsx_bytes,
+    build_xlsx_bytes_from_text,
+    create_binary_run_artifact,
+    create_run_artifact,
+    guess_artifact_mime_type,
+)
 from app.runtime.harness.automation_toolset import (
     AUTOMATION_TOOL_NAMES,
     execute_create_scheduled_task_tool,
@@ -527,6 +534,11 @@ def _build_context_breakdown(
             "description": "将报告、代码或结构化文档保存为可预览产物",
             "parameters": {"name": "string", "content": "string", "kind": "string"},
         },
+        {
+            "name": "save_excel_artifact",
+            "description": "生成可预览与可下载的真实 Excel (.xlsx) 多工作表产物",
+            "parameters": {"name": "string", "sheets": [{"name": "string", "headers": ["string"], "rows": [["any"]]}]},
+        },
     ]
     if delegation_enabled:
         builtin_schemas.extend(
@@ -742,6 +754,7 @@ async def _spawn_and_run_subagent(
             team_shared_instructions=shared_instr,
             actor=actor,
         )
+        session_file_attachments = await load_session_file_attachments(db, session_uid)
         child_name = child_snapshot["agent"]["name"]
         child_run = AgentRun(
             run_uid=child_run_uid,
@@ -793,6 +806,7 @@ async def _spawn_and_run_subagent(
                 depth=parent_depth + 1,
                 is_subagent=True,
                 history_messages=[],
+                session_file_attachments=session_file_attachments,
                 ancestor_agent_uids=next_ancestors,
                 subagent_semaphore=None,
                 effective_max_depth=max_depth,
@@ -2555,11 +2569,55 @@ async def _execute_real_pydantic_ai(
     pending_reasoning_divider: str | None = None
     result_output = ""
     tool_starts: dict[str, tuple[str, str, float, Any]] = {}
+
+    async def _persist_script_output_files(output_files: list[dict[str, Any]], source_meta: dict[str, Any]) -> list[dict[str, Any]]:
+        persisted: list[dict[str, Any]] = []
+        for item in output_files:
+            raw_bytes = item.get("raw_bytes")
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                continue
+            fname = str(item.get("name") or "output.bin").strip() or "output.bin"
+            mime = str(item.get("mime_type") or guess_artifact_mime_type(fname))
+            art = await create_binary_run_artifact(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                name=fname,
+                raw_bytes=bytes(raw_bytes),
+                kind=ArtifactKind.FILE,
+                mime_type=mime,
+                metadata={
+                    **(source_meta or {}),
+                    "rel_path": item.get("rel_path"),
+                    "from_sandbox_script": True,
+                },
+            )
+            artifact_uids.append(art["artifact_uid"])
+            created_artifacts_meta.append(art)
+            persisted.append(
+                {
+                    "artifact_uid": art["artifact_uid"],
+                    "name": art["name"],
+                    "mime_type": art["mime_type"],
+                    "size_bytes": art["size_bytes"],
+                    "download_url": f"/api/v1/artifacts/{art['artifact_uid']}/download",
+                }
+            )
+        return persisted
+
+    file_attachments_map: dict[str, Attachment] = {}
+    for att_item in [*(attachments or []), *(session_file_attachments or [])]:
+        if att_item.kind == "file" and att_item.attachment_uid not in file_attachments_map:
+            file_attachments_map[att_item.attachment_uid] = att_item
+
     external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(
         snapshot,
         is_subagent=is_subagent,
         exclude_approval_required=is_subagent or is_scheduled,
         owner_id=owner_id,
+        on_script_output_files=_persist_script_output_files,
+        session_uid=session_uid,
+        session_attachments=list(file_attachments_map.values()),
     )
     for warn in ext_warnings:
         logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
@@ -2568,10 +2626,6 @@ async def _execute_real_pydantic_ai(
     on_demand_skills_map = {code: s for code, s in all_skills_map.items() if s.get("load_mode") != "always_inject"}
     package_skills_map = {code: s for code, s in all_skills_map.items() if s.get("package_uri") and (s.get("package_manifest") or [])}
     bound_kbs = [kb for kb in (snapshot.get("knowledge_bases") or []) if kb.get("kb_uid")]
-    file_attachments_map: dict[str, Attachment] = {}
-    for att_item in [*(attachments or []), *(session_file_attachments or [])]:
-        if att_item.kind == "file" and att_item.attachment_uid not in file_attachments_map:
-            file_attachments_map[att_item.attachment_uid] = att_item
 
     async def _close_open_reasoning() -> None:
         nonlocal reasoning_started
@@ -3058,11 +3112,19 @@ async def _execute_real_pydantic_ai(
                         payload["ypoint_config"] = yp_cfg
                     payload["runtime_tool_mapping"] = {
                         "read_file": f"read_skill_file(skill_code='{sk['code']}', relative_path='<包内相对路径>')",
-                        "run_script": f"run_skill_script(skill_code='{sk['code']}', script_path='<scripts/...>', arguments={{...}})",
+                        "run_script": (
+                            f"run_skill_script(skill_code='{sk['code']}', script_path='<scripts/...>', "
+                            "arguments={...}, cli_args=['<CLI子命令与参数>'], workspace_files={'<相对路径>': '<内容>'})"
+                        ),
                         "render_document": (
                             f"render_skill_document(skill_id='{sk.get('skill_uid') or sk['code']}', "
                             "template_path='<assets/templates/...>', fields={...}, filename='<输出文件名.docx>')"
                         ),
+                        "sandbox_env_paths": {
+                            "uploads_dir": "$YP_UPLOADS_DIR（已自动挂载本会话上传的附件原文件，并自动兼容重写 /mnt/user-data/uploads）",
+                            "work_dir": "$YP_WORK_DIR（同会话跨轮次持久化工作区，自动兼容重写 /mnt/user-data/workspace）",
+                            "output_dir": "$YP_OUTPUT_DIR（脚本输出到此目录的文件自动存为可下载产物，自动兼容重写 /mnt/user-data/outputs）",
+                        },
                         "note": "支持传 skill_code 或 skill_uid；路径必须使用包内相对路径（如 references/...、scripts/...、assets/...）",
                     }
                 return json.dumps(payload, ensure_ascii=False)
@@ -3408,18 +3470,94 @@ async def _execute_real_pydantic_ai(
         @ag.tool_plain
         async def save_artifact(name: str, content: str, kind: str = "markdown") -> str:
             """将报告、代码或结构化文档保存为可预览的产物（Artifact）。"""
+            clean_name = str(name or "").strip() or "artifact.md"
+            if clean_name.lower().endswith(".xlsx"):
+                try:
+                    xlsx_bytes, sheet_count, total_rows = build_xlsx_bytes_from_text(content)
+                except Exception as exc:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"转换为 .xlsx 二进制工作簿失败：{exc}；请改用 save_excel_artifact 传入结构化 sheets。",
+                        },
+                        ensure_ascii=False,
+                    )
+                safe_xlsx = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clean_name).strip() or "report.xlsx"
+                art = await create_binary_run_artifact(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    name=safe_xlsx,
+                    raw_bytes=xlsx_bytes,
+                    kind=ArtifactKind.FILE,
+                    mime_type=XLSX_MIME_TYPE,
+                    metadata={"sheet_count": sheet_count, "total_rows": total_rows, "converted_via": "save_artifact"},
+                )
+                artifact_uids.append(art["artifact_uid"])
+                created_artifacts_meta.append(art)
+                return json.dumps(
+                    {
+                        **art,
+                        "ok": True,
+                        "sheet_count": sheet_count,
+                        "total_rows": total_rows,
+                        "download_url": f"/api/v1/artifacts/{art['artifact_uid']}/download",
+                    },
+                    ensure_ascii=False,
+                )
+
             art_kind = ArtifactKind(kind) if kind in ArtifactKind._value2member_map_ else ArtifactKind.MARKDOWN
             art = await create_run_artifact(
                 session_uid=session_uid,
                 root_run_uid=root_run_uid,
                 run_uid=run_uid,
-                name=name,
+                name=clean_name,
                 content_text=content,
                 kind=art_kind,
             )
             artifact_uids.append(art["artifact_uid"])
             created_artifacts_meta.append(art)
             return json.dumps(art, ensure_ascii=False)
+
+        @ag.tool_plain
+        async def save_excel_artifact(name: str, sheets: list[dict[str, Any]]) -> str:
+            """生成结构化多工作表 Excel (.xlsx) 文件并保存为可在线表格预览和下载的产物。
+
+            Args:
+                name: 输出文件名（会自动补全 .xlsx 后缀），例如 '季度销售汇总.xlsx'。
+                sheets: 工作表数组，每项支持 {"name": "工作表名", "headers": ["列1", "列2"], "rows": [[值1, 值2]]}，rows 也支持对象列表。
+            """
+            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "report.xlsx")).strip() or "report.xlsx"
+            if not safe_name.lower().endswith(".xlsx"):
+                safe_name = f"{safe_name}.xlsx"
+            try:
+                xlsx_bytes, sheet_count, total_rows = build_xlsx_bytes(sheets)
+                art = await create_binary_run_artifact(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    name=safe_name,
+                    raw_bytes=xlsx_bytes,
+                    kind=ArtifactKind.FILE,
+                    mime_type=XLSX_MIME_TYPE,
+                    metadata={"sheet_count": sheet_count, "total_rows": total_rows},
+                )
+                artifact_uids.append(art["artifact_uid"])
+                created_artifacts_meta.append(art)
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "artifact_uid": art["artifact_uid"],
+                        "name": art["name"],
+                        "size_bytes": art["size_bytes"],
+                        "sheet_count": sheet_count,
+                        "total_rows": total_rows,
+                        "download_url": f"/api/v1/artifacts/{art['artifact_uid']}/download",
+                    },
+                    ensure_ascii=False,
+                )
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": f"生成 Excel (.xlsx) 失败：{exc}"}, ensure_ascii=False)
 
         if runtime_settings.get("enable_subagent_delegation", True) and depth < max_depth:
 
@@ -4468,6 +4606,7 @@ async def _execute_single_agent_turn(
     depth: int,
     is_subagent: bool,
     history_messages: list[SessionMessage],
+    session_file_attachments: list[Attachment] | None = None,
     resume_entries: list[dict[str, Any]] | None = None,
     ancestor_agent_uids: set[str] | None = None,
     subagent_semaphore: asyncio.Semaphore | None = None,
@@ -4504,6 +4643,7 @@ async def _execute_single_agent_turn(
         depth=depth,
         is_subagent=is_subagent,
         history_messages=history_messages,
+        session_file_attachments=session_file_attachments,
         ancestor_agent_uids=ancestor_agent_uids,
         subagent_semaphore=subagent_semaphore,
         effective_max_depth=effective_max_depth,

@@ -5538,15 +5538,22 @@ export default function ChatPage() {
           <div
             className={`yp-chat-composer${composerExpanded ? " is-expanded" : ""}${composerDragOver ? " is-dragover" : ""}${live.status === "streaming" ? " is-streaming" : ""}`}
             onDragOver={(ev) => {
-              ev.preventDefault();
-              setComposerDragOver(true);
+              if (Array.from(ev.dataTransfer.types || []).includes("Files")) {
+                ev.preventDefault();
+                setComposerDragOver(true);
+              }
             }}
             onDragLeave={() => setComposerDragOver(false)}
             onDrop={(ev) => {
-              ev.preventDefault();
-              setComposerDragOver(false);
               if (ev.dataTransfer.files?.length) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                stageDragDepthRef.current = 0;
+                setStageDragOver(false);
+                setComposerDragOver(false);
                 void handleUploadFiles(ev.dataTransfer.files);
+              } else {
+                setComposerDragOver(false);
               }
             }}
           >

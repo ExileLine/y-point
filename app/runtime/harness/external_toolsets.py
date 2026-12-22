@@ -3,6 +3,7 @@
 # @File    : external_toolsets.py
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 import inspect
 import json
@@ -27,7 +28,12 @@ from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
-from app.runtime.harness.script_executor import _BLOCKED_ENV_KEYS, execute_script_tool
+from app.runtime.harness.script_executor import (
+    _BLOCKED_ENV_KEYS,
+    execute_script_tool,
+    resolve_session_sandbox_workdir,
+)
+from app.services.attachments.attachment_service import resolve_attachment_disk_path
 from app.services.resources.skill_package_service import (
     load_skill_ypoint_config,
     read_skill_package_file,
@@ -292,6 +298,27 @@ def _normalize_tool_schema(raw_schema: dict[str, Any] | None) -> dict[str, Any]:
     return schema
 
 
+def _build_script_input_files(session_attachments: list[Any] | None) -> list[dict[str, Any]]:
+    """将会话内附件对象转换为沙箱输入文件描述（仅映射存在且路径合法的文件）。"""
+    items: list[dict[str, Any]] = []
+    for att in session_attachments or []:
+        if att is None:
+            continue
+        if isinstance(att, dict):
+            if att.get("source_path") is not None or att.get("raw_bytes") is not None:
+                items.append(att)
+            continue
+        disk_path = resolve_attachment_disk_path(att)
+        if disk_path is not None:
+            items.append(
+                {
+                    "filename": getattr(att, "filename", None) or disk_path.name,
+                    "source_path": disk_path,
+                }
+            )
+    return items
+
+
 def build_custom_http_toolset(
     tool_specs: list[dict[str, Any]],
     *,
@@ -299,9 +326,14 @@ def build_custom_http_toolset(
     approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
     owner_id: int | None = None,
     exclude_approval_required: bool = False,
+    on_script_output_files: Callable[[list[dict[str, Any]], dict[str, Any]], Awaitable[list[dict[str, Any]]]] | None = None,
+    session_uid: str | None = None,
+    session_attachments: list[Any] | None = None,
 ) -> tuple[Any | None, set[str]]:
     """将快照中启用的自定义工具（HTTP Webhook / Python 脚本 / Shell 脚本）装配为 PydanticAI FunctionToolset（高危工具自动包装审批拦截）。"""
     from pydantic_ai import FunctionToolset, Tool
+
+    input_files_payload = _build_script_input_files(session_attachments)
 
     custom_tool_names: set[str] = set()
     approval_required_names: set[str] = set()
@@ -352,14 +384,34 @@ def build_custom_http_toolset(
                         allowed_env=_allowed_env,
                         sandbox_mode=_sandbox_mode,
                         sandbox_image=_sandbox_image,
+                        input_files=input_files_payload,
+                        work_dir=resolve_session_sandbox_workdir(session_uid),
                         owner_id=_owner_id,
                         source_type="custom_tool",
                         target_name=_tool_code,
                     )
                     if res.ok:
+                        persisted_artifacts: list[dict[str, Any]] = []
+                        if res.output_files and on_script_output_files is not None:
+                            persisted_artifacts = await on_script_output_files(
+                                res.output_files,
+                                {"source_type": "custom_tool", "tool_code": _tool_code},
+                            )
                         out = res.stdout
                         if len(out) > _MAX_HTTP_TOOL_RESULT_CHARS:
                             out = out[:_MAX_HTTP_TOOL_RESULT_CHARS] + "\n...[输出已截断]"
+                        if persisted_artifacts:
+                            return json.dumps(
+                                {
+                                    "ok": True,
+                                    "exit_code": 0,
+                                    "duration_ms": res.duration_ms,
+                                    "sandbox_mode": res.sandbox_mode,
+                                    "stdout": out,
+                                    "artifacts": persisted_artifacts,
+                                },
+                                ensure_ascii=False,
+                            )
                         return out or json.dumps(
                             {"ok": True, "exit_code": 0, "duration_ms": res.duration_ms, "sandbox_mode": res.sandbox_mode},
                             ensure_ascii=False,
@@ -523,6 +575,9 @@ def build_skill_scripts_toolset(
     approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
     owner_id: int | None = None,
     exclude_approval_required: bool = False,
+    on_script_output_files: Callable[[list[dict[str, Any]], dict[str, Any]], Awaitable[list[dict[str, Any]]]] | None = None,
+    session_uid: str | None = None,
+    session_attachments: list[Any] | None = None,
 ) -> tuple[Any | None, bool]:
     """为本轮挂载的含 scripts/ 目录技能构建统一 run_skill_script 工具集（接入双引擎沙箱与人工审批）。"""
     def _check_skill_requires_approval(scripts_require_approval: bool) -> bool:
@@ -589,12 +644,16 @@ def build_skill_scripts_toolset(
         spec = _resolve_spec(skill_key)
         return bool(spec["scripts_require_approval"]) if spec else True
 
+    input_files_payload = _build_script_input_files(session_attachments)
+
     async def run_skill_script(
         skill_code: str,
         script_path: str,
         arguments: dict[str, Any] | None = None,
+        cli_args: list[str] | None = None,
+        workspace_files: dict[str, str] | None = None,
     ) -> str:
-        """在隔离沙箱中执行指定技能包 scripts/ 下的 Python (.py) 或 Shell (.sh) 脚本。"""
+        """在隔离沙箱中执行指定技能包 scripts/ 下的 Python (.py) 或 Shell (.sh) 脚本（支持 CLI 参数与会话附件挂载）。"""
         spec = _resolve_spec(skill_code)
         if not spec:
             return json.dumps(
@@ -624,13 +683,23 @@ def build_skill_scripts_toolset(
             execution_type=exec_type,
             script_content=file_info["content"],
             arguments=arguments or {},
-            timeout_seconds=60,
+            timeout_seconds=120,
             skill_dir=pkg_dir,
             script_rel_path=clean_path,
+            cli_args=cli_args,
+            input_files=input_files_payload,
+            work_dir=resolve_session_sandbox_workdir(session_uid),
+            workspace_files=workspace_files,
             owner_id=owner_id,
             source_type="skill_script",
             target_name=spec["code"],
         )
+        persisted_artifacts: list[dict[str, Any]] = []
+        if res.ok and res.output_files and on_script_output_files is not None:
+            persisted_artifacts = await on_script_output_files(
+                res.output_files,
+                {"source_type": "skill_script", "skill_code": spec["code"], "script_path": clean_path},
+            )
         return json.dumps(
             {
                 "ok": res.ok,
@@ -643,6 +712,7 @@ def build_skill_scripts_toolset(
                 "stdout": res.stdout,
                 "stderr": res.stderr,
                 "error": res.error_message,
+                **({"artifacts": persisted_artifacts} if persisted_artifacts else {}),
             },
             ensure_ascii=False,
         )
@@ -668,15 +738,30 @@ def build_skill_scripts_toolset(
             name="run_skill_script",
             description=(
                 "在隔离沙箱中执行指定技能包 scripts/ 目录下的 .py 或 .sh 脚本；"
-                "运行时自动定位至技能包目录（支持 __file__ 相对路径与环境变量 YP_SKILL_DIR）。"
+                "支持 cli_args 传递命令行参数（如 ['analyze', '--input-dir', '$YP_UPLOADS_DIR', '--output-dir', '$YP_OUTPUT_DIR']），"
+                "系统自动将当前会话上传附件按原文件名挂载至 $YP_UPLOADS_DIR（并自动映射 /mnt/user-data/uploads|workspace|outputs），"
+                "工作区 $YP_WORK_DIR 在同会话内跨步持久化，生成在 $YP_OUTPUT_DIR 的交付文件会自动保存为可下载产物。"
                 f"{extra_hint}"
             ),
             json_schema={
                 "type": "object",
                 "properties": {
-                    "skill_code": {"type": "string", "description": "技能编码或 skill_uid（如 construction-plan-review）"},
-                    "script_path": {"type": "string", "description": "包内脚本相对路径（如 scripts/check_report.py）"},
+                    "skill_code": {"type": "string", "description": "技能编码或 skill_uid（如 csg-pole-risk-analysis）"},
+                    "script_path": {"type": "string", "description": "包内脚本相对路径（如 scripts/run.py）"},
                     "arguments": {"type": "object", "description": "传给脚本 stdin JSON 的参数对象（可选）"},
+                    "cli_args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "传给脚本的命令行参数列表（argparse / CLI 脚本必填），例如 "
+                            "['analyze', '--input-dir', '$YP_UPLOADS_DIR', '--task-dir', '$YP_WORK_DIR/_tmp/task', '--output-dir', '$YP_OUTPUT_DIR']"
+                        ),
+                    },
+                    "workspace_files": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "可选：在执行脚本前写入持久化工作区 $YP_WORK_DIR 的文件映射（key 为相对路径，如 '_tmp/pole_risk/decisions.json'）",
+                    },
                 },
                 "required": ["skill_code", "script_path"],
             },
@@ -697,6 +782,9 @@ async def assemble_runtime_external_toolsets(
     is_subagent: bool = False,
     exclude_approval_required: bool | None = None,
     owner_id: int | None = None,
+    on_script_output_files: Callable[[list[dict[str, Any]], dict[str, Any]], Awaitable[list[dict[str, Any]]]] | None = None,
+    session_uid: str | None = None,
+    session_attachments: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     """按运行快照现场解密凭据并装配外部 MCP Toolset 与自定义 HTTP Toolset 条目。"""
     toolset_entries: list[dict[str, Any]] = []
@@ -787,6 +875,12 @@ async def assemble_runtime_external_toolsets(
         http_kwargs["owner_id"] = owner_id
     if "exclude_approval_required" in build_http_params:
         http_kwargs["exclude_approval_required"] = skip_approval_tools
+    if "on_script_output_files" in build_http_params:
+        http_kwargs["on_script_output_files"] = on_script_output_files
+    if "session_uid" in build_http_params:
+        http_kwargs["session_uid"] = session_uid
+    if "session_attachments" in build_http_params:
+        http_kwargs["session_attachments"] = session_attachments
     http_toolset, custom_names = build_custom_http_toolset(
         http_specs,
         **http_kwargs,
@@ -815,6 +909,9 @@ async def assemble_runtime_external_toolsets(
         approval_policy=approval_policy,
         owner_id=owner_id,
         exclude_approval_required=skip_approval_tools,
+        on_script_output_files=on_script_output_files,
+        session_uid=session_uid,
+        session_attachments=session_attachments,
     )
     if skill_script_toolset is not None:
         toolset_entries.append(

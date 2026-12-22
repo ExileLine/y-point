@@ -3,7 +3,8 @@
 # @File    : script_executor.py
 
 import asyncio
-from dataclasses import asdict, dataclass
+import base64
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 import json
 import os
@@ -32,7 +33,32 @@ from app.runtime.harness.sandbox_governance import (
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB stdout/stderr cap
 _MAX_PIPE_CAPTURE_BYTES = _MAX_OUTPUT_BYTES + 4096
-_MAX_FSIZE_BYTES = 10 * 1024 * 1024  # 10 MB max single file write
+_MAX_FSIZE_BYTES = 64 * 1024 * 1024  # 64 MB max single file write
+_MAX_COLLECTED_FILES = 10
+_MAX_COLLECTED_FILE_BYTES = 20 * 1024 * 1024  # 20 MB per artifact file
+_MAX_COLLECTED_TOTAL_BYTES = 30 * 1024 * 1024  # 30 MB total artifacts per run
+_MAX_CLI_ARGS = 64
+_MAX_CLI_ARGS_TOTAL_CHARS = 8192
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_SANDBOX_WORKSPACES_ROOT = _PROJECT_ROOT / "storage" / "sandbox_workspaces"
+_DELIVERABLE_EXTS = frozenset(
+    {
+        ".xlsx",
+        ".docx",
+        ".pptx",
+        ".pdf",
+        ".csv",
+        ".tsv",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".html",
+        ".htm",
+    }
+)
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _BLOCKED_ENV_KEYS = frozenset(
     {
@@ -65,6 +91,9 @@ _BLOCKED_ENV_KEYS = frozenset(
         "YP_TOOL_ARGS_JSON",
         "YP_ARGS_FILE",
         "YP_SKILL_DIR",
+        "YP_OUTPUT_DIR",
+        "YP_UPLOADS_DIR",
+        "YP_WORK_DIR",
     }
 )
 
@@ -98,9 +127,307 @@ class ScriptExecResult:
     truncated: bool = False
     rejected: bool = False
     reject_reason: str | None = None
+    output_files: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["output_files"] = [
+            {k: v for k, v in item.items() if k != "raw_bytes"}
+            for item in (self.output_files or [])
+            if isinstance(item, dict)
+        ]
+        return data
+
+
+def _guess_output_mime_type(filename: str) -> str:
+    from app.runtime.harness.artifact_toolset import guess_artifact_mime_type
+
+    return guess_artifact_mime_type(filename)
+
+
+def resolve_session_sandbox_workdir(session_uid: str | None) -> Path | None:
+    """为指定会话解析并创建隔离的持久化沙箱工作区（跨多轮 CLI 技能调用共享状态）。"""
+    clean = (session_uid or "").strip()
+    if not clean:
+        return None
+    safe_uid = re.sub(r"[^A-Za-z0-9_.-]", "_", clean)[:96]
+    if not safe_uid or safe_uid in {".", ".."}:
+        return None
+    root = _SANDBOX_WORKSPACES_ROOT.resolve()
+    target = (root / safe_uid).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _sanitize_upload_filename(name: str, fallback: str = "file.bin") -> str:
+    raw = Path(str(name or "").replace("\\", "/")).name
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned[:200]
+
+
+def _normalize_cli_args(
+    cli_args: list[str] | tuple[str, ...] | None,
+    arguments: dict[str, Any] | None,
+) -> list[str]:
+    """标准化命令行参数列表，兼容显式 cli_args 及 arguments.argv / args 列表。"""
+    raw_list: list[Any] = []
+    if cli_args is not None:
+        raw_list = list(cli_args)
+    elif isinstance(arguments, dict):
+        for key in ("cli_args", "argv", "args"):
+            candidate = arguments.get(key)
+            if isinstance(candidate, (list, tuple)):
+                raw_list = list(candidate)
+                break
+
+    if len(raw_list) > _MAX_CLI_ARGS:
+        raise ValueError(f"CLI 参数数量超出上限（最多 {_MAX_CLI_ARGS} 个）")
+
+    norm: list[str] = []
+    total_chars = 0
+    for item in raw_list:
+        val = str(item)
+        if "\x00" in val:
+            raise ValueError("CLI 参数包含非法空字节")
+        total_chars += len(val)
+        if total_chars > _MAX_CLI_ARGS_TOTAL_CHARS:
+            raise ValueError(f"CLI 参数总长度超出上限（最多 {_MAX_CLI_ARGS_TOTAL_CHARS} 字符）")
+        norm.append(val)
+    return norm
+
+
+def _rewrite_path_token(
+    token: str,
+    *,
+    uploads_dir: str,
+    work_dir: str,
+    output_dir: str,
+    skill_dir: str | None,
+) -> str:
+    replacements: list[tuple[str, str]] = [
+        ("/mnt/user-data/uploads", uploads_dir),
+        ("/mnt/user-data/workspace", work_dir),
+        ("/mnt/user-data/outputs", output_dir),
+        ("/workspace", work_dir),
+        ("/outputs", output_dir),
+    ]
+    val = token
+    for var_name, real_path in (
+        ("YP_UPLOADS_DIR", uploads_dir),
+        ("YP_WORK_DIR", work_dir),
+        ("YP_OUTPUT_DIR", output_dir),
+        *( [("YP_SKILL_DIR", skill_dir)] if skill_dir else [] ),
+    ):
+        val = val.replace(f"${{{var_name}}}", real_path).replace(f"${var_name}", real_path)
+
+    for old_prefix, new_prefix in replacements:
+        if val == old_prefix:
+            return new_prefix
+        if val.startswith(old_prefix + "/"):
+            return f"{new_prefix}/{val[len(old_prefix) + 1 :]}"
+    return val
+
+
+def _resolve_cli_arg_paths(
+    cli_args: list[str],
+    *,
+    uploads_dir: str,
+    work_dir: str,
+    output_dir: str,
+    skill_dir: str | None,
+) -> list[str]:
+    """将常见外部平台占位路径（如 /mnt/user-data/*）和环境变量安全映射至真实沙箱目录。"""
+    resolved: list[str] = []
+    for item in cli_args:
+        if item.startswith("--") and "=" in item:
+            flag, _, rhs = item.partition("=")
+            mapped_rhs = _rewrite_path_token(
+                rhs,
+                uploads_dir=uploads_dir,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                skill_dir=skill_dir,
+            )
+            resolved.append(f"{flag}={mapped_rhs}")
+        else:
+            resolved.append(
+                _rewrite_path_token(
+                    item,
+                    uploads_dir=uploads_dir,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    skill_dir=skill_dir,
+                )
+            )
+    return resolved
+
+
+def _stage_input_files(uploads_dir: Path, input_files: list[dict[str, Any]] | None) -> None:
+    """将会话已上传附件安全落盘到沙箱输入目录。"""
+    if not input_files:
+        return
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    used_names: set[str] = set()
+    for idx, item in enumerate(input_files, start=1):
+        if not isinstance(item, dict):
+            continue
+        safe_name = _sanitize_upload_filename(str(item.get("filename") or item.get("name") or f"attachment_{idx}.bin"))
+        stem = Path(safe_name).stem
+        suffix = Path(safe_name).suffix
+        candidate = safe_name
+        dup_i = 2
+        while candidate.lower() in used_names:
+            candidate = f"{stem}_{dup_i}{suffix}"
+            dup_i += 1
+        used_names.add(candidate.lower())
+
+        target = (uploads_dir / candidate).resolve()
+        try:
+            target.relative_to(uploads_dir.resolve())
+        except ValueError:
+            continue
+
+        src_path = item.get("source_path")
+        raw_bytes = item.get("raw_bytes")
+        if src_path is not None:
+            p = Path(src_path)
+            if p.is_file():
+                shutil.copy2(p, target)
+        elif isinstance(raw_bytes, (bytes, bytearray)):
+            target.write_bytes(bytes(raw_bytes))
+
+
+def _stage_workspace_files(work_dir: Path, workspace_files: dict[str, str] | None) -> None:
+    """在执行前将文本/JSON 文件安全写入会话工作区（如 _tmp/pole_risk/decisions.json）。"""
+    if not workspace_files:
+        return
+    work_root = work_dir.resolve()
+    work_root.mkdir(parents=True, exist_ok=True)
+    for rel_key, content in workspace_files.items():
+        clean_rel = _validate_sandbox_rel_script_path(str(rel_key))
+        target = (work_root / clean_rel).resolve()
+        target.relative_to(work_root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+
+
+def _collect_subprocess_output_files(
+    *,
+    tmpdir: Path,
+    output_dir: Path,
+    pre_existing: dict[Path, tuple[int, int]],
+    uploads_dir: Path | None = None,
+    work_dir: Path | None = None,
+    work_pre_existing: dict[Path, tuple[int, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """收集脚本在 YP_OUTPUT_DIR 或工作目录下新生成/修改的交付文件，自动跳过内部脚本、附件输入与中间缓存。"""
+    candidates: list[tuple[int, Path]] = []
+    skip_names = {"tool_script.py", "tool_script.sh"}
+    tmpdir_resolved = tmpdir.resolve()
+    output_dir_resolved = output_dir.resolve()
+    uploads_resolved = uploads_dir.resolve() if uploads_dir else None
+
+    for fp in sorted(tmpdir_resolved.rglob("*")):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            resolved = fp.resolve()
+            rel = resolved.relative_to(tmpdir_resolved)
+        except (OSError, ValueError):
+            continue
+        if uploads_resolved is not None:
+            try:
+                resolved.relative_to(uploads_resolved)
+                continue
+            except ValueError:
+                pass
+        if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
+            continue
+        if fp.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        if rel.parts == ("tool_script.py",) or rel.parts == ("tool_script.sh",) or fp.name in skip_names and len(rel.parts) == 1:
+            continue
+        try:
+            st = resolved.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0 or st.st_size > _MAX_COLLECTED_FILE_BYTES:
+            continue
+        in_output_dir = False
+        try:
+            resolved.relative_to(output_dir_resolved)
+            in_output_dir = True
+        except ValueError:
+            pass
+        prev_sig = pre_existing.get(resolved)
+        if not in_output_dir and prev_sig is not None and prev_sig == (st.st_mtime_ns, st.st_size):
+            continue
+        priority = 0 if in_output_dir else 1
+        candidates.append((priority, resolved))
+
+    if work_dir is not None:
+        work_resolved = work_dir.resolve()
+        if work_resolved != tmpdir_resolved and work_resolved.is_dir():
+            for fp in sorted(work_resolved.rglob("*")):
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                try:
+                    resolved = fp.resolve()
+                    rel = resolved.relative_to(work_resolved)
+                except (OSError, ValueError):
+                    continue
+                if any(part in {"__pycache__", "_tmp"} or part.startswith(".") for part in rel.parts):
+                    continue
+                if fp.suffix.lower() not in _DELIVERABLE_EXTS:
+                    continue
+                try:
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0 or st.st_size > _MAX_COLLECTED_FILE_BYTES:
+                    continue
+                prev_sig = (work_pre_existing or {}).get(resolved)
+                if prev_sig is not None and prev_sig == (st.st_mtime_ns, st.st_size):
+                    continue
+                candidates.append((2, resolved))
+
+    candidates.sort(key=lambda item: (item[0], str(item[1])))
+    collected: list[dict[str, Any]] = []
+    seen_rel: set[str] = set()
+    total_bytes = 0
+    for _, resolved in candidates:
+        if len(collected) >= _MAX_COLLECTED_FILES:
+            break
+        try:
+            raw = resolved.read_bytes()
+        except OSError:
+            continue
+        if not raw or len(raw) > _MAX_COLLECTED_FILE_BYTES or total_bytes + len(raw) > _MAX_COLLECTED_TOTAL_BYTES:
+            continue
+        try:
+            rel_str = resolved.relative_to(tmpdir_resolved).as_posix()
+        except ValueError:
+            rel_str = f"workspace/{resolved.name}"
+        if rel_str in seen_rel:
+            continue
+        seen_rel.add(rel_str)
+        total_bytes += len(raw)
+        collected.append(
+            {
+                "name": resolved.name,
+                "rel_path": rel_str,
+                "mime_type": _guess_output_mime_type(resolved.name),
+                "size_bytes": len(raw),
+                "raw_bytes": raw,
+            }
+        )
+    return collected
 
 
 def _truncate_text(raw: bytes | str, limit: int = _MAX_OUTPUT_BYTES) -> tuple[str, bool]:
@@ -272,6 +599,10 @@ class SubprocessScriptExecutor:
         allowed_env: dict[str, Any] | None = None,
         skill_dir: Path | None = None,
         script_rel_path: str | None = None,
+        cli_args: list[str] | None = None,
+        input_files: list[dict[str, Any]] | None = None,
+        work_dir: Path | None = None,
+        workspace_files: dict[str, str] | None = None,
     ) -> ScriptExecResult:
         started = time.perf_counter()
         if not script_content or not script_content.strip():
@@ -304,15 +635,42 @@ class SubprocessScriptExecutor:
         with tempfile.TemporaryDirectory(prefix="yp_tool_") as tmpdir:
             ext = ".py" if is_python else ".sh"
             clean_env = _build_clean_env(workdir=tmpdir, arguments=arguments, allowed_env=allowed_env)
+            output_dir = Path(tmpdir) / "yp_outputs"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            uploads_dir = Path(tmpdir) / "yp_uploads"
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            _stage_input_files(uploads_dir, input_files)
+            effective_work_dir = work_dir.resolve() if work_dir is not None else Path(tmpdir).resolve()
+            effective_work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                _stage_workspace_files(effective_work_dir, workspace_files)
+                norm_cli_args = _normalize_cli_args(cli_args, arguments)
+            except ValueError as exc:
+                return ScriptExecResult(
+                    ok=False,
+                    exit_code=None,
+                    stdout="",
+                    stderr="",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    sandbox_mode="subprocess",
+                    error_message=str(exc),
+                    rejected=True,
+                    reject_reason="invalid_script_args",
+                )
+
+            clean_env["YP_OUTPUT_DIR"] = str(output_dir)
+            clean_env["YP_UPLOADS_DIR"] = str(uploads_dir)
+            clean_env["YP_WORK_DIR"] = str(effective_work_dir)
             exec_cwd = tmpdir
             script_path = Path(tmpdir) / f"tool_script{ext}"
 
+            skill_copy_str: str | None = None
             if skill_dir is not None and skill_dir.is_dir():
                 skill_copy = (Path(tmpdir) / "skill").resolve()
                 shutil.copytree(skill_dir, skill_copy)
-                clean_env["YP_SKILL_DIR"] = str(skill_copy)
-                clean_env["YP_WORK_DIR"] = tmpdir
-                exec_cwd = str(skill_copy)
+                skill_copy_str = str(skill_copy)
+                clean_env["YP_SKILL_DIR"] = skill_copy_str
+                exec_cwd = skill_copy_str
                 if script_rel_path:
                     candidate = (skill_copy / script_rel_path.lstrip("/")).resolve()
                     try:
@@ -332,7 +690,37 @@ class SubprocessScriptExecutor:
                 script_path.write_text(script_content, encoding="utf-8")
                 os.chmod(script_path, 0o700)
 
-            cmd = [sys.executable, "-I", str(script_path)] if is_python else ["/bin/bash", "--noprofile", "--norc", str(script_path)]
+            pre_existing_snapshot: dict[Path, tuple[int, int]] = {}
+            for fp in Path(tmpdir).rglob("*"):
+                if fp.is_file() and not fp.is_symlink():
+                    try:
+                        st = fp.stat()
+                        pre_existing_snapshot[fp.resolve()] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        pass
+
+            work_pre_existing_snapshot: dict[Path, tuple[int, int]] = {}
+            if effective_work_dir != Path(tmpdir).resolve():
+                for fp in effective_work_dir.rglob("*"):
+                    if fp.is_file() and not fp.is_symlink():
+                        try:
+                            st = fp.stat()
+                            work_pre_existing_snapshot[fp.resolve()] = (st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            pass
+
+            resolved_cli_args = _resolve_cli_arg_paths(
+                norm_cli_args,
+                uploads_dir=str(uploads_dir),
+                work_dir=str(effective_work_dir),
+                output_dir=str(output_dir),
+                skill_dir=skill_copy_str,
+            )
+            cmd = (
+                [sys.executable, "-I", str(script_path), *resolved_cli_args]
+                if is_python
+                else ["/bin/bash", "--noprofile", "--norc", str(script_path), *resolved_cli_args]
+            )
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -386,6 +774,18 @@ class SubprocessScriptExecutor:
             stdout_text, out_trunc = _truncate_text(raw_out or b"")
             stderr_text, err_trunc = _truncate_text(raw_err or b"")
             exit_code = int(proc.returncode or 0)
+            output_files = (
+                _collect_subprocess_output_files(
+                    tmpdir=Path(tmpdir),
+                    output_dir=output_dir,
+                    pre_existing=pre_existing_snapshot,
+                    uploads_dir=uploads_dir,
+                    work_dir=effective_work_dir,
+                    work_pre_existing=work_pre_existing_snapshot,
+                )
+                if exit_code == 0
+                else []
+            )
             return ScriptExecResult(
                 ok=(exit_code == 0),
                 exit_code=exit_code,
@@ -396,6 +796,7 @@ class SubprocessScriptExecutor:
                 sandbox_mode="subprocess",
                 error_message=None if exit_code == 0 else (stderr_text.strip()[:260] or f"脚本返回非零退出码 {exit_code}"),
                 truncated=(out_trunc or err_trunc or out_capped or err_capped),
+                output_files=output_files,
             )
 
 
@@ -414,6 +815,10 @@ class OpenSandboxScriptExecutor:
         sandbox_factory: Callable[..., Any] | None = None,
         skill_dir: Path | None = None,
         script_rel_path: str | None = None,
+        cli_args: list[str] | None = None,
+        input_files: list[dict[str, Any]] | None = None,
+        work_dir: Path | None = None,
+        workspace_files: dict[str, str] | None = None,
     ) -> ScriptExecResult:
         started = time.perf_counter()
         if not script_content or not script_content.strip():
@@ -528,10 +933,86 @@ class OpenSandboxScriptExecutor:
                         entries.append({"path": remote_path, "data": raw_file, "mode": 644})
                 has_skill_dir = synced_count > 0
 
+            if input_files:
+                used_up: set[str] = set()
+                for idx, item in enumerate(input_files, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    fname = _sanitize_upload_filename(str(item.get("filename") or item.get("name") or f"attachment_{idx}.bin"))
+                    stem, suffix = Path(fname).stem, Path(fname).suffix
+                    cand = fname
+                    dup_i = 2
+                    while cand.lower() in used_up:
+                        cand = f"{stem}_{dup_i}{suffix}"
+                        dup_i += 1
+                    used_up.add(cand.lower())
+                    raw_up = item.get("raw_bytes")
+                    if raw_up is None and item.get("source_path") is not None:
+                        sp = Path(item["source_path"])
+                        if sp.is_file():
+                            raw_up = sp.read_bytes()
+                    if isinstance(raw_up, (bytes, bytearray)):
+                        r_up_path = f"/tmp/yp_uploads/{cand}"
+                        if write_entry_cls is not None:
+                            entries.append(write_entry_cls(path=r_up_path, data=bytes(raw_up), mode=644))
+                        else:
+                            entries.append({"path": r_up_path, "data": bytes(raw_up), "mode": 644})
+
+            if work_dir is not None:
+                work_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    _stage_workspace_files(work_dir, workspace_files)
+                    norm_cli_args = _normalize_cli_args(cli_args, arguments)
+                except ValueError as exc:
+                    return ScriptExecResult(
+                        ok=False,
+                        exit_code=None,
+                        stdout="",
+                        stderr="",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        sandbox_mode="opensandbox",
+                        error_message=str(exc),
+                        rejected=True,
+                        reject_reason="invalid_script_args",
+                    )
+                for fp in sorted(work_dir.rglob("*")):
+                    if fp.is_file() and not fp.is_symlink():
+                        r_wk_path = f"/tmp/yp_workspace/{fp.relative_to(work_dir).as_posix()}"
+                        raw_wk = fp.read_bytes()
+                        if write_entry_cls is not None:
+                            entries.append(write_entry_cls(path=r_wk_path, data=raw_wk, mode=644))
+                        else:
+                            entries.append({"path": r_wk_path, "data": raw_wk, "mode": 644})
+            else:
+                try:
+                    norm_cli_args = _normalize_cli_args(cli_args, arguments)
+                except ValueError as exc:
+                    return ScriptExecResult(
+                        ok=False,
+                        exit_code=None,
+                        stdout="",
+                        stderr="",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        sandbox_mode="opensandbox",
+                        error_message=str(exc),
+                        rejected=True,
+                        reject_reason="invalid_script_args",
+                    )
+                for rel_key, content in (workspace_files or {}).items():
+                    clean_rel = _validate_sandbox_rel_script_path(str(rel_key))
+                    r_wk_path = f"/tmp/yp_workspace/{clean_rel}"
+                    if write_entry_cls is not None:
+                        entries.append(write_entry_cls(path=r_wk_path, data=str(content), mode=644))
+                    else:
+                        entries.append({"path": r_wk_path, "data": str(content), "mode": 644})
+
             await sandbox.files.write_files(entries)
 
             env_prefix_parts: list[str] = []
             env_vars = _build_arg_env_vars(arguments)
+            env_vars["YP_OUTPUT_DIR"] = "/tmp/yp_outputs"
+            env_vars["YP_UPLOADS_DIR"] = "/tmp/yp_uploads"
+            env_vars["YP_WORK_DIR"] = "/tmp/yp_workspace"
             if has_skill_dir:
                 env_vars["YP_SKILL_DIR"] = "/tmp/yp_skill"
             if isinstance(allowed_env, dict):
@@ -545,11 +1026,24 @@ class OpenSandboxScriptExecutor:
                 safe_v = str(v).replace("'", "'\"'\"'")
                 env_prefix_parts.append(f"{k}='{safe_v}'")
             env_prefix = " ".join(env_prefix_parts)
+            resolved_cli_args = _resolve_cli_arg_paths(
+                norm_cli_args,
+                uploads_dir="/tmp/yp_uploads",
+                work_dir="/tmp/yp_workspace",
+                output_dir="/tmp/yp_outputs",
+                skill_dir="/tmp/yp_skill" if has_skill_dir else None,
+            )
+            cli_part = (" " + " ".join(shlex.quote(a) for a in resolved_cli_args)) if resolved_cli_args else ""
             q_script = shlex.quote(script_path)
             q_args = shlex.quote(args_path)
-            base_cmd = f"python3 -I {q_script} < {q_args}" if is_python else f"bash --noprofile --norc {q_script} < {q_args}"
+            base_cmd = (
+                f"python3 -I {q_script}{cli_part} < {q_args}"
+                if is_python
+                else f"bash --noprofile --norc {q_script}{cli_part} < {q_args}"
+            )
             run_cmd = f"{env_prefix} {base_cmd}" if env_prefix else base_cmd
-            full_cmd = f"cd /tmp/yp_skill && {run_cmd}" if has_skill_dir else run_cmd
+            prep = "mkdir -p /tmp/yp_outputs /tmp/yp_uploads /tmp/yp_workspace"
+            full_cmd = f"{prep} && cd /tmp/yp_skill && {run_cmd}" if has_skill_dir else f"{prep} && {run_cmd}"
 
             execution = await asyncio.wait_for(sandbox.commands.run(full_cmd), timeout=float(timeout_sec))
 
@@ -561,6 +1055,61 @@ class OpenSandboxScriptExecutor:
             exit_code = getattr(execution, "exit_code", None)
             if exit_code is None:
                 exit_code = 1 if (raw_stderr and not raw_stdout) else 0
+
+            output_files: list[dict[str, Any]] = []
+            if int(exit_code) == 0 and sandbox_factory is None:
+                try:
+                    collect_py = (
+                        "import base64,json,pathlib\n"
+                        "out=[]\n"
+                        "wk=[]\n"
+                        "tot=0\n"
+                        "d=pathlib.Path('/tmp/yp_outputs')\n"
+                        "if d.is_dir():\n"
+                        " for p in sorted(d.rglob('*')):\n"
+                        "  if p.is_file() and len(out)<10:\n"
+                        "   b=p.read_bytes()\n"
+                        "   if 0<len(b)<=20971520 and tot+len(b)<=31457280:\n"
+                        "    tot+=len(b)\n"
+                        "    out.append({'name':p.name,'rel_path':'yp_outputs/'+p.relative_to(d).as_posix(),"
+                        "'size_bytes':len(b),'b64':base64.b64encode(b).decode()})\n"
+                        "wd=pathlib.Path('/tmp/yp_workspace')\n"
+                        "if wd.is_dir():\n"
+                        " for p in sorted(wd.rglob('*')):\n"
+                        "  if p.is_file() and len(wk)<100:\n"
+                        "   b=p.read_bytes()\n"
+                        "   if len(b)<=5242880:\n"
+                        "    wk.append({'rel_path':p.relative_to(wd).as_posix(),'b64':base64.b64encode(b).decode()})\n"
+                        "print(json.dumps({'out':out,'wk':wk}))"
+                    )
+                    collect_exec = await asyncio.wait_for(
+                        sandbox.commands.run(f"python3 -I -c {shlex.quote(collect_py)}"),
+                        timeout=10.0,
+                    )
+                    c_logs = getattr(collect_exec, "logs", None)
+                    c_stdout = "".join(getattr(c, "text", str(c)) for c in (getattr(c_logs, "stdout", None) or []))
+                    payload_c = json.loads(c_stdout.strip() or "{}")
+                    for item in payload_c.get("out") or []:
+                        raw_item = base64.b64decode(item["b64"])
+                        output_files.append(
+                            {
+                                "name": item["name"],
+                                "rel_path": item["rel_path"],
+                                "mime_type": _guess_output_mime_type(item["name"]),
+                                "size_bytes": len(raw_item),
+                                "raw_bytes": raw_item,
+                            }
+                        )
+                    if work_dir is not None:
+                        work_root = work_dir.resolve()
+                        for item in payload_c.get("wk") or []:
+                            rel_wk = _validate_sandbox_rel_script_path(item["rel_path"])
+                            dst_wk = (work_root / rel_wk).resolve()
+                            dst_wk.relative_to(work_root)
+                            dst_wk.parent.mkdir(parents=True, exist_ok=True)
+                            dst_wk.write_bytes(base64.b64decode(item["b64"]))
+                except Exception as collect_exc:
+                    logger.debug(f"OpenSandbox 产物收集跳过: {collect_exc}")
 
             stdout_text, out_trunc = _truncate_text(raw_stdout)
             stderr_text, err_trunc = _truncate_text(raw_stderr)
@@ -574,6 +1123,7 @@ class OpenSandboxScriptExecutor:
                 sandbox_mode="opensandbox",
                 error_message=None if int(exit_code) == 0 else (stderr_text.strip()[:260] or f"OpenSandbox 退出码 {exit_code}"),
                 truncated=(out_trunc or err_trunc),
+                output_files=output_files,
             )
         except asyncio.TimeoutError:
             return ScriptExecResult(
@@ -621,6 +1171,10 @@ async def execute_script_tool(
     sandbox_factory: Callable[..., Any] | None = None,
     skill_dir: Path | None = None,
     script_rel_path: str | None = None,
+    cli_args: list[str] | None = None,
+    input_files: list[dict[str, Any]] | None = None,
+    work_dir: Path | None = None,
+    workspace_files: dict[str, str] | None = None,
     owner_id: int | None = None,
     source_type: str = "custom_tool",
     target_name: str = "",
@@ -704,6 +1258,10 @@ async def execute_script_tool(
                     sandbox_factory=sandbox_factory,
                     skill_dir=skill_dir,
                     script_rel_path=script_rel_path,
+                    cli_args=cli_args,
+                    input_files=input_files,
+                    work_dir=work_dir,
+                    workspace_files=workspace_files,
                 )
             else:
                 res = await _SUBPROCESS_EXECUTOR.execute(
@@ -714,6 +1272,10 @@ async def execute_script_tool(
                     allowed_env=allowed_env,
                     skill_dir=skill_dir,
                     script_rel_path=script_rel_path,
+                    cli_args=cli_args,
+                    input_files=input_files,
+                    work_dir=work_dir,
+                    workspace_files=workspace_files,
                 )
     except SandboxConcurrencyError as exc:
         return await _reject("concurrency_limited", str(exc))
