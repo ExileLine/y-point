@@ -26,6 +26,7 @@ from app.services.system.seed_service import (
     ensure_default_prompt_templates,
     seed_dev_defaults,
 )
+from app.services.system.storage_gc_service import cleanup_expired_storage
 from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
@@ -129,6 +130,13 @@ async def startup_event(app: FastAPI) -> None:
         if project_config.REDIS_ENABLED:
             await _init_redis()
         await recover_orphaned_runs(grace_seconds=15 if project_config.REDIS_ENABLED else 0)
+        try:
+            async with AsyncSessionLocal() as gc_db:
+                gc_stats = await cleanup_expired_storage(gc_db)
+            if any(gc_stats.values()):
+                logger.info(f">>> 启动存储巡检完成: {gc_stats}")
+        except Exception as gc_exc:
+            logger.warning(f">>> 启动存储巡检跳过: {type(gc_exc).__name__}: {gc_exc}")
         if project_config.SCHEDULER_ENABLED:
             await _init_scheduler()
     except Exception:

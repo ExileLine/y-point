@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : attachment_service.py
 
+import asyncio
 import hashlib
 import mimetypes
 from pathlib import Path
@@ -189,6 +190,26 @@ def _resolve_disk_path(storage_rel_path: str) -> Path:
     return target
 
 
+def _persist_and_parse_attachment_sync(
+    disk_path: Path,
+    raw_bytes: bytes,
+    kind: str,
+    filename: str,
+    mime_type: str,
+) -> tuple[str | None, int, str]:
+    """在工作线程中执行附件落盘、重型文档结构化解析及 sidecar 索引写入，避免阻塞 asyncio 事件循环。"""
+    disk_path.parent.mkdir(parents=True, exist_ok=True)
+    disk_path.write_bytes(raw_bytes)
+    if kind != "file":
+        return None, 0, "image_ready"
+    parsed = parse_document_structured(raw_bytes, filename, mime_type)
+    extracted_text = parsed["db_preview_text"]
+    total_chars = int(parsed["total_chars"] or 0)
+    parse_status = str(parsed["parse_status"])
+    write_attachment_sidecars(disk_path, str(parsed["full_text"] or ""), parsed["index"])
+    return extracted_text, total_chars, parse_status
+
+
 async def upload_attachment(
     db: AsyncSession,
     *,
@@ -196,7 +217,7 @@ async def upload_attachment(
     file: UploadFile,
     session_uid: str | None = None,
 ) -> dict[str, Any]:
-    """校验并持久化上传的文件或图片，文档自动解析正文。"""
+    """校验并持久化上传的文件或图片，文档自动在线程池中非阻塞解析正文。"""
     raw_bytes = await file.read()
     if not raw_bytes:
         raise CustomException(status_code=400, detail="上传文件内容不能为空", custom_code=10001)
@@ -214,18 +235,15 @@ async def upload_attachment(
     date_dir = shanghai_now(naive=True).strftime("%Y-%m-%d")
     rel_path = f"{date_dir}/{att_uid}{safe_ext}"
     disk_path = _resolve_disk_path(rel_path)
-    disk_path.parent.mkdir(parents=True, exist_ok=True)
-    disk_path.write_bytes(raw_bytes)
 
-    extracted_text: str | None = None
-    total_chars = 0
-    parse_status = "image_ready"
-    if kind == "file":
-        parsed = parse_document_structured(raw_bytes, filename, mime_type)
-        extracted_text = parsed["db_preview_text"]
-        total_chars = int(parsed["total_chars"] or 0)
-        parse_status = str(parsed["parse_status"])
-        write_attachment_sidecars(disk_path, str(parsed["full_text"] or ""), parsed["index"])
+    extracted_text, total_chars, parse_status = await asyncio.to_thread(
+        _persist_and_parse_attachment_sync,
+        disk_path,
+        raw_bytes,
+        kind,
+        filename,
+        mime_type,
+    )
 
     item = Attachment(
         attachment_uid=att_uid,

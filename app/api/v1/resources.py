@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : resources.py
 
+import asyncio
 from pathlib import Path
 import tempfile
 from urllib.parse import quote
@@ -61,7 +62,11 @@ async def preview_import_skill(
     """预解析上传的 .zip 或目录文件，返回 SKILL.md 元数据、文件清单与同名冲突状态（不入库）。"""
     if file is not None:
         raw = await file.read()
-        entries, root_hint = skill_package_service.extract_entries_from_zip(raw, filename_hint=file.filename or "")
+        entries, root_hint = await asyncio.to_thread(
+            skill_package_service.extract_entries_from_zip,
+            raw,
+            filename_hint=file.filename or "",
+        )
     elif files:
         entries, root_hint = await skill_package_service.extract_entries_from_uploads(files, relative_paths)
     else:
@@ -87,7 +92,11 @@ async def import_skill(
     """将符合 Agent Skills 标准的 .zip 或目录文件安全落盘并注册/覆盖为平台技能。"""
     if file is not None:
         raw = await file.read()
-        entries, root_hint = skill_package_service.extract_entries_from_zip(raw, filename_hint=file.filename or "")
+        entries, root_hint = await asyncio.to_thread(
+            skill_package_service.extract_entries_from_zip,
+            raw,
+            filename_hint=file.filename or "",
+        )
     elif files:
         entries, root_hint = await skill_package_service.extract_entries_from_uploads(files, relative_paths)
     else:

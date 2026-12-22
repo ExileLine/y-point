@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : rag_service.py
 
+import asyncio
 from collections import Counter
 import hashlib
 import math
@@ -15,6 +16,7 @@ from loguru import logger
 import shortuuid
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
@@ -29,7 +31,12 @@ from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
 from app.services.attachments import document_indexer
-from app.services.knowledge.pgvector_store import search_chunks_pgvector, sync_chunk_vectors_pgvector
+from app.services.knowledge.pgvector_store import (
+    clear_chunk_vectors_pgvector,
+    search_chunks_keyword_pg,
+    search_chunks_pgvector,
+    sync_chunk_vectors_pgvector,
+)
 
 _EN_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
 _ZH_BLOCK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
@@ -340,7 +347,7 @@ async def upload_kb_document(
 
     filename = (file.filename or "document.txt").replace("\\", "/").split("/")[-1].strip()[:200] or "document.txt"
     mime_type = (file.content_type or "text/plain").split(";", 1)[0].strip().lower()
-    parsed = document_indexer.parse_document_structured(raw_bytes, filename, mime_type)
+    parsed = await asyncio.to_thread(document_indexer.parse_document_structured, raw_bytes, filename, mime_type)
     parse_status = str(parsed.get("parse_status") or "failed")
     idx_meta = parsed.get("index") or {}
     scanned_pages = list(idx_meta.get("scanned_pages") or [])
@@ -388,7 +395,7 @@ async def upload_kb_document(
             custom_code=10005,
         )
 
-    pieces = chunk_document_text(extracted, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    pieces = await asyncio.to_thread(chunk_document_text, extracted, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     if not pieces:
         raise CustomException(status_code=400, detail="文档切片结果为空", custom_code=10005)
 
@@ -476,6 +483,7 @@ async def list_document_chunks(
         assert_owner_or_admin(actor, kb.owner_id, resource_name="知识库", allow_shared_none=True)
     stmt = (
         select(KbChunk)
+        .options(defer(KbChunk.embedding_json))
         .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid == doc_uid, KbChunk.is_deleted == 0)
         .order_by(KbChunk.chunk_index.asc())
     )
@@ -489,7 +497,7 @@ async def list_document_chunks(
             "content_text": c.content_text,
             "char_count": c.char_count,
             "token_estimate": c.token_estimate,
-            "has_embedding": bool(c.embedding_dim and c.embedding_json),
+            "has_embedding": bool(c.embedding_dim and c.embedding_dim > 0),
             "embedding_dim": c.embedding_dim,
         }
         for c in rows
@@ -515,8 +523,9 @@ async def delete_kb_document(db: AsyncSession, kb_uid: str, doc_uid: str, *, act
     await db.execute(
         update(KbChunk)
         .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid == doc_uid)
-        .values(is_deleted=1)
+        .values(is_deleted=1, embedding_json=None, embedding_dim=0)
     )
+    await clear_chunk_vectors_pgvector(db, kb_uid=kb_uid, doc_uid=doc_uid)
     await db.flush()
     await _refresh_kb_stats(db, kb)
     await db.commit()
@@ -672,15 +681,15 @@ async def retrieve_from_knowledge_bases(
     ).scalars().all()
     doc_map = {d.doc_uid: d for d in docs}
 
-    chunks = (
+    target_kb_uids = list(kb_map.keys())
+    dim_rows = (
         await db.execute(
-            select(KbChunk).where(
-                KbChunk.kb_uid.in_(list(kb_map.keys())),
-                KbChunk.is_deleted == 0,
-            )
+            select(KbChunk.kb_uid, KbChunk.embedding_dim, func.count(KbChunk.id))
+            .where(KbChunk.kb_uid.in_(target_kb_uids), KbChunk.is_deleted == 0)
+            .group_by(KbChunk.kb_uid, KbChunk.embedding_dim)
         )
-    ).scalars().all()
-    if not chunks:
+    ).all()
+    if not dim_rows:
         return {
             "query": clean_query,
             "mode": default_mode,
@@ -692,18 +701,27 @@ async def retrieve_from_knowledge_bases(
             "hits": [],
         }
 
+    dims_by_kb: dict[str, set[int]] = {}
+    has_unembedded_kbs: set[str] = set()
+    for kb_u, emb_dim, _cnt in dim_rows:
+        kb_u_str = str(kb_u)
+        dim_val = int(emb_dim or 0)
+        if dim_val > 0:
+            dims_by_kb.setdefault(kb_u_str, set()).add(dim_val)
+        else:
+            has_unembedded_kbs.add(kb_u_str)
+
     effective_mode = retrieval_mode or kbs[0].default_retrieval_mode or KnowledgeRetrievalMode.HYBRID
     query_tokens = _tokenize_bilingual(clean_query)
-    bm25_scores = _compute_bm25_scores(query_tokens, [_tokenize_bilingual(c.content_text) for c in chunks])
 
     # 按不同 embedding_model_uid 对查询文本向量化（避免多知识库维度冲突）
     query_vectors_by_model: dict[str, list[float]] = {}
-    warning_msg: str | None = None
+    warnings: list[str] = []
     if effective_mode != KnowledgeRetrievalMode.KEYWORD:
         needed_model_uids = {
-            kb_map[c.kb_uid].embedding_model_uid
-            for c in chunks
-            if c.embedding_json and kb_map[c.kb_uid].embedding_model_uid
+            kb_map[kb_u].embedding_model_uid
+            for kb_u, dims in dims_by_kb.items()
+            if dims and kb_map[kb_u].embedding_model_uid
         }
         for mdl_uid in needed_model_uids:
             if not mdl_uid:
@@ -712,7 +730,184 @@ async def retrieve_from_knowledge_bases(
             if vecs and vecs[0]:
                 query_vectors_by_model[mdl_uid] = vecs[0]
         if needed_model_uids and not query_vectors_by_model:
-            warning_msg = "Embedding 向量服务暂不可用，已自动回退为中英双语关键词 BM25 召回"
+            warnings.append("Embedding 向量服务暂不可用，已自动回退为中英双语关键词 BM25 召回")
+
+    # 检测历史切片维度不一致或更换 Embedding 模型后尚未重建索引的漂移风险
+    has_dim_or_model_mismatch = False
+    for kb_u, kb_obj in kb_map.items():
+        if not kb_obj.embedding_model_uid:
+            continue
+        q_vec = query_vectors_by_model.get(kb_obj.embedding_model_uid)
+        kb_dims = dims_by_kb.get(kb_u, set())
+        if q_vec and any(d != len(q_vec) for d in kb_dims):
+            has_dim_or_model_mismatch = True
+            break
+    if not has_dim_or_model_mismatch and effective_mode != KnowledgeRetrievalMode.KEYWORD:
+        for d_obj in docs:
+            kb_obj = kb_map.get(d_obj.kb_uid)
+            if kb_obj and kb_obj.embedding_model_uid and d_obj.embedding_model_uid != kb_obj.embedding_model_uid:
+                has_dim_or_model_mismatch = True
+                break
+    if has_dim_or_model_mismatch:
+        warnings.append("检测到知识库部分历史切片与当前向量模型不一致或维度不匹配，已自动兼容召回，建议前往知识库执行「重建向量索引」")
+
+    used_embedding = bool(query_vectors_by_model)
+    pg_scores_by_chunk: dict[str, float] = {}
+    used_pgvector = False
+    pg_covered_kbs: set[str] = set()
+    vec_target_kbs: set[str] = set()
+    if query_vectors_by_model:
+        kbs_by_model: dict[str, list[str]] = {}
+        for kb_uid_item, kb_obj in kb_map.items():
+            if kb_obj.embedding_model_uid and kb_obj.embedding_model_uid in query_vectors_by_model:
+                kbs_by_model.setdefault(kb_obj.embedding_model_uid, []).append(kb_uid_item)
+                vec_target_kbs.add(kb_uid_item)
+        for mdl_uid, q_vec in query_vectors_by_model.items():
+            model_kbs = kbs_by_model.get(mdl_uid) or []
+            if not model_kbs:
+                continue
+            pg_res = await search_chunks_pgvector(
+                db,
+                kb_uids=model_kbs,
+                query_vec=q_vec,
+                top_k=max(int(top_k) * 8, 60),
+            )
+            if pg_res is not None:
+                used_pgvector = True
+                pg_covered_kbs.update(model_kbs)
+                pg_scores_by_chunk.update(pg_res)
+
+    all_vec_kbs_pushed_down = bool(vec_target_kbs) and vec_target_kbs.issubset(pg_covered_kbs)
+    need_python_embeddings = bool(query_vectors_by_model) and not all_vec_kbs_pushed_down
+
+    chunks: list[KbChunk]
+    if not need_python_embeddings:
+        # 关键词模式、无向量模式或 PostgreSQL pgvector 全下推模式：严禁读取大体积 embedding_json 列
+        kw_candidate_limit = max(int(top_k) * 16, 120)
+        if all_vec_kbs_pushed_down:
+            candidate_uids: set[str] = set(pg_scores_by_chunk.keys())
+            needs_kw_candidates = (
+                effective_mode == KnowledgeRetrievalMode.HYBRID
+                or has_dim_or_model_mismatch
+                or bool(has_unembedded_kbs)
+                or len(pg_covered_kbs) < len(target_kb_uids)
+            )
+            if needs_kw_candidates:
+                pg_kw_uids = await search_chunks_keyword_pg(
+                    db,
+                    kb_uids=target_kb_uids,
+                    query_tokens=query_tokens,
+                    limit=kw_candidate_limit,
+                )
+                if pg_kw_uids is not None:
+                    candidate_uids.update(pg_kw_uids)
+                    if candidate_uids:
+                        chunks = list(
+                            (
+                                await db.execute(
+                                    select(KbChunk)
+                                    .options(defer(KbChunk.embedding_json))
+                                    .where(
+                                        KbChunk.chunk_uid.in_(list(candidate_uids)),
+                                        KbChunk.is_deleted == 0,
+                                    )
+                                )
+                            ).scalars().all()
+                        )
+                    else:
+                        chunks = []
+                else:
+                    chunks = list(
+                        (
+                            await db.execute(
+                                select(KbChunk)
+                                .options(defer(KbChunk.embedding_json))
+                                .where(
+                                    KbChunk.kb_uid.in_(target_kb_uids),
+                                    KbChunk.is_deleted == 0,
+                                )
+                            )
+                        ).scalars().all()
+                    )
+            else:
+                if candidate_uids:
+                    chunks = list(
+                        (
+                            await db.execute(
+                                select(KbChunk)
+                                .options(defer(KbChunk.embedding_json))
+                                .where(
+                                    KbChunk.chunk_uid.in_(list(candidate_uids)),
+                                    KbChunk.is_deleted == 0,
+                                )
+                            )
+                        ).scalars().all()
+                    )
+                else:
+                    chunks = []
+        else:
+            pg_kw_uids = await search_chunks_keyword_pg(
+                db,
+                kb_uids=target_kb_uids,
+                query_tokens=query_tokens,
+                limit=kw_candidate_limit,
+            )
+            if pg_kw_uids is not None:
+                if pg_kw_uids:
+                    chunks = list(
+                        (
+                            await db.execute(
+                                select(KbChunk)
+                                .options(defer(KbChunk.embedding_json))
+                                .where(
+                                    KbChunk.chunk_uid.in_(pg_kw_uids),
+                                    KbChunk.is_deleted == 0,
+                                )
+                            )
+                        ).scalars().all()
+                    )
+                else:
+                    chunks = []
+            else:
+                chunks = list(
+                    (
+                        await db.execute(
+                            select(KbChunk)
+                            .options(defer(KbChunk.embedding_json))
+                            .where(
+                                KbChunk.kb_uid.in_(target_kb_uids),
+                                KbChunk.is_deleted == 0,
+                            )
+                        )
+                    ).scalars().all()
+                )
+    else:
+        chunks = list(
+            (
+                await db.execute(
+                    select(KbChunk).where(
+                        KbChunk.kb_uid.in_(target_kb_uids),
+                        KbChunk.is_deleted == 0,
+                    )
+                )
+            ).scalars().all()
+        )
+
+    warning_msg = "；".join(warnings) if warnings else None
+    vector_engine = "pgvector" if used_pgvector else ("python_cosine" if used_embedding else "none")
+    if not chunks:
+        return {
+            "query": clean_query,
+            "mode": effective_mode,
+            "retrieval_mode": effective_mode,
+            "used_embedding": used_embedding,
+            "used_vector": used_embedding,
+            "vector_engine": vector_engine,
+            "warning": warning_msg,
+            "hits": [],
+        }
+
+    bm25_scores = _compute_bm25_scores(query_tokens, [_tokenize_bilingual(c.content_text) for c in chunks])
 
     # 对历史已入库但 metadata_json 尚未存 doc_title/section_title 的切片做 O(N) 实时兜底推导
     chunks_by_doc: dict[str, list[KbChunk]] = {}
@@ -741,44 +936,31 @@ async def retrieve_from_knowledge_bases(
             fallback_section_by_chunk[dc.chunk_uid] = running_sec
         fallback_doc_title[d_uid] = resolved_title or extract_doc_title("", fname)
 
-    used_embedding = bool(query_vectors_by_model)
-    pg_scores_by_chunk: dict[str, float] = {}
-    used_pgvector = False
-    if query_vectors_by_model:
-        kbs_by_model: dict[str, list[str]] = {}
-        for kb_uid_item, kb_obj in kb_map.items():
-            if kb_obj.embedding_model_uid and kb_obj.embedding_model_uid in query_vectors_by_model:
-                kbs_by_model.setdefault(kb_obj.embedding_model_uid, []).append(kb_uid_item)
-        for mdl_uid, q_vec in query_vectors_by_model.items():
-            target_kbs = kbs_by_model.get(mdl_uid) or []
-            if not target_kbs:
-                continue
-            pg_res = await search_chunks_pgvector(
-                db,
-                kb_uids=target_kbs,
-                query_vec=q_vec,
-                top_k=max(int(top_k) * 6, 40),
-            )
-            if pg_res is not None:
-                used_pgvector = True
-                pg_scores_by_chunk.update(pg_res)
-
-    vector_engine = "pgvector" if used_pgvector else ("python_cosine" if used_embedding else "none")
     scored: list[dict[str, Any]] = []
     for idx, chunk in enumerate(chunks):
         kb_obj = kb_map[chunk.kb_uid]
         doc_obj = doc_map.get(chunk.doc_uid)
         kw_score = bm25_scores[idx]
         q_vec = query_vectors_by_model.get(kb_obj.embedding_model_uid or "")
-        if q_vec and chunk.embedding_json:
-            if chunk.chunk_uid in pg_scores_by_chunk:
-                sem_score = pg_scores_by_chunk[chunk.chunk_uid]
+        sem_score = 0.0
+        has_compatible_vec = False
+        if q_vec:
+            if not need_python_embeddings:
+                if chunk.chunk_uid in pg_scores_by_chunk:
+                    sem_score = pg_scores_by_chunk[chunk.chunk_uid]
+                    has_compatible_vec = True
+                elif int(chunk.embedding_dim or 0) == len(q_vec):
+                    has_compatible_vec = True
             else:
-                sem_score = _cosine_similarity(q_vec, chunk.embedding_json)
-        else:
-            sem_score = 0.0
+                vec_json = chunk.embedding_json
+                if vec_json and len(vec_json) == len(q_vec):
+                    has_compatible_vec = True
+                    if chunk.chunk_uid in pg_scores_by_chunk:
+                        sem_score = pg_scores_by_chunk[chunk.chunk_uid]
+                    else:
+                        sem_score = _cosine_similarity(q_vec, vec_json)
 
-        if effective_mode == KnowledgeRetrievalMode.KEYWORD or not (q_vec and chunk.embedding_json):
+        if effective_mode == KnowledgeRetrievalMode.KEYWORD or not (q_vec and has_compatible_vec):
             final_score = kw_score
         elif effective_mode == KnowledgeRetrievalMode.SEMANTIC:
             final_score = sem_score

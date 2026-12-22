@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : skill_package_service.py
 
+import asyncio
 import ast
 import hashlib
 import importlib.metadata
@@ -853,6 +854,22 @@ async def update_skill_package_file(
     }
 
 
+def _build_skill_zip_bytes_sync(root_folder: str, skill_md_bytes: bytes, pkg_dir: Path | None) -> bytes:
+    """在工作线程中打包技能 .zip 二进制内容，避免大技能包阻塞事件循环。"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{root_folder}/SKILL.md", skill_md_bytes)
+        if pkg_dir:
+            for file_path in sorted(pkg_dir.rglob("*")):
+                if not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(pkg_dir).as_posix()
+                if rel.lower() == "skill.md":
+                    continue
+                zf.write(file_path, arcname=f"{root_folder}/{rel}")
+    return buf.getvalue()
+
+
 async def export_skill_package_zip(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> tuple[str, bytes]:
     """按业界标准目录结构导出技能为 .zip 压缩包（纯 Markdown 技能也会自动生成标准 SKILL.md）。"""
     item = (
@@ -863,22 +880,13 @@ async def export_skill_package_zip(db: AsyncSession, skill_uid: str, *, actor: A
     assert_owner_or_admin(actor, item.owner_id, resource_name="技能", allow_shared_none=True)
 
     root_folder = _slugify_code(item.code)
-    buf = BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{root_folder}/SKILL.md", build_standard_skill_md(item).encode("utf-8"))
-        pkg_dir = resolve_skill_package_dir(item.package_uri)
-        if pkg_dir:
-            for file_path in sorted(pkg_dir.rglob("*")):
-                if not file_path.is_file():
-                    continue
-                rel = file_path.relative_to(pkg_dir).as_posix()
-                if rel.lower() == "skill.md":
-                    continue
-                zf.write(file_path, arcname=f"{root_folder}/{rel}")
+    skill_md_bytes = build_standard_skill_md(item).encode("utf-8")
+    pkg_dir = resolve_skill_package_dir(item.package_uri)
+    zip_bytes = await asyncio.to_thread(_build_skill_zip_bytes_sync, root_folder, skill_md_bytes, pkg_dir)
 
     safe_ver = _safe_version_dir_name(item.version or "1.0.0")
     filename = f"{root_folder}-{safe_ver}.zip"
-    return filename, buf.getvalue()
+    return filename, zip_bytes
 
 
 def load_skill_ypoint_config(package_uri: str | None) -> dict[str, Any]:

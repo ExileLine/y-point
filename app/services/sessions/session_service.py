@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : session_service.py
 
+import asyncio
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +34,7 @@ from app.runtime.harness.artifact_toolset import resolve_artifact_file_path
 from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionForkIn, SessionUpdateIn
 from app.services.agents.agent_service import assert_can_use_agent, build_agent_config_snapshot
+from app.services.system.storage_gc_service import execute_storage_cleanup_plan, prepare_session_storage_cleanup
 from app.services.teams.team_service import assert_can_use_team
 
 
@@ -331,7 +333,7 @@ async def update_session(
 
 
 async def delete_session(db: AsyncSession, user_id: int, session_uid: str) -> None:
-    """逻辑删除指定会话。"""
+    """逻辑删除指定会话，并级联回收其附件、产物、分享链接与持久化沙箱工作区。"""
     item = (
         await db.execute(
             select(AgentSession).where(
@@ -344,7 +346,9 @@ async def delete_session(db: AsyncSession, user_id: int, session_uid: str) -> No
     if not item:
         raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
     item.is_deleted = 1
+    gc_plan = await prepare_session_storage_cleanup(db, user_id=user_id, session_uid=session_uid)
     await db.commit()
+    await asyncio.to_thread(execute_storage_cleanup_plan, gc_plan)
 
 
 async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str, *, message_limit: int = 50) -> dict:

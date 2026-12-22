@@ -179,10 +179,12 @@ class BaseConfig(BaseSettings):
         "mcp-server-filesystem",
     ]
 
-    # 大附件与长文档解析/OCR 配置
+    # 大附件与长文档解析/OCR 及本地磁盘生命周期 GC 配置
     ATTACHMENT_MAX_FILE_MB: int = 50
     ATTACHMENT_MAX_FULL_CHARS: int = 500_000
     ATTACHMENT_OCR_ENABLED: bool = True
+    SANDBOX_WORKSPACE_TTL_HOURS: int = 72
+    ORPHAN_ATTACHMENT_TTL_HOURS: int = 24
 
     # 内置联网搜索与网页正文抓取配置（零数据库迁移，支持多搜索引擎与 SSRF 防护）
     WEB_SEARCH_ENABLED: bool = True

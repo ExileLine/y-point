@@ -46,6 +46,7 @@ interface KbRow {
   embedding_model_uid: string | null;
   default_retrieval_mode: string;
   document_count: number;
+  needs_reindex?: boolean;
   is_enabled: boolean;
   is_shared?: boolean;
   can_manage?: boolean;
@@ -349,7 +350,8 @@ export default function KnowledgeBasesPage() {
         { method: "POST" },
       );
       message.success(`已完成向量重建：${res.reindexed_chunks} 个分块（维度 ${res.embedding_dim}）`);
-      await loadKbDocuments(activeKb.kb_uid);
+      setActiveKb((prev) => (prev ? { ...prev, needs_reindex: false } : prev));
+      await Promise.all([loadKbDocuments(activeKb.kb_uid), loadAll()]);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "重建向量索引失败");
     } finally {
@@ -503,11 +505,20 @@ export default function KnowledgeBasesPage() {
                           <span className="yp-kb-spec-label" style={{ flexShrink: 0 }}>
                             向量模型
                           </span>
-                          <Tooltip title={modelLabel}>
-                            <span className={`yp-kb-spec-model-value${row.embedding_model_uid ? " is-vector" : ""}`}>
-                              {modelLabel}
-                            </span>
-                          </Tooltip>
+                          <Space size={4} style={{ minWidth: 0 }}>
+                            <Tooltip title={modelLabel}>
+                              <span className={`yp-kb-spec-model-value${row.embedding_model_uid ? " is-vector" : ""}`}>
+                                {modelLabel}
+                              </span>
+                            </Tooltip>
+                            {row.needs_reindex ? (
+                              <Tooltip title="已切换或新绑定向量模型，部分历史文档尚未重建向量，建议进入文档抽屉执行「重建向量索引」">
+                                <Tag color="orange" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: "16px", paddingInline: 5 }}>
+                                  需重建索引
+                                </Tag>
+                              </Tooltip>
+                            ) : null}
+                          </Space>
                         </div>
                       </div>
 
@@ -620,12 +631,25 @@ export default function KnowledgeBasesPage() {
               {
                 title: "Embedding 模型",
                 dataIndex: "embedding_model_uid",
-                render: (uid: string | null) => {
+                render: (uid: string | null, r) => {
                   if (!uid) {
                     return <Tag>仅关键词 BM25</Tag>;
                   }
                   const mdl = modelMap.get(uid);
-                  return <Tag color="purple">{mdl ? mdl.display_name : uid}</Tag>;
+                  return (
+                    <Space size={4} wrap>
+                      <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                        {mdl ? mdl.display_name : uid}
+                      </Tag>
+                      {r.needs_reindex ? (
+                        <Tooltip title="部分历史文档的向量与当前模型不一致，建议执行「重建向量索引」">
+                          <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                            需重建索引
+                          </Tag>
+                        </Tooltip>
+                      ) : null}
+                    </Space>
+                  );
                 },
               },
               { title: "检索模式", dataIndex: "default_retrieval_mode", width: 110, render: (v: string) => <Tag>{formatRetrievalMode(v)}</Tag> },
@@ -766,6 +790,13 @@ export default function KnowledgeBasesPage() {
         >
           {activeKb ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {activeKb.needs_reindex ? (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message="当前知识库已更换或新绑定向量模型，部分历史文档仍为旧向量或未向量化，建议点击下方「重建向量索引」以恢复最佳语义召回效果。"
+                />
+              ) : null}
               <input
                 ref={kbFileInputRef}
                 type="file"

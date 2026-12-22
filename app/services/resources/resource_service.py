@@ -2,10 +2,11 @@
 # @Author  : yangyuexiong
 # @File    : resource_service.py
 
+import asyncio
 from typing import Any
 
 import shortuuid
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -19,6 +20,8 @@ from app.core.permissions import (
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
 from app.models.base import build_deleted_code
+from app.models.knowledge.kb_chunk import KbChunk
+from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.skills.skill_definition import SkillDefinition
 from app.schemas.resources.resource import (
@@ -28,7 +31,9 @@ from app.schemas.resources.resource import (
     SkillUpdateIn,
 )
 from app.services.agents.agent_service import assert_can_use_model
+from app.services.knowledge.pgvector_store import clear_chunk_vectors_pgvector
 from app.services.resources.skill_package_service import summarize_package_manifest, sync_skill_md_to_package_disk
+from app.services.system.storage_gc_service import cleanup_skill_package_storage
 
 
 def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True, actor: Admin | None = None) -> dict[str, Any]:
@@ -59,7 +64,12 @@ def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True
     return data
 
 
-def _serialize_kb(item: KnowledgeBase, *, actor: Admin | None = None) -> dict:
+def _serialize_kb(
+    item: KnowledgeBase,
+    *,
+    actor: Admin | None = None,
+    needs_reindex: bool = False,
+) -> dict:
     """序列化知识库记录。"""
     return {
         "kb_uid": item.kb_uid,
@@ -72,9 +82,34 @@ def _serialize_kb(item: KnowledgeBase, *, actor: Admin | None = None) -> dict:
         "embedding_model_uid": item.embedding_model_uid,
         "default_retrieval_mode": item.default_retrieval_mode,
         "document_count": item.document_count,
+        "needs_reindex": bool(needs_reindex),
         "is_shared": item.owner_id is None,
         "can_manage": can_manage_resource(actor, item.owner_id),
     }
+
+
+async def _compute_kb_needs_reindex_set(db: AsyncSession, kb_rows: list[KnowledgeBase]) -> set[str]:
+    """检测哪些知识库在切换或新绑定 Embedding 模型后存在未重建向量的历史文档。"""
+    candidate_kbs = {kb.kb_uid: kb.embedding_model_uid for kb in kb_rows if kb.embedding_model_uid and (kb.document_count or 0) > 0}
+    if not candidate_kbs:
+        return set()
+    rows = (
+        await db.execute(
+            select(KbDocument.kb_uid, KbDocument.embedding_model_uid)
+            .where(
+                KbDocument.kb_uid.in_(list(candidate_kbs.keys())),
+                KbDocument.is_deleted == 0,
+            )
+            .distinct()
+        )
+    ).all()
+    needs: set[str] = set()
+    for kb_uid_val, doc_emb_uid in rows:
+        kb_u = str(kb_uid_val)
+        expected = candidate_kbs.get(kb_u)
+        if expected and doc_emb_uid != expected:
+            needs.add(kb_u)
+    return needs
 
 
 async def list_skills(
@@ -174,15 +209,19 @@ async def update_skill(db: AsyncSession, skill_uid: str, payload: SkillUpdateIn,
 
 
 async def delete_skill(db: AsyncSession, skill_uid: str, *, actor: Admin | None = None) -> None:
-    """逻辑删除技能。"""
+    """逻辑删除技能并同步回收落盘技能包目录。"""
     item = (await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
     assert_owner_or_admin(actor, item.owner_id, resource_name="技能")
+    old_package_uri = item.package_uri
+    old_skill_uid = item.skill_uid
     item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
+    if old_package_uri:
+        await asyncio.to_thread(cleanup_skill_package_storage, old_package_uri, old_skill_uid)
 
 
 async def list_knowledge_bases(
@@ -209,7 +248,13 @@ async def list_knowledge_bases(
         )
     stmt = stmt.order_by(KnowledgeBase.create_time.desc(), KnowledgeBase.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
-    return build_page_result([_serialize_kb(r, actor=actor) for r in rows], total=total, page=safe_page, page_size=safe_size)
+    needs_reindex_set = await _compute_kb_needs_reindex_set(db, list(rows))
+    return build_page_result(
+        [_serialize_kb(r, actor=actor, needs_reindex=r.kb_uid in needs_reindex_set) for r in rows],
+        total=total,
+        page=safe_page,
+        page_size=safe_size,
+    )
 
 
 async def create_knowledge_base(
@@ -275,11 +320,12 @@ async def update_knowledge_base(
 
     await db.commit()
     await db.refresh(item)
-    return _serialize_kb(item, actor=actor)
+    needs_reindex_set = await _compute_kb_needs_reindex_set(db, [item])
+    return _serialize_kb(item, actor=actor, needs_reindex=item.kb_uid in needs_reindex_set)
 
 
 async def delete_knowledge_base(db: AsyncSession, kb_uid: str, *, actor: Admin | None = None) -> None:
-    """逻辑删除知识库。"""
+    """逻辑删除知识库，级联清理其全部文档与切片向量。"""
     item = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
@@ -287,4 +333,16 @@ async def delete_knowledge_base(db: AsyncSession, kb_uid: str, *, actor: Admin |
     item.code = build_deleted_code(item.code, item.id, max_len=64)
     item.is_deleted = 1
     item.is_enabled = False
+    item.document_count = 0
+    await db.execute(
+        update(KbDocument)
+        .where(KbDocument.kb_uid == kb_uid, KbDocument.is_deleted == 0)
+        .values(is_deleted=1)
+    )
+    await db.execute(
+        update(KbChunk)
+        .where(KbChunk.kb_uid == kb_uid, KbChunk.is_deleted == 0)
+        .values(is_deleted=1, embedding_json=None, embedding_dim=0)
+    )
+    await clear_chunk_vectors_pgvector(db, kb_uid=kb_uid)
     await db.commit()

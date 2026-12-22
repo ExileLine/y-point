@@ -76,7 +76,6 @@ import {
 import {
   type ComponentRef,
   Fragment,
-  isValidElement,
   lazy,
   type ReactNode,
   Suspense,
@@ -161,9 +160,18 @@ import {
 import { PromptTemplateManagerModal } from "../components/PromptTemplateManagerModal";
 import { SessionShareModal } from "../components/SessionShareModal";
 import { StatusBadge } from "../components/StatusBadge";
+import {
+  copyToClipboard,
+  createRafEventBatcher,
+  EMPTY_ARTIFACTS,
+  EMPTY_CITATIONS,
+  extractMessageCitations,
+  MarkdownWithCitations,
+  TurnArtifactCards,
+} from "../components/chat/ChatMarkdown";
 const ArtifactPreviewDrawer = lazy(() => import("../components/ArtifactPreviewDrawer"));
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
-import { isSafeHref, sanitizeAssistantMarkdown } from "../utils/sanitize";
+import { sanitizeAssistantMarkdown } from "../utils/sanitize";
 
 function formatDurationMs(ms: number | undefined): string {
   const val = Math.max(0, Math.round(ms || 0));
@@ -505,74 +513,6 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   return { badge: null, label: toolName };
 }
 
-function extractMessageCitations(parts?: MessagePartItem[] | null): KbCitationItem[] {
-  if (!parts || parts.length === 0) {
-    return [];
-  }
-  const result: KbCitationItem[] = [];
-  for (const part of parts) {
-    if (part.type === "kb_citations" && Array.isArray(part.items)) {
-      for (const item of part.items) {
-        if (item && typeof item.citation_index === "number" && item.doc_uid) {
-          result.push(item);
-        }
-      }
-    }
-  }
-  return result;
-}
-
-/** 仅在非代码块区域将匹配已有编号的 [N] 转为可拦截锚点 [[N]](#yp-cite-N)。 */
-function injectCitationLinks(markdown: string, citations: KbCitationItem[]): string {
-  if (!markdown || citations.length === 0) {
-    return markdown;
-  }
-  const validIndices = new Set(citations.map((c) => c.citation_index));
-  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
-  return segments
-    .map((seg, idx) => {
-      if (idx % 2 === 1) {
-        return seg;
-      }
-      return seg.replace(/\[(\d+)\](?!\()/g, (full, numStr: string) => {
-        const n = Number(numStr);
-        return validIndices.has(n) ? `[[${n}]](#yp-cite-${n})` : full;
-      });
-    })
-    .join("");
-}
-
-function MarkdownCodeBlock({ language, codeText }: { language: string; codeText: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    const ok = await copyToClipboard(codeText);
-    if (ok) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    }
-  };
-
-  return (
-    <div className="yp-code-block">
-      <div className="yp-code-header">
-        <span className="yp-mono">{language || "code"}</span>
-        <button
-          type="button"
-          className={`yp-code-copy-btn${copied ? " copied" : ""}`}
-          onClick={() => void handleCopy()}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? "已复制" : "复制"}</span>
-        </button>
-      </div>
-      <pre>
-        <code>{codeText}</code>
-      </pre>
-    </div>
-  );
-}
-
 const WELCOME_STARTERS = [
   {
     title: "对话一键组建 AI 团队",
@@ -599,191 +539,6 @@ const WELCOME_STARTERS = [
     icon: Sparkles,
   },
 ];
-
-function MarkdownWithCitations({
-  content,
-  citations,
-  onOpenCitation,
-  onInternalApiLinkClick,
-  onInternalRouteClick,
-}: {
-  content: string;
-  citations: KbCitationItem[];
-  onOpenCitation: (cite: KbCitationItem) => void;
-  onInternalApiLinkClick?: (href: string) => void;
-  onInternalRouteClick?: (path: string) => void;
-}) {
-  const citeMap = useMemo(() => {
-    const map = new Map<number, KbCitationItem>();
-    for (const c of citations) {
-      map.set(c.citation_index, c);
-    }
-    return map;
-  }, [citations]);
-
-  const processed = useMemo(
-    () => injectCitationLinks(sanitizeAssistantMarkdown(content), citations),
-    [content, citations],
-  );
-
-  return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        pre: ({ children }) => {
-          if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
-            const cls = children.props.className || "";
-            const match = /language-([^\s]+)/.exec(cls);
-            const rawText = String(children.props.children ?? "").replace(/\n$/, "");
-            return <MarkdownCodeBlock language={match?.[1] || ""} codeText={rawText} />;
-          }
-          return <pre>{children}</pre>;
-        },
-        a: ({ href, children, ...rest }) => {
-          if (href && href.startsWith("#yp-cite-")) {
-            const idx = Number(href.slice("#yp-cite-".length));
-            const cite = citeMap.get(idx);
-            if (cite) {
-              const tipTitle = cite.section_title
-                ? `《${cite.doc_title}》 · ${cite.section_title}`
-                : `《${cite.doc_title}》 (${cite.filename})`;
-              return (
-                <Tooltip title={tipTitle}>
-                  <button
-                    type="button"
-                    className="yp-cite-badge"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onOpenCitation(cite);
-                    }}
-                  >
-                    {idx}
-                  </button>
-                </Tooltip>
-              );
-            }
-          }
-          if (href && onInternalApiLinkClick) {
-            let internalPath: string | null = null;
-            if (href.startsWith("/api/v1/")) {
-              internalPath = href;
-            } else if (typeof window !== "undefined" && href.startsWith(`${window.location.origin}/api/v1/`)) {
-              internalPath = href.slice(window.location.origin.length);
-            }
-            if (
-              internalPath &&
-              /^\/api\/v1\/(artifacts|attachments|skills)\//i.test(internalPath)
-            ) {
-              const targetPath = internalPath;
-              return (
-                <a
-                  href={targetPath}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onInternalApiLinkClick(targetPath);
-                  }}
-                  {...rest}
-                >
-                  {children}
-                </a>
-              );
-            }
-          }
-          if (
-            href &&
-            onInternalRouteClick &&
-            /^\/(automations|runs|sandbox|agents|chat|models|tools|skills|knowledge-bases|api-keys|users)(\/|\?|$)/i.test(
-              href,
-            )
-          ) {
-            const targetRoute = href;
-            return (
-              <a
-                href={targetRoute}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onInternalRouteClick(targetRoute);
-                }}
-                {...rest}
-              >
-                {children}
-              </a>
-            );
-          }
-          if (!isSafeHref(href)) {
-            return <span>{children}</span>;
-          }
-          return (
-            <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
-              {children}
-            </a>
-          );
-        },
-      }}
-    >
-      {processed}
-    </ReactMarkdown>
-  );
-}
-
-function TurnArtifactCards({
-  artifacts,
-  onOpen,
-  label,
-}: {
-  artifacts: ArtifactMeta[];
-  onOpen: (art: ArtifactMeta) => void;
-  label?: string;
-}) {
-  if (!artifacts.length) {
-    return null;
-  }
-  return (
-    <div className="yp-turn-artifacts-box">
-      {label ? (
-        <div className="yp-turn-artifacts-head">
-          <FileText size={12} />
-          <span>{label}</span>
-        </div>
-      ) : null}
-      <div className="yp-artifact-grid">
-        {artifacts.map((art) => {
-          const sizeKb =
-            art.size_bytes >= 1024 * 1024
-              ? `${(art.size_bytes / (1024 * 1024)).toFixed(1)} MB`
-              : art.size_bytes >= 1024
-                ? `${(art.size_bytes / 1024).toFixed(1)} KB`
-                : `${art.size_bytes} B`;
-          const ext = art.name.includes(".") ? art.name.split(".").pop()?.toUpperCase() : art.kind.toUpperCase();
-          return (
-            <button
-              key={art.artifact_uid}
-              type="button"
-              className="yp-artifact-card"
-              onClick={() => onOpen(art)}
-            >
-              <span className="yp-artifact-icon" aria-hidden="true">
-                <FileText size={16} />
-              </span>
-              <span className="yp-artifact-info">
-                <span className="yp-artifact-name" title={art.name}>
-                  {art.name}
-                </span>
-                <span className="yp-artifact-meta yp-mono">
-                  {ext || "FILE"} · {sizeKb} · 点击预览
-                </span>
-              </span>
-              <ChevronRight size={15} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0 }} />
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 interface SessionComposerSnapshot {
   draft: string;
@@ -1608,32 +1363,6 @@ function TurnMetricsPanel({
 }
 
 const DISLIKE_QUICK_TAGS = ["事实不准确", "未按指令执行", "逻辑不清晰", "内容不完整", "响应过慢"] as const;
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // 回退到 execCommand
-  }
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.appendChild(el);
-    el.focus();
-    el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function stripMarkdownForSpeech(markdown: string): string {
   return markdown
@@ -2514,6 +2243,20 @@ export default function ChatPage() {
       abortRef.current = ctrl;
       const prevTeamUid = selectedTeamUid;
       let reconnectedTools: LiveToolCall[] = [];
+      const reconnectBatcher = createRafEventBatcher({
+        isActive: () => !ctrl.signal.aborted && currentSessionUidRef.current === sessionUid,
+        onFlush: (batch) => {
+          setLive((prev) => {
+            let cur = prev;
+            for (const item of batch) {
+              cur = reduceAgUiEvent(cur, item.ev, item.evId);
+            }
+            reconnectedTools = cur.toolCalls;
+            return cur;
+          });
+        },
+      });
+      ctrl.signal.addEventListener("abort", () => reconnectBatcher.cancel(), { once: true });
       setLive((prev) => ({
         ...prev,
         runUid,
@@ -2525,15 +2268,11 @@ export default function ChatPage() {
         afterSeq,
         signal: ctrl.signal,
         onEvent: (ev, evId) => {
-          if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
-          setLive((prev) => {
-            const next = reduceAgUiEvent(prev, ev, evId);
-            reconnectedTools = next.toolCalls;
-            return next;
-          });
+          reconnectBatcher.push(ev, evId);
         },
       })
         .then(async () => {
+          reconnectBatcher.flush();
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
           const [refreshed] = await Promise.all([loadSessionDetail(sessionUid), loadSessions()]);
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
@@ -2549,6 +2288,7 @@ export default function ChatPage() {
           }
         })
         .catch((err) => {
+          reconnectBatcher.flush();
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
           setLive((prev) =>
             prev.status === "streaming"
@@ -3295,6 +3035,20 @@ export default function ChatPage() {
     let streamedTools: LiveToolCall[] = [];
 
     try {
+      const submitBatcher = createRafEventBatcher({
+        isActive: () => !ctrl.signal.aborted && currentSessionUidRef.current === sessionUid,
+        onFlush: (batch) => {
+          setLive((prev) => {
+            let cur = prev;
+            for (const item of batch) {
+              cur = reduceAgUiEvent(cur, item.ev, item.evId);
+            }
+            streamedTools = cur.toolCalls;
+            return cur;
+          });
+        },
+      });
+      ctrl.signal.addEventListener("abort", () => submitBatcher.cancel(), { once: true });
       await streamAgUiRun({
         payload: {
           threadId: sessionUid,
@@ -3337,13 +3091,10 @@ export default function ChatPage() {
           if (evId) {
             lastEventId = Math.max(lastEventId, evId);
           }
-          setLive((prev) => {
-            const next = reduceAgUiEvent(prev, ev, evId);
-            streamedTools = next.toolCalls;
-            return next;
-          });
+          submitBatcher.push(ev, evId);
         },
       });
+      submitBatcher.flush();
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
       }
@@ -3377,20 +3128,30 @@ export default function ChatPage() {
         }
       }
       if (trackedRunUid) {
+        const fallbackBatcher = createRafEventBatcher({
+          isActive: () => !ctrl.signal.aborted && currentSessionUidRef.current === sessionUid,
+          onFlush: (batch) => {
+            setLive((prev) => {
+              let cur = prev;
+              for (const item of batch) {
+                cur = reduceAgUiEvent(cur, item.ev, item.evId);
+              }
+              streamedTools = cur.toolCalls;
+              return cur;
+            });
+          },
+        });
+        ctrl.signal.addEventListener("abort", () => fallbackBatcher.cancel(), { once: true });
         try {
           await reconnectRunEvents({
             runUid: trackedRunUid,
             afterSeq: lastEventId,
             signal: ctrl.signal,
             onEvent: (ev, evId) => {
-              if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) return;
-              setLive((prev) => {
-                const next = reduceAgUiEvent(prev, ev, evId);
-                streamedTools = next.toolCalls;
-                return next;
-              });
+              fallbackBatcher.push(ev, evId);
             },
           });
+          fallbackBatcher.flush();
           if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
             return;
           }
@@ -3884,12 +3645,30 @@ export default function ChatPage() {
   const handleCancelRunRef = useRef(handleCancelRun);
   handleCancelRunRef.current = handleCancelRun;
 
-  const handleOpenArtifact = (meta: ArtifactMeta) => {
-    setPreviewArt(meta);
-    if (isWideDesktop && !sessionRailCollapsed) {
-      setSessionRailCollapsed(true);
+  const handleOpenArtifact = useCallback(
+    (meta: ArtifactMeta) => {
+      setPreviewArt(meta);
+      if (isWideDesktop) {
+        setSessionRailCollapsed(true);
+      }
+    },
+    [isWideDesktop],
+  );
+
+  const handleInternalRouteClick = useCallback((path: string) => {
+    navigate(path);
+  }, [navigate]);
+
+  const citationsByMessageUid = useMemo(() => {
+    const map = new Map<string, KbCitationItem[]>();
+    for (const m of sessionDetail?.messages || []) {
+      const cites = extractMessageCitations(m.parts_json);
+      if (cites.length > 0) {
+        map.set(m.message_uid, cites);
+      }
     }
-  };
+    return map;
+  }, [sessionDetail?.messages]);
 
   // Esc 快捷关闭分栏 Canvas / Run Inspector 或中止流式生成
   useEffect(() => {
@@ -5508,9 +5287,10 @@ export default function ChatPage() {
                   const msgPlan =
                     (msg.run_uid && (live.plans[msg.run_uid] || sessionDetail?.plans?.[msg.run_uid])) || undefined;
                   const turnPrompt = findPromptForAssistantMessage(allMessages, msgIndex, msg);
-                  const persistedCitations = extractMessageCitations(msg.parts_json);
+                  const persistedCitations = citationsByMessageUid.get(msg.message_uid) || EMPTY_CITATIONS;
                   const msgCitations =
-                    persistedCitations.length > 0 ? persistedCitations : isLiveRunMsg ? live.citations : [];
+                    persistedCitations.length > 0 ? persistedCitations : isLiveRunMsg ? live.citations : EMPTY_CITATIONS;
+                  const msgArtifacts = turnArtifactsByMessageUid.get(msg.message_uid) || EMPTY_ARTIFACTS;
                   return (
                     <Fragment key={msg.message_uid}>
                       {dateDivider}
@@ -5542,7 +5322,7 @@ export default function ChatPage() {
                             citations={msgCitations}
                             onOpenCitation={openCitationPreview}
                             onInternalApiLinkClick={handleInternalApiLinkClick}
-                            onInternalRouteClick={(path) => navigate(path)}
+                            onInternalRouteClick={handleInternalRouteClick}
                           />
                         </div>
                         <AutomationActionCards
@@ -5550,7 +5330,7 @@ export default function ChatPage() {
                             isLiveRunMsg ? live.toolCalls : undefined,
                             msg.run_uid ? sessionDetail?.tool_invocations?.[msg.run_uid] : undefined,
                           )}
-                          onNavigate={(path) => navigate(path)}
+                          onNavigate={handleInternalRouteClick}
                         />
                         <TeamActionCards
                           cards={extractTeamCards(
@@ -5559,17 +5339,13 @@ export default function ChatPage() {
                           )}
                           activeTeamUid={selectedTeamUid}
                           onActivateTeam={(uid) => void handleSwitchSessionTeam(uid)}
-                          onNavigate={(path) => navigate(path)}
+                          onNavigate={handleInternalRouteClick}
                         />
                         <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
                         <TurnArtifactCards
-                          artifacts={turnArtifactsByMessageUid.get(msg.message_uid) || []}
+                          artifacts={msgArtifacts}
                           onOpen={handleOpenArtifact}
-                          label={
-                            (turnArtifactsByMessageUid.get(msg.message_uid)?.length || 0) > 0
-                              ? `本轮产物 (${turnArtifactsByMessageUid.get(msg.message_uid)!.length})`
-                              : undefined
-                          }
+                          label={msgArtifacts.length > 0 ? `本轮产物 (${msgArtifacts.length})` : undefined}
                         />
                         <MessageActionBar
                           msg={msg}
@@ -5645,19 +5421,19 @@ export default function ChatPage() {
                         citations={live.citations}
                         onOpenCitation={openCitationPreview}
                         onInternalApiLinkClick={handleInternalApiLinkClick}
-                        onInternalRouteClick={(path) => navigate(path)}
+                        onInternalRouteClick={handleInternalRouteClick}
                       />
                     </div>
                   ) : null}
                   <AutomationActionCards
                     cards={extractAutomationCards(live.toolCalls)}
-                    onNavigate={(path) => navigate(path)}
+                    onNavigate={handleInternalRouteClick}
                   />
                   <TeamActionCards
                     cards={extractTeamCards(live.toolCalls)}
                     activeTeamUid={selectedTeamUid}
                     onActivateTeam={(uid) => void handleSwitchSessionTeam(uid)}
-                    onNavigate={(path) => navigate(path)}
+                    onNavigate={handleInternalRouteClick}
                   />
                   <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
                   <TurnArtifactCards
