@@ -288,7 +288,7 @@ export const MarkdownWithCitations = memo(function MarkdownWithCitations({
           if (
             href &&
             onInternalRouteClick &&
-            /^\/(automations|runs|sandbox|agents|chat|models|tools|skills|knowledge-bases|api-keys|users)(\/|\?|$)/i.test(
+            /^\/(inbox|teams|automations|runs|sandbox|agents|chat|models|tools|skills|knowledge-bases|api-keys|users)(\/|\?|$)/i.test(
               href,
             )
           ) {

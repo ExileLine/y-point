@@ -5,6 +5,7 @@ import {
   Bot,
   Clock,
   Cpu,
+  Inbox,
   KeyRound,
   MessageSquare,
   Moon,
@@ -84,6 +85,15 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         keywords: "chat 对话 聊天",
         icon: MessageSquare,
         action: () => navigate("/chat"),
+      },
+      {
+        id: "nav-inbox",
+        label: "批阅收件箱",
+        hint: "/inbox",
+        group: "页面导航",
+        keywords: "inbox approval interrupt sop report alert 收件箱 奏折 批阅 待办 审批 早报 告警",
+        icon: Inbox,
+        action: () => navigate("/inbox"),
       },
       {
         id: "nav-teams",

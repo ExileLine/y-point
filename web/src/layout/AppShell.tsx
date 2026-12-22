@@ -8,6 +8,7 @@ import {
   ChevronsUpDown,
   Clock,
   Cpu,
+  Inbox,
   KeyRound,
   Lock,
   LogOut,
@@ -23,16 +24,19 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import {
   ApiError,
   changeMyPassword,
   clearAuthenticatedSession,
+  fetchInboxSummary,
   getCachedUser,
+  INBOX_UPDATED_EVENT,
   markAuthenticatedSession,
   request,
+  type InboxSummary,
   type UserProfile,
 } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
@@ -55,6 +59,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "工作区",
     items: [
       { to: "/chat", label: "对话", icon: MessageSquare },
+      { to: "/inbox", label: "收件箱", icon: Inbox },
       { to: "/teams", label: "智能体团队", icon: UsersRound },
       { to: "/automations", label: "定时任务", icon: Clock },
       { to: "/runs", label: "运行记录", icon: Activity },
@@ -92,9 +97,11 @@ function readSidebarCollapsed(): boolean {
 
 export function AppShell() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { resolvedTheme, setPreference } = useTheme();
   const { message } = AntdApp.useApp();
   const [user, setUser] = useState<UserProfile | null>(() => getCachedUser());
+  const [inboxSummary, setInboxSummary] = useState<InboxSummary | null>(null);
   const [collapsed, setCollapsed] = useState<boolean>(() => readSidebarCollapsed());
   const [cmdOpen, setCmdOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -140,6 +147,47 @@ export function AppShell() {
       active = false;
     };
   }, []);
+
+  const refreshInboxBadge = useCallback(async () => {
+    try {
+      const data = await fetchInboxSummary();
+      setInboxSummary(data);
+    } catch {
+      // 忽略网络瞬断
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshInboxBadge();
+  }, [location.pathname, refreshInboxBadge]);
+
+  useEffect(() => {
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<InboxSummary | undefined>).detail;
+      if (detail && typeof detail.badge_total === "number") {
+        setInboxSummary(detail);
+      } else {
+        void refreshInboxBadge();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void refreshInboxBadge();
+      }
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshInboxBadge();
+      }
+    }, 30_000);
+    window.addEventListener(INBOX_UPDATED_EVENT, onUpdated);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(INBOX_UPDATED_EVENT, onUpdated);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [refreshInboxBadge]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -269,6 +317,13 @@ export function AppShell() {
               ) : null}
               {group.items.map((item) => {
                 const Icon = item.icon;
+                const isInboxItem = item.to === "/inbox";
+                const badgeCount = isInboxItem ? inboxSummary?.badge_total || 0 : 0;
+                const badgeUrgent = Boolean(isInboxItem && inboxSummary?.has_urgent);
+                const tooltipTitle =
+                  isInboxItem && badgeCount > 0
+                    ? `${item.label}（${badgeCount} 项待处理${badgeUrgent ? `，含 ${inboxSummary?.pending_actions} 项待拍板` : ""}）`
+                    : item.label;
                 const link = (
                   <NavLink
                     key={item.to}
@@ -276,11 +331,20 @@ export function AppShell() {
                     className={({ isActive }) => `yp-nav-item${isActive ? " active" : ""}`}
                   >
                     <Icon size={16} />
-                    {!collapsed ? <span>{item.label}</span> : null}
+                    {!collapsed ? <span style={{ flex: 1 }}>{item.label}</span> : null}
+                    {badgeCount > 0 ? (
+                      collapsed ? (
+                        <span className={`yp-nav-badge-dot${badgeUrgent ? " is-urgent" : ""}`} />
+                      ) : (
+                        <span className={`yp-nav-badge yp-mono${badgeUrgent ? " is-urgent" : ""}`}>
+                          {badgeCount > 99 ? "99+" : badgeCount}
+                        </span>
+                      )
+                    ) : null}
                   </NavLink>
                 );
                 return collapsed ? (
-                  <Tooltip key={item.to} placement="right" title={item.label}>
+                  <Tooltip key={item.to} placement="right" title={tooltipTitle}>
                     {link}
                   </Tooltip>
                 ) : (
@@ -402,6 +466,9 @@ export function AppShell() {
               <div className="yp-nav-group-label">{group.label}</div>
               {group.items.map((item) => {
                 const Icon = item.icon;
+                const isInboxItem = item.to === "/inbox";
+                const badgeCount = isInboxItem ? inboxSummary?.badge_total || 0 : 0;
+                const badgeUrgent = Boolean(isInboxItem && inboxSummary?.has_urgent);
                 return (
                   <NavLink
                     key={item.to}
@@ -410,7 +477,12 @@ export function AppShell() {
                     onClick={() => setMobileNavOpen(false)}
                   >
                     <Icon size={16} />
-                    <span>{item.label}</span>
+                    <span style={{ flex: 1 }}>{item.label}</span>
+                    {badgeCount > 0 ? (
+                      <span className={`yp-nav-badge yp-mono${badgeUrgent ? " is-urgent" : ""}`}>
+                        {badgeCount > 99 ? "99+" : badgeCount}
+                      </span>
+                    ) : null}
                   </NavLink>
                 );
               })}

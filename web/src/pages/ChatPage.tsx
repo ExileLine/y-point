@@ -116,6 +116,7 @@ import {
   fetchWebSearchStatus,
   forkSession,
   isEmbeddingModel,
+  notifyInboxUpdated,
   request,
   trackPromptTemplateUse,
   triggerAttachmentOcr,
@@ -3393,6 +3394,7 @@ export default function ChatPage() {
       if (!detail || !detail.active_run_uid) {
         setLive((prev) => (prev.status === "streaming" ? { ...prev, status: "completed" } : prev));
       }
+      notifyInboxUpdated();
     } catch (err) {
       if (ctrl.signal.aborted || currentSessionUidRef.current !== sessionUid) {
         return;
@@ -3611,6 +3613,7 @@ export default function ChatPage() {
     }
     try {
       await request(`/api/v1/runs/${uid}/cancel`, { method: "POST" });
+      notifyInboxUpdated();
       message.info(uninjectedTexts.length > 0 ? "已取消运行，未注入的补充内容已放回输入框" : "已取消当前运行");
       if (sessionUid && currentSessionUidRef.current === sessionUid) {
         await loadSessionDetail(sessionUid);

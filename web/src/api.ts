@@ -2165,3 +2165,133 @@ export async function createTeamSession(teamUid: string, title?: string): Promis
     method: "POST",
   });
 }
+
+export type InboxTabKey = "all" | "pending_action" | "automation_delivery" | "run_alert" | "archived";
+
+export interface InboxSummary {
+  pending_actions: number;
+  unread_deliveries: number;
+  unread_alerts: number;
+  unread_total: number;
+  badge_total: number;
+  has_urgent: boolean;
+}
+
+export interface InboxShareInfo {
+  share_uid: string;
+  share_path: string;
+  share_url: string;
+}
+
+export interface InboxItem {
+  item_key: string;
+  category: "pending_action" | "automation_delivery" | "run_alert";
+  action_subtype?: "sop_confirmation" | "user_question" | "tool_approval" | "subagent_escalation" | string;
+  is_read: boolean;
+  is_archived: boolean;
+  is_resolved?: boolean;
+  interrupt_state?: string;
+  title: string;
+  summary: string;
+  full_markdown?: string;
+  session_uid: string;
+  session_title: string;
+  run_uid: string;
+  root_run_uid: string;
+  agent_uid: string;
+  agent_name: string;
+  team_uid?: string | null;
+  team_name?: string | null;
+  trigger_type: string;
+  scheduled_task_uid?: string | null;
+  task_name?: string | null;
+  schedule_trigger_type?: string | null;
+  can_retry_task?: boolean;
+  failure_code?: string | null;
+  run_state?: string;
+  model_display_name?: string | null;
+  duration_ms?: number | null;
+  total_tokens?: number | null;
+  created_at: string | null;
+  interrupt?: InterruptItem & {
+    resolution_payload?: Record<string, unknown> | null;
+    resolved_at?: string | null;
+  };
+  artifacts: ArtifactMeta[];
+  share?: InboxShareInfo | null;
+}
+
+export interface InboxListResult extends PaginatedResult<InboxItem> {
+  summary: InboxSummary;
+}
+
+export interface InboxResolveResult {
+  interrupt_uid: string;
+  session_uid: string;
+  root_run_uid: string;
+  run_state: string;
+  resumed_in_background: boolean;
+  summary: InboxSummary;
+}
+
+export const INBOX_UPDATED_EVENT = "yp:inbox-updated";
+
+export function notifyInboxUpdated(summary?: InboxSummary): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent<InboxSummary | undefined>(INBOX_UPDATED_EVENT, { detail: summary }));
+}
+
+export async function fetchInboxSummary(): Promise<InboxSummary> {
+  return request<InboxSummary>("/api/v1/inbox/summary");
+}
+
+export async function fetchInboxItems(params?: {
+  tab?: InboxTabKey;
+  unread_only?: boolean;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<InboxListResult> {
+  const sp = new URLSearchParams();
+  if (params?.tab) sp.set("tab", params.tab);
+  if (params?.unread_only) sp.set("unread_only", "true");
+  if (params?.q && params.q.trim()) sp.set("q", params.q.trim());
+  if (params?.page) sp.set("page", String(params.page));
+  if (params?.page_size) sp.set("page_size", String(params.page_size));
+  const qs = sp.toString();
+  return request<InboxListResult>(`/api/v1/inbox/items${qs ? `?${qs}` : ""}`);
+}
+
+export async function resolveInboxInterrupt(
+  interruptUid: string,
+  payload: Record<string, unknown>,
+  status: "resolved" | "cancelled" = "resolved",
+): Promise<InboxResolveResult> {
+  return request<InboxResolveResult>(`/api/v1/inbox/interrupts/${interruptUid}/resolve`, {
+    method: "POST",
+    body: JSON.stringify({ payload, status }),
+  });
+}
+
+export async function updateInboxItemsState(payload: {
+  item_keys: string[];
+  is_read?: boolean;
+  is_archived?: boolean;
+}): Promise<{ updated_count: number; summary: InboxSummary }> {
+  return request<{ updated_count: number; summary: InboxSummary }>("/api/v1/inbox/items/state", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function markAllInboxRead(payload?: {
+  category?: "all" | "automation_delivery" | "run_alert";
+  archive?: boolean;
+}): Promise<{ updated_count: number; summary: InboxSummary }> {
+  return request<{ updated_count: number; summary: InboxSummary }>("/api/v1/inbox/read-all", {
+    method: "POST",
+    body: JSON.stringify(payload || { category: "all", archive: false }),
+  });
+}
