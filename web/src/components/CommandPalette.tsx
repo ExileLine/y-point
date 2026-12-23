@@ -7,6 +7,7 @@ import {
   Cpu,
   Inbox,
   KeyRound,
+  Library,
   MessageSquare,
   Moon,
   Plus,
@@ -67,6 +68,17 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         },
       },
       {
+        id: "action-new-workshop",
+        label: "新建长文 / 写书工程",
+        hint: "/workshop?new=1",
+        group: "快捷操作",
+        keywords: "workshop book long document whitepaper docx 写书 长文 工坊 白皮书 手册 合稿",
+        icon: Library,
+        action: () => {
+          navigate("/workshop?new=1");
+        },
+      },
+      {
         id: "action-toggle-theme",
         label: resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题",
         hint: resolvedTheme === "dark" ? "Daylight Paper" : "Obsidian Neutral",
@@ -103,6 +115,15 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         keywords: "teams agent team sop pipeline review 智能体 团队 招兵买马 三省六部 质检",
         icon: UsersRound,
         action: () => navigate("/teams"),
+      },
+      {
+        id: "nav-workshop",
+        label: "长文工坊",
+        hint: "/workshop",
+        group: "页面导航",
+        keywords: "workshop book docx long document 長文 长文 工坊 写书 白皮书 断点续跑 合稿",
+        icon: Library,
+        action: () => navigate("/workshop"),
       },
       {
         id: "nav-automations",

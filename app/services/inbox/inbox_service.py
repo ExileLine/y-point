@@ -136,7 +136,7 @@ async def _query_delivery_run_rows(
                 AgentSession.is_deleted == 0,
                 AgentRun.is_deleted == 0,
                 AgentRun.run_kind == RunKind.ROOT,
-                AgentRun.trigger_type.in_([RunTriggerType.SCHEDULED, RunTriggerType.WEBHOOK]),
+                AgentRun.trigger_type.in_([RunTriggerType.SCHEDULED, RunTriggerType.WEBHOOK, RunTriggerType.WORKSHOP]),
                 AgentRun.state == RunState.COMPLETED,
                 AgentRun.create_time >= cutoff,
             )
@@ -427,13 +427,20 @@ async def list_inbox_items(
         item_key = f"delivery:{run.run_uid}"
         st = state_map.get(item_key)
         task_uid = str((run.input_payload_json or {}).get("scheduled_task_uid") or "").strip() or None
+        workshop_project_uid = str((run.input_payload_json or {}).get("workshop_project_uid") or "").strip() or None
+        workshop_title = str((run.input_payload_json or {}).get("workshop_title") or "").strip() or None
         task_obj = task_map.get(task_uid) if task_uid else None
         team_obj = team_map.get(sess.team_uid) if sess.team_uid else None
         usage = run.usage_json or {}
         clean_summary = sanitize_llm_output_text(run.output_summary or "")
         full_md = full_md_by_run.get(run.run_uid) or clean_summary
         ts = run.finished_at or run.create_time or now
-        title = task_obj.name if task_obj else (sess.title or f"{run.agent_name} 自动化报告")
+        if workshop_title:
+            title = f"长文工坊交付：《{workshop_title}》"
+        elif task_obj:
+            title = task_obj.name
+        else:
+            title = sess.title or f"{run.agent_name} 自动化报告"
         return {
             "item_key": item_key,
             "category": "automation_delivery",
@@ -452,6 +459,7 @@ async def list_inbox_items(
             "team_name": team_obj.name if team_obj else None,
             "trigger_type": run.trigger_type,
             "scheduled_task_uid": task_uid,
+            "workshop_project_uid": workshop_project_uid,
             "task_name": task_obj.name if task_obj else None,
             "schedule_trigger_type": task_obj.trigger_type if task_obj else None,
             "model_display_name": usage.get("model_display_name") or usage.get("model_code"),
@@ -468,14 +476,17 @@ async def list_inbox_items(
         item_key = f"alert:{run.run_uid}"
         st = state_map.get(item_key)
         task_uid = str((run.input_payload_json or {}).get("scheduled_task_uid") or "").strip() or None
+        workshop_project_uid = str((run.input_payload_json or {}).get("workshop_project_uid") or "").strip() or None
+        workshop_title = str((run.input_payload_json or {}).get("workshop_title") or "").strip() or None
         task_obj = task_map.get(task_uid) if task_uid else None
         team_obj = team_map.get(sess.team_uid) if sess.team_uid else None
         ts = run.finished_at or run.create_time or now
-        title = (
-            f"自动化任务异常：{task_obj.name}"
-            if task_obj
-            else f"运行异常：{sess.title or run.agent_name}"
-        )
+        if workshop_title:
+            title = f"长文工坊异常：《{workshop_title}》"
+        elif task_obj:
+            title = f"自动化任务异常：{task_obj.name}"
+        else:
+            title = f"运行异常：{sess.title or run.agent_name}"
         return {
             "item_key": item_key,
             "category": "run_alert",
@@ -495,6 +506,7 @@ async def list_inbox_items(
             "team_name": team_obj.name if team_obj else None,
             "trigger_type": run.trigger_type,
             "scheduled_task_uid": task_uid,
+            "workshop_project_uid": workshop_project_uid,
             "task_name": task_obj.name if task_obj else None,
             "can_retry_task": bool(task_obj is not None),
             "artifacts": [],

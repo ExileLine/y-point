@@ -517,6 +517,12 @@ function formatToolDisplay(toolName: string, toolSource?: string): { badge: stri
   if (toolName === "activate_team_template") {
     return { badge: "智能体团队", badgeColor: "blue", label: "激活团队模板" };
   }
+  if (toolName === "create_workshop_project") {
+    return { badge: "长文工坊", badgeColor: "purple", label: "创建长程文档工程" };
+  }
+  if (toolName === "list_workshop_projects") {
+    return { badge: "长文工坊", badgeColor: "purple", label: "查询长文工程进度" };
+  }
   return { badge: null, label: toolName };
 }
 

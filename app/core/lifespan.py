@@ -20,6 +20,10 @@ from app.db.redis_client import close_redis_connection_pool, create_redis_connec
 from app.db.session import AsyncSessionLocal, close_db, init_db
 from app.runtime.executor.run_executor import run_executor
 from app.services.runs.run_service import recover_orphaned_runs
+from app.services.workshop.workshop_service import (
+    recover_interrupted_workshop_projects,
+    shutdown_workshop_tasks,
+)
 from app.services.system.seed_service import (
     ensure_default_agent_teams,
     ensure_default_coordinator_agent,
@@ -131,6 +135,10 @@ async def startup_event(app: FastAPI) -> None:
             await _init_redis()
         await recover_orphaned_runs(grace_seconds=15 if project_config.REDIS_ENABLED else 0)
         try:
+            await recover_interrupted_workshop_projects()
+        except Exception as wkp_exc:
+            logger.warning(f">>> 长文工坊中断工程启动恢复跳过: {type(wkp_exc).__name__}: {wkp_exc}")
+        try:
             async with AsyncSessionLocal() as gc_db:
                 gc_stats = await cleanup_expired_storage(gc_db)
             if any(gc_stats.values()):
@@ -155,6 +163,10 @@ async def shutdown_event(app: FastAPI) -> None:
         await run_executor.shutdown_all()
     except Exception:
         logger.exception(">>> 后台 Run 协程优雅停机失败")
+    try:
+        await shutdown_workshop_tasks()
+    except Exception:
+        logger.exception(">>> 长文工坊后台协程停机失败")
     await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()

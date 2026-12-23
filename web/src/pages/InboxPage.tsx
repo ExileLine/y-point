@@ -80,6 +80,7 @@ function formatActionSubtype(subtype?: string): { label: string; color: string }
 }
 
 function formatTriggerLabel(trigger?: string | null, scheduleType?: string | null): string {
+  if (trigger === "workshop") return "长文工坊";
   if (scheduleType === "webhook" || trigger === "webhook") return "Webhook 事件";
   if (scheduleType === "interval") return "周期巡检";
   if (scheduleType === "date") return "定时单次";
@@ -679,6 +680,15 @@ export default function InboxPage() {
                           >
                             进入会话追问
                           </Button>
+                          {item.workshop_project_uid ? (
+                            <Button
+                              size="small"
+                              icon={<ArrowUpRight size={13} />}
+                              onClick={() => navigate(`/workshop?project=${encodeURIComponent(item.workshop_project_uid!)}`)}
+                            >
+                              打开长文工坊
+                            </Button>
+                          ) : null}
                           {item.share ? (
                             <Tooltip title="复制免登录只读报告链接">
                               <Button
@@ -772,6 +782,16 @@ export default function InboxPage() {
                             onClick={() => void handleRetryScheduledTask(item)}
                           >
                             重新试跑任务
+                          </Button>
+                        ) : null}
+                        {item.workshop_project_uid ? (
+                          <Button
+                            size="small"
+                            type="primary"
+                            icon={<ArrowUpRight size={13} />}
+                            onClick={() => navigate(`/workshop?project=${encodeURIComponent(item.workshop_project_uid!)}`)}
+                          >
+                            前往工坊断点续跑
                           </Button>
                         ) : null}
                         <Button

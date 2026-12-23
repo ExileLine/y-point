@@ -33,6 +33,7 @@ class RunTriggerType(StrEnum):
     SUBAGENT_DELEGATION = "subagent_delegation"
     SCHEDULED = "scheduled"
     WEBHOOK = "webhook"
+    WORKSHOP = "workshop"
 
 
 class PlanTaskState(StrEnum):

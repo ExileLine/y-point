@@ -34,6 +34,8 @@ from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.sandbox_audit import SandboxAudit
 from app.models.tools.tool_definition import ToolDefinition
+from app.models.workshop.workshop_project import WorkshopProject
+from app.models.workshop.workshop_section import WorkshopSection
 
 __all__ = [
     "Admin",
@@ -67,4 +69,6 @@ __all__ = [
     "SessionShare",
     "SkillDefinition",
     "ToolDefinition",
+    "WorkshopProject",
+    "WorkshopSection",
 ]

@@ -17,6 +17,7 @@ const SkillsPage = lazy(() => import("./pages/SkillsPage"));
 const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
 const RunsPage = lazy(() => import("./pages/RunsPage"));
 const TeamsPage = lazy(() => import("./pages/TeamsPage"));
+const WorkshopPage = lazy(() => import("./pages/WorkshopPage"));
 const AutomationsPage = lazy(() => import("./pages/AutomationsPage"));
 const SandboxPage = lazy(() => import("./pages/SandboxPage"));
 const ApiKeysPage = lazy(() => import("./pages/ApiKeysPage"));
@@ -75,6 +76,7 @@ export default function App() {
             <Route path="chat" element={<ChatPage />} />
             <Route path="inbox" element={<InboxPage />} />
             <Route path="teams" element={<TeamsPage />} />
+            <Route path="workshop" element={<WorkshopPage />} />
             <Route path="agents" element={<AgentsPage />} />
             <Route path="agents/:agentUid" element={<AgentEditorPage />} />
             <Route path="models" element={<ModelsPage />} />

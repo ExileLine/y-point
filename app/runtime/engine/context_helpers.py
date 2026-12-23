@@ -237,6 +237,20 @@ def _build_context_breakdown(
                 "parameters": {"code": "string", "description": "string", "workspace_files": "object", "timeout_seconds": "integer"},
             }
         )
+    builtin_schemas.extend(
+        [
+            {
+                "name": "create_workshop_project",
+                "description": "创建长文工坊工程并在后台规划大纲、逐节撰写及合稿导出 .md 与 .docx 书稿",
+                "parameters": {"title": "string", "topic_prompt": "string", "doc_type": "string", "target_total_words": "integer"},
+            },
+            {
+                "name": "list_workshop_projects",
+                "description": "查询当前用户的长文工坊工程进度、累计字数与产物状态",
+                "parameters": {"keyword": "string"},
+            },
+        ]
+    )
     bound_tools = snapshot.get("tools") or []
     all_tool_schemas = builtin_schemas + [
         {

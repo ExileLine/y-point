@@ -2222,6 +2222,7 @@ export interface InboxItem {
   team_name?: string | null;
   trigger_type: string;
   scheduled_task_uid?: string | null;
+  workshop_project_uid?: string | null;
   task_name?: string | null;
   schedule_trigger_type?: string | null;
   can_retry_task?: boolean;
@@ -2311,5 +2312,217 @@ export async function markAllInboxRead(payload?: {
   return request<{ updated_count: number; summary: InboxSummary }>("/api/v1/inbox/read-all", {
     method: "POST",
     body: JSON.stringify(payload || { category: "all", archive: false }),
+  });
+}
+
+export type WorkshopDocType = "book" | "whitepaper" | "handbook" | "batch_report";
+export type WorkshopProjectState =
+  | "draft"
+  | "generating_outline"
+  | "outline_ready"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed";
+export type WorkshopSectionState = "pending" | "running" | "completed" | "failed" | "skipped";
+
+export interface WorkshopSectionItem {
+  section_uid: string;
+  project_uid: string;
+  chapter_index: number;
+  chapter_title: string;
+  section_index: number;
+  title: string;
+  outline_points: string[];
+  target_words: number;
+  state: WorkshopSectionState;
+  content_markdown: string | null;
+  rolling_summary: string | null;
+  word_count: number;
+  retry_count: number;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface WorkshopSectionInput {
+  section_uid?: string | null;
+  chapter_index: number;
+  chapter_title: string;
+  section_index?: number | null;
+  title: string;
+  outline_points: string[];
+  target_words: number;
+}
+
+export interface WorkshopProjectItem {
+  project_uid: string;
+  owner_id: number;
+  title: string;
+  topic_prompt: string;
+  doc_type: WorkshopDocType;
+  style_guide: string;
+  glossary: Record<string, string>;
+  target_total_words: number;
+  agent_uid: string | null;
+  model_uid: string | null;
+  kb_uids: string[];
+  enable_web_search: boolean;
+  state: WorkshopProjectState;
+  is_running_locally: boolean;
+  total_sections: number;
+  completed_sections: number;
+  failed_sections: number;
+  actual_word_count: number;
+  progress_percent: number;
+  current_section_uid: string | null;
+  session_uid: string | null;
+  last_run_uid: string | null;
+  markdown_artifact_uid: string | null;
+  docx_artifact_uid: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  create_time: string | null;
+  update_time: string | null;
+}
+
+export interface WorkshopProjectDetail extends WorkshopProjectItem {
+  sections: WorkshopSectionItem[];
+  artifacts: ArtifactMeta[];
+}
+
+export interface WorkshopProjectCreatePayload {
+  title: string;
+  topic_prompt: string;
+  doc_type?: WorkshopDocType;
+  style_guide?: string;
+  glossary?: Record<string, string>;
+  target_total_words?: number;
+  agent_uid?: string | null;
+  model_uid?: string | null;
+  kb_uids?: string[];
+  enable_web_search?: boolean;
+  sections?: WorkshopSectionInput[];
+  auto_generate_outline?: boolean;
+  auto_start?: boolean;
+}
+
+export interface WorkshopProjectUpdatePayload {
+  title?: string;
+  topic_prompt?: string;
+  doc_type?: WorkshopDocType;
+  style_guide?: string;
+  glossary?: Record<string, string>;
+  target_total_words?: number;
+  agent_uid?: string | null;
+  model_uid?: string | null;
+  kb_uids?: string[];
+  enable_web_search?: boolean;
+  sections?: WorkshopSectionInput[];
+}
+
+export async function fetchWorkshopProjects(params?: {
+  state?: string;
+  doc_type?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<PaginatedResult<WorkshopProjectItem>> {
+  const sp = new URLSearchParams();
+  if (params?.state) sp.set("state", params.state);
+  if (params?.doc_type) sp.set("doc_type", params.doc_type);
+  if (params?.q && params.q.trim()) sp.set("q", params.q.trim());
+  if (params?.page) sp.set("page", String(params.page));
+  if (params?.page_size) sp.set("page_size", String(params.page_size));
+  const qs = sp.toString();
+  return request<PaginatedResult<WorkshopProjectItem>>(`/api/v1/workshop/projects${qs ? `?${qs}` : ""}`);
+}
+
+export async function createWorkshopProject(payload: WorkshopProjectCreatePayload): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>("/api/v1/workshop/projects", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchWorkshopProjectDetail(projectUid: string): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}`);
+}
+
+export async function updateWorkshopProject(
+  projectUid: string,
+  payload: WorkshopProjectUpdatePayload,
+): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteWorkshopProject(projectUid: string): Promise<{ project_uid: string; deleted: boolean }> {
+  return request<{ project_uid: string; deleted: boolean }>(`/api/v1/workshop/projects/${projectUid}`, {
+    method: "DELETE",
+  });
+}
+
+export async function generateWorkshopOutline(
+  projectUid: string,
+  payload?: {
+    chapter_count?: number | null;
+    sections_per_chapter?: number | null;
+    auto_start?: boolean;
+    run_in_background?: boolean;
+  },
+): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/generate-outline`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function startWorkshopProject(projectUid: string): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/start`, {
+    method: "POST",
+  });
+}
+
+export async function pauseWorkshopProject(projectUid: string): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/pause`, {
+    method: "POST",
+  });
+}
+
+export async function updateWorkshopSection(
+  projectUid: string,
+  sectionUid: string,
+  payload: {
+    chapter_index?: number;
+    chapter_title?: string;
+    title?: string;
+    outline_points?: string[];
+    target_words?: number;
+    state?: WorkshopSectionState;
+    content_markdown?: string;
+  },
+): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/sections/${sectionUid}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function regenerateWorkshopSection(
+  projectUid: string,
+  sectionUid: string,
+): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/sections/${sectionUid}/regenerate`, {
+    method: "POST",
+  });
+}
+
+export async function exportWorkshopProject(projectUid: string): Promise<WorkshopProjectDetail> {
+  return request<WorkshopProjectDetail>(`/api/v1/workshop/projects/${projectUid}/export`, {
+    method: "POST",
   });
 }

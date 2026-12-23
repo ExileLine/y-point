@@ -120,6 +120,10 @@ from app.runtime.harness.team_toolset import (
     execute_update_agent_team_tool,
 )
 from app.runtime.harness.web_toolset import execute_fetch_webpage, execute_web_search
+from app.runtime.harness.workshop_toolset import (
+    execute_create_workshop_project_tool,
+    execute_list_workshop_projects_tool,
+)
 from app.runtime.recovery.context_compactor import compact_session_context
 from app.runtime.recovery.history_repair import repair_session_history
 from app.services.agents.agent_service import build_agent_config_snapshot
@@ -2572,6 +2576,37 @@ async def _execute_real_pydantic_ai(
                         clone_as_mine=clone_as_mine,
                         bind_current_session=bind_current_session,
                     )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "create_workshop_project" not in tool_source_map:
+
+                @ag.tool_plain
+                async def create_workshop_project(
+                    title: str,
+                    topic_prompt: str,
+                    doc_type: str = "book",
+                    target_total_words: int = 30000,
+                    style_guide: str = "",
+                    auto_start: bool = True,
+                ) -> str:
+                    """创建长文工坊工程并在后台异步规划大纲、逐节滚动撰写及合稿导出 .md 与 Word (.docx) 书稿（适用于超长书籍、白皮书、手册或批量专题报告）。"""
+                    res = await execute_create_workshop_project_tool(
+                        owner_id=owner_id,
+                        title=title,
+                        topic_prompt=topic_prompt,
+                        doc_type=doc_type,
+                        target_total_words=target_total_words,
+                        style_guide=style_guide,
+                        auto_start=auto_start,
+                    )
+                    return json.dumps(res, ensure_ascii=False)
+
+            if "list_workshop_projects" not in tool_source_map:
+
+                @ag.tool_plain
+                async def list_workshop_projects(keyword: str | None = None) -> str:
+                    """查询当前用户的长文工坊工程列表、实时撰写章节进度、累计字数及产物状态。"""
+                    res = await execute_list_workshop_projects_tool(owner_id=owner_id, keyword=keyword)
                     return json.dumps(res, ensure_ascii=False)
 
         if on_demand_skills_map:
