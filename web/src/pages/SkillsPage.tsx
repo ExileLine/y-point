@@ -31,12 +31,14 @@ import {
   Pencil,
   Play,
   Plus,
+  Rocket,
   Save,
   SearchCheck,
   Trash2,
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useNavigate } from "react-router-dom";
 
 import {
   ApiError,
@@ -106,6 +108,7 @@ function formatBytes(size: number): string {
 }
 
 export default function SkillsPage() {
+  const navigate = useNavigate();
   const { message } = AntdApp.useApp();
   const isAdmin = Boolean(getCachedUser()?.is_admin);
   const [skills, setSkills] = useState<SkillRow[]>([]);
@@ -803,6 +806,16 @@ export default function SkillsPage() {
                             </Button>
                           )}
                           <div className="yp-card-icon-actions">
+                            <Tooltip title="发布为业务轻应用">
+                              <Button
+                                type="text"
+                                size="small"
+                                className="yp-card-icon-btn"
+                                aria-label="发布为业务轻应用"
+                                icon={<Rocket size={14} />}
+                                onClick={() => navigate(`/apps?publish_skill=${encodeURIComponent(r.skill_uid)}`)}
+                              />
+                            </Tooltip>
                             {r.has_package || r.can_manage !== false ? (
                               <Tooltip title="导出技能包">
                                 <Button

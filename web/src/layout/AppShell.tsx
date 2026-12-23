@@ -10,6 +10,7 @@ import {
   Cpu,
   Inbox,
   KeyRound,
+  LayoutGrid,
   Library,
   Lock,
   LogOut,
@@ -61,6 +62,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: "/chat", label: "对话", icon: MessageSquare },
       { to: "/inbox", label: "收件箱", icon: Inbox },
+      { to: "/apps", label: "轻应用", icon: LayoutGrid },
       { to: "/teams", label: "智能体团队", icon: UsersRound },
       { to: "/workshop", label: "长文工坊", icon: Library },
       { to: "/automations", label: "定时任务", icon: Clock },

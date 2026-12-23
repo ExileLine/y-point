@@ -4282,6 +4282,220 @@ body,
   }
 }
 
+/* =========================================================
+ * 业务轻应用发布门户（Published App Mode）
+ * ========================================================= */
+.yp-apps-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: var(--yp-space-5);
+}
+
+.yp-apps-cat-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.yp-apps-cat-pill {
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
+  color: var(--yp-color-text-secondary);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.yp-apps-cat-pill:hover {
+  border-color: var(--yp-color-brand);
+  color: var(--yp-color-brand);
+}
+
+.yp-apps-cat-pill.is-active {
+  background-color: var(--yp-color-brand);
+  border-color: var(--yp-color-brand);
+  color: #ffffff;
+}
+
+.yp-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.yp-app-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  background-color: var(--yp-color-surface);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  border-radius: var(--yp-radius-card);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.yp-app-card:hover {
+  border-color: var(--yp-color-brand);
+}
+
+.yp-app-card.is-disabled {
+  opacity: 0.72;
+}
+
+.yp-app-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.yp-app-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background-color: var(--yp-color-brand-soft, rgba(37, 99, 235, 0.1));
+  color: var(--yp-color-brand);
+}
+
+.yp-app-card-title {
+  font-size: 15.5px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.yp-app-card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--yp-color-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 41px;
+}
+
+.yp-app-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.yp-app-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--yp-color-text-muted);
+}
+
+.yp-app-card-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: var(--yp-border-width) solid var(--yp-color-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.yp-apps-section-box {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle, rgba(0, 0, 0, 0.015));
+  margin-bottom: 14px;
+}
+
+.yp-apps-section-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin-bottom: 10px;
+}
+
+.yp-apps-field-editor-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
+}
+
+.yp-app-runner-grid {
+  display: grid;
+  grid-template-columns: minmax(340px, 430px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.yp-app-runner-result-col {
+  min-height: 460px;
+}
+
+.yp-app-upload-dropzone {
+  border: 1.5px dashed var(--yp-color-border);
+  border-radius: 10px;
+  padding: 20px 14px;
+  text-align: center;
+  cursor: pointer;
+  background-color: var(--yp-color-surface-subtle, rgba(0, 0, 0, 0.015));
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.yp-app-upload-dropzone:hover,
+.yp-app-upload-dropzone.is-over {
+  border-color: var(--yp-color-brand);
+  background-color: var(--yp-color-brand-soft, rgba(37, 99, 235, 0.06));
+}
+
+.yp-app-uploaded-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle, rgba(0, 0, 0, 0.02));
+}
+
+.yp-app-progress-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-subtle, rgba(0, 0, 0, 0.02));
+  margin-bottom: 14px;
+}
+
+.yp-app-approval-card {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.4);
+  background-color: rgba(254, 243, 199, 0.28);
+}
+
+.yp-app-history-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface);
+}
+
+@media (max-width: 960px) {
+  .yp-app-runner-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 1024px) {
   .yp-hide-narrow {
     display: none;

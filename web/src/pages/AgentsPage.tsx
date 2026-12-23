@@ -1,5 +1,5 @@
 import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag, Tooltip } from "antd";
-import { Bot, Copy, Eye, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
+import { Bot, Copy, Eye, LayoutGrid, List, MessageSquare, Pencil, Plus, Rocket, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -317,6 +317,16 @@ export default function AgentsPage() {
                             loading={cloningUid === row.agent_uid}
                             icon={<Copy size={14} />}
                             onClick={() => void handleClone(row)}
+                          />
+                        </Tooltip>
+                        <Tooltip title="发布为业务轻应用">
+                          <Button
+                            type="text"
+                            size="small"
+                            className="yp-card-icon-btn"
+                            aria-label="发布为业务轻应用"
+                            icon={<Rocket size={14} />}
+                            onClick={() => navigate(`/apps?publish_agent=${encodeURIComponent(row.agent_uid)}`)}
                           />
                         </Tooltip>
                         <Tooltip title={row.can_manage === false ? "查看配置（只读）" : "配置 Agent"}>

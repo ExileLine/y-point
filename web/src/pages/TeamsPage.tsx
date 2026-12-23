@@ -29,6 +29,7 @@ import {
   GitMerge,
   MessageSquarePlus,
   Plus,
+  Rocket,
   Search,
   ShieldCheck,
   Sparkles,
@@ -756,6 +757,14 @@ export default function TeamsPage() {
                       开始协作
                     </Button>
                     <Space size={4}>
+                      <Tooltip title="发布为业务轻应用">
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<Rocket size={14} />}
+                          onClick={() => navigate(`/apps?publish_team=${encodeURIComponent(team.team_uid)}`)}
+                        />
+                      </Tooltip>
                       <Tooltip title="克隆为可编辑的个人团队">
                         <Button size="small" type="text" icon={<Copy size={14} />} onClick={() => void handleClone(team)} />
                       </Tooltip>

@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.api.v1.ag_ui import router as ag_ui_router
 from app.api.v1.agents import router as agents_router
+from app.api.v1.apps import router as apps_router
 from app.api.v1.attachments import router as attachments_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.automations import router as automations_router
@@ -30,6 +31,7 @@ api_router.include_router(auth_router)
 api_router.include_router(users_router)
 api_router.include_router(llm_router)
 api_router.include_router(agents_router)
+api_router.include_router(apps_router)
 api_router.include_router(teams_router)
 api_router.include_router(tools_router)
 api_router.include_router(resources_router)

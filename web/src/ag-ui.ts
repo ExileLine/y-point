@@ -432,10 +432,12 @@ function parseHttpErrorMessage(raw: string, fallback: string): string {
   return trimmed;
 }
 
-/** 统一经 AG-UI 标准端点提交或恢复运行，并返回流消费 Promise。 */
+/** 统一经 AG-UI 标准端点（或业务轻应用端点）提交或恢复运行，并返回流消费 Promise。 */
 export async function streamAgUiRun(params: {
   payload: Record<string, unknown>;
+  endpoint?: string;
   signal?: AbortSignal;
+  onSessionUid?: (sessionUid: string) => void;
   onRunUid?: (runUid: string) => void;
   onEvent: (event: Record<string, unknown>, eventId?: number) => void;
 }): Promise<void> {
@@ -443,7 +445,7 @@ export async function streamAgUiRun(params: {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
   });
-  const resp = await fetch("/api/v1/ag-ui/runs", {
+  const resp = await fetch(params.endpoint || "/api/v1/ag-ui/runs", {
     method: "POST",
     headers,
     body: JSON.stringify(params.payload),
@@ -456,6 +458,10 @@ export async function streamAgUiRun(params: {
   if (!resp.ok) {
     const errText = await resp.text();
     throw new Error(parseHttpErrorMessage(errText, `AG-UI 提交失败（HTTP ${resp.status}）`));
+  }
+  const sessionUid = resp.headers.get("X-Session-Uid");
+  if (sessionUid && params.onSessionUid) {
+    params.onSessionUid(sessionUid);
   }
   const runUid = resp.headers.get("X-Run-Uid");
   if (runUid && params.onRunUid) {

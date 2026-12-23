@@ -34,6 +34,7 @@ class RunTriggerType(StrEnum):
     SCHEDULED = "scheduled"
     WEBHOOK = "webhook"
     WORKSHOP = "workshop"
+    PUBLISHED_APP = "published_app"
 
 
 class PlanTaskState(StrEnum):

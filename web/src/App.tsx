@@ -9,6 +9,8 @@ const LoginPage = lazy(() => import("./pages/LoginPage"));
 const PublicSharePage = lazy(() => import("./pages/PublicSharePage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const InboxPage = lazy(() => import("./pages/InboxPage"));
+const AppsPage = lazy(() => import("./pages/AppsPage"));
+const AppRunnerPage = lazy(() => import("./pages/AppRunnerPage"));
 const AgentsPage = lazy(() => import("./pages/AgentsPage"));
 const AgentEditorPage = lazy(() => import("./pages/AgentEditorPage"));
 const ModelsPage = lazy(() => import("./pages/ModelsPage"));
@@ -75,6 +77,8 @@ export default function App() {
             <Route index element={<Navigate to="/chat" replace />} />
             <Route path="chat" element={<ChatPage />} />
             <Route path="inbox" element={<InboxPage />} />
+            <Route path="apps" element={<AppsPage />} />
+            <Route path="apps/:appRef" element={<AppRunnerPage />} />
             <Route path="teams" element={<TeamsPage />} />
             <Route path="workshop" element={<WorkshopPage />} />
             <Route path="agents" element={<AgentsPage />} />

@@ -2526,3 +2526,170 @@ export async function exportWorkshopProject(projectUid: string): Promise<Worksho
     method: "POST",
   });
 }
+
+export type PublishedAppCategory = "data_analysis" | "doc_audit" | "engineering" | "operations" | "general";
+export type PublishedAppVisibility = "private" | "workspace" | "public";
+export type PublishedAppTargetType = "agent" | "team" | "skill";
+export type AppFormFieldType = "text" | "textarea" | "number" | "select" | "multi_select" | "switch";
+
+export interface AppFormFieldSchema {
+  key: string;
+  label: string;
+  field_type: AppFormFieldType;
+  required: boolean;
+  placeholder: string;
+  help_text: string;
+  default_value?: unknown;
+  options: string[];
+  min_value?: number | null;
+  max_value?: number | null;
+}
+
+export interface PublishedAppItem {
+  app_uid: string;
+  code: string;
+  owner_id: number;
+  owner_name: string;
+  can_manage: boolean;
+  name: string;
+  description: string;
+  category: PublishedAppCategory;
+  icon: string;
+  visibility: PublishedAppVisibility;
+  is_enabled: boolean;
+  target_type: PublishedAppTargetType;
+  target_name: string;
+  agent_uid: string | null;
+  team_uid: string | null;
+  skill_uids: string[];
+  kb_uids: string[];
+  model_uid: string | null;
+  enable_web_search: boolean;
+  enable_code_interpreter: boolean;
+  form_schema: AppFormFieldSchema[];
+  allow_file_upload: boolean;
+  require_file_upload: boolean;
+  upload_hint: string;
+  allowed_extensions: string[];
+  prompt_template: string;
+  submit_button_text: string;
+  show_execution_steps: boolean;
+  run_count: number;
+  app_path: string;
+  create_time: string | null;
+  update_time: string | null;
+}
+
+export interface PublishedAppUpsertPayload {
+  code?: string | null;
+  name: string;
+  description?: string;
+  category?: PublishedAppCategory;
+  icon?: string;
+  visibility?: PublishedAppVisibility;
+  is_enabled?: boolean;
+  target_type?: PublishedAppTargetType;
+  agent_uid?: string | null;
+  team_uid?: string | null;
+  skill_uids?: string[];
+  kb_uids?: string[];
+  model_uid?: string | null;
+  enable_web_search?: boolean;
+  enable_code_interpreter?: boolean;
+  form_schema?: AppFormFieldSchema[];
+  allow_file_upload?: boolean;
+  require_file_upload?: boolean;
+  upload_hint?: string;
+  allowed_extensions?: string[];
+  prompt_template?: string;
+  submit_button_text?: string;
+  show_execution_steps?: boolean;
+}
+
+export interface SkillSchemaHintResult {
+  skill_uid: string;
+  skill_code: string;
+  suggested_name: string;
+  suggested_code: string;
+  suggested_description: string;
+  suggested_form_schema: AppFormFieldSchema[];
+  suggested_allow_file_upload: boolean;
+  suggested_require_file_upload: boolean;
+  suggested_allowed_extensions: string[];
+  suggested_upload_hint: string;
+  suggested_prompt_template: string;
+}
+
+export interface PublishedAppHistoryRunItem {
+  run_uid: string;
+  session_uid: string;
+  state: string;
+  inputs: Record<string, unknown>;
+  output_summary: string;
+  error_message: string | null;
+  artifacts: ArtifactMeta[];
+  started_at: string | null;
+  finished_at: string | null;
+  create_time: string | null;
+}
+
+export async function fetchPublishedApps(params?: {
+  category?: string;
+  target_type?: string;
+  mine_only?: boolean;
+  include_disabled?: boolean;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<PaginatedResult<PublishedAppItem>> {
+  const sp = new URLSearchParams();
+  if (params?.category) sp.set("category", params.category);
+  if (params?.target_type) sp.set("target_type", params.target_type);
+  if (params?.mine_only) sp.set("mine_only", "true");
+  if (params?.include_disabled) sp.set("include_disabled", "true");
+  if (params?.q && params.q.trim()) sp.set("q", params.q.trim());
+  if (params?.page) sp.set("page", String(params.page));
+  if (params?.page_size) sp.set("page_size", String(params.page_size));
+  const qs = sp.toString();
+  return request<PaginatedResult<PublishedAppItem>>(`/api/v1/apps${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchPublishedAppDetail(appRef: string): Promise<PublishedAppItem> {
+  return request<PublishedAppItem>(`/api/v1/apps/${encodeURIComponent(appRef)}`);
+}
+
+export async function createPublishedApp(payload: PublishedAppUpsertPayload): Promise<PublishedAppItem> {
+  return request<PublishedAppItem>("/api/v1/apps", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updatePublishedApp(
+  appRef: string,
+  payload: Partial<PublishedAppUpsertPayload>,
+): Promise<PublishedAppItem> {
+  return request<PublishedAppItem>(`/api/v1/apps/${encodeURIComponent(appRef)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deletePublishedApp(appRef: string): Promise<{ app_uid: string; deleted: boolean }> {
+  return request<{ app_uid: string; deleted: boolean }>(`/api/v1/apps/${encodeURIComponent(appRef)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchSkillSchemaHint(skillUid: string): Promise<SkillSchemaHintResult> {
+  return request<SkillSchemaHintResult>(`/api/v1/apps/skill-schema-hint/${encodeURIComponent(skillUid)}`);
+}
+
+export async function fetchMyPublishedAppRuns(
+  appRef: string,
+  limit = 20,
+): Promise<PublishedAppHistoryRunItem[]> {
+  return request<PublishedAppHistoryRunItem[]>(
+    `/api/v1/apps/${encodeURIComponent(appRef)}/my-runs?limit=${limit}`,
+  );
+}

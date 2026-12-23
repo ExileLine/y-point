@@ -7,6 +7,7 @@ import {
   Cpu,
   Inbox,
   KeyRound,
+  LayoutGrid,
   Library,
   MessageSquare,
   Moon,
@@ -79,6 +80,17 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         },
       },
       {
+        id: "action-new-app",
+        label: "发布业务轻应用",
+        hint: "/apps?new=1",
+        group: "快捷操作",
+        keywords: "app publish form portal 轻应用 发布 表单 门户 业务工具",
+        icon: LayoutGrid,
+        action: () => {
+          navigate("/apps?new=1");
+        },
+      },
+      {
         id: "action-toggle-theme",
         label: resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题",
         hint: resolvedTheme === "dark" ? "Daylight Paper" : "Obsidian Neutral",
@@ -106,6 +118,15 @@ export function CommandPalette({ open, isAdmin, onClose }: CommandPaletteProps) 
         keywords: "inbox approval interrupt sop report alert 收件箱 奏折 批阅 待办 审批 早报 告警",
         icon: Inbox,
         action: () => navigate("/inbox"),
+      },
+      {
+        id: "nav-apps",
+        label: "轻应用门户",
+        hint: "/apps",
+        group: "页面导航",
+        keywords: "apps published app portal form tool 轻应用 应用 广场 门户 表单 业务工具",
+        icon: LayoutGrid,
+        action: () => navigate("/apps"),
       },
       {
         id: "nav-teams",

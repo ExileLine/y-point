@@ -81,6 +81,7 @@ function formatActionSubtype(subtype?: string): { label: string; color: string }
 
 function formatTriggerLabel(trigger?: string | null, scheduleType?: string | null): string {
   if (trigger === "workshop") return "长文工坊";
+  if (trigger === "published_app") return "业务轻应用";
   if (scheduleType === "webhook" || trigger === "webhook") return "Webhook 事件";
   if (scheduleType === "interval") return "周期巡检";
   if (scheduleType === "date") return "定时单次";

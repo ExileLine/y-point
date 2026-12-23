@@ -5,6 +5,7 @@
 # 新增模型后，请在这里导入，供 Alembic 自动发现
 from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
+from app.models.apps.published_app import PublishedApp
 from app.models.aps_task import ApsTask
 from app.models.auth.api_key import ApiKey
 from app.models.automations.scheduled_task import ScheduledTask
@@ -58,6 +59,7 @@ __all__ = [
     "ModelConfig",
     "ModelProvider",
     "PromptTemplate",
+    "PublishedApp",
     "RunArtifact",
     "RunEvent",
     "RunInterrupt",
