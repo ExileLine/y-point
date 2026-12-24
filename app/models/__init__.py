@@ -6,7 +6,6 @@
 from app.models.admin import Admin
 from app.models.agents.agent_profile import AgentProfile
 from app.models.apps.published_app import PublishedApp
-from app.models.aps_task import ApsTask
 from app.models.auth.api_key import ApiKey
 from app.models.automations.scheduled_task import ScheduledTask
 from app.models.inbox.inbox_item_state import InboxItemState
@@ -49,7 +48,6 @@ __all__ = [
     "AgentTeam",
     "AgentToolBinding",
     "ApiKey",
-    "ApsTask",
     "Attachment",
     "InboxItemState",
     "KbChunk",

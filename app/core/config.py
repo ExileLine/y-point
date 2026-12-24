@@ -127,9 +127,6 @@ class BaseConfig(BaseSettings):
     REDIS_DB: int = 0
     REDIS_ENABLED: bool = False
     DECODE_RESPONSES: bool = True
-    CELERY_BROKER_URL: Optional[str] = None
-    CELERY_RESULT_BACKEND: Optional[str] = None
-    CELERY_TASK_QUEUE: str = "y_point_task_queue"
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
@@ -137,7 +134,7 @@ class BaseConfig(BaseSettings):
     AUTH_COOKIE_NAME: str = "yp_session"
     AUTH_COOKIE_SECURE: bool = False
 
-    SCHEDULER_ENABLED: bool = False
+    SCHEDULER_ENABLED: bool = True
     SCHEDULER_LOCK_TTL: int = 60
     SCHEDULER_LOCK_FILE: Optional[str] = None
 
@@ -267,22 +264,6 @@ class BaseConfig(BaseSettings):
         """构建包含解码选项的 Redis 连接地址。"""
         auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}?decode_responses={self.DECODE_RESPONSES}"
-
-    @property
-    def redis_transport_url(self) -> str:
-        """构建供任务传输层使用的 Redis 连接地址。"""
-        auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
-        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
-
-    @property
-    def celery_broker_url(self) -> str:
-        """返回显式配置或基于 Redis 的任务代理地址。"""
-        return self.CELERY_BROKER_URL or self.redis_transport_url
-
-    @property
-    def celery_result_backend(self) -> str:
-        """返回显式配置或基于 Redis 的任务结果存储地址。"""
-        return self.CELERY_RESULT_BACKEND or self.redis_transport_url
 
     @property
     def mysql_url(self) -> str:

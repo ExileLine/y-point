@@ -389,7 +389,7 @@ async def execute_create_scheduled_task_tool(
             automation_service = _get_automation_service()
             created = await automation_service.create_scheduled_task(db, payload, actor)
 
-        st = automation_service.get_automation_scheduler_status()
+        st = await automation_service.get_automation_scheduler_status_async()
         return {
             "ok": True,
             "action": "created",
@@ -412,7 +412,7 @@ async def execute_list_scheduled_tasks_tool(
         async with AsyncSessionLocal() as db:
             actor = await _load_actor_or_error(db, owner_id)
             res = await automation_service.list_scheduled_tasks(db, actor=actor, q=query)
-        st = automation_service.get_automation_scheduler_status()
+        st = await automation_service.get_automation_scheduler_status_async()
         compact_items = [
             {**_compact_task_card(t), "prompt_preview": (t.get("prompt") or "")[:120]}
             for t in (res.get("items") or [])[:20]

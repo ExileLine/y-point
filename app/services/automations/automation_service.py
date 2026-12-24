@@ -264,11 +264,11 @@ def get_automation_scheduler_status() -> dict[str, Any]:
 
 
 async def get_automation_scheduler_status_async() -> dict[str, Any]:
-    """返回多 Worker 一致的调度器运行状态与已挂载任务计数。"""
+    """返回多 Worker / 独立调度进程一致的调度器运行状态与已挂载任务计数。"""
     conf = get_config()
     running, active_jobs_count = await scheduler_module.get_cluster_scheduler_status()
     return {
-        "scheduler_enabled": bool(conf.SCHEDULER_ENABLED),
+        "scheduler_enabled": bool(conf.SCHEDULER_ENABLED) or running,
         "scheduler_running": running,
         "active_jobs_count": active_jobs_count,
         "timezone": "Asia/Shanghai",

@@ -598,7 +598,7 @@ export default function AutomationsPage() {
               title={
                 status?.scheduler_running
                   ? `后台 APScheduler 正在运行，当前挂载 ${status.active_jobs_count} 个定时任务（${status.timezone}）`
-                  : "后端 SCHEDULER_ENABLED 未开启或调度器尚未启动，可手动点击「立即运行」试跑，开启定时请设置 SCHEDULER_ENABLED=True"
+                  : "后端调度器尚未运行（可开启 SCHEDULER_ENABLED=True 或独立启动 python -m app.tasks.scheduler），当前仍可手动点击「立即运行」试跑"
               }
             >
               <span className={`yp-status-pill ${status?.scheduler_running ? "is-success" : "is-warning"}`}>

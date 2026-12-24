@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import tempfile
 import time
+from types import SimpleNamespace
 
 try:
     import fcntl
@@ -21,7 +23,6 @@ except ImportError:
 
 import pytz
 
-from apscheduler.jobstores.base import ConflictingIdError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.schedulers.base import SchedulerNotRunningError
 from apscheduler.triggers.cron import CronTrigger
@@ -31,18 +32,17 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import TriggerType
 from app.db import redis_client
 from app.db.redis_client import get_redis_pool
 from app.db.session import AsyncSessionLocal
-from app.models.aps_task import ApsTask
 from app.models.automations.scheduled_task import ScheduledTask
-from app.tasks import tasks as TaskDict
 
-scheduler = AsyncIOScheduler()
+scheduler: AsyncIOScheduler | None = None
 _leader_sync_task: asyncio.Task | None = None
 _standby_election_task: asyncio.Task | None = None
 _active_scheduler_settings = None
+_RECONCILE_INTERVAL_SECONDS: float = 15.0
+_SYSTEM_STORAGE_GC_JOB_ID = "sys:storage_gc"
 
 _REDIS_LOCK_RENEW_SCRIPT = """
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -59,11 +59,34 @@ return 0
 """
 
 
+def _new_scheduler() -> AsyncIOScheduler:
+    """创建全新 AsyncIOScheduler 实例，避免 APScheduler 3.x 停机后复用旧实例导致的假活问题。"""
+    return AsyncIOScheduler(
+        job_defaults={
+            "coalesce": True,
+            "max_instances": 1,
+            "misfire_grace_time": 300,
+        }
+    )
+
+
+def _cancel_leader_sync_task() -> None:
+    """在失去调度锁时取消 Leader 同步与对账协程。"""
+    global _leader_sync_task
+    task = _leader_sync_task
+    _leader_sync_task = None
+    if task is not None and not task.done():
+        task.cancel()
+
+
 def _stop_scheduler() -> bool:
-    """在调度器处于运行状态时停止调度，并返回是否执行了停止操作。"""
-    if getattr(scheduler, "running", False):
-        with suppress(SchedulerNotRunningError):
-            scheduler.shutdown(wait=False)
+    """在调度器处于运行状态时停止调度并释放实例，返回是否执行了停止操作。"""
+    global scheduler
+    current = scheduler
+    scheduler = None
+    if current is not None and getattr(current, "running", False):
+        with suppress(SchedulerNotRunningError, RuntimeError):
+            current.shutdown(wait=False)
         return True
     return False
 
@@ -128,6 +151,7 @@ class SchedulerLock:
                     self._mode = None
                     self._lock_key = None
                     self._lock_token = None
+                    _cancel_leader_sync_task()
                     _stop_scheduler()
                     if _active_scheduler_settings is not None:
                         _ensure_standby_election_task(_active_scheduler_settings)
@@ -175,147 +199,6 @@ class SchedulerLock:
 scheduler_lock = SchedulerLock()
 
 
-class TriggerHandler:
-    def __init__(
-        self,
-        task_id: str,
-        trigger_type: TriggerType,
-        trigger_time: str = None,
-        interval_kw: dict = None,
-        cron_expression: str = None,
-        timezone=pytz.timezone("Asia/Shanghai"),
-        task_function_name: str = None,
-        skip_function_check: bool = False,
-        task_function=None,
-        task_function_args: list = None,
-        task_function_kwargs: dict = None,
-    ):
-        """保存任务标识、触发配置、执行函数和调用参数。"""
-        self.task_id = task_id
-        self.trigger_type = trigger_type
-        self.trigger = None
-        self.trigger_param = {}
-        self.trigger_time = trigger_time
-        self.interval_kw = interval_kw
-        self.cron_expression = cron_expression
-        self.timezone = timezone
-        self.task_function_name = task_function_name
-        self.skip_function_check = skip_function_check
-        self.task_function = task_function
-        self.task_function_args = task_function_args
-        self.task_function_kwargs = task_function_kwargs
-
-    def date_trigger(self):
-        """校验一次性执行时间并构建日期触发器。"""
-        if not self.trigger_time:
-            raise TypeError("DateTrigger 缺少 trigger_time")
-
-        run_date = datetime.strptime(self.trigger_time, "%Y-%m-%d %H:%M:%S")
-        trigger = DateTrigger(run_date=run_date, timezone=self.timezone)
-        self.trigger_param = {
-            "trigger_time": run_date,
-        }
-        return trigger
-
-    def interval_trigger(self):
-        """校验间隔参数并构建周期触发器。"""
-        if not isinstance(self.interval_kw, dict):
-            raise TypeError("IntervalTrigger 参数 interval_kw 错误")
-
-        trigger = IntervalTrigger(timezone=self.timezone, **self.interval_kw)
-        self.trigger_param = {
-            "interval_kw": self.interval_kw,
-        }
-        return trigger
-
-    def cron_trigger(self):
-        """校验 Cron 表达式并构建定时触发器。"""
-        if not self.cron_expression:
-            raise TypeError("CronTrigger 缺少 cron_expression")
-
-        trigger = CronTrigger.from_crontab(expr=self.cron_expression, timezone=self.timezone)
-        self.trigger_param = {
-            "cron_expression": self.cron_expression,
-        }
-        return trigger
-
-    def get_trigger(self):
-        """按配置的触发类型构建并保存任务触发器。"""
-        trigger_dict = {
-            TriggerType.date: self.date_trigger,
-            TriggerType.interval: self.interval_trigger,
-            TriggerType.cron: self.cron_trigger,
-        }
-        self.trigger = trigger_dict.get(self.trigger_type)()
-        return self.trigger
-
-    def get_task_function(self):
-        """返回显式传入或按名称查找的任务函数。"""
-        if self.skip_function_check:
-            return self.task_function
-
-        if hasattr(TaskDict, self.task_function_name):
-            self.task_function = getattr(TaskDict, self.task_function_name)
-            return self.task_function
-        raise AttributeError(f"任务函数 '{self.task_function_name}' 不存在")
-
-
-class TaskHandler(TriggerHandler):
-    def add_task(self):
-        """注册任务并返回成功状态及中文结果消息。"""
-        self.get_trigger()
-        self.get_task_function()
-
-        try:
-            scheduler.add_job(self.task_function, trigger=self.trigger, id=self.task_id, args=self.task_function_args, kwargs=self.task_function_kwargs)
-            return True, f"定时任务: {self.task_id} 新增成功"
-        except ConflictingIdError as e:
-            return False, f"定时任务: {self.task_id} 已存在: {e}"
-
-    def update_task(self):
-        """删除旧任务后重新注册，并返回更新结果。"""
-        remove_result, remove_message = self.remove_task(task_id=self.task_id)
-        add_result, add_message = self.add_task()
-        del remove_message, add_message
-
-        if not remove_result or not add_result:
-            return False, f"定时任务: {self.task_id} 更新失败"
-        return True, f"定时任务: {self.task_id} 更新成功"
-
-    @classmethod
-    def remove_task(cls, task_id):
-        """按任务 ID 删除已注册任务并返回结果。"""
-        if scheduler.get_job(task_id):
-            scheduler.remove_job(task_id)
-            return True, f"定时任务: {task_id} 删除成功"
-        return False, f"定时任务: {task_id} 不存在"
-
-    @classmethod
-    def get_task_state(cls, task_id):
-        """返回指定任务的 ID 与下次执行时间，不存在时返回空字典。"""
-        job = scheduler.get_job(task_id)
-        if job:
-            res = {
-                "id": job.id,
-                "next_run_time": job.next_run_time,
-            }
-            return res
-        return {}
-
-    @staticmethod
-    def get_all_task_states():
-        """返回全部已注册任务的 ID 与下次执行时间。"""
-        all_jobs = scheduler.get_jobs()
-        task_states = []
-        for job in all_jobs:
-            d = {
-                "id": job.id,
-                "next_run_time": job.next_run_time,
-            }
-            task_states.append(d)
-        return task_states
-
-
 def _scheduled_job_id(task_uid: str) -> str:
     return f"sched:{task_uid}"
 
@@ -328,23 +211,43 @@ def _status_key_name(app_name: str) -> str:
     return f"{app_name}:scheduler:status"
 
 
+def _local_status_file_path(config=None) -> Path:
+    """返回无 Redis 模式下本机多 Worker 与独立调度进程共享的状态快照文件路径。"""
+    settings = config or _active_scheduler_settings or get_config()
+    lock_file = getattr(settings, "SCHEDULER_LOCK_FILE", None)
+    if lock_file:
+        return Path(f"{lock_file}.status.json")
+    app_name = getattr(settings, "APP_NAME", "y-point") or "y-point"
+    return Path(tempfile.gettempdir()) / f"{app_name}_scheduler.status.json"
+
+
+def _write_local_status(settings, payload: str) -> None:
+    """以原子替换方式写入本机调度器状态快照文件，供无 Redis 模式下的非 Leader 进程读取。"""
+    status_path = _local_status_file_path(settings)
+    tmp_path = status_path.with_name(f"{status_path.name}.{os.getpid()}.tmp")
+    with suppress(Exception):
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, status_path)
+
+
 def is_scheduler_running() -> bool:
     """判断当前进程内 APScheduler 调度器是否处于运行状态。"""
-    return bool(getattr(scheduler, "running", False))
+    return bool(scheduler is not None and getattr(scheduler, "running", False))
 
 
 def count_scheduled_jobs() -> int:
-    """返回当前调度器中已挂载的定时自动化 Agent 任务数量。"""
-    if not is_scheduler_running():
+    """返回当前调度器中已挂载的定时自动化 Agent 任务数量（不含内置系统巡检作业）。"""
+    current = scheduler
+    if current is None or not is_scheduler_running():
         return 0
-    return sum(1 for j in scheduler.get_jobs() if str(j.id).startswith("sched:"))
+    return sum(1 for j in current.get_jobs() if str(j.id).startswith("sched:"))
 
 
 async def _publish_cluster_status(config=None) -> None:
-    """由 Leader 进程将当前调度器运行态与任务计数上报到 Redis，供多 Worker 一致查询。"""
+    """由 Leader 进程将当前调度器运行态与任务计数上报到 Redis 或本机状态文件，供多 Worker 一致查询。"""
     settings = config or _active_scheduler_settings or get_config()
-    pool = redis_client.redis_pool
-    if not settings.REDIS_ENABLED or pool is None or not is_scheduler_running():
+    if not is_scheduler_running():
         return
     ttl = max(int(getattr(settings, "SCHEDULER_LOCK_TTL", 60) or 60), 45)
     payload = json.dumps(
@@ -352,30 +255,36 @@ async def _publish_cluster_status(config=None) -> None:
             "running": True,
             "active_jobs_count": count_scheduled_jobs(),
             "leader_pid": os.getpid(),
+            "updated_at": time.time(),
         },
         ensure_ascii=False,
     )
-    with suppress(Exception):
-        await pool.set(_status_key_name(settings.APP_NAME), payload, ex=ttl)
+    pool = redis_client.redis_pool
+    if getattr(settings, "REDIS_ENABLED", False) and pool is not None:
+        with suppress(Exception):
+            await pool.set(_status_key_name(settings.APP_NAME), payload, ex=ttl)
+    else:
+        _write_local_status(settings, payload)
 
 
 async def _clear_cluster_status(config=None) -> None:
-    """在 Leader 退出时清理 Redis 中的调度状态心跳键。"""
+    """在 Leader 退出时清理 Redis 状态键与本机状态快照文件。"""
     settings = config or _active_scheduler_settings or get_config()
     pool = redis_client.redis_pool
-    if not settings.REDIS_ENABLED or pool is None:
-        return
+    if getattr(settings, "REDIS_ENABLED", False) and pool is not None:
+        with suppress(Exception):
+            await pool.delete(_status_key_name(settings.APP_NAME))
     with suppress(Exception):
-        await pool.delete(_status_key_name(settings.APP_NAME))
+        _local_status_file_path(settings).unlink(missing_ok=True)
 
 
 async def broadcast_scheduler_sync(task_uid: str, *, action: str = "sync") -> None:
-    """广播定时任务变更事件至 Redis，确保多 Worker 架构下非 Leader 的增删改停立即同步到 Leader 调度器。"""
+    """广播定时任务变更事件，确保多 Worker 或独立进程架构下增删改停及时同步到 Leader 调度器。"""
     settings = _active_scheduler_settings or get_config()
     if is_scheduler_running():
         await _publish_cluster_status(settings)
     pool = redis_client.redis_pool
-    if not settings.REDIS_ENABLED or pool is None:
+    if not getattr(settings, "REDIS_ENABLED", False) or pool is None:
         return
     payload = json.dumps(
         {
@@ -392,12 +301,12 @@ async def broadcast_scheduler_sync(task_uid: str, *, action: str = "sync") -> No
 
 
 async def get_cluster_scheduler_status() -> tuple[bool, int]:
-    """返回多 Worker 集群一致的调度器运行状态与已挂载任务数。"""
+    """返回多 Worker / 独立调度进程集群一致的调度器运行状态与已挂载任务数。"""
     if is_scheduler_running():
         return True, count_scheduled_jobs()
     settings = _active_scheduler_settings or get_config()
     pool = redis_client.redis_pool
-    if settings.REDIS_ENABLED and pool is not None:
+    if getattr(settings, "REDIS_ENABLED", False) and pool is not None:
         try:
             raw = await pool.get(_status_key_name(settings.APP_NAME))
             if raw:
@@ -406,6 +315,18 @@ async def get_cluster_scheduler_status() -> tuple[bool, int]:
                 return bool(parsed.get("running", False)), int(parsed.get("active_jobs_count", 0))
         except Exception as exc:
             logger.warning(f"读取 Redis 调度器集群状态失败: err={exc}")
+        return False, 0
+
+    status_path = _local_status_file_path(settings)
+    if status_path.exists():
+        try:
+            parsed = json.loads(status_path.read_text(encoding="utf-8"))
+            updated_at = float(parsed.get("updated_at") or 0)
+            max_age = max(int(getattr(settings, "SCHEDULER_LOCK_TTL", 60) or 60) * 2, 60)
+            if time.time() - updated_at <= max_age:
+                return bool(parsed.get("running", False)), int(parsed.get("active_jobs_count", 0))
+        except Exception as exc:
+            logger.warning(f"读取本机调度器状态快照失败: err={exc}")
     return False, 0
 
 
@@ -436,7 +357,8 @@ async def _sync_single_task_from_db(task_uid: str, action: str = "sync") -> None
 
 async def _reconcile_scheduled_jobs_from_db() -> None:
     """周期性将内存 APScheduler 任务与数据库启用态全量对账，兜底跨 Worker 变更与 Redis 瞬断。"""
-    if not is_scheduler_running():
+    current = scheduler
+    if current is None or not is_scheduler_running():
         return
     async with AsyncSessionLocal() as db:
         sched_tasks = (
@@ -456,23 +378,34 @@ async def _reconcile_scheduled_jobs_from_db() -> None:
             sync_scheduled_task_job(st)
         except Exception as exc:
             logger.warning(f"对账同步定时任务失败已跳过: task_uid={st.task_uid}, err={exc}")
-    for job in list(scheduler.get_jobs()):
+    for job in list(current.get_jobs()):
         if str(job.id).startswith("sched:") and str(job.id) not in active_job_ids:
             with suppress(Exception):
-                scheduler.remove_job(job.id)
+                current.remove_job(job.id)
 
 
 async def _leader_sync_and_reconcile_loop(settings) -> None:
-    """Leader 进程常驻协程：监听 Redis 同步频道实现秒级热更新，并每 20 秒执行一次数据库对账与心跳上报。"""
+    """Leader 常驻协程：Redis 模式秒级 Pub/Sub 热同步 + 周期对账；无 Redis 模式按固定周期执行 DB 对账与本机状态心跳。"""
     channel = _sync_channel_name(settings.APP_NAME)
-    reconcile_interval = 20.0
     last_reconcile = time.monotonic()
     backoff = 1.0
     while is_scheduler_running():
+        reconcile_interval = max(float(_RECONCILE_INTERVAL_SECONDS), 0.05)
         pool = redis_client.redis_pool
-        if not settings.REDIS_ENABLED or pool is None:
+        if not getattr(settings, "REDIS_ENABLED", False) or pool is None:
             await asyncio.sleep(reconcile_interval)
+            if not is_scheduler_running():
+                return
+            try:
+                await _reconcile_scheduled_jobs_from_db()
+                await _publish_cluster_status(settings)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"定时任务本地周期对账异常: err={exc}")
+            last_reconcile = time.monotonic()
             continue
+
         pubsub = pool.pubsub()
         try:
             await pubsub.subscribe(channel)
@@ -493,6 +426,7 @@ async def _leader_sync_and_reconcile_loop(settings) -> None:
                             await _publish_cluster_status(settings)
                     except Exception:
                         pass
+                reconcile_interval = max(float(_RECONCILE_INTERVAL_SECONDS), 0.05)
                 if time.monotonic() - last_reconcile >= reconcile_interval:
                     try:
                         await _reconcile_scheduled_jobs_from_db()
@@ -516,9 +450,9 @@ async def _leader_sync_and_reconcile_loop(settings) -> None:
 
 
 def _ensure_leader_sync_task(settings) -> None:
-    """在启用 Redis 且当前为 Leader 时确保同步与对账后台协程处于运行状态。"""
+    """在当前进程为 Leader 时（无论是否启用 Redis）均启动同步与周期对账后台协程。"""
     global _leader_sync_task
-    if not settings.REDIS_ENABLED or redis_client.redis_pool is None:
+    if not is_scheduler_running():
         return
     if _leader_sync_task is not None and not _leader_sync_task.done():
         return
@@ -551,6 +485,35 @@ def _ensure_standby_election_task(settings) -> None:
     if _standby_election_task is not None and not _standby_election_task.done():
         return
     _standby_election_task = asyncio.create_task(_standby_election_loop(settings), name="yp-scheduler-standby-election")
+
+
+async def _run_periodic_storage_gc() -> None:
+    """每日低峰定时执行过期存储与孤立沙箱目录回收，避免常驻服务长期运行积累磁盘垃圾。"""
+    try:
+        from app.services.system.storage_gc_service import cleanup_expired_storage
+
+        async with AsyncSessionLocal() as db:
+            stats = await cleanup_expired_storage(db)
+        if any(stats.values()):
+            logger.info(f">>> 定时存储巡检完成: {stats}")
+    except Exception as exc:
+        logger.warning(f">>> 定时存储巡检异常已忽略: {type(exc).__name__}: {exc}")
+
+
+def _register_builtin_maintenance_jobs() -> None:
+    """向运行中的调度器挂载平台内置低峰巡检任务（不影响业务定时任务计数）。"""
+    current = scheduler
+    if current is None or not is_scheduler_running():
+        return
+    current.add_job(
+        _run_periodic_storage_gc,
+        trigger=CronTrigger(hour=3, minute=30, timezone=pytz.timezone("Asia/Shanghai")),
+        id=_SYSTEM_STORAGE_GC_JOB_ID,
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
 
 
 def build_scheduled_trigger(
@@ -622,24 +585,29 @@ def compute_next_run_time(
 
 def get_scheduled_job_next_run(task_uid: str) -> datetime | None:
     """查询运行中调度器记录的精确下次触发时间。"""
-    if not is_scheduler_running():
+    current = scheduler
+    if current is None or not is_scheduler_running():
         return None
-    job = scheduler.get_job(_scheduled_job_id(task_uid))
+    job = current.get_job(_scheduled_job_id(task_uid))
     return job.next_run_time if job else None
 
 
 def remove_scheduled_task_job(task_uid: str) -> None:
     """从运行中的调度器移除指定自动化 Agent 任务。"""
+    current = scheduler
+    if current is None or not is_scheduler_running():
+        return
     job_id = _scheduled_job_id(task_uid)
-    if scheduler.get_job(job_id):
-        scheduler.remove_job(job_id)
+    if current.get_job(job_id):
+        current.remove_job(job_id)
 
 
 def sync_scheduled_task_job(task: ScheduledTask) -> datetime | None:
     """将数据库中的 ScheduledTask 同步到运行中的 APScheduler（停用/删除或事件触发模式时自动移除）。"""
-    job_id = _scheduled_job_id(task.task_uid)
-    if not is_scheduler_running():
+    current = scheduler
+    if current is None or not is_scheduler_running():
         return None
+    job_id = _scheduled_job_id(task.task_uid)
     if task.is_deleted or not task.is_enabled or (task.trigger_type or "").strip().lower() == "webhook":
         remove_scheduled_task_job(task.task_uid)
         return None
@@ -653,7 +621,7 @@ def sync_scheduled_task_job(task: ScheduledTask) -> datetime | None:
         run_at=task.run_at,
         timezone_name=task.timezone or "Asia/Shanghai",
     )
-    job = scheduler.add_job(
+    job = current.add_job(
         execute_scheduled_task_job,
         trigger=trigger,
         id=job_id,
@@ -667,23 +635,22 @@ def sync_scheduled_task_job(task: ScheduledTask) -> datetime | None:
 
 
 async def _acquire_and_start_scheduler(settings) -> bool:
-    """抢占分布式/文件调度锁后加载全部启用定时任务、启动 APScheduler 并拉起 Leader 同步协程。"""
-    if getattr(scheduler, "running", False):
+    """抢占分布式/文件调度锁后创建全新 APScheduler 实例、挂载业务与内置巡检作业并拉起 Leader 同步协程。"""
+    global scheduler
+    if is_scheduler_running():
         return True
 
     acquired = await scheduler_lock.acquire(
-        use_redis=settings.REDIS_ENABLED,
-        app_name=settings.APP_NAME,
-        lock_ttl=settings.SCHEDULER_LOCK_TTL,
-        lock_file=settings.SCHEDULER_LOCK_FILE,
+        use_redis=bool(getattr(settings, "REDIS_ENABLED", False)),
+        app_name=getattr(settings, "APP_NAME", "y-point"),
+        lock_ttl=int(getattr(settings, "SCHEDULER_LOCK_TTL", 60) or 60),
+        lock_file=getattr(settings, "SCHEDULER_LOCK_FILE", None),
     )
     if not acquired:
         return False
 
     try:
         async with AsyncSessionLocal() as db:
-            stmt = select(ApsTask).where(ApsTask.is_deleted == 0)
-            tasks = (await db.execute(stmt)).scalars().all()
             sched_tasks = (
                 await db.execute(
                     select(ScheduledTask).where(
@@ -693,29 +660,11 @@ async def _acquire_and_start_scheduler(settings) -> bool:
                 )
             ).scalars().all()
 
-        for task in tasks:
-            task_id = task.task_id
-            trigger_type = task.trigger_type
-            trigger_param: dict = task.trigger_param
-            task_function_name = task.task_function_name
-            task_function_args = task.task_function_args
-            task_function_kwargs = task.task_function_kwargs
-
-            if trigger_param:
-                task_handler = TaskHandler(
-                    task_id=task_id,
-                    trigger_type=trigger_type,
-                    task_function_name=task_function_name,
-                    task_function_args=task_function_args,
-                    task_function_kwargs=task_function_kwargs,
-                )
-
-                for k, v in trigger_param.items():
-                    setattr(task_handler, k, v)
-
-                task_handler.add_task()
-
+        _stop_scheduler()
+        scheduler = _new_scheduler()
         scheduler.start()
+        _register_builtin_maintenance_jobs()
+
         loaded_auto = 0
         for st in sched_tasks:
             if (st.trigger_type or "").strip().lower() == "webhook":
@@ -740,7 +689,7 @@ async def scheduler_init(config=None) -> bool:
     global _active_scheduler_settings
     settings = config or get_config()
     _active_scheduler_settings = settings
-    if getattr(scheduler, "running", False):
+    if is_scheduler_running():
         return True
 
     started = await _acquire_and_start_scheduler(settings)
@@ -769,3 +718,69 @@ async def scheduler_shutdown() -> None:
     if was_running:
         await _clear_cluster_status(_active_scheduler_settings)
     await scheduler_lock.release()
+
+
+def _clone_standalone_settings(base_settings):
+    """基于当前配置构造独立调度进程配置（强制开启 SCHEDULER_ENABLED，支持与 Web 共用 .env）。"""
+    if hasattr(base_settings, "model_copy"):
+        return base_settings.model_copy(update={"SCHEDULER_ENABLED": True})
+    data = dict(vars(base_settings))
+    data["SCHEDULER_ENABLED"] = True
+    return SimpleNamespace(**data)
+
+
+async def run_standalone_scheduler(
+    *,
+    stop_event: asyncio.Event | None = None,
+    config=None,
+    manage_resources: bool = True,
+) -> None:
+    """独立调度进程入口（python -m app.tasks.scheduler），可将定时任务与 Web 进程彻底解耦部署。"""
+    base_settings = config or get_config()
+    settings = _clone_standalone_settings(base_settings)
+    own_stop_event = stop_event or asyncio.Event()
+
+    if stop_event is None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with suppress(NotImplementedError):
+                loop.add_signal_handler(sig, own_stop_event.set)
+
+    if manage_resources:
+        from app.core.telemetry import init_telemetry
+        from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
+        from app.db.session import close_db, init_db
+        from app.runtime.executor.run_executor import run_executor
+
+        init_telemetry(settings)
+        await init_db()
+        if getattr(settings, "REDIS_ENABLED", False):
+            pool = await create_redis_connection_pool()
+            await pool.ping()
+            await run_executor.start_cancel_listener()
+
+    try:
+        started = await scheduler_init(settings)
+        if started:
+            logger.info(">>> 独立定时任务调度进程启动完成（Leader）")
+        else:
+            logger.info(">>> 独立定时任务调度进程进入备选待命模式（Standby）")
+        await own_stop_event.wait()
+    finally:
+        if manage_resources:
+            with suppress(Exception):
+                await run_executor.shutdown_all()
+        await scheduler_shutdown()
+        if manage_resources:
+            if getattr(settings, "REDIS_ENABLED", False):
+                with suppress(Exception):
+                    await run_executor.stop_cancel_listener()
+                with suppress(Exception):
+                    await close_redis_connection_pool()
+            with suppress(Exception):
+                await close_db()
+        logger.info(">>> 独立定时任务调度进程已优雅退出")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_standalone_scheduler())

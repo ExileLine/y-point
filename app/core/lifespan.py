@@ -146,7 +146,11 @@ async def startup_event(app: FastAPI) -> None:
         except Exception as gc_exc:
             logger.warning(f">>> 启动存储巡检跳过: {type(gc_exc).__name__}: {gc_exc}")
         if project_config.SCHEDULER_ENABLED:
-            await _init_scheduler()
+            try:
+                await _init_scheduler()
+            except Exception as sched_exc:
+                logger.warning(f">>> 定时任务调度器初始化异常，已降级跳过（不影响 Web 服务启动）: {type(sched_exc).__name__}: {sched_exc}")
+                await _shutdown_scheduler()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
         await _shutdown_scheduler()
