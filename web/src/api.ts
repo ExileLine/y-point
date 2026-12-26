@@ -340,6 +340,45 @@ export interface ProviderModelDiscoveryResult {
   models: DiscoveredModelItem[];
 }
 
+export interface ProviderBatchImportModelItem {
+  model_code: string;
+  display_name?: string;
+  is_embedding?: boolean;
+  supports_reasoning?: boolean;
+  supports_tools?: boolean;
+  supports_vision?: boolean;
+  max_output_tokens?: number;
+}
+
+export interface ProviderBatchImportPayload {
+  models: ProviderBatchImportModelItem[];
+  set_default_chat_model?: boolean;
+  default_model_code?: string;
+  apply_to_agents_scope?: "none" | "demo_only" | "all";
+}
+
+export interface ProviderBatchImportResult {
+  provider_uid: string;
+  created_count: number;
+  skipped_count: number;
+  skipped_codes: string[];
+  created_models: ModelConfigItem[];
+  default_model_uid: string | null;
+  default_model_name: string | null;
+  applied_agents_scope: string;
+  applied_agents_count: number;
+}
+
+export async function batchImportProviderModels(
+  providerUid: string,
+  payload: ProviderBatchImportPayload,
+): Promise<ProviderBatchImportResult> {
+  return request<ProviderBatchImportResult>(`/api/v1/llm/providers/${providerUid}/batch-import-models`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export interface AgentRuntimeSettings {
   thinking_mode: "disabled" | "auto" | "enabled";
   reasoning_effort: "low" | "medium" | "high";

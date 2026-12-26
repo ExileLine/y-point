@@ -15,6 +15,7 @@ from app.schemas.llm.llm import (
     ModelConfigUpdateIn,
     ModelProviderCreateIn,
     ModelProviderUpdateIn,
+    ProviderBatchImportIn,
 )
 from app.services.llm import llm_service
 
@@ -83,6 +84,21 @@ async def discover_provider_models(
 ):
     """调用供应商上游模型目录接口，自动发现可添加的模型列表。"""
     return api_response(data=await llm_service.discover_provider_models(db, provider_uid, actor=admin))
+
+
+@router.post("/providers/{provider_uid}/batch-import-models", summary="批量导入供应商模型并按需设为默认与应用到 Agent")
+async def batch_import_provider_models(
+    provider_uid: str,
+    payload: ProviderBatchImportIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """一次性批量导入多个模型，并可选自动设为默认模型及同步替换演示 Agent 模型。"""
+    return api_response(
+        http_code=201,
+        code=201,
+        data=await llm_service.batch_import_provider_models(db, provider_uid, payload, actor=admin),
+    )
 
 
 @router.get("/models", summary="分页查询模型目录列表")

@@ -12,7 +12,7 @@ from app.core.enums import ModelCapability, ModelConfigState, ModelProviderType
 class ModelProviderCreateIn(BaseModel):
     """新增模型供应商请求契约。"""
 
-    code: str = Field(min_length=1, max_length=64, description="供应商唯一编码", examples=["openai_main"])
+    code: str | None = Field(default=None, max_length=64, description="供应商唯一编码（留空时按名称自动生成）", examples=["openai_main"])
     name: str = Field(min_length=1, max_length=128, description="供应商名称", examples=["OpenAI 主账号"])
     provider_type: ModelProviderType = Field(description="协议类型", examples=[ModelProviderType.OPENAI])
     base_url: str | None = Field(default=None, max_length=512, description="自定义网关地址", examples=["https://api.openai.com/v1"])
@@ -162,4 +162,34 @@ class ModelApplyAgentsIn(BaseModel):
         default_factory=list,
         max_length=200,
         description="当 scope='selected' 时生效的目标 Agent UID 列表",
+    )
+
+
+class ProviderBatchImportModelItemIn(BaseModel):
+    """批量导入供应商模型时的单模型配置项契约。"""
+
+    model_code: str = Field(min_length=1, max_length=128, description="上游 API 模型编码", examples=["deepseek-reasoner"])
+    display_name: str | None = Field(default=None, max_length=128, description="展示名称（留空默认同 model_code）", examples=["DeepSeek R1"])
+    is_embedding: bool | None = Field(default=None, description="是否为 Embedding 向量模型（留空自动推断）", examples=[False])
+    supports_reasoning: bool | None = Field(default=None, description="是否支持思考流（留空自动推断）", examples=[True])
+    supports_tools: bool | None = Field(default=None, description="是否支持工具调用（留空自动推断）", examples=[True])
+    supports_vision: bool | None = Field(default=None, description="是否支持视觉理解（留空自动推断）", examples=[False])
+    max_output_tokens: int = Field(default=8192, ge=256, le=200000, description="最大输出 Token 数", examples=[8192])
+
+
+class ProviderBatchImportIn(BaseModel):
+    """一次性批量导入供应商模型并按需设为默认与应用到 Agent 的请求契约。"""
+
+    models: list[ProviderBatchImportModelItemIn] = Field(min_length=1, max_length=100, description="待批量导入的模型列表")
+    set_default_chat_model: bool = Field(default=True, description="是否将目标对话模型设为默认模型", examples=[True])
+    default_model_code: str | None = Field(
+        default=None,
+        max_length=128,
+        description="可选：指定设为默认并应用到 Agent 的对话模型编码（未指定时默认取首个非 Embedding 模型）",
+        examples=["deepseek-reasoner"],
+    )
+    apply_to_agents_scope: Literal["none", "demo_only", "all"] = Field(
+        default="demo_only",
+        description="导入后自动应用到 Agent 的范围：none（不应用）/ demo_only（仅替换演示模型）/ all（覆盖全部可管理 Agent）",
+        examples=["demo_only"],
     )

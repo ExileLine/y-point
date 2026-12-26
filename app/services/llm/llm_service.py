@@ -4,6 +4,7 @@
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import shortuuid
@@ -32,6 +33,7 @@ from app.schemas.llm.llm import (
     ModelConfigUpdateIn,
     ModelProviderCreateIn,
     ModelProviderUpdateIn,
+    ProviderBatchImportIn,
 )
 
 
@@ -125,6 +127,47 @@ async def list_providers(
     return build_page_result([_serialize_provider(r, actor=actor) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
+async def _resolve_or_generate_provider_code(
+    db: AsyncSession,
+    raw_code: str | None,
+    *,
+    name: str,
+    provider_type: str,
+    base_url: str | None,
+) -> str:
+    """校验显式传入的供应商编码，或在留空时基于名称/网关地址自动生成唯一可读编码。"""
+    clean_code = (raw_code or "").strip()
+    if clean_code:
+        dup = (await db.execute(select(ModelProvider).where(ModelProvider.code == clean_code, ModelProvider.is_deleted == 0))).scalars().first()
+        if dup:
+            raise CustomException(status_code=400, detail=f"供应商编码 {clean_code} 已存在", custom_code=10003)
+        return clean_code
+
+    tokens = re.findall(r"[a-z0-9]+", (name or "").lower())
+    base_slug = "_".join(tokens).strip("_")
+    if not base_slug and base_url:
+        host = (urlparse(base_url.strip()).hostname or "").lower()
+        host_tokens = re.findall(r"[a-z0-9]+", host)
+        if host_tokens:
+            base_slug = f"{provider_type}_{'_'.join(host_tokens)}"
+    if not base_slug:
+        base_slug = (provider_type or "provider").strip().lower()
+    base_slug = base_slug[:48].strip("_") or "provider"
+    if base_slug == "local_demo":
+        base_slug = "custom_provider"
+
+    existing_codes = set(
+        (await db.execute(select(ModelProvider.code).where(ModelProvider.code.like(f"{base_slug}%")))).scalars().all()
+    )
+    if base_slug not in existing_codes:
+        return base_slug
+    for idx in range(2, 100):
+        candidate = f"{base_slug}_{idx}"
+        if candidate not in existing_codes:
+            return candidate
+    return f"{base_slug[:40]}_{shortuuid.uuid()[:6].lower()}"
+
+
 async def create_provider(
     db: AsyncSession,
     payload: ModelProviderCreateIn,
@@ -132,11 +175,15 @@ async def create_provider(
     *,
     actor: Admin | None = None,
 ) -> dict:
-    """新增模型供应商配置并加密保存 API Key（仅平台管理员可设为团队共享）。"""
+    """新增模型供应商配置并加密保存 API Key（仅平台管理员可设为团队共享；code 留空自动生成）。"""
     resolved_owner_id = resolve_resource_owner_id(actor, owner_id, payload.is_shared)
-    dup = (await db.execute(select(ModelProvider).where(ModelProvider.code == payload.code, ModelProvider.is_deleted == 0))).scalars().first()
-    if dup:
-        raise CustomException(status_code=400, detail=f"供应商编码 {payload.code} 已存在", custom_code=10003)
+    resolved_code = await _resolve_or_generate_provider_code(
+        db,
+        payload.code,
+        name=payload.name,
+        provider_type=payload.provider_type.value,
+        base_url=payload.base_url,
+    )
 
     if payload.is_default:
         others = (await db.execute(select(ModelProvider).where(ModelProvider.is_default.is_(True)))).scalars().all()
@@ -147,7 +194,7 @@ async def create_provider(
 
     item = ModelProvider(
         provider_uid=f"prv_{shortuuid.uuid()[:16]}",
-        code=payload.code.strip(),
+        code=resolved_code,
         name=payload.name.strip(),
         provider_type=payload.provider_type.value,
         base_url=payload.base_url.strip() if payload.base_url else None,
@@ -490,6 +537,7 @@ async def discover_provider_models(db: AsyncSession, provider_uid: str, *, actor
                     "supports_reasoning": True,
                     "supports_tools": True,
                     "supports_vision": False,
+                    "is_embedding": False,
                     "already_added": demo_code in existing_codes,
                 }
             ],
@@ -788,4 +836,163 @@ async def apply_model_to_agents(
         "updated_count": len(updated_agents),
         "skipped_count": skipped_count,
         "updated_agents": updated_agents,
+    }
+
+
+def _is_embedding_model_row(row: ModelConfig) -> bool:
+    caps = [str(c).lower() for c in (row.capabilities_json or [])]
+    return "embedding" in caps and "chat" not in caps
+
+
+async def batch_import_provider_models(
+    db: AsyncSession,
+    provider_uid: str,
+    payload: ProviderBatchImportIn,
+    *,
+    actor: Admin | None = None,
+) -> dict[str, Any]:
+    """批量导入指定供应商的多个模型，并可一次性设置默认对话模型及自动替换 Agent 模型。"""
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))
+    ).scalars().first()
+    if not provider:
+        raise CustomException(status_code=404, detail="所属模型供应商不存在", custom_code=10002)
+    assert_owner_or_admin(actor, provider.owner_id, resource_name="模型供应商")
+
+    existing_rows = (
+        await db.execute(
+            select(ModelConfig).where(
+                ModelConfig.provider_uid == provider_uid,
+                ModelConfig.is_deleted == 0,
+            )
+        )
+    ).scalars().all()
+    existing_by_code: dict[str, ModelConfig] = {r.model_code: r for r in existing_rows}
+
+    seen_codes: set[str] = set()
+    skipped_codes: list[str] = []
+    created_rows: list[ModelConfig] = []
+    created_chat_by_code: dict[str, ModelConfig] = {}
+    existing_chat_by_code: dict[str, ModelConfig] = {}
+
+    base_sort = max((int(r.sort_order or 0) for r in existing_rows), default=0)
+    for offset, entry in enumerate(payload.models):
+        clean_code = (entry.model_code or "").strip()
+        if not clean_code or clean_code in seen_codes:
+            continue
+        seen_codes.add(clean_code)
+
+        if clean_code in existing_by_code:
+            skipped_codes.append(clean_code)
+            existing_row = existing_by_code[clean_code]
+            if not _is_embedding_model_row(existing_row):
+                existing_chat_by_code[clean_code] = existing_row
+            continue
+
+        inf_reasoning, inf_tools, inf_vision, inf_emb = _infer_model_capabilities(clean_code)
+        is_emb = inf_emb if entry.is_embedding is None else bool(entry.is_embedding)
+        if is_emb:
+            supports_reasoning = False
+            supports_tools = False
+            supports_vision = False
+            capabilities = ["embedding"]
+        else:
+            supports_reasoning = inf_reasoning if entry.supports_reasoning is None else bool(entry.supports_reasoning)
+            supports_tools = inf_tools if entry.supports_tools is None else bool(entry.supports_tools)
+            supports_vision = inf_vision if entry.supports_vision is None else bool(entry.supports_vision)
+            capabilities = ["chat"]
+            if supports_tools:
+                capabilities.append("tool_calling")
+            if supports_reasoning:
+                capabilities.append("reasoning")
+            if supports_vision:
+                capabilities.append("vision")
+
+        display_name = (entry.display_name or "").strip() or clean_code
+        row = ModelConfig(
+            model_uid=f"mdl_{shortuuid.uuid()[:16]}",
+            provider_uid=provider_uid,
+            model_code=clean_code,
+            display_name=display_name[:128],
+            state="active",
+            is_enabled=True,
+            is_default=False,
+            capabilities_json=capabilities,
+            supports_reasoning=supports_reasoning,
+            supports_tools=supports_tools,
+            supports_vision=supports_vision,
+            max_output_tokens=entry.max_output_tokens,
+            default_params_json={},
+            pricing_json={},
+            sort_order=min(base_sort + offset, 9999),
+        )
+        db.add(row)
+        created_rows.append(row)
+        if not is_emb:
+            created_chat_by_code[clean_code] = row
+
+    wanted_default_code = (payload.default_model_code or "").strip()
+    primary_chat_model: ModelConfig | None = None
+    if wanted_default_code:
+        primary_chat_model = created_chat_by_code.get(wanted_default_code) or existing_chat_by_code.get(wanted_default_code)
+    if primary_chat_model is None and created_chat_by_code:
+        primary_chat_model = next(iter(created_chat_by_code.values()))
+    if primary_chat_model is None and existing_chat_by_code:
+        primary_chat_model = next(iter(existing_chat_by_code.values()))
+
+    default_applied = False
+    if payload.set_default_chat_model and primary_chat_model is not None:
+        if actor is not None and not is_platform_admin(actor):
+            own_provider_uids = select(ModelProvider.provider_uid).where(
+                ModelProvider.owner_id == actor.id,
+                ModelProvider.is_deleted == 0,
+            )
+            others = (
+                await db.execute(
+                    select(ModelConfig).where(
+                        ModelConfig.is_default.is_(True),
+                        ModelConfig.provider_uid.in_(own_provider_uids),
+                    )
+                )
+            ).scalars().all()
+        else:
+            others = (await db.execute(select(ModelConfig).where(ModelConfig.is_default.is_(True)))).scalars().all()
+        for other in others:
+            other.is_default = False
+        primary_chat_model.is_default = True
+        default_applied = True
+
+    if created_rows or default_applied:
+        await db.commit()
+        for row in created_rows:
+            await db.refresh(row)
+        if primary_chat_model is not None and primary_chat_model not in created_rows:
+            await db.refresh(primary_chat_model)
+
+    apply_res: dict[str, Any] | None = None
+    if (
+        payload.apply_to_agents_scope != "none"
+        and primary_chat_model is not None
+        and provider.is_enabled
+        and primary_chat_model.is_enabled
+    ):
+        apply_res = await apply_model_to_agents(
+            db,
+            primary_chat_model.model_uid,
+            ModelApplyAgentsIn(scope=payload.apply_to_agents_scope),
+            actor=actor,
+        )
+
+    is_shared = provider.owner_id is None or provider.code == "local_demo"
+    can_manage = can_manage_resource(actor, provider.owner_id)
+    return {
+        "provider_uid": provider.provider_uid,
+        "created_count": len(created_rows),
+        "skipped_count": len(skipped_codes),
+        "skipped_codes": skipped_codes,
+        "created_models": [_serialize_model(m, is_shared=is_shared, can_manage=can_manage) for m in created_rows],
+        "default_model_uid": primary_chat_model.model_uid if default_applied and primary_chat_model is not None else None,
+        "default_model_name": primary_chat_model.display_name if default_applied and primary_chat_model is not None else None,
+        "applied_agents_scope": payload.apply_to_agents_scope if apply_res is not None else "none",
+        "applied_agents_count": int(apply_res["updated_count"]) if apply_res is not None else 0,
     }
